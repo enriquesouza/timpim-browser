@@ -548,7 +548,7 @@ impl SourceBuffer {
 
         // Step 7. Set the HTMLMediaElement.readyState attribute to HAVE_METADATA.
         if let Some(media_element) = media_source.media_element() {
-            media_element.media_source_metadata_received();
+            media_element.media_source_metadata_received(cx);
         }
 
         true

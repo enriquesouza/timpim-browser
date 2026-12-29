@@ -582,7 +582,7 @@ impl HTMLMediaElement {
     /// we pass true to that method again.
     ///
     /// <https://html.spec.whatwg.org/multipage/#delaying-the-load-event-flag>
-    fn delay_load_event(&self, cx: &mut JSContext, delay: bool) {
+    pub(crate) fn delay_load_event(&self, cx: &mut JSContext, delay: bool) {
         let blocker = &self.delaying_the_load_event_flag;
 
         if delay {
@@ -1949,9 +1949,9 @@ impl HTMLMediaElement {
     /// <https://w3c.github.io/media-source/#dfn-initialization-segment-received>
     ///
     /// Step 7 sets the readyState attribute to HAVE_METADATA.
-    pub(crate) fn media_source_metadata_received(&self) {
+    pub(crate) fn media_source_metadata_received(&self, cx: &mut JSContext) {
         if self.ready_state.get() == ReadyState::HaveNothing {
-            self.change_ready_state(ReadyState::HaveMetadata);
+            self.change_ready_state(cx, ReadyState::HaveMetadata);
         }
     }
 
