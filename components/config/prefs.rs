@@ -397,6 +397,12 @@ pub struct Preferences {
     /// associated with multiple IP addresses, this timeout will be divided equally among
     /// each IP address.
     pub network_connection_timeout: u64,
+    /// Fork: Local Network Access / SSRF protection — a port of Lightpanda's `IpFilter`.
+    /// When true, connections to loopback, private, link-local, unique-local, multicast,
+    /// and other reserved IP ranges are blocked after DNS resolution, before the TLS
+    /// handshake. Hosts mapped through Servo's local host table (used by the WPT
+    /// harness) are exempt, so WPT keeps working while this pref is enabled.
+    pub network_enforce_local_access_rules: bool,
     pub network_enforce_tls_enabled: bool,
     pub network_enforce_tls_localhost: bool,
     pub network_enforce_tls_onion: bool,
@@ -650,6 +656,11 @@ impl Preferences {
             media_glvideo_enabled: false,
             media_testing_enabled: false,
             network_connection_timeout: 15,
+            // Fork default-on (secure by default): block web content from connecting to
+            // local, private, or reserved addresses (SSRF / Local Network Access
+            // protection). Host-table mappings (WPT harness) are exempt; see
+            // `components/net/connector.rs`.
+            network_enforce_local_access_rules: true,
             network_enforce_tls_enabled: false,
             network_enforce_tls_localhost: false,
             network_enforce_tls_onion: false,
