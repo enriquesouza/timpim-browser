@@ -358,6 +358,40 @@ impl Callback for PipeTo {
 }
 
 impl PipeTo {
+    fn delay_cancel_until_abort(
+        &self,
+        cx: &mut CurrentRealm,
+        global: &GlobalScope,
+        source: &ReadableStream,
+        reason: SafeHandleValue,
+        abort_promise: RootedPromise,
+    ) -> RootedPromise {
+        // Spec demands the actions list run in order, so have cancel wait
+        // for abort promise before starting (to meet abort.any.js expectations).
+        let delayed_cancel = Promise::new(cx, global);
+        let triggered = Rc::new(Cell::new(false));
+        rooted!(&in(cx) let mut fulfillment_handler = Some(StartCancelAfterAbortHandler {
+            source: Dom::from_ref(source),
+            reason: Heap::boxed(reason.get()),
+            result: delayed_cancel.to_traced(),
+            triggered: triggered.clone(),
+        }));
+        rooted!(&in(cx) let mut rejection_handler = Some(StartCancelAfterAbortHandler {
+            source: Dom::from_ref(source),
+            reason: Heap::boxed(reason.get()),
+            result: delayed_cancel.to_traced(),
+            triggered,
+        }));
+        let native_handler = PromiseNativeHandler::new(
+            cx,
+            global,
+            fulfillment_handler.take().map(|h| h as Box<dyn Callback>),
+            rejection_handler.take().map(|h| h as Box<dyn Callback>),
+        );
+        abort_promise.append_native_handler(cx, &native_handler);
+        delayed_cancel
+    }
+
     /// Setting shutdown error in a way that ensures it isn't
     /// moved after it has been set.
     fn set_shutdown_error(&self, error: SafeHandleValue) {
@@ -661,7 +695,11 @@ impl PipeTo {
                 error.set(self.abort_reason.get());
 
                 // Let actions be an empty ordered set.
+                // Ordered set of actions from
+                // https://streams.spec.whatwg.org/#readable-stream-pipe-to
+                // (abort must settle before cancel so its rejection wins).
                 let mut actions = vec![];
+                let mut abort_action_promise = None;
 
                 // If preventAbort is false, append the following action to actions:
                 if !self.prevent_abort {
@@ -678,6 +716,7 @@ impl PipeTo {
                         // Otherwise, return a promise resolved with undefined.
                         Promise::new_resolved(cx, global, ())
                     };
+                    abort_action_promise = Some(promise.clone());
                     actions.push(promise);
                 }
 
@@ -688,7 +727,17 @@ impl PipeTo {
                     // If source.[[state]] is "readable",
                     let promise = if source.is_readable() {
                         // return ! ReadableStreamCancel(source, error).
-                        source.cancel(cx, global, error.handle())
+                        if let Some(abort_promise) = abort_action_promise.clone() {
+                            self.delay_cancel_until_abort(
+                                cx,
+                                global,
+                                &source,
+                                error.handle(),
+                                abort_promise,
+                            )
+                        } else {
+                            source.cancel(cx, global, error.handle())
+                        }
                     } else {
                         // Otherwise, return a promise resolved with undefined.
                         Promise::new_resolved(cx, global, ())
@@ -793,6 +842,83 @@ impl Callback for SourceCancelPromiseRejectionHandler {
     /// An implementation of <https://webidl.spec.whatwg.org/#dfn-perform-steps-once-promise-is-settled>
     fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
         self.result.reject_native(cx, &v);
+    }
+}
+
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct ForwardPromiseFulfillmentHandler {
+    /// Promise that should receive the forwarded fulfillment.
+    forwarded_promise: TracedPromise,
+}
+
+impl Callback for ForwardPromiseFulfillmentHandler {
+    fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
+        self.forwarded_promise.resolve(cx, v);
+    }
+}
+
+#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct ForwardPromiseRejectionHandler {
+    /// Promise that should receive the forwarded rejection.
+    forwarded_promise: TracedPromise,
+}
+
+impl Callback for ForwardPromiseRejectionHandler {
+    fn callback(&self, cx: &mut CurrentRealm, v: SafeHandleValue) {
+        self.forwarded_promise.reject(cx, v);
+    }
+}
+
+impl js::gc::Rootable for StartCancelAfterAbortHandler {}
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct StartCancelAfterAbortHandler {
+    /// ReadableStream side of the pipe that will be canceled after abort settles.
+    source: Dom<ReadableStream>,
+    /// Abort reason captured before scheduling cancellation.
+    #[ignore_malloc_size_of = "mozjs"]
+    reason: Box<Heap<JSVal>>,
+    /// Promise returned by `delay_cancel_until_abort` that mirrors cancel().
+    result: TracedPromise,
+    /// Ensures we only run cancel once even if both fulfill/reject fire.
+    #[conditional_malloc_size_of]
+    triggered: Rc<Cell<bool>>,
+}
+
+impl Callback for StartCancelAfterAbortHandler {
+    fn callback(&self, cx: &mut CurrentRealm, _v: SafeHandleValue) {
+        if self.triggered.replace(true) {
+            return;
+        }
+
+        let source = self.source.as_rooted();
+        let global = source.global();
+        // The abort action can settle with any value; per spec we ignore `_v`
+        // and pass along the original abort reason when running cancel().
+        let cancel_promise = if source.is_readable() {
+            rooted!(&in(cx) let mut reason = UndefinedValue());
+            reason.set(self.reason.get());
+            source.cancel(cx, &global, reason.handle())
+        } else {
+            // If the ReadableStream already left the readable state, the spec’s
+            // ReadableStreamCancel algorithm resolves with undefined, so forward as-is.
+            Promise::new_resolved(cx, &global, ())
+        };
+
+        let handler = PromiseNativeHandler::new(
+            cx,
+            &global,
+            Some(Box::new(ForwardPromiseFulfillmentHandler {
+                forwarded_promise: self.result.clone(),
+            }) as Box<dyn Callback>),
+            Some(Box::new(ForwardPromiseRejectionHandler {
+                forwarded_promise: self.result.clone(),
+            }) as Box<dyn Callback>),
+        );
+        cancel_promise.append_native_handler(cx, &handler);
     }
 }
 
