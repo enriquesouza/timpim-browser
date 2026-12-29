@@ -221,6 +221,16 @@ def package_gstreamer_dylibs(binary_path: str, library_target_directory: str, ta
     Servo. Also update any transitive shared library paths so that they are relative to
     this subdirectory."""
 
+    # Fork (alugue-main): skip dylib packaging for local debug builds. Homebrew
+    # dylibs break under install_name_tool (their transitive dependencies live in
+    # multiple Cellars, so the rewrite misses some), and the corrupted copies then
+    # segfault the GStreamer plugin scan at startup. Debug builds link GStreamer
+    # directly via absolute /opt/homebrew paths, and Servo's media init falls back
+    # to the Homebrew plugin directory when <exe>/lib has no plugins. Packaging
+    # matters only when distributing a Release bundle.
+    if "/debug/" in binary_path:
+        return True
+
     # This import only works when called from `mach`.
     import servo.platform
     import servo.platform.macos
