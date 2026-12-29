@@ -2,34 +2,42 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use serde_json::{Map, Value};
+use std::sync::Arc;
 
-use crate::StreamId;
-use crate::actor::{Actor, ActorError, ActorRegistry};
-use crate::protocol::ClientRequest;
+use malloc_size_of_derive::MallocSizeOf;
 
-// TODO: Remove once the actor is used.
-#[allow(dead_code)]
+use crate::actor::{Actor, ActorRegistry, ActorScope, MemoryCategory, new_actor_name};
+
 /// Referenced by `ThreadActor` when replying to `interupt` messages.
 /// <https://searchfox.org/firefox-main/source/devtools/server/actors/thread.js#1699>
-pub struct PauseActor {
-    pub name: String,
+#[derive(MallocSizeOf)]
+pub(crate) struct PauseActor {
+    name: String,
+    scope: ActorScope,
 }
 
 impl Actor for PauseActor {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &str {
+        &self.name
     }
 
-    fn handle_message(
-        &self,
-        _request: ClientRequest,
-        _registry: &ActorRegistry,
-        _msg_type: &str,
-        _msg: &Map<String, Value>,
-        _id: StreamId,
-    ) -> Result<(), ActorError> {
-        // TODO: Handle messages.
-        Err(ActorError::UnrecognizedPacketType)
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Debugger
+    }
+
+    fn is_client_session_actor(&self) -> bool {
+        true
+    }
+}
+
+impl PauseActor {
+    pub fn register(registry: &ActorRegistry, scope: ActorScope) -> Arc<Self> {
+        let name = new_actor_name::<Self>();
+        let actor = Self { name, scope };
+        registry.register::<Self>(actor)
     }
 }

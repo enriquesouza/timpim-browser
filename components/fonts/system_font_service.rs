@@ -8,23 +8,25 @@ use std::collections::HashMap;
 use std::thread;
 
 use app_units::Au;
-use base::id::PainterId;
-use compositing_traits::CrossProcessCompositorApi;
 use fonts_traits::{
     FontDescriptor, FontIdentifier, FontTemplate, FontTemplateRef, LowercaseFontFamilyName,
     SystemFontServiceMessage, SystemFontServiceProxySender,
 };
-use ipc_channel::ipc::{self, IpcReceiver};
 use malloc_size_of::MallocSizeOf as MallocSizeOfTrait;
 use malloc_size_of_derive::MallocSizeOf;
+use paint_api::CrossProcessPaintApi;
 use profile_traits::mem::{
     ProcessReports, ProfilerChan, Report, ReportKind, ReportsChan, perform_memory_report,
 };
 use profile_traits::path;
 use rustc_hash::FxHashMap;
+use servo_base::generic_channel::{self, GenericReceiver};
+use servo_base::id::PainterId;
 use servo_config::pref;
 use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
-use webrender_api::{FontInstanceFlags, FontInstanceKey, FontKey, FontVariation};
+use webrender_api::{
+    FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
+};
 
 use crate::font_store::FontStore;
 use crate::platform::font_list::{
@@ -48,7 +50,8 @@ struct FontInstancesMapKey {
     pt_size: Au,
     variations: Vec<FontVariation>,
     painter_id: PainterId,
-    flags: FontInstanceFlags,
+    font_instance_options: FontInstanceOptions,
+    font_instance_platform_options: FontInstancePlatformOptions,
 }
 
 /// The system font service. There is one of these for every Servo instance. This is a thread,
@@ -56,23 +59,23 @@ struct FontInstancesMapKey {
 /// them, and ensuring that only one copy of system font data is loaded at a time.
 #[derive(MallocSizeOf)]
 pub struct SystemFontService {
-    port: IpcReceiver<SystemFontServiceMessage>,
+    port: GenericReceiver<SystemFontServiceMessage>,
     local_families: FontStore,
-    compositor_api: CrossProcessCompositorApi,
+    paint_api: CrossProcessPaintApi,
     // keys already have the IdNamespace for webrender
     webrender_fonts: HashMap<(FontIdentifier, PainterId), FontKey>,
     font_instances: HashMap<FontInstancesMapKey, FontInstanceKey>,
     generic_fonts: ResolvedGenericFontFamilies,
 
     /// This is an optimization that allows the [`SystemFontService`] to send font data to
-    /// the compositor asynchronously for creating WebRender fonts, while immediately
+    /// `Paint` asynchronously for creating WebRender fonts, while immediately
     /// returning a font key for that data. Once the free keys are exhausted, the
     /// [`SystemFontService`] will fetch a new batch.
     /// TODO: We currently do not delete the free keys if a `WebView` is removed.
     free_font_keys: FxHashMap<PainterId, Vec<FontKey>>,
 
     /// This is an optimization that allows the [`SystemFontService`] to create WebRender font
-    /// instances in the compositor asynchronously, while immediately returning a font
+    /// instances in `Paint` asynchronously, while immediately returning a font
     /// instance key for the instance. Once the free keys are exhausted, the
     /// [`SystemFontService`] will fetch a new batch.
     free_font_instance_keys: FxHashMap<PainterId, Vec<FontInstanceKey>>,
@@ -80,20 +83,19 @@ pub struct SystemFontService {
 
 impl SystemFontService {
     pub fn spawn(
-        compositor_api: CrossProcessCompositorApi,
+        paint_api: CrossProcessPaintApi,
         memory_profiler_sender: ProfilerChan,
     ) -> SystemFontServiceProxySender {
-        let (sender, receiver) = ipc::channel().unwrap();
+        let (sender, receiver) = generic_channel::channel().unwrap();
         let memory_reporter_sender = sender.clone();
 
         thread::Builder::new()
             .name("SystemFontService".to_owned())
             .spawn(move || {
-                #[allow(clippy::default_constructed_unit_structs)]
                 let mut cache = SystemFontService {
                     port: receiver,
                     local_families: Default::default(),
-                    compositor_api,
+                    paint_api,
                     webrender_fonts: HashMap::new(),
                     font_instances: HashMap::new(),
                     generic_fonts: Default::default(),
@@ -133,13 +135,19 @@ impl SystemFontService {
                     painter_id,
                     identifier,
                     pt_size,
-                    flags,
+                    font_instance_options,
+                    font_instance_platform_options,
                     variations,
                     result,
                 ) => {
-                    let _ = result.send(
-                        self.get_font_instance(painter_id, identifier, pt_size, flags, variations),
-                    );
+                    let _ = result.send(self.get_font_instance(
+                        painter_id,
+                        identifier,
+                        pt_size,
+                        font_instance_options,
+                        font_instance_platform_options,
+                        variations,
+                    ));
                 },
                 SystemFontServiceMessage::GetFontKey(painter_id, result_sender) => {
                     self.fetch_font_keys_if_needed(painter_id);
@@ -190,33 +198,22 @@ impl SystemFontService {
 
     #[servo_tracing::instrument(skip_all)]
     fn fetch_font_keys_if_needed(&mut self, painter_id: PainterId) {
-        if !self
-            .free_font_keys
-            .get(&painter_id)
-            .is_none_or(|v| v.is_empty()) &&
-            !self
-                .free_font_instance_keys
-                .get(&painter_id)
-                .is_none_or(|v| v.is_empty())
-        {
+        let free_font_keys = self.free_font_keys.entry(painter_id).or_default();
+        let free_font_instance_keys = self.free_font_instance_keys.entry(painter_id).or_default();
+        if !free_font_keys.is_empty() && !free_font_instance_keys.is_empty() {
             return;
         }
 
         const FREE_FONT_KEYS_BATCH_SIZE: usize = 40;
         const FREE_FONT_INSTANCE_KEYS_BATCH_SIZE: usize = 40;
-        let (mut new_font_keys, mut new_font_instance_keys) = self.compositor_api.fetch_font_keys(
-            FREE_FONT_KEYS_BATCH_SIZE - self.free_font_keys.len(),
-            FREE_FONT_INSTANCE_KEYS_BATCH_SIZE - self.free_font_instance_keys.len(),
+        let (mut new_font_keys, mut new_font_instance_keys) = self.paint_api.fetch_font_keys(
+            FREE_FONT_KEYS_BATCH_SIZE - free_font_keys.len(),
+            FREE_FONT_INSTANCE_KEYS_BATCH_SIZE - free_font_instance_keys.len(),
             painter_id,
         );
-        self.free_font_keys
-            .entry(painter_id)
-            .or_default()
-            .append(&mut new_font_keys);
-        self.free_font_instance_keys
-            .entry(painter_id)
-            .or_default()
-            .append(&mut new_font_instance_keys);
+
+        free_font_keys.append(&mut new_font_keys);
+        free_font_instance_keys.append(&mut new_font_instance_keys);
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -238,9 +235,34 @@ impl SystemFontService {
         for_each_available_family(|family_name| {
             self.local_families
                 .families
-                .entry(family_name.as_str().into())
+                .entry(family_name.into())
                 .or_default();
         });
+
+        // Font families can be known to the platform primarily by their localized
+        // names, so register those as aliases of the canonical names, allowing a
+        // lookup by either name. Core Text resolves localized names when matching
+        // font descriptors, so the aliases lazily load the same templates as the
+        // canonical families.
+        #[cfg(target_os = "macos")]
+        self.register_localized_family_names();
+    }
+
+    /// Register localized family names as aliases of their canonical names, by
+    /// asking the platform for the localized name of each registered family in
+    /// the user's preferred languages.
+    #[cfg(target_os = "macos")]
+    fn register_localized_family_names(&mut self) {
+        let family_names: Vec<LowercaseFontFamilyName> =
+            self.local_families.families.keys().cloned().collect();
+        for family_name in family_names {
+            if let Some(localized_name) = localized_family_name(&family_name) {
+                self.local_families
+                    .families
+                    .entry(localized_name.into())
+                    .or_default();
+            }
+        }
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -249,7 +271,9 @@ impl SystemFontService {
         descriptor_to_match: Option<&FontDescriptor>,
         family: &SingleFontFamily,
     ) -> Vec<FontTemplateRef> {
-        // TODO(Issue #188): look up localized font family names if canonical name not found
+        // Localized family names are registered as aliases of canonical names in
+        // `refresh_local_families` on macOS, so a lookup with either name succeeds.
+        // TODO(Issue #188): register localized family names on other platforms too.
         // look up canonical name
         let family_name = self.family_name_for_single_font_family(family);
         self.local_families
@@ -273,12 +297,13 @@ impl SystemFontService {
         painter_id: PainterId,
         identifier: FontIdentifier,
         pt_size: Au,
-        flags: FontInstanceFlags,
+        font_instance_options: FontInstanceOptions,
+        font_instance_platform_options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
     ) -> FontInstanceKey {
         self.fetch_font_keys_if_needed(painter_id);
 
-        let compositor_api = &self.compositor_api;
+        let paint_api = &self.paint_api;
         let webrender_fonts = &mut self.webrender_fonts;
 
         let font_key = *webrender_fonts
@@ -293,8 +318,7 @@ impl SystemFontService {
                 let FontIdentifier::Local(local_font_identifier) = identifier else {
                     unreachable!("Should never have a web font in the system font service");
                 };
-                compositor_api
-                    .add_system_font(font_key, local_font_identifier.native_font_handle());
+                paint_api.add_system_font(font_key, local_font_identifier.native_font_handle());
                 font_key
             });
 
@@ -303,7 +327,8 @@ impl SystemFontService {
             pt_size,
             variations: variations.clone(),
             painter_id,
-            flags,
+            font_instance_options,
+            font_instance_platform_options,
         };
         *self.font_instances.entry(entry_key).or_insert_with(|| {
             let font_instance_key = self
@@ -312,11 +337,12 @@ impl SystemFontService {
                 .expect("We just filled the keys")
                 .pop()
                 .unwrap();
-            compositor_api.add_font_instance(
+            paint_api.add_font_instance(
                 font_instance_key,
                 font_key,
                 pt_size.to_f32_px(),
-                flags,
+                font_instance_options,
+                font_instance_platform_options,
                 variations,
             );
             font_instance_key
@@ -363,3 +389,41 @@ impl SystemFontService {
             .clone()
     }
 }
+
+/// Ask the platform for the localized family name of the given font family, in
+/// the user's preferred languages. Returns `None` when the family has no
+/// localized name that differs from the given one.
+///
+/// See `CTFontDescriptorCopyLocalizedAttribute`:
+/// <https://developer.apple.com/documentation/coretext/ctfontdescriptercopylocalizedattribute(_:_:_:)>
+#[cfg(target_os = "macos")]
+mod core_text_localized_family_name {
+    #![expect(unsafe_code)] // Core Text FFI, like `platform::font_list` (see lib.rs)
+
+    use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
+    use objc2_core_text::{CTFontDescriptor, kCTFontFamilyNameAttribute};
+
+    pub(super) fn localized_family_name(family_name: &str) -> Option<String> {
+        let specified_attributes: CFRetained<CFDictionary<CFString, CFType>> =
+            CFDictionary::from_slices(
+                &[unsafe { kCTFontFamilyNameAttribute }],
+                &[CFString::from_str(family_name).as_ref()],
+            );
+        let family_descriptor =
+            unsafe { CTFontDescriptor::with_attributes(specified_attributes.as_ref()) };
+
+        let localized_name = unsafe {
+            family_descriptor.localized_attribute(kCTFontFamilyNameAttribute, std::ptr::null_mut())
+        }
+        .and_then(|attribute| attribute.downcast::<CFString>().ok())?;
+
+        let localized_name = localized_name.to_string();
+        if localized_name.to_lowercase() == family_name {
+            return None;
+        }
+        Some(localized_name)
+    }
+}
+
+#[cfg(target_os = "macos")]
+use core_text_localized_family_name::localized_family_name;

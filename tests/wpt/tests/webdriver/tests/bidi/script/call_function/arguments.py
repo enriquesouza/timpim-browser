@@ -4,8 +4,9 @@ from webdriver.bidi.modules.script import ContextTarget
 from ... import recursive_compare
 from .. import PRIMITIVE_VALUES
 
+pytestmark = pytest.mark.asyncio
 
-@pytest.mark.asyncio
+
 async def test_default_arguments(bidi_session, top_context):
     result = await bidi_session.script.call_function(
         function_declaration="(...args) => args",
@@ -16,7 +17,6 @@ async def test_default_arguments(bidi_session, top_context):
     recursive_compare({"type": "array", "value": []}, result)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("expected, argument", PRIMITIVE_VALUES)
 async def test_primitive_value(bidi_session, top_context, argument, expected):
     result = await bidi_session.script.call_function(
@@ -38,7 +38,6 @@ async def test_primitive_value(bidi_session, top_context, argument, expected):
     recursive_compare(argument, result)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "argument, expected_type",
     [
@@ -99,3 +98,21 @@ async def test_local_value(bidi_session, top_context, argument, expected_type):
     )
 
     recursive_compare(argument, result)
+
+
+@pytest.mark.parametrize("value", [
+    "+275760-09-13T00:00:00.001Z",
+    "-271821-04-19T23:59:59.999Z",
+    "+275760-09-13T00:00:00.000-01:00",
+    "-271821-04-20T00:00:00.000+01:00",
+], ids=["after", "before", "after with offset", "before with offset"])
+async def test_date_outside_time_value_range(bidi_session, top_context, value):
+    # A string in the Date Time String Format gives Construct(Date, value), which is an invalid date when the time value
+    # is out of range.
+    result = await bidi_session.script.call_function(
+        function_declaration="(date) => [date instanceof Date, Number.isNaN(date.getTime())]",
+        arguments=[{"type": "date", "value": value}],
+        await_promise=False,
+        target=ContextTarget(top_context["context"]),
+    )
+    assert result == {"type": "array", "value": [{"type": "boolean", "value": True}, {"type": "boolean", "value": True}]}

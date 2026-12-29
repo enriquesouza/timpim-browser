@@ -6,17 +6,15 @@
 # <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 # option. This file may not be copied, modified, or distributed
 # except according to those terms.
-
+import ast
 import os.path
 import shutil
 import subprocess
 import sys
 from collections.abc import Set
 
-# This file is called as a script from components/servo/build.rs, so
-# we need to explicitly modify the search path here.
-sys.path[0:0] = [os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))]
 from servo.platform.build_target import BuildTarget  # noqa: E402
+from servo.platform.macos import GSTREAMER_PLUGIN_VERSION  # noqa: E402
 
 GSTREAMER_BASE_LIBS = [
     # gstreamer
@@ -48,71 +46,6 @@ GSTREAMER_BASE_LIBS = [
 These are the GStreamer base libraries used by both MacOS and Windows
 platforms. These are distinct from GStreamer plugins, but GStreamer plugins
 may have shared object dependencies on them.
-"""
-
-GSTREAMER_PLUGIN_LIBS = [
-    # gstreamer
-    "gstcoreelements",
-    "gstnice",
-    # gst-plugins-base
-    "gstapp",
-    "gstaudioconvert",
-    "gstaudioresample",
-    "gstgio",
-    "gstogg",
-    "gstopengl",
-    "gstopus",
-    "gstplayback",
-    "gsttheora",
-    "gsttypefindfunctions",
-    "gstvideoconvertscale",
-    "gstvolume",
-    "gstvorbis",
-    # gst-plugins-good
-    "gstaudiofx",
-    "gstaudioparsers",
-    "gstautodetect",
-    "gstdeinterlace",
-    "gstid3demux",
-    "gstinterleave",
-    "gstisomp4",
-    "gstmatroska",
-    "gstrtp",
-    "gstrtpmanager",
-    "gstvideofilter",
-    "gstvpx",
-    "gstwavparse",
-    # gst-plugins-bad
-    "gstaudiobuffersplit",
-    "gstdtls",
-    "gstid3tag",
-    "gstproxy",
-    "gstvideoparsersbad",
-    "gstwebrtc",
-    # gst-libav
-    "gstlibav",
-]
-"""
-The list of plugin libraries themselves, used for both MacOS and Windows.
-"""
-
-GSTREAMER_MAC_PLUGIN_LIBS = [
-    # gst-plugins-good
-    "gstosxaudio",
-    "gstosxvideo",
-    # gst-plugins-bad
-    "gstapplemedia",
-]
-"""
-Plugins that are only used for MacOS.
-"""
-
-GSTREAMER_WIN_PLUGIN_LIBS = [
-    # gst-plugins-bad
-    "gstwasapi"
-]
-"""
-Plugins that are only used for Windows.
 """
 
 GSTREAMER_WIN_DEPENDENCY_LIBS = [
@@ -152,37 +85,77 @@ using the plugin selection that we have. This list is curated by a combination
 of using `dumpbin` and the errors that appear when starting Servo.
 """
 
+GSTREAMER_PLUGIN_LISTS_DIRECTORY = os.path.normpath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "components", "servo", "gstreamer_plugin_lists")
+)
+"""
+The gstreamer plugin list is also required in libservo to initialize gstreamer, hence the file list
+needs to be in the servo directory (to be packaged when publishing to crates.io).
+"""
+
+
+def load_plugin_libraries_from_text_file(file_name: str) -> list[str]:
+    """
+    Load the list of GStreamer plugins from a text file.
+
+    The plugin list is defined in a rust `[&'static str]` format, which is compatible with python lists
+    (after stripping rust comments).
+    This allows us to reuse the same list from both rust and python, without needing a buildscript or
+    hand-parsing rust code.
+    """
+    with open(os.path.join(GSTREAMER_PLUGIN_LISTS_DIRECTORY, file_name), "r") as plugin_file:
+        stripped_lines = [line.strip() for line in plugin_file.readlines()]
+        stripped_lines = [line for line in stripped_lines if len(line) > 0 and not line.startswith("//")]
+        python_list_syntax = "\n".join(stripped_lines)
+        try:
+            plugin_list = ast.literal_eval(python_list_syntax)
+        except SyntaxError:
+            print("Malformed python list syntax in file: " + file_name, file=sys.stderr)
+            raise
+        if not isinstance(plugin_list, list):
+            print("Expected list[str] defined in " + file_name, file=sys.stderr)
+            raise TypeError(
+                "Expected list[str] defined in " + file_name + ", got " + str(type(plugin_list)) + " instead"
+            )
+        return plugin_list
+
 
 def windows_dlls() -> list[str]:
     return GSTREAMER_WIN_DEPENDENCY_LIBS + [f"{lib}-1.0-0.dll" for lib in GSTREAMER_BASE_LIBS]
 
 
 def windows_plugins() -> list[str]:
-    libs = [*GSTREAMER_PLUGIN_LIBS, *GSTREAMER_WIN_PLUGIN_LIBS]
-    return [f"{lib}.dll" for lib in libs]
+    plugins = load_plugin_libraries_from_text_file("common.rs.in")
+    plugins.extend(load_plugin_libraries_from_text_file("windows.rs.in"))
+    return [f"{plugin}.dll" for plugin in plugins]
 
 
 def macos_plugins() -> list[str]:
-    plugins = [*GSTREAMER_PLUGIN_LIBS, *GSTREAMER_MAC_PLUGIN_LIBS]
-
+    plugins = load_plugin_libraries_from_text_file("common.rs.in")
+    plugins.extend(load_plugin_libraries_from_text_file("macos.rs.in"))
     return [f"lib{plugin}.dylib" for plugin in plugins]
 
 
-def write_plugin_list(target: str) -> None:
-    plugins = []
-    if "apple-" in target:
-        plugins = macos_plugins()
-    elif "-windows-" in target:
-        plugins = windows_plugins()
-    print(
-        """/* This is a generated file. Do not modify. */
+def macos_homebrew_gstreamer() -> tuple[str, str, str] | None:
+    """Fork (alugue-main): locate a Homebrew GStreamer install for MacOS packaging.
 
-pub(crate) static GSTREAMER_PLUGINS: &[&str] = &[
-%s
-];
-"""
-        % ",\n".join(map(lambda x: '"' + x + '"', plugins))
-    )
+    Upstream only supports the official GStreamer.framework; we also accept a
+    Homebrew install so local builds work without sudo. Returns
+    (libs_dir, plugins_dir, version), or None when Homebrew GStreamer is absent."""
+    try:
+        prefix = subprocess.check_output(["brew", "--prefix", "gstreamer"], text=True).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return None
+    if not prefix or not os.path.exists(prefix):
+        return None
+    try:
+        version = subprocess.check_output(["pkg-config", "--modversion", "gstreamer-1.0"], text=True).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        version = GSTREAMER_PLUGIN_VERSION
+    # Homebrew's gstreamer formula owns the core libs under its own prefix; the
+    # gst-plugins-* formulas install plugins into the shared <brew>/lib/gstreamer-1.0.
+    brew_lib = os.path.join(os.path.dirname(os.path.dirname(prefix)), "lib")
+    return (os.path.join(prefix, "lib"), os.path.join(brew_lib, "gstreamer-1.0"), version)
 
 
 def is_macos_system_library(library_path: str) -> bool:
@@ -248,22 +221,42 @@ def package_gstreamer_dylibs(binary_path: str, library_target_directory: str, ta
     Servo. Also update any transitive shared library paths so that they are relative to
     this subdirectory."""
 
+    # Fork (alugue-main): skip dylib packaging for local debug builds. Homebrew
+    # dylibs break under install_name_tool (their transitive dependencies live in
+    # multiple Cellars, so the rewrite misses some), and the corrupted copies then
+    # segfault the GStreamer plugin scan at startup. Debug builds link GStreamer
+    # directly via absolute /opt/homebrew paths, and Servo's media init falls back
+    # to the Homebrew plugin directory when <exe>/lib has no plugins. Packaging
+    # matters only when distributing a Release bundle.
+    if "/debug/" in binary_path:
+        return True
+
     # This import only works when called from `mach`.
     import servo.platform
     import servo.platform.macos
 
     gstreamer_root = servo.platform.get().gstreamer_root(target)
-    assert gstreamer_root is not None
-    gstreamer_version = servo.platform.macos.GSTREAMER_PLUGIN_VERSION
-    gstreamer_root_libs = os.path.join(gstreamer_root, "lib")
+    if gstreamer_root is not None:
+        gstreamer_version = servo.platform.macos.GSTREAMER_PLUGIN_VERSION
+        gstreamer_root_libs = os.path.join(gstreamer_root, "lib")
+        plugins_dir = os.path.join(gstreamer_root_libs, "gstreamer-1.0")
+    elif not target.is_cross_build():
+        # Fork (alugue-main): upstream requires the official GStreamer.framework;
+        # we also package a Homebrew GStreamer for local dev builds.
+        homebrew = macos_homebrew_gstreamer()
+        if homebrew is None:
+            raise Exception(
+                "GStreamer not found: install the official framework (./mach bootstrap --yes) "
+                "or GStreamer via Homebrew (brew install gstreamer gst-plugins-base ...)."
+            )
+        gstreamer_root_libs, plugins_dir, gstreamer_version = homebrew
+    else:
+        # Cross-compiling: there is no local GStreamer install to package.
+        return True
 
     # This is the relative path from the directory we are packaging the dylibs into and
     # the binary we are packaging them for.
     relative_path = os.path.relpath(library_target_directory, os.path.dirname(binary_path)) + "/"
-
-    # This might be None if we are cross-compiling.
-    if not gstreamer_root:
-        return True
 
     # Detect when the packaged library versions do not reflect our current version of GStreamer,
     # by writing a marker file with the packaged GStreamer version into the target directory.
@@ -283,11 +276,9 @@ def package_gstreamer_dylibs(binary_path: str, library_target_directory: str, ta
     os.makedirs(library_target_directory, exist_ok=True)
     try:
         # Collect all the initial binary dependencies for Servo and the plugins that it uses,
-        # which are loaded dynmically at runtime and don't appear in `otool` output.
+        # which are loaded dynamically at runtime and don't appear in `otool` output.
         binary_dependencies = set(find_non_system_dependencies_with_otool(binary_path))
-        binary_dependencies.update(
-            [os.path.join(gstreamer_root_libs, "gstreamer-1.0", plugin) for plugin in macos_plugins()]
-        )
+        binary_dependencies.update([os.path.join(plugins_dir, plugin) for plugin in macos_plugins()])
 
         rewrite_dependencies_to_be_relative(binary_path, binary_dependencies, relative_path)
 
@@ -329,7 +320,3 @@ def package_gstreamer_dylibs(binary_path: str, library_target_directory: str, ta
         print(f" • Processed {number_copied} GStreamer dylibs. ")
         print("   This can cause the startup to be slow due to macOS security protections.")
     return True
-
-
-if __name__ == "__main__":
-    write_plugin_list(sys.argv[1])

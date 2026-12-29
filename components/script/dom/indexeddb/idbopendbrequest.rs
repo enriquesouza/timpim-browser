@@ -2,32 +2,36 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use base::IpcSend;
 use dom_struct::dom_struct;
-use ipc_channel::router::ROUTER;
+use js::context::JSContext;
+use js::conversions::ToJSValConvertible;
 use js::jsval::UndefinedValue;
 use js::rust::HandleValue;
-use profile_traits::ipc;
-use script_bindings::conversions::SafeToJSValConvertible;
+use profile_traits::generic_callback::GenericCallback;
+use script_bindings::reflector::reflect_dom_object;
+use servo_base::generic_channel::GenericSend;
+use servo_url::origin::ImmutableOrigin;
+use storage_traits::client_storage::StorageProxyMap;
 use storage_traits::indexeddb::{BackendResult, IndexedDBThreadMsg, SyncOperation};
 use stylo_atoms::Atom;
+use uuid::Uuid;
 
+use crate::dom::bindings::codegen::Bindings::IDBDatabaseBinding::IDBTransactionDurability;
 use crate::dom::bindings::codegen::Bindings::IDBOpenDBRequestBinding::IDBOpenDBRequestMethods;
 use crate::dom::bindings::codegen::Bindings::IDBTransactionBinding::IDBTransactionMode;
-use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object};
-use crate::dom::bindings::root::DomRoot;
-use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::reflector::DomGlobal;
+use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbdatabase::IDBDatabase;
 use crate::dom::indexeddb::idbrequest::IDBRequest;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::idbversionchangeevent::IDBVersionChangeEvent;
-use crate::realms::enter_realm;
-use crate::script_runtime::CanGc;
+use crate::dom::indexeddb::key::map_backend_error_to_dom_error;
+use crate::realms::enter_auto_realm;
 
 #[derive(Clone)]
 struct OpenRequestListener {
@@ -35,90 +39,62 @@ struct OpenRequestListener {
 }
 
 impl OpenRequestListener {
-    /// <https://www.w3.org/TR/IndexedDB-2/#open-a-database>
-    fn handle_open_db(
-        &self,
-        name: String,
-        request_version: Option<u64>,
-        db_version: u64,
-        can_gc: CanGc,
-    ) -> (Fallible<DomRoot<IDBDatabase>>, bool) {
-        // Step 5-6
-        let request_version = match request_version {
-            Some(v) => v,
-            None => {
-                if db_version == 0 {
-                    1
-                } else {
-                    db_version
-                }
-            },
-        };
+    /// The continuation of the parallel steps of
+    /// <https://www.w3.org/TR/IndexedDB/#dom-idbfactory-deletedatabase>
+    fn handle_delete_db(&self, cx: &mut JSContext, result: BackendResult<u64>) {
+        // Step 4.1: Let result be the result of deleting a database, with storageKey, name, and request.
+        // Note: done with the `result` argument.
 
-        // Step 7
-        if request_version < db_version {
-            return (Err(Error::Version(None)), false);
-        }
+        // Step 4.2: Set request’s processed flag to true.
+        // The backend tracks this flag for connection queue processing.
 
-        // Step 8-9
+        // Step 3: Queue a database task to run these steps:
+        // Note: we are in the queued task.
+
         let open_request = self.open_request.root();
         let global = open_request.global();
-        let connection = IDBDatabase::new(
-            &global,
-            DOMString::from_string(name.clone()),
-            request_version,
-            can_gc,
-        );
 
-        // Step 10
-        if request_version > db_version {
-            // FIXME:(rasviitanen) Do step 10.1-10.5
-            // connection.dispatch_versionchange(db_version, Some(request_version));
-            // Step 10.6
-            open_request.upgrade_db_version(&connection, request_version, CanGc::note());
-            // Step 11
-            (Ok(connection), true)
-        } else {
-            // Step 11
-            (Ok(connection), false)
-        }
-    }
-
-    fn handle_delete_db(&self, result: BackendResult<()>, can_gc: CanGc) {
-        let open_request = self.open_request.root();
-        let global = open_request.global();
+        // Note: setting the done flag here as it is done in both branches below.
         open_request.idbrequest.set_ready_state_done();
 
+        rooted!(&in(cx) let mut rval = UndefinedValue());
+
+        let mut realm = enter_auto_realm(cx, &*open_request);
+        let cx = &mut realm.current_realm();
+
         match result {
-            Ok(_) => {
-                let _ac = enter_realm(&*open_request);
-                #[expect(unsafe_code)]
-                unsafe {
-                    open_request
-                        .set_result(js::gc::Handle::from_raw(js::jsapi::UndefinedHandleValue));
-                }
-
-                let event = Event::new(
+            Ok(version) => {
+                // Step 4.3.2: Otherwise,
+                // set request’s result to undefined,
+                // set request’s done flag to true,
+                // and fire a version change event named success at request with result and null.
+                open_request.set_result(rval.handle());
+                let _ = IDBVersionChangeEvent::fire_version_change_event(
+                    cx,
                     &global,
+                    open_request.upcast(),
                     Atom::from("success"),
-                    EventBubbles::DoesNotBubble,
-                    EventCancelable::NotCancelable,
-                    can_gc,
+                    version,
+                    None,
                 );
-                event.fire(open_request.upcast(), can_gc);
             },
-            Err(_e) => {
-                // FIXME(arihant2math) Set the error of request to the
-                // appropriate error
-
+            Err(err) => {
+                // Step 4.3.1:
+                // If result is an error,
+                // set request’s error to result,
+                // set request’s done flag to true,
+                // and fire an event named error at request
+                // with its bubbles and cancelable attributes initialized to true.
+                let error = map_backend_error_to_dom_error(err);
+                open_request.set_error(cx, Some(error));
                 let event = Event::new(
+                    cx,
                     &global,
                     Atom::from("error"),
                     EventBubbles::Bubbles,
                     EventCancelable::Cancelable,
-                    can_gc,
                 );
-                event.fire(open_request.upcast(), can_gc);
+                event.fire(cx, open_request.upcast());
             },
         }
     }
@@ -127,183 +103,142 @@ impl OpenRequestListener {
 #[dom_struct]
 pub struct IDBOpenDBRequest {
     idbrequest: IDBRequest,
+    pending_connection: MutNullableDom<IDBDatabase>,
+
+    /// The id used both for the request and the related connection.
+    #[no_trace]
+    id: Uuid,
 }
 
 impl IDBOpenDBRequest {
     pub fn new_inherited() -> IDBOpenDBRequest {
         IDBOpenDBRequest {
             idbrequest: IDBRequest::new_inherited(),
+            pending_connection: Default::default(),
+            id: Uuid::new_v4(),
         }
     }
 
-    pub fn new(global: &GlobalScope, can_gc: CanGc) -> DomRoot<IDBOpenDBRequest> {
-        reflect_dom_object(Box::new(IDBOpenDBRequest::new_inherited()), global, can_gc)
+    pub fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<IDBOpenDBRequest> {
+        reflect_dom_object(cx, Box::new(IDBOpenDBRequest::new_inherited()), global)
     }
 
-    /// <https://www.w3.org/TR/IndexedDB-2/#run-an-upgrade-transaction>
-    fn upgrade_db_version(&self, connection: &IDBDatabase, version: u64, can_gc: CanGc) {
+    pub(crate) fn get_id(&self) -> Uuid {
+        self.id
+    }
+
+    pub(crate) fn connection(&self) -> DomRoot<IDBDatabase> {
+        self.pending_connection
+            .get()
+            .expect("A connection should exist for the db.")
+    }
+
+    pub(crate) fn get_or_init_connection(
+        &self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        name: String,
+        version: u64,
+        object_store_names: Vec<String>,
+        upgraded: bool,
+    ) -> DomRoot<IDBDatabase> {
+        self.pending_connection.or_init(|| {
+            debug_assert!(!upgraded, "A connection should exist for the upgraded db.");
+            IDBDatabase::new(
+                cx,
+                global,
+                name.into(),
+                self.get_id(),
+                version,
+                object_store_names,
+            )
+        })
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#upgrade-a-database>
+    /// Step 10: Queue a database task to run these steps:
+    /// The below are the steps in the task.
+    pub(crate) fn upgrade_db_version(
+        &self,
+        cx: &mut JSContext,
+        connection: &IDBDatabase,
+        old_version: u64,
+        version: u64,
+        transaction: u64,
+    ) {
         let global = self.global();
-        // Step 2
-        let transaction = IDBTransaction::new(
+
+        let scope = connection.object_stores(cx);
+
+        let transaction = IDBTransaction::new_with_serial(
+            cx,
             &global,
             connection,
             IDBTransactionMode::Versionchange,
-            &connection.object_stores(),
-            can_gc,
+            IDBTransactionDurability::Default,
+            &scope,
+            transaction,
         );
-
-        // Step 3
+        transaction.set_versionchange_old_version(old_version);
         connection.set_transaction(&transaction);
-
-        // Associate the open request with the upgrade transaction so that
-        // its "success" event is dispatched only once the transaction finishes.
-        transaction.set_open_request(self);
-
-        // Step 4
+        // This task runs Step 10.4 later, so keep the transaction inactive until then.
         transaction.set_active_flag(false);
 
-        // Step 5-7
-        let old_version = connection.version();
-        transaction.upgrade_db_version(version);
+        rooted!(&in(cx) let mut connection_val = UndefinedValue());
+        connection.to_jsval(cx, connection_val.handle_mut());
 
-        // Step 8
-        let this = Trusted::new(self);
-        let connection = Trusted::new(connection);
-        let trusted_transaction = Trusted::new(&*transaction);
-        global.task_manager().database_access_task_source().queue(
-            task!(send_upgradeneeded_notification: move || {
-                let this = this.root();
-                let txn = trusted_transaction.root();
-                let conn = connection.root();
-                let global = this.global();
-                let cx = GlobalScope::get_cx();
+        // Step 10.1: Set request’s result to connection.
+        self.idbrequest.set_result(connection_val.handle());
 
-                // Step 8.1
-                let _ac = enter_realm(&*conn);
-                rooted!(in(*cx) let mut connection_val = UndefinedValue());
-                conn.safe_to_jsval(cx, connection_val.handle_mut(), CanGc::note());
-                this.idbrequest.set_result(connection_val.handle());
+        // Step 10.2: Set request’s transaction to transaction.
+        self.idbrequest.set_transaction(&transaction);
 
-                // Step 8.2
-                this.idbrequest.set_transaction(&txn);
+        // Step 10.3: Set request’s done flag to true.
+        self.idbrequest.set_ready_state_done();
 
-                // Step 8.3
-                this.idbrequest.set_ready_state_done();
+        // Step 10.4: Set transaction’s state to active.
+        transaction.set_active_flag(true);
 
-                let event = IDBVersionChangeEvent::new(
-                    &global,
-                    Atom::from("upgradeneeded"),
-                    EventBubbles::DoesNotBubble,
-                    EventCancelable::NotCancelable,
-                    old_version,
-                    Some(version),
-                    CanGc::note(),
-                );
-
-                // Step 8.4
-                txn.set_active_flag(true);
-                // Step 8.5
-                let _did_throw = event.upcast::<Event>().fire(this.upcast(), CanGc::note());
-                // FIXME:(rasviitanen) Handle throw (Step 8.5)
-                // https://www.w3.org/TR/IndexedDB-2/#run-an-upgrade-transaction
-                // Step 8.6
-                txn.set_active_flag(false);
-
-                // Wait for the upgrade transaction to finish; its completion
-                // handler will now dispatch the open request's "success" event
-                // after all other queued request success events.
-                txn.wait();
-            }),
+        // Step 10.5: Let didThrow be the result of firing a version change event
+        // named upgradeneeded at request with old version and version.
+        let did_throw = IDBVersionChangeEvent::fire_version_change_event(
+            cx,
+            &global,
+            self.upcast(),
+            Atom::from("upgradeneeded"),
+            old_version,
+            Some(version),
         );
 
-        // Step 9: Starts and waits for the transaction to finish
-        transaction.wait();
-    }
+        // Step 10.6: If transaction’s state is active, then:
+        if transaction.is_active() {
+            // Step 10.6.1: Set transaction’s state to inactive.
+            transaction.set_active_flag(false);
 
-    pub fn set_result(&self, result: HandleValue) {
-        self.idbrequest.set_result(result);
-    }
-
-    pub fn set_error(&self, error: Option<Error>, can_gc: CanGc) {
-        self.idbrequest.set_error(error, can_gc);
-    }
-
-    pub fn open_database(&self, name: DOMString, version: Option<u64>) -> Result<(), ()> {
-        let global = self.global();
-
-        let (sender, receiver) = ipc::channel(global.time_profiler_chan().clone()).unwrap();
-        let response_listener = OpenRequestListener {
-            open_request: Trusted::new(self),
-        };
-
-        let open_operation = SyncOperation::OpenDatabase(
-            sender,
-            global.origin().immutable().clone(),
-            name.to_string(),
-            version,
-        );
-
-        let task_source = global
-            .task_manager()
-            .database_access_task_source()
-            .to_sendable();
-
-        let trusted_request = Trusted::new(self);
-        let name = name.to_string();
-        ROUTER.add_typed_route(
-            receiver.to_ipc_receiver(),
-            Box::new(move |message| {
-                let trusted_request = trusted_request.clone();
-                let response_listener = response_listener.clone();
-                let name = name.clone();
-
-                task_source.queue(
-                    task!(set_request_result_to_database: move || {
-                        let (result, did_upgrade) =
-                            response_listener.handle_open_db(name, version, message.unwrap(), CanGc::note());
-                        // If an upgrade event was created, it will be responsible for
-                        // dispatching the success event
-                        if did_upgrade {
-                            return;
-                        }
-                        let request = trusted_request.root();
-                        let global = request.global();
-                        match result {
-                            Ok(db) => {
-                                request.dispatch_success(&db);
-                            },
-                            Err(dom_exception) => {
-                                request.set_result(HandleValue::undefined());
-                                request.set_error(Some(dom_exception), CanGc::note());
-                                let event = Event::new(
-                                    &global,
-                                    Atom::from("error"),
-                                    EventBubbles::Bubbles,
-                                    EventCancelable::Cancelable,
-                                    CanGc::note()
-                                );
-                                event.fire(request.upcast(), CanGc::note());
-                            }
-                        }
-                    }),
-                );
-            }),
-        );
-
-        if global
-            .storage_threads()
-            .send(IndexedDBThreadMsg::Sync(open_operation))
-            .is_err()
-        {
-            return Err(());
+            // Step 10.6.2: If didThrow is true, run abort a transaction with
+            // transaction and a newly created "AbortError" DOMException.
+            if did_throw {
+                transaction.initiate_abort(cx, Error::Abort(None));
+                transaction.request_backend_abort();
+            } else {
+                // The upgrade transaction auto-commits once inactive and quiescent.
+                transaction.maybe_commit(cx);
+            }
         }
-        Ok(())
     }
 
-    pub fn delete_database(&self, name: String) -> Result<(), ()> {
+    pub(crate) fn pending_connection(&self) -> Option<DomRoot<IDBDatabase>> {
+        self.pending_connection.get()
+    }
+
+    pub(crate) fn delete_database(
+        &self,
+        storage_key: ImmutableOrigin,
+        name: String,
+        proxy_map: StorageProxyMap,
+    ) -> Result<(), ()> {
         let global = self.global();
 
-        let (sender, receiver) = ipc::channel(global.time_profiler_chan().clone()).unwrap();
         let task_source = global
             .task_manager()
             .database_access_task_source()
@@ -311,19 +246,16 @@ impl IDBOpenDBRequest {
         let response_listener = OpenRequestListener {
             open_request: Trusted::new(self),
         };
+        let callback = GenericCallback::new(move |message| {
+            let response_listener = response_listener.clone();
+            task_source.queue(task!(request_callback: move |cx| {
+                response_listener.handle_delete_db(cx, message.unwrap());
+            }))
+        })
+        .expect("Could not create delete database callback");
 
         let delete_operation =
-            SyncOperation::DeleteDatabase(sender, global.origin().immutable().clone(), name);
-
-        ROUTER.add_typed_route(
-            receiver.to_ipc_receiver(),
-            Box::new(move |message| {
-                let response_listener = response_listener.clone();
-                task_source.queue(task!(request_callback: move || {
-                    response_listener.handle_delete_db(message.unwrap(), CanGc::note());
-                }));
-            }),
-        );
+            SyncOperation::DeleteDatabase(callback, storage_key, name, proxy_map, self.get_id());
 
         if global
             .storage_threads()
@@ -335,41 +267,71 @@ impl IDBOpenDBRequest {
         Ok(())
     }
 
-    pub fn dispatch_success(&self, result: &IDBDatabase) {
+    pub fn set_result(&self, result: HandleValue) {
+        self.idbrequest.set_result(result);
+    }
+
+    pub fn set_ready_state_done(&self) {
+        self.idbrequest.set_ready_state_done();
+    }
+
+    pub fn set_error(&self, cx: &mut JSContext, error: Option<Error>) {
+        self.idbrequest.set_error(cx, error);
+    }
+
+    pub fn clear_transaction(&self) {
+        self.idbrequest.clear_transaction();
+    }
+
+    pub(crate) fn clear_transaction_if_matches(&self, transaction: &IDBTransaction) -> bool {
+        let matches = self
+            .idbrequest
+            .transaction()
+            .is_some_and(|current| &*current == transaction);
+        if matches {
+            self.idbrequest.clear_transaction();
+        }
+        matches
+    }
+
+    pub fn dispatch_success(&self, cx: &mut JSContext, result: &IDBDatabase) {
         let global = self.global();
-        let this = Trusted::new(self);
-        let result = Trusted::new(result);
+        self.idbrequest.set_ready_state_done();
 
-        global.task_manager().database_access_task_source().queue(
-            task!(send_success_notification: move || {
-                let this = this.root();
-                let result = result.root();
-                this.idbrequest.set_ready_state_done();
-                let global = this.global();
-                let cx = GlobalScope::get_cx();
+        let mut realm = enter_auto_realm(cx, result);
+        let cx = &mut realm.current_realm();
+        rooted!(&in(cx) let mut result_val = UndefinedValue());
+        result.to_jsval(cx, result_val.handle_mut());
+        self.set_result(result_val.handle());
 
-                let _ac = enter_realm(&*result);
-                rooted!(in(*cx) let mut result_val = UndefinedValue());
-                result.safe_to_jsval(cx, result_val.handle_mut(), CanGc::note());
-                this.set_result(result_val.handle());
+        let event = Event::new(
+            cx,
+            &global,
+            Atom::from("success"),
+            EventBubbles::DoesNotBubble,
+            EventCancelable::NotCancelable,
+        );
+        event.fire(cx, self.upcast());
+    }
 
-                let event = Event::new(
-                    &global,
-                    Atom::from("success"),
-                    EventBubbles::DoesNotBubble,
-                    EventCancelable::NotCancelable,
-                    CanGc::note()
-                );
-                event.fire(this.upcast(), CanGc::note());
-            }),
+    /// <https://w3c.github.io/IndexedDB/#eventdef-idbopendbrequest-blocked>
+    pub fn dispatch_blocked(&self, cx: &mut JSContext, old_version: u64, new_version: Option<u64>) {
+        let global = self.global();
+        let _ = IDBVersionChangeEvent::fire_version_change_event(
+            cx,
+            &global,
+            self.upcast(),
+            Atom::from("blocked"),
+            old_version,
+            new_version,
         );
     }
 }
 
 impl IDBOpenDBRequestMethods<crate::DomTypeHolder> for IDBOpenDBRequest {
-    // https://www.w3.org/TR/IndexedDB-2/#dom-idbopendbrequest-onblocked
+    // https://www.w3.org/TR/IndexedDB-3/#dom-idbopendbrequest-onblocked
     event_handler!(blocked, GetOnblocked, SetOnblocked);
 
-    // https://www.w3.org/TR/IndexedDB-2/#dom-idbopendbrequest-onupgradeneeded
+    // https://www.w3.org/TR/IndexedDB-3/#dom-idbopendbrequest-onupgradeneeded
     event_handler!(upgradeneeded, GetOnupgradeneeded, SetOnupgradeneeded);
 }

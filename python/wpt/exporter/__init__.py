@@ -119,13 +119,13 @@ class SyncRun:
 
     @staticmethod
     def clean_up_body_text(body: str) -> str:
-        # Turn all bare or relative issue references into unlinked ones, so that
+        # Turn all issue references into unlinked ones, so that
         # the PR doesn't inadvertently close or link to issues in the upstream
         # repository.
         return (
             re.sub(
-                r"(^|\s)(\w*)#([1-9]\d*)",
-                r"\g<1>\g<2>#<!-- nolink -->\g<3>",
+                r"([^#\n]*)#([1-9]\d*)",
+                r"\g<1>#<!-- nolink -->\g<2>",
                 body,
                 flags=re.MULTILINE,
             )
@@ -169,7 +169,7 @@ class WPTSync:
             return True
 
         pull_data = payload["pull_request"]
-        if NO_SYNC_SIGNAL in pull_data.get("body", ""):
+        if NO_SYNC_SIGNAL in (pull_data.get("body") or ""):
             return True
 
         # Only look for an existing remote PR if the action is appropriate.
@@ -218,7 +218,7 @@ class WPTSync:
         logging.info("  → PR is upstreamable: '%s'", is_upstreamable)
 
         title = pull_data["title"]
-        body = pull_data["body"]
+        body = pull_data["body"] or ""
         if run.upstream_pr.has_value():
             if is_upstreamable:
                 # In case this is adding new upstreamable changes to a PR that was closed

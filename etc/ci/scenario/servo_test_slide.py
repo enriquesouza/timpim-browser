@@ -9,49 +9,48 @@
 # option. This file may not be copied, modified, or distributed
 # except according to those terms.
 
-import time
 import subprocess
+import time
 
-from selenium.common import NoSuchWindowException, NoSuchElementException
-from selenium.webdriver.support import expected_conditions
-from selenium.webdriver.support.wait import WebDriverWait
+import common_function_for_mossel
 import common_function_for_servo_test
-from selenium.webdriver.common.by import By
+from memory_usage_plotter import MemoryLoggingOptions, NonBlockingMemoryLogging
 
 
-def operator():
-    # Step 1.Connect to Webdriver
-    print("Connecting to Webdriver server...")
+def operator() -> None:
+    memory_logging_options = MemoryLoggingOptions(
+        log_to_file=True, plot=True, pre_time=2, post_time=5, verbose=True, reset_tab=True
+    )
+    memory_logging = NonBlockingMemoryLogging(memory_logging_options)
+    memory_logging.start()
+    IMPLICIT_WAIT_TIME = 6
     driver = common_function_for_servo_test.create_driver()
+    memory_logging.set_webdriver(driver)
+    # This is used to wait for element retrieval if not found
+    # and certain element click, element send key exceptions.
+    driver.implicitly_wait(IMPLICIT_WAIT_TIME)
+    memory_logging.event("load mossel")
+    common_function_for_mossel.load_mossel(driver)
 
     # Step 2. Click to close the pop-up
-    popup_css_selector = (
-        "#app > uni-app > uni-page > uni-page-wrapper > uni-page-body > uni-view "
-        "> uni-view:nth-child(5) "
-        "> uni-view.m-popup.m-popup_transition.m-mask_show.m-mask_fade.m-popup_push.m-fixed_mid "
-        "> uni-view > uni-view > uni-button:nth-child(1)"
-    )
-    print("Waiting for popup to appear ...")
-    WebDriverWait(driver, 20, ignored_exceptions=[NoSuchWindowException, NoSuchElementException]).until(
-        expected_conditions.presence_of_element_located((By.CSS_SELECTOR, popup_css_selector))
-    )
-    time.sleep(1)
-
-    birthday_ = driver.find_element(By.CSS_SELECTOR, popup_css_selector)
-    birthday_.click()
-    print("Closed the popup")
+    memory_logging.event("close popup")
+    common_function_for_mossel.close_popup(driver)
 
     # Step 3. Click to page: Categories
-    print("Clicking 'Categories' element.")
-    cmd = ["hdc", "shell", "uinput -T -c 380 2556"]
-    subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-    time.sleep(2)
+    memory_logging.event("click category")
+    common_function_for_mossel.click_category(driver)
 
-    # Step 4. Check sliding effect
+    # Step 4. Find components which indicates the page has loaded, before sliding.
+    common_function_for_mossel.identify_element_in_category(driver)
+
+    print("Ready to swipe.")
+    # Step 4. Slide and check if it actually happened.
     print("Screenshot before swiping.")
     before = driver.get_screenshot_as_base64()
+    time.sleep(1)
 
     print("swiping...")
+    memory_logging.event("swiping")
     cmd = ["hdc", "shell", "uinput -T -m 770 2000 770 930"]
     subprocess.run(cmd, capture_output=True, text=True, timeout=10)
     time.sleep(5)
@@ -61,7 +60,8 @@ def operator():
 
     if before == after:
         raise RuntimeError("The screenshots before and after sliding are the same; the slide failed.")
+    memory_logging.stop()
 
 
 if __name__ == "__main__":
-    common_function_for_servo_test.run_test(operator, "mossel_slide", "https://m.huaweimossel.com")
+    common_function_for_servo_test.run_test(operator, "mossel_slide", session_history_max_length=0)

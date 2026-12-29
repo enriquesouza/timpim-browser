@@ -156,7 +156,7 @@ promise_test(async t => {
 
   const input = builder.input('input', {
       dataType: 'int8',
-      shape: [context.opSupportLimits().maxTensorByteLength / 5, 5]});
+      shape: [context.opSupportLimits().maxTensorByteLength / 20 + 1, 5]});
   const scale = builder.input('scale', {dataType: 'float32', shape: [5]});
   const zeroPoint = builder.input('zeroPoint', {dataType: 'int8', shape: [5]});
 
@@ -164,3 +164,20 @@ promise_test(async t => {
   assert_throws_with_label(
       () => builder.dequantizeLinear(input, scale, zeroPoint, options), regrexp);
 }, '[dequantizeLinear] throw if the output tensor byte length exceeds limit');
+
+const buildDequantizeLinear = (builder, input) => {
+  const rank = input.shape.length;
+  const shape = Array(rank).fill(kExampleDimSize);
+  const scale = builder.input('scale', {dataType: 'float32', shape});
+  // zeroPoint must have the exact same dtype as input, so recompute the same
+  // dataTypeInfo validateOperandRank used to build input and route zeroPoint
+  // through buildInputOperand too, rather than assuming input.dataType is
+  // itself directly input-creatable.
+  const dataTypeInfo = pickSupportedDataTypeInfo(
+      context.opSupportLimits().dequantizeLinear.input);
+  const zeroPoint =
+      buildInputOperand(builder, 'zeroPoint', dataTypeInfo, shape);
+  return builder.dequantizeLinear(input, scale, zeroPoint);
+};
+
+validateOperandRank('dequantizeLinear', 'input', buildDequantizeLinear);

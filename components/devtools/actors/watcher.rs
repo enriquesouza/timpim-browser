@@ -11,32 +11,36 @@
 //! [Firefox JS implementation]: https://searchfox.org/mozilla-central/source/devtools/server/actors/descriptors/watcher.js
 
 use std::collections::HashMap;
-use std::net::TcpStream;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
-use base::id::BrowsingContextId;
+use atomic_refcell::AtomicRefCell;
+use devtools_traits::get_time_stamp;
 use log::warn;
+use malloc_size_of_derive::MallocSizeOf;
 use serde::Serialize;
 use serde_json::{Map, Value};
+use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_url::ServoUrl;
 
-use self::network_parent::{NetworkParentActor, NetworkParentActorMsg};
+use self::network_parent::NetworkParentActor;
 use super::breakpoint::BreakpointListActor;
 use super::thread::ThreadActor;
-use super::worker::WorkerMsg;
-use crate::actor::{Actor, ActorError, ActorRegistry};
-use crate::actors::breakpoint::BreakpointListActorMsg;
+use super::worker::WorkerTargetActorMsg;
+use crate::actor::{
+    Actor, ActorEncode, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name,
+};
+use crate::actors::blackboxing::BlackboxingActor;
 use crate::actors::browsing_context::{BrowsingContextActor, BrowsingContextActorMsg};
+use crate::actors::console::ConsoleActor;
 use crate::actors::root::RootActor;
+use crate::actors::stylesheets::StyleSheetsActor;
 use crate::actors::watcher::target_configuration::{
     TargetConfigurationActor, TargetConfigurationActorMsg,
 };
-use crate::actors::watcher::thread_configuration::{
-    ThreadConfigurationActor, ThreadConfigurationActorMsg,
-};
-use crate::protocol::{ClientRequest, JsonPacketStream};
+use crate::actors::watcher::thread_configuration::ThreadConfigurationActor;
+use crate::protocol::{ClientRequest, DevtoolsConnection, JsonPacketStream};
 use crate::resource::{ResourceArrayType, ResourceAvailable};
-use crate::{EmptyReplyMsg, IdMap, StreamId, WorkerActor};
+use crate::{ActorMsg, EmptyReplyMsg, IdMap, StreamId, WorkerTargetActor};
 
 pub mod network_parent;
 pub mod target_configuration;
@@ -44,9 +48,9 @@ pub mod thread_configuration;
 
 /// Describes the debugged context. It informs the server of which objects can be debugged.
 /// <https://searchfox.org/mozilla-central/source/devtools/server/actors/watcher/session-context.js>
-#[derive(Serialize)]
+#[derive(Serialize, MallocSizeOf)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionContext {
+pub(crate) struct SessionContext {
     is_server_target_switching_enabled: bool,
     supported_targets: HashMap<&'static str, bool>,
     supported_resources: HashMap<&'static str, bool>,
@@ -62,7 +66,7 @@ impl SessionContext {
                 ("frame", true),
                 ("process", false),
                 ("worker", true),
-                ("service_worker", false),
+                ("service_worker", true),
                 ("shared_worker", false),
             ]),
             // At the moment, we are blocking most resources to avoid errors
@@ -73,7 +77,7 @@ impl SessionContext {
                 ("css-change", true),
                 ("css-message", false),
                 ("css-registered-properties", false),
-                ("document-event", false),
+                ("document-event", true),
                 ("Cache", false),
                 ("cookies", false),
                 ("error-message", true),
@@ -81,11 +85,11 @@ impl SessionContext {
                 ("indexed-db", false),
                 ("local-storage", false),
                 ("session-storage", false),
-                ("platform-message", false),
+                ("platform-message", true),
                 ("network-event", true),
                 ("network-event-stacktrace", false),
-                ("reflow", false),
-                ("stylesheet", false),
+                ("reflow", true),
+                ("stylesheet", true),
                 ("source", true),
                 ("thread-state", false),
                 ("server-sent-event", false),
@@ -99,7 +103,7 @@ impl SessionContext {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, MallocSizeOf)]
 pub enum SessionContextType {
     BrowserElement,
     _ContextProcess,
@@ -112,7 +116,7 @@ pub enum SessionContextType {
 #[serde(untagged)]
 enum TargetActorMsg {
     BrowsingContext(BrowsingContextActorMsg),
-    Worker(WorkerMsg),
+    Worker(WorkerTargetActorMsg),
 }
 
 #[derive(Serialize)]
@@ -133,7 +137,7 @@ struct GetParentBrowsingContextIDReply {
 #[derive(Serialize)]
 struct GetNetworkParentActorReply {
     from: String,
-    network: NetworkParentActorMsg,
+    network: ActorMsg,
 }
 
 #[derive(Serialize)]
@@ -145,14 +149,21 @@ struct GetTargetConfigurationActorReply {
 #[derive(Serialize)]
 struct GetThreadConfigurationActorReply {
     from: String,
-    configuration: ThreadConfigurationActorMsg,
+    configuration: ActorMsg,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GetBlackboxingActorReply {
+    from: String,
+    blackboxing: ActorMsg,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GetBreakpointListActorReply {
     from: String,
-    breakpoint_list: BreakpointListActorMsg,
+    breakpoint_list: ActorMsg,
 }
 
 #[derive(Serialize)]
@@ -176,37 +187,56 @@ struct WatcherTraits {
 }
 
 #[derive(Serialize)]
-pub struct WatcherActorMsg {
+pub(crate) struct WatcherActorMsg {
     actor: String,
     traits: WatcherTraits,
 }
 
-pub struct WatcherActor {
+#[derive(MallocSizeOf)]
+pub(crate) struct WatcherActor {
     name: String,
-    browsing_context_actor: String,
-    network_parent: String,
-    target_configuration: String,
-    thread_configuration: String,
-    breakpoint_list: String,
+    scope: ActorScope,
+    browsing_context_name: String,
+    network_parent_name: String,
+    target_configuration_name: String,
+    thread_configuration_name: String,
+    breakpoint_list_name: String,
+    blackboxing_name: String,
     session_context: SessionContext,
+    /// Inner windows (pipelines) that have been reported as available targets, keyed by the
+    /// devtools browsing context id they belong to (`DevtoolsBrowsingContextId::value()`, the
+    /// only form of the id available on both emit paths). Servo creates a new pipeline per
+    /// document, including documents loaded inside iframes, so the latest entry for a browsing
+    /// context is its current inner window. It is used to fill the `innerWindowId` field of the
+    /// `will-navigate` document event, which Firefox DevTools correlates with the inspected
+    /// target.
+    known_targets: AtomicRefCell<HashMap<u32, PipelineId>>,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WillNavigateMessage {
+pub(crate) struct WillNavigateMessage {
     #[serde(rename = "browsingContextID")]
     browsing_context_id: u32,
     inner_window_id: u32,
     name: String,
-    time: u128,
+    time: u64,
     is_frame_switching: bool,
     #[serde(rename = "newURI")]
     new_uri: ServoUrl,
 }
 
 impl Actor for WatcherActor {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Target
     }
 
     /// The watcher actor can handle the following messages:
@@ -215,8 +245,14 @@ impl Actor for WatcherActor {
     ///   returns the associated `BrowsingContextActor`. Every target sent creates a
     ///   `target-available-form` event.
     ///
+    /// - `unwatchTargets`: Stop watching a set of targets.
+    ///   This is currently a no-op because `watchTargets` only returns a point-in-time snapshot.
+    ///
     /// - `watchResources`: Start watching certain resource types. This sends
     ///   `resources-available-array` events.
+    ///
+    /// - `unwatchResources`: Stop watching a set of resources.
+    ///   This is currently a no-op because `watchResources` only returns a point-in-time snapshot.
     ///
     /// - `getNetworkParentActor`: Returns the network parent actor. It doesn't seem to do much at
     ///   the moment.
@@ -233,8 +269,9 @@ impl Actor for WatcherActor {
         msg: &Map<String, Value>,
         _id: StreamId,
     ) -> Result<(), ActorError> {
-        let target = registry.find::<BrowsingContextActor>(&self.browsing_context_actor);
-        let root = registry.find::<RootActor>("root");
+        let browsing_context_actor =
+            registry.find::<BrowsingContextActor>(&self.browsing_context_name);
+        let root_actor = registry.find::<RootActor>("root");
         match msg_type {
             "watchTargets" => {
                 // As per logs we either get targetType as "frame" or "worker"
@@ -244,21 +281,42 @@ impl Actor for WatcherActor {
                     .unwrap_or("frame"); // default to "frame"
 
                 if target_type == "frame" {
+                    // Register the currently active pipeline (inner window) as a known target so
+                    // that document events can report it even when no navigation has happened
+                    // since the browsing context was created.
+                    self.known_targets.borrow_mut().insert(
+                        browsing_context_actor.browsing_context_id.value(),
+                        browsing_context_actor.pipeline_id(),
+                    );
                     let msg = WatchTargetsReply {
-                        from: self.name(),
+                        from: self.name().into(),
                         type_: "target-available-form".into(),
-                        target: TargetActorMsg::BrowsingContext(target.encodable()),
+                        target: TargetActorMsg::BrowsingContext(
+                            browsing_context_actor.encode(registry),
+                        ),
                     };
                     let _ = request.write_json_packet(&msg);
 
-                    target.frame_update(&mut request);
+                    browsing_context_actor.frame_update(&mut request);
                 } else if target_type == "worker" {
-                    for worker_name in &root.workers {
-                        let worker = registry.find::<WorkerActor>(worker_name);
+                    for worker_name in &*root_actor.workers.borrow() {
                         let worker_msg = WatchTargetsReply {
-                            from: self.name(),
+                            from: self.name().into(),
                             type_: "target-available-form".into(),
-                            target: TargetActorMsg::Worker(worker.encodable()),
+                            target: TargetActorMsg::Worker(
+                                registry.encode::<WorkerTargetActor, _>(worker_name),
+                            ),
+                        };
+                        let _ = request.write_json_packet(&worker_msg);
+                    }
+                } else if target_type == "service_worker" {
+                    for worker_name in &*root_actor.service_workers.borrow() {
+                        let worker_msg = WatchTargetsReply {
+                            from: self.name().into(),
+                            type_: "target-available-form".into(),
+                            target: TargetActorMsg::Worker(
+                                registry.encode::<WorkerTargetActor, _>(worker_name),
+                            ),
                         };
                         let _ = request.write_json_packet(&worker_msg);
                     }
@@ -270,8 +328,14 @@ impl Actor for WatcherActor {
                 // don't count as a reply. Since every message needs to be responded, we send an
                 // extra empty packet to the devtools host to inform that we successfully received
                 // and processed the message so that it can continue
-                let msg = EmptyReplyMsg { from: self.name() };
+                let msg = EmptyReplyMsg {
+                    from: self.name().into(),
+                };
                 request.reply_final(&msg)?
+            },
+            "unwatchTargets" => {
+                // "unwatchTargets" messages are one-way and expect no reply.
+                request.mark_handled();
             },
             "watchResources" => {
                 let Some(resource_types) = msg.get("resourceTypes") else {
@@ -291,93 +355,136 @@ impl Actor for WatcherActor {
                             //       Figure out if there needs work to be done here, ensure the page is loaded
                             for &name in ["dom-loading", "dom-interactive", "dom-complete"].iter() {
                                 let event = DocumentEvent {
-                                    has_native_console_api: Some(true),
+                                    has_native_console_api: None,
                                     name: name.into(),
                                     new_uri: None,
-                                    time: SystemTime::now()
-                                        .duration_since(UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_millis()
-                                        as u64,
-                                    title: Some(target.title.borrow().clone()),
-                                    url: Some(target.url.borrow().clone()),
+                                    time: get_time_stamp(),
+                                    title: Some(browsing_context_actor.title()),
+                                    url: Some(browsing_context_actor.url()),
                                 };
-                                target.resource_array(
+                                browsing_context_actor.resource_array(
                                     event,
-                                    "document-event".into(),
+                                    resource.into(),
                                     ResourceArrayType::Available,
                                     &mut request,
                                 );
                             }
                         },
                         "source" => {
-                            let thread_actor = registry.find::<ThreadActor>(&target.thread);
-                            target.resources_array(
+                            let thread_actor =
+                                registry.find::<ThreadActor>(&browsing_context_actor.thread_name);
+                            browsing_context_actor.resources_array(
                                 thread_actor.source_manager.source_forms(registry),
-                                "source".into(),
+                                resource.into(),
                                 ResourceArrayType::Available,
                                 &mut request,
                             );
 
-                            for worker_name in &root.workers {
-                                let worker = registry.find::<WorkerActor>(worker_name);
-                                let thread = registry.find::<ThreadActor>(&worker.thread);
+                            for worker_name in &*root_actor.workers.borrow() {
+                                let worker_actor = registry.find::<WorkerTargetActor>(worker_name);
+                                let thread_actor =
+                                    registry.find::<ThreadActor>(&worker_actor.thread_name);
 
-                                worker.resources_array(
-                                    thread.source_manager.source_forms(registry),
-                                    "source".into(),
+                                worker_actor.resources_array(
+                                    thread_actor.source_manager.source_forms(registry),
+                                    resource.into(),
                                     ResourceArrayType::Available,
                                     &mut request,
                                 );
                             }
                         },
-                        "console-message" | "error-message" => {},
+                        "console-message" | "error-message" => {
+                            let console_actor =
+                                registry.find::<ConsoleActor>(&browsing_context_actor.console_name);
+                            console_actor.received_first_message_from_client();
+                            browsing_context_actor.resources_array(
+                                console_actor.get_cached_messages(registry, resource),
+                                resource.into(),
+                                ResourceArrayType::Available,
+                                &mut request,
+                            );
+
+                            for worker_name in &*root_actor.workers.borrow() {
+                                let worker_actor = registry.find::<WorkerTargetActor>(worker_name);
+                                let console_actor =
+                                    registry.find::<ConsoleActor>(&worker_actor.console_name);
+
+                                worker_actor.resources_array(
+                                    console_actor.get_cached_messages(registry, resource),
+                                    resource.into(),
+                                    ResourceArrayType::Available,
+                                    &mut request,
+                                );
+                            }
+                        },
+                        "stylesheet" => {
+                            let style_sheets_actor = registry.find::<StyleSheetsActor>(
+                                &browsing_context_actor.style_sheets_name,
+                            );
+                            browsing_context_actor.resources_array(
+                                style_sheets_actor.get_stylesheets_data(&browsing_context_actor)?,
+                                resource.into(),
+                                ResourceArrayType::Available,
+                                &mut request,
+                            );
+                        },
                         "network-event" => {},
                         _ => warn!("resource {} not handled yet", resource),
                     }
                 }
-                let msg = EmptyReplyMsg { from: self.name() };
+                let msg = EmptyReplyMsg {
+                    from: self.name().into(),
+                };
                 request.reply_final(&msg)?
+            },
+            "unwatchResources" => {
+                // "unwatchResources" messages are one-way and expect no reply.
+                request.mark_handled();
             },
             "getParentBrowsingContextID" => {
                 let msg = GetParentBrowsingContextIDReply {
-                    from: self.name(),
-                    browsing_context_id: target.browsing_context_id.value(),
+                    from: self.name().into(),
+                    browsing_context_id: browsing_context_actor.browsing_context_id.value(),
                 };
                 request.reply_final(&msg)?
             },
             "getNetworkParentActor" => {
-                let network_parent = registry.find::<NetworkParentActor>(&self.network_parent);
                 let msg = GetNetworkParentActorReply {
-                    from: self.name(),
-                    network: network_parent.encodable(),
+                    from: self.name().into(),
+                    network: registry.encode::<NetworkParentActor, _>(&self.network_parent_name),
                 };
                 request.reply_final(&msg)?
             },
             "getTargetConfigurationActor" => {
-                let target_configuration =
-                    registry.find::<TargetConfigurationActor>(&self.target_configuration);
                 let msg = GetTargetConfigurationActorReply {
-                    from: self.name(),
-                    configuration: target_configuration.encodable(),
+                    from: self.name().into(),
+                    configuration: registry
+                        .encode::<TargetConfigurationActor, _>(&self.target_configuration_name),
                 };
                 request.reply_final(&msg)?
             },
             "getThreadConfigurationActor" => {
-                let thread_configuration =
-                    registry.find::<ThreadConfigurationActor>(&self.thread_configuration);
                 let msg = GetThreadConfigurationActorReply {
-                    from: self.name(),
-                    configuration: thread_configuration.encodable(),
+                    from: self.name().into(),
+                    configuration: registry
+                        .encode::<ThreadConfigurationActor, _>(&self.thread_configuration_name),
                 };
                 request.reply_final(&msg)?
             },
             "getBreakpointListActor" => {
-                let breakpoint_list = registry.find::<BreakpointListActor>(&self.breakpoint_list);
-                request.reply_final(&GetBreakpointListActorReply {
-                    from: self.name(),
-                    breakpoint_list: breakpoint_list.encodable(),
-                })?
+                let msg = GetBreakpointListActorReply {
+                    from: self.name().into(),
+                    breakpoint_list: registry
+                        .encode::<BreakpointListActor, _>(&self.breakpoint_list_name),
+                };
+                request.reply_final(&msg)?
+            },
+            "getBlackboxingActor" => {
+                let msg = GetBlackboxingActorReply {
+                    from: self.name().into(),
+                    blackboxing: registry.encode::<BlackboxingActor, _>(&self.blackboxing_name),
+                };
+                request.reply_final(&msg)?
             },
             _ => return Err(ActorError::UnrecognizedPacketType),
         };
@@ -392,62 +499,82 @@ impl ResourceAvailable for WatcherActor {
 }
 
 impl WatcherActor {
-    pub fn new(
-        actors: &mut ActorRegistry,
-        browsing_context_actor: String,
+    pub fn register(
+        registry: &ActorRegistry,
+        scope: ActorScope,
+        browsing_context_name: String,
         session_context: SessionContext,
-    ) -> Self {
-        let network_parent = NetworkParentActor::new(actors.new_name("network-parent"));
-        let target_configuration =
-            TargetConfigurationActor::new(actors.new_name("target-configuration"));
-        let thread_configuration =
-            ThreadConfigurationActor::new(actors.new_name("thread-configuration"));
-        let breakpoint_list = BreakpointListActor::new(actors.new_name("breakpoint-list"));
+    ) -> Arc<Self> {
+        let network_parent_actor = NetworkParentActor::register(registry, scope);
+        let target_configuration_actor = TargetConfigurationActor::register(registry, scope);
+        let thread_configuration_actor = ThreadConfigurationActor::register(registry, scope);
+        let breakpoint_list_actor =
+            BreakpointListActor::register(registry, scope, browsing_context_name.clone());
+        let blackboxing_actor =
+            BlackboxingActor::register(registry, scope, browsing_context_name.clone());
 
-        let watcher = Self {
-            name: actors.new_name("watcher"),
-            browsing_context_actor,
-            network_parent: network_parent.name(),
-            target_configuration: target_configuration.name(),
-            thread_configuration: thread_configuration.name(),
-            breakpoint_list: breakpoint_list.name(),
+        let name = new_actor_name::<Self>();
+        let actor = Self {
+            name,
+            scope,
+            browsing_context_name,
+            network_parent_name: network_parent_actor.name().into(),
+            target_configuration_name: target_configuration_actor.name().into(),
+            thread_configuration_name: thread_configuration_actor.name().into(),
+            breakpoint_list_name: breakpoint_list_actor.name().into(),
+            blackboxing_name: blackboxing_actor.name().into(),
             session_context,
+            known_targets: AtomicRefCell::default(),
         };
 
-        actors.register(Box::new(network_parent));
-        actors.register(Box::new(target_configuration));
-        actors.register(Box::new(thread_configuration));
-        actors.register(Box::new(breakpoint_list));
-
-        watcher
+        registry.register::<Self>(actor)
     }
 
-    pub fn encodable(&self) -> WatcherActorMsg {
-        WatcherActorMsg {
-            actor: self.name(),
-            traits: WatcherTraits {
-                resources: self.session_context.supported_resources.clone(),
-                targets: self.session_context.supported_targets.clone(),
-            },
-        }
-    }
-
-    pub fn emit_will_navigate(
+    pub fn emit_will_navigate<'a>(
         &self,
         browsing_context_id: BrowsingContextId,
         url: ServoUrl,
-        connections: &mut Vec<TcpStream>,
+        connections: impl Iterator<Item = &'a mut DevtoolsConnection>,
         id_map: &mut IdMap,
     ) {
+        let devtools_browsing_context_id = id_map.browsing_context_id(browsing_context_id);
+        // Firefox reports the inner window that is current when the navigation starts, which in
+        // Servo is the last pipeline registered as an available target for this browsing context.
+        // It is only known after a `target-available-form` was emitted for it, so the very first
+        // navigation of a browsing context still reports an id of 0.
+        let inner_window_id = self
+            .known_targets
+            .borrow()
+            .get(&devtools_browsing_context_id.value())
+            .map_or(0, |pipeline_id| {
+                id_map.outer_window_id(*pipeline_id).value()
+            });
         let msg = WillNavigateMessage {
-            browsing_context_id: id_map.browsing_context_id(browsing_context_id).value(),
-            inner_window_id: 0, // TODO: set this to the correct value
+            browsing_context_id: devtools_browsing_context_id.value(),
+            inner_window_id,
             name: "will-navigate".to_string(),
-            time: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-            is_frame_switching: false, // TODO: Implement frame switching
+            time: get_time_stamp(),
+            // TODO: Implement frame switching. Selecting an iframe in the Firefox DevTools frame
+            //       picker makes the client send a `switchToFrame` request
+            //       (`{ windowId: <outerWindowID> }`) to the target actor (BrowsingContextActor),
+            //       which never reaches this watcher. Full support needs cross-actor changes:
+            //       - `BrowsingContextActor::handle_message` (browsing_context.rs) to handle
+            //         `switchToFrame`: resolve `windowId` (a devtools outer window id) back to
+            //         its `PipelineId` - this requires a reverse lookup like
+            //         `IdMap::pipeline_id(outer_window_id)` in components/devtools/id.rs, which
+            //         only maps `PipelineId` -> id today - then call `update_pipeline` with the
+            //         new pipeline's `DevtoolsPageInfo`, reply `{}`, and emit a `frameUpdate`
+            //         event of the `{ selected: <outerWindowID> }` form (see `frame_update`).
+            //       - Emitting the `will-navigate` and `navigate` document events with
+            //         `isFrameSwitching: true` from the target side (in Firefox the window-global
+            //         target actor emits them on `switchToFrame`), which needs `emit_will_navigate`
+            //         to take an explicit pipeline id and switching flag instead of being driven
+            //         only by `NavigationState::Start` from lib.rs.
+            //       - Re-attaching the thread/console/inspector actors to the new pipeline's
+            //         script channel (`BrowsingContextActor::script_chans` is already keyed by
+            //         `PipelineId`, so `script_chan()` follows `update_pipeline`) and resending
+            //         `WantsLiveNotifications` for the new pipeline.
+            is_frame_switching: false,
             new_uri: url,
         };
 
@@ -458,6 +585,51 @@ impl WatcherActor {
                 ResourceArrayType::Available,
                 stream,
             );
+        }
+    }
+
+    pub fn emit_target_available_or_destroyed<'a>(
+        &self,
+        browsing_context_actor: &BrowsingContextActor,
+        registry: &ActorRegistry,
+        connections: impl Iterator<Item = &'a mut DevtoolsConnection>,
+        available: bool,
+    ) {
+        // A target becoming available means a new pipeline (inner window) was created for this
+        // browsing context; register it so document events can report its devtools id. On the
+        // destroyed pass the browsing context actor still holds the outgoing pipeline, which is
+        // why the registration only happens here.
+        if available {
+            self.known_targets.borrow_mut().insert(
+                browsing_context_actor.browsing_context_id.value(),
+                browsing_context_actor.pipeline_id(),
+            );
+        }
+        let msg = WatchTargetsReply {
+            from: self.name().into(),
+            type_: (if available {
+                "target-available-form"
+            } else {
+                "target-destroyed-form"
+            })
+            .into(),
+            target: TargetActorMsg::BrowsingContext(browsing_context_actor.encode(registry)),
+        };
+
+        for stream in connections {
+            let _ = stream.write_json_packet(&msg);
+        }
+    }
+}
+
+impl ActorEncode<WatcherActorMsg> for WatcherActor {
+    fn encode(&self, _: &ActorRegistry) -> WatcherActorMsg {
+        WatcherActorMsg {
+            actor: self.name().into(),
+            traits: WatcherTraits {
+                resources: self.session_context.supported_resources.clone(),
+                targets: self.session_context.supported_targets.clone(),
+            },
         }
     }
 }

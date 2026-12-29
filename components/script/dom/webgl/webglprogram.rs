@@ -3,20 +3,24 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://www.khronos.org/registry/webgl/specs/latest/1.0/webgl.idl
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use canvas_traits::webgl::{
+use dom_struct::dom_struct;
+use js::context::JSContext;
+use script_bindings::cell::{DomRefCell, Ref};
+use script_bindings::reflector::reflect_dom_object;
+use script_bindings::weakref::WeakRef;
+use servo_base::text::Utf8CodeUnits;
+use servo_canvas_traits::webgl::{
     ActiveAttribInfo, ActiveUniformBlockInfo, ActiveUniformInfo, WebGLCommand, WebGLError,
     WebGLProgramId, WebGLResult, webgl_channel,
 };
-use dom_struct::dom_struct;
 
-use crate::dom::bindings::cell::{DomRefCell, Ref};
 use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants as constants2;
 use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGLRenderingContextConstants as constants;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::webgl::webglactiveinfo::WebGLActiveInfo;
@@ -24,15 +28,147 @@ use crate::dom::webgl::webglobject::WebGLObject;
 use crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext};
 use crate::dom::webgl::webglshader::WebGLShader;
 use crate::dom::webgl::webgluniformlocation::WebGLUniformLocation;
-use crate::script_runtime::CanGc;
+use crate::dom::webglrenderingcontext::capture_webgl_backtrace;
+
+#[derive(JSTraceable, MallocSizeOf)]
+struct DroppableWebGLProgram {
+    #[no_trace]
+    id: WebGLProgramId,
+    context: WeakRef<WebGLRenderingContext>,
+    fragment_shader: Option<WeakRef<WebGLShader>>,
+    vertex_shader: Option<WeakRef<WebGLShader>>,
+    marked_for_deletion: bool,
+    is_in_use: bool,
+}
+
+impl DroppableWebGLProgram {
+    fn new(id: WebGLProgramId, context: &WebGLRenderingContext) -> Self {
+        Self {
+            id,
+            context: WeakRef::new(context),
+            fragment_shader: None,
+            vertex_shader: None,
+            marked_for_deletion: Default::default(),
+            is_in_use: Default::default(),
+        }
+    }
+}
+
+impl DroppableWebGLProgram {
+    fn attach_shader<'a>(&mut self, shader: &'a WebGLShader) -> WebGLResult<&'a WebGLShader> {
+        if self.is_deleted() || shader.is_deleted() {
+            return Err(WebGLError::InvalidOperation);
+        }
+        let shader_slot = match shader.gl_type() {
+            constants::FRAGMENT_SHADER => &mut self.fragment_shader,
+            constants::VERTEX_SHADER => &mut self.vertex_shader,
+            _ => {
+                error!("detachShader: Unexpected shader type");
+                return Err(WebGLError::InvalidValue);
+            },
+        };
+
+        if shader_slot.is_some() {
+            return Err(WebGLError::InvalidOperation);
+        }
+
+        *shader_slot = Some(WeakRef::new(shader));
+        shader.increment_attached_counter();
+
+        self.send_command(WebGLCommand::AttachShader(self.id, shader.id()));
+
+        Ok(shader)
+    }
+
+    fn detach_shader<'a>(&mut self, shader: &'a WebGLShader) -> WebGLResult<&'a WebGLShader> {
+        if self.is_deleted() {
+            return Err(WebGLError::InvalidOperation);
+        }
+        let shader_slot = match shader.gl_type() {
+            constants::FRAGMENT_SHADER => &mut self.fragment_shader,
+            constants::VERTEX_SHADER => &mut self.vertex_shader,
+            _ => return Err(WebGLError::InvalidValue),
+        };
+
+        match shader_slot {
+            Some(attached_shader) => match attached_shader.root() {
+                Some(root) => {
+                    if root.id() != shader.id() {
+                        return Err(WebGLError::InvalidOperation);
+                    }
+                },
+                None => return Err(WebGLError::InvalidOperation),
+            },
+            None => return Err(WebGLError::InvalidOperation),
+        }
+
+        *shader_slot = None;
+        shader.decrement_attached_counter();
+
+        self.send_command(WebGLCommand::DetachShader(self.id, shader.id()));
+
+        Ok(shader)
+    }
+
+    fn detach_shaders(&mut self) {
+        // glDeleteProgram detaches the shaders itself
+        if let Some(root) = self.fragment_shader.take().and_then(|shader| shader.root()) {
+            root.decrement_attached_counter();
+        }
+        if let Some(root) = self.vertex_shader.take().and_then(|shader| shader.root()) {
+            root.decrement_attached_counter();
+        }
+    }
+
+    fn is_deleted(&self) -> bool {
+        self.marked_for_deletion && !self.is_in_use
+    }
+
+    fn send_command(&self, command: WebGLCommand) {
+        self.send_with_fallibility(command, Operation::Infallible);
+    }
+
+    fn send_with_fallibility(&self, command: WebGLCommand, fallibility: Operation) {
+        if let Some(root) = self.context.root() {
+            let result = root.sender().send(command, capture_webgl_backtrace());
+            if matches!(fallibility, Operation::Infallible) {
+                result.expect("Operation failed");
+            }
+        }
+    }
+
+    fn mark_for_deletion(&mut self, operation_fallibility: Operation) {
+        if self.marked_for_deletion {
+            return;
+        }
+        self.marked_for_deletion = true;
+        self.send_with_fallibility(WebGLCommand::DeleteProgram(self.id), operation_fallibility);
+        if self.is_deleted() {
+            self.detach_shaders();
+        }
+    }
+
+    fn in_use(&mut self, value: bool) {
+        if self.is_in_use == value {
+            return;
+        }
+        self.is_in_use = value;
+        if self.is_deleted() {
+            self.detach_shaders();
+        }
+    }
+}
+
+impl Drop for DroppableWebGLProgram {
+    fn drop(&mut self) {
+        self.in_use(false);
+        self.mark_for_deletion(Operation::Fallible);
+    }
+}
 
 #[dom_struct]
 pub(crate) struct WebGLProgram {
     webgl_object: WebGLObject,
-    #[no_trace]
-    id: WebGLProgramId,
-    is_in_use: Cell<bool>,
-    marked_for_deletion: Cell<bool>,
     link_called: Cell<bool>,
     linked: Cell<bool>,
     link_generation: Cell<u64>,
@@ -46,15 +182,13 @@ pub(crate) struct WebGLProgram {
     active_uniform_blocks: DomRefCell<Box<[ActiveUniformBlockInfo]>>,
     transform_feedback_varyings_length: Cell<i32>,
     transform_feedback_mode: Cell<i32>,
+    droppable: RefCell<DroppableWebGLProgram>,
 }
 
 impl WebGLProgram {
     fn new_inherited(context: &WebGLRenderingContext, id: WebGLProgramId) -> Self {
         Self {
             webgl_object: WebGLObject::new_inherited(context),
-            id,
-            is_in_use: Default::default(),
-            marked_for_deletion: Default::default(),
             link_called: Default::default(),
             linked: Default::default(),
             link_generation: Default::default(),
@@ -65,57 +199,60 @@ impl WebGLProgram {
             active_uniform_blocks: DomRefCell::new(vec![].into()),
             transform_feedback_varyings_length: Default::default(),
             transform_feedback_mode: Default::default(),
+            droppable: RefCell::new(DroppableWebGLProgram::new(id, context)),
         }
     }
 
     pub(crate) fn maybe_new(
+        cx: &mut JSContext,
         context: &WebGLRenderingContext,
-        can_gc: CanGc,
     ) -> Option<DomRoot<Self>> {
         let (sender, receiver) = webgl_channel().unwrap();
         context.send_command(WebGLCommand::CreateProgram(sender));
         receiver
             .recv()
             .unwrap()
-            .map(|id| WebGLProgram::new(context, id, can_gc))
+            .map(|id| WebGLProgram::new(cx, context, id))
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         context: &WebGLRenderingContext,
         id: WebGLProgramId,
-        can_gc: CanGc,
     ) -> DomRoot<Self> {
         reflect_dom_object(
+            cx,
             Box::new(WebGLProgram::new_inherited(context, id)),
             &*context.global(),
-            can_gc,
         )
     }
 }
 
 impl WebGLProgram {
     pub(crate) fn id(&self) -> WebGLProgramId {
-        self.id
+        self.droppable.borrow().id
     }
 
     /// glDeleteProgram
     pub(crate) fn mark_for_deletion(&self, operation_fallibility: Operation) {
-        if self.marked_for_deletion.get() {
+        if self.is_marked_for_deletion() {
             return;
         }
-        self.marked_for_deletion.set(true);
-        self.upcast()
-            .send_with_fallibility(WebGLCommand::DeleteProgram(self.id), operation_fallibility);
+        self.set_marked_for_deletion(true);
+        self.upcast().send_with_fallibility(
+            WebGLCommand::DeleteProgram(self.id()),
+            operation_fallibility,
+        );
         if self.is_deleted() {
             self.detach_shaders();
         }
     }
 
     pub(crate) fn in_use(&self, value: bool) {
-        if self.is_in_use.get() == value {
+        if self.is_in_use() == value {
             return;
         }
-        self.is_in_use.set(value);
+        self.set_is_in_use(value);
         if self.is_deleted() {
             self.detach_shaders();
         }
@@ -123,26 +260,25 @@ impl WebGLProgram {
 
     fn detach_shaders(&self) {
         assert!(self.is_deleted());
-        if let Some(shader) = self.fragment_shader.get() {
-            shader.decrement_attached_counter();
+        self.droppable.borrow_mut().detach_shaders();
+        if self.fragment_shader.get().is_some() {
             self.fragment_shader.set(None);
         }
-        if let Some(shader) = self.vertex_shader.get() {
-            shader.decrement_attached_counter();
+        if self.vertex_shader.get().is_some() {
             self.vertex_shader.set(None);
         }
     }
 
     pub(crate) fn is_in_use(&self) -> bool {
-        self.is_in_use.get()
+        self.droppable.borrow().is_in_use
     }
 
     pub(crate) fn is_marked_for_deletion(&self) -> bool {
-        self.marked_for_deletion.get()
+        self.droppable.borrow().marked_for_deletion
     }
 
     pub(crate) fn is_deleted(&self) -> bool {
-        self.marked_for_deletion.get() && !self.is_in_use.get()
+        self.is_marked_for_deletion() && !self.is_in_use()
     }
 
     pub(crate) fn is_linked(&self) -> bool {
@@ -170,7 +306,7 @@ impl WebGLProgram {
 
         let (sender, receiver) = webgl_channel().unwrap();
         self.upcast()
-            .send_command(WebGLCommand::LinkProgram(self.id, sender));
+            .send_command(WebGLCommand::LinkProgram(self.id(), sender));
         let link_info = receiver.recv().unwrap();
 
         {
@@ -232,63 +368,50 @@ impl WebGLProgram {
             return Err(WebGLError::InvalidOperation);
         }
         self.upcast()
-            .send_command(WebGLCommand::ValidateProgram(self.id));
+            .send_command(WebGLCommand::ValidateProgram(self.id()));
         Ok(())
     }
 
     /// glAttachShader
     pub(crate) fn attach_shader(&self, shader: &WebGLShader) -> WebGLResult<()> {
-        if self.is_deleted() || shader.is_deleted() {
-            return Err(WebGLError::InvalidOperation);
-        }
-        let shader_slot = match shader.gl_type() {
-            constants::FRAGMENT_SHADER => &self.fragment_shader,
-            constants::VERTEX_SHADER => &self.vertex_shader,
-            _ => {
-                error!("detachShader: Unexpected shader type");
-                return Err(WebGLError::InvalidValue);
+        match self.droppable.borrow_mut().attach_shader(shader) {
+            Ok(shader) => {
+                let shader_slot = match shader.gl_type() {
+                    constants::FRAGMENT_SHADER => &self.fragment_shader,
+                    constants::VERTEX_SHADER => &self.vertex_shader,
+                    _ => {
+                        error!("attach_shader: Unexpected shader type");
+                        return Err(WebGLError::InvalidValue);
+                    },
+                };
+
+                shader_slot.set(Some(shader));
+
+                Ok(())
             },
-        };
-
-        if shader_slot.get().is_some() {
-            return Err(WebGLError::InvalidOperation);
+            Err(e) => Err(e),
         }
-
-        shader_slot.set(Some(shader));
-        shader.increment_attached_counter();
-
-        self.upcast()
-            .send_command(WebGLCommand::AttachShader(self.id, shader.id()));
-
-        Ok(())
     }
 
     /// glDetachShader
     pub(crate) fn detach_shader(&self, shader: &WebGLShader) -> WebGLResult<()> {
-        if self.is_deleted() {
-            return Err(WebGLError::InvalidOperation);
-        }
-        let shader_slot = match shader.gl_type() {
-            constants::FRAGMENT_SHADER => &self.fragment_shader,
-            constants::VERTEX_SHADER => &self.vertex_shader,
-            _ => return Err(WebGLError::InvalidValue),
-        };
+        match self.droppable.borrow_mut().detach_shader(shader) {
+            Ok(shader) => {
+                let shader_slot = match shader.gl_type() {
+                    constants::FRAGMENT_SHADER => &self.fragment_shader,
+                    constants::VERTEX_SHADER => &self.vertex_shader,
+                    _ => {
+                        error!("detach_shader: Unexpected shader type");
+                        return Err(WebGLError::InvalidValue);
+                    },
+                };
 
-        match shader_slot.get() {
-            Some(ref attached_shader) if attached_shader.id() != shader.id() => {
-                return Err(WebGLError::InvalidOperation);
+                shader_slot.set(None);
+
+                Ok(())
             },
-            None => return Err(WebGLError::InvalidOperation),
-            _ => {},
+            Err(e) => Err(e),
         }
-
-        shader_slot.set(None);
-        shader.decrement_attached_counter();
-
-        self.upcast()
-            .send_command(WebGLCommand::DetachShader(self.id, shader.id()));
-
-        Ok(())
     }
 
     /// glBindAttribLocation
@@ -305,7 +428,7 @@ impl WebGLProgram {
         }
 
         self.upcast().send_command(WebGLCommand::BindAttribLocation(
-            self.id,
+            self.id(),
             index,
             name.into(),
         ));
@@ -314,8 +437,8 @@ impl WebGLProgram {
 
     pub(crate) fn get_active_uniform(
         &self,
+        cx: &mut JSContext,
         index: u32,
-        can_gc: CanGc,
     ) -> WebGLResult<DomRoot<WebGLActiveInfo>> {
         if self.is_deleted() {
             return Err(WebGLError::InvalidValue);
@@ -325,19 +448,19 @@ impl WebGLProgram {
             .get(index as usize)
             .ok_or(WebGLError::InvalidValue)?;
         Ok(WebGLActiveInfo::new(
-            self.global().as_window(),
+            cx,
+            &self.global(),
             data.size.unwrap_or(1),
             data.type_,
             data.name().into(),
-            can_gc,
         ))
     }
 
     /// glGetActiveAttrib
     pub(crate) fn get_active_attrib(
         &self,
+        cx: &mut JSContext,
         index: u32,
-        can_gc: CanGc,
     ) -> WebGLResult<DomRoot<WebGLActiveInfo>> {
         if self.is_deleted() {
             return Err(WebGLError::InvalidValue);
@@ -347,11 +470,11 @@ impl WebGLProgram {
             .get(index as usize)
             .ok_or(WebGLError::InvalidValue)?;
         Ok(WebGLActiveInfo::new(
-            self.global().as_window(),
+            cx,
+            &self.global(),
             data.size,
             data.type_,
             data.name.clone().into(),
-            can_gc,
         ))
     }
 
@@ -394,7 +517,7 @@ impl WebGLProgram {
         let (sender, receiver) = webgl_channel().unwrap();
         self.upcast()
             .send_command(WebGLCommand::GetFragDataLocation(
-                self.id,
+                self.id(),
                 name.into(),
                 sender,
             ));
@@ -404,8 +527,8 @@ impl WebGLProgram {
     /// glGetUniformLocation
     pub(crate) fn get_uniform_location(
         &self,
+        cx: &mut JSContext,
         name: DOMString,
-        can_gc: CanGc,
     ) -> WebGLResult<Option<DomRoot<WebGLUniformLocation>>> {
         if !self.is_linked() || self.is_deleted() {
             return Err(WebGLError::InvalidOperation);
@@ -441,22 +564,25 @@ impl WebGLProgram {
 
         let (sender, receiver) = webgl_channel().unwrap();
         self.upcast().send_command(WebGLCommand::GetUniformLocation(
-            self.id,
+            self.id(),
             name.into(),
             sender,
         ));
-        let location = receiver.recv().unwrap();
+        // Members of a named uniform block have no location.
+        let Some(location) = receiver.recv().unwrap() else {
+            return Ok(None);
+        };
         let context_id = self.upcast().context_id();
 
         Ok(Some(WebGLUniformLocation::new(
-            self.global().as_window(),
+            cx,
+            &self.global(),
             location,
             context_id,
-            self.id,
+            self.id(),
             self.link_generation.get(),
             size,
             type_,
-            can_gc,
         )))
     }
 
@@ -472,7 +598,7 @@ impl WebGLProgram {
         let (sender, receiver) = webgl_channel().unwrap();
         self.upcast()
             .send_command(WebGLCommand::GetUniformBlockIndex(
-                self.id,
+                self.id(),
                 name.into(),
                 sender,
             ));
@@ -497,7 +623,7 @@ impl WebGLProgram {
 
         let (sender, receiver) = webgl_channel().unwrap();
         self.upcast()
-            .send_command(WebGLCommand::GetUniformIndices(self.id, names, sender));
+            .send_command(WebGLCommand::GetUniformIndices(self.id(), names, sender));
         Ok(receiver.recv().unwrap())
     }
 
@@ -527,7 +653,10 @@ impl WebGLProgram {
 
         let (sender, receiver) = webgl_channel().unwrap();
         self.upcast().send_command(WebGLCommand::GetActiveUniforms(
-            self.id, indices, pname, sender,
+            self.id(),
+            indices,
+            pname,
+            sender,
         ));
         Ok(receiver.recv().unwrap())
     }
@@ -558,7 +687,7 @@ impl WebGLProgram {
         let (sender, receiver) = webgl_channel().unwrap();
         self.upcast()
             .send_command(WebGLCommand::GetActiveUniformBlockParameter(
-                self.id,
+                self.id(),
                 block_index,
                 pname,
                 sender,
@@ -578,7 +707,7 @@ impl WebGLProgram {
         let (sender, receiver) = webgl_channel().unwrap();
         self.upcast()
             .send_command(WebGLCommand::GetActiveUniformBlockName(
-                self.id,
+                self.id(),
                 block_index,
                 sender,
             ));
@@ -601,7 +730,7 @@ impl WebGLProgram {
 
         self.upcast()
             .send_command(WebGLCommand::UniformBlockBinding(
-                self.id,
+                self.id(),
                 block_index,
                 block_binding,
             ));
@@ -624,12 +753,12 @@ impl WebGLProgram {
         }
         let (sender, receiver) = webgl_channel().unwrap();
         self.upcast()
-            .send_command(WebGLCommand::GetProgramInfoLog(self.id, sender));
+            .send_command(WebGLCommand::GetProgramInfoLog(self.id(), sender));
         Ok(receiver.recv().unwrap())
     }
 
     pub(crate) fn attached_shaders(&self) -> WebGLResult<Vec<DomRoot<WebGLShader>>> {
-        if self.marked_for_deletion.get() {
+        if self.is_deleted() {
             return Err(WebGLError::InvalidValue);
         }
         Ok(
@@ -643,6 +772,14 @@ impl WebGLProgram {
         )
     }
 
+    /// Returns the number of attached shaders without rooting.
+    pub(crate) fn attached_shader_count(&self) -> WebGLResult<usize> {
+        if self.is_deleted() {
+            return Err(WebGLError::InvalidValue);
+        }
+        Ok(usize::from(self.vertex_shader.is_some()) + usize::from(self.fragment_shader.is_some()))
+    }
+
     pub(crate) fn link_generation(&self) -> u64 {
         self.link_generation.get()
     }
@@ -654,12 +791,13 @@ impl WebGLProgram {
     pub(crate) fn transform_feedback_buffer_mode(&self) -> i32 {
         self.transform_feedback_mode.get()
     }
-}
 
-impl Drop for WebGLProgram {
-    fn drop(&mut self) {
-        self.in_use(false);
-        self.mark_for_deletion(Operation::Fallible);
+    fn set_marked_for_deletion(&self, value: bool) {
+        self.droppable.borrow_mut().marked_for_deletion = value
+    }
+
+    fn set_is_in_use(&self, value: bool) {
+        self.droppable.borrow_mut().is_in_use = value
     }
 }
 
@@ -667,7 +805,7 @@ fn validate_glsl_name(name: &DOMString) -> WebGLResult<bool> {
     if name.is_empty() {
         return Ok(false);
     }
-    if name.len() > MAX_UNIFORM_AND_ATTRIBUTE_LEN {
+    if name.len_utf8() > MAX_UNIFORM_AND_ATTRIBUTE_LEN {
         return Err(WebGLError::InvalidValue);
     }
     for c in name.str().chars() {
@@ -731,4 +869,9 @@ fn parse_uniform_name(name: &DOMString) -> Option<(String, Option<i32>)> {
     Some((String::from(&name[..bracket_pos]), Some(index)))
 }
 
-pub(crate) const MAX_UNIFORM_AND_ATTRIBUTE_LEN: usize = 256;
+/// <https://registry.khronos.org/webgl/specs/latest/1.0/#6.20>
+/// > WebGL requires support of tokens up to 256 characters in length.
+/// > Shaders containing tokens longer than 256 characters must fail to compile.
+///
+/// FIXME: how is "character" defined here? Should this be `Utf32CodeUnits` instead?
+pub(crate) const MAX_UNIFORM_AND_ATTRIBUTE_LEN: Utf8CodeUnits = Utf8CodeUnits(256);

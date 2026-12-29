@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use euclid::{Scale, Size2D};
 use servo::{
-    InputEvent, RenderingContext, Servo, ServoBuilder, WebView, WebViewBuilder, WheelDelta,
-    WheelEvent, WheelMode, WindowRenderingContext,
+    InputEvent, Modifiers, RenderingContext, Servo, ServoBuilder, WebView, WebViewBuilder,
+    WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
 };
 use tracing::warn;
 use url::Url;
@@ -149,6 +149,7 @@ impl ApplicationHandler<WakerEvent> for App {
                                 mode,
                             },
                             DevicePoint::default().into(),
+                            Modifiers::default(),
                         )));
                     }
                 }
@@ -156,8 +157,6 @@ impl ApplicationHandler<WakerEvent> for App {
             WindowEvent::Resized(new_size) => {
                 if let Self::Running(state) = self {
                     if let Some(webview) = state.webviews.borrow().last() {
-                        let mut rect = webview.rect();
-                        rect.set_size(winit_size_to_euclid_size(new_size).to_f32());
                         webview.resize(new_size);
                     }
                 }

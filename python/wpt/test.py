@@ -30,7 +30,6 @@ import tempfile
 import threading
 import time
 import unittest
-
 from functools import partial
 from typing import Any, Optional, Type
 from wsgiref.simple_server import WSGIRequestHandler, make_server
@@ -39,7 +38,7 @@ import flask
 import flask.cli
 import requests
 
-from .exporter import SyncRun, WPTSync, LocalGitRepo
+from .exporter import LocalGitRepo, SyncRun, WPTSync
 from .exporter.step import CreateOrUpdateBranchForPRStep
 
 TESTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests")
@@ -198,11 +197,25 @@ class TestCleanUpBodyText(unittest.TestCase):
             SyncRun.clean_up_body_text("Subject\n\nNo --- comment\n---Other stuff that"),
         )
         self.assertEqual(
-            "Subject\n\n#<!-- nolink -->3 servo#<!-- nolink -->3 servo/servo#3",
+            "Subject\n\n#<!-- nolink -->3 servo#<!-- nolink -->3 servo/servo#<!-- nolink -->3",
             SyncRun.clean_up_body_text(
                 "Subject\n\n#3 servo#3 servo/servo#3",
             ),
-            "Only relative and bare issue reference links should be escaped.",
+            "Absolute issue reference links should be escaped.",
+        )
+        self.assertEqual(
+            "Subject\n\n[#<!-- nolink -->3](https://github.com/servo/servo/issues/3)",
+            SyncRun.clean_up_body_text(
+                "Subject\n\n[#3](https://github.com/servo/servo/issues/3)",
+            ),
+            "Link text that contains a issue reference should be escaped.",
+        )
+        self.assertEqual(
+            "Subject\n\nAn issue (#<!-- nolink -->3)",
+            SyncRun.clean_up_body_text(
+                "Subject\n\nAn issue (#3)",
+            ),
+            "References adjacent to non-word characters.",
         )
 
 
@@ -542,7 +555,7 @@ class TestFullSyncRun(unittest.TestCase):
         self.assertListEqual(
             self.run_test("edited.json", ["wpt.diff"], [MockPullRequest("servo:servo_export_19620", 10)]),
             [
-                "ChangePRStep:wpt/wpt#10:open:A cool new title:Reference #<!--...[136]",
+                "ChangePRStep:wpt/wpt#10:open:A cool new title:Reference #<!--...[151]",
                 "CommentStep:servo/servo#19620:✍ Updated existing upstream WPT pull "
                 "request (wpt/wpt#10) title and body.",
             ],
@@ -580,6 +593,29 @@ class TestFullSyncRun(unittest.TestCase):
         self.assertListEqual(self.run_test("merged.json", ["non-wpt.diff"]), [])
 
 
+class TestGithubActionRunURLRegex(unittest.TestCase):
+    """Tests that the URL used for detecting Github action runs works correctedly."""
+
+    def test_action_run_url(self) -> None:
+        from . import update
+
+        simple_url = "https://github.com/servo/servo/actions/runs/19952163512"
+        self.assertRegexpMatches(simple_url, update.GITHUB_ACTION_RUN_URL_REGEX)
+        match = update.GITHUB_ACTION_RUN_URL_REGEX.search(simple_url)
+        assert match
+        self.assertEquals(match.group(1), "servo/servo")
+        self.assertEquals(match.group(2), "19952163512")
+
+        url_with_cases = "https://github.com/CaMeL/CaSe/actions/runs/19952163512"
+        match = update.GITHUB_ACTION_RUN_URL_REGEX.search(url_with_cases)
+        assert match
+        self.assertEquals(match.group(1), "CaMeL/CaSe")
+
+        url_with_bad_run_id = "https://github.com/servo/servo/actions/runs/19952aa163512"
+        match = update.GITHUB_ACTION_RUN_URL_REGEX.search(url_with_bad_run_id)
+        self.assertIsNone(match)
+
+
 def setUpModule() -> None:
     # pylint: disable=invalid-name
     global TMP_DIR, SYNC
@@ -602,6 +638,10 @@ def setUpModule() -> None:
     def setup_mock_repo(repo_name: str, local_repo: LocalGitRepo, default_branch: str) -> None:
         subprocess.check_output(["cp", "-R", "-p", os.path.join(TESTS_DIR, repo_name), local_repo.path])
         local_repo.run("init", "-b", default_branch)
+        # Prevent git from doing auto maintenance in the background, which can interfere
+        # with file operations.
+        local_repo.run("config", "gc.auto", "0")
+        local_repo.run("config", "maintenance.auto", "false")
         local_repo.run("add", ".")
         local_repo.run("commit", "-a", "-m", "Initial commit")
 
@@ -614,7 +654,7 @@ def setUpModule() -> None:
 
 def tearDownModule() -> None:
     # pylint: disable=invalid-name
-    shutil.rmtree(TMP_DIR)
+    shutil.rmtree(TMP_DIR, ignore_errors=True)
 
 
 def run_tests() -> bool:
@@ -632,5 +672,6 @@ def run_tests() -> bool:
             run_suite(TestApplyCommitsToWPT),
             run_suite(TestCleanUpBodyText),
             run_suite(TestFullSyncRun),
+            run_suite(TestGithubActionRunURLRegex),
         ]
     )

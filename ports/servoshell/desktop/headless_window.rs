@@ -9,8 +9,10 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
 
 use euclid::{Point2D, Scale, Size2D};
+use log::error;
 use servo::{
     DeviceIndependentIntRect, DeviceIndependentPixel, DeviceIntPoint, DeviceIntRect, DeviceIntSize,
     DevicePixel, RenderingContext, ScreenGeometry, SoftwareRenderingContext, WebView,
@@ -21,7 +23,8 @@ use winit::dpi::PhysicalSize;
 use crate::prefs::ServoShellPreferences;
 use crate::window::{MIN_WINDOW_INNER_SIZE, PlatformWindow, ServoShellWindow, ServoShellWindowId};
 
-pub struct Window {
+pub struct HeadlessWindow {
+    id: ServoShellWindowId,
     fullscreen: Cell<bool>,
     device_pixel_ratio_override: Option<Scale<f32, DeviceIndependentPixel, DevicePixel>>,
     inner_size: Cell<DeviceIntSize>,
@@ -31,7 +34,8 @@ pub struct Window {
     rendering_context: Rc<SoftwareRenderingContext>,
 }
 
-impl Window {
+impl HeadlessWindow {
+    #[servo::servo_tracing::instrument(level = "debug", name = "HeadlessWindow::new", skip_all)]
     pub fn new(servoshell_preferences: &ServoShellPreferences) -> Rc<Self> {
         let size = servoshell_preferences.initial_window_size;
 
@@ -51,7 +55,11 @@ impl Window {
                 (screen_size_override.to_f32() * hidpi_factor).to_i32()
             });
 
-        let window = Window {
+        static CURRENT_WINDOW_ID: AtomicU64 = AtomicU64::new(0);
+        let window = HeadlessWindow {
+            id: CURRENT_WINDOW_ID
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .into(),
             fullscreen: Cell::new(false),
             device_pixel_ratio_override,
             inner_size: Cell::new(inner_size),
@@ -64,9 +72,17 @@ impl Window {
     }
 }
 
-impl PlatformWindow for Window {
+impl Drop for HeadlessWindow {
+    fn drop(&mut self) {
+        if let Err(error) = self.rendering_context.make_current() {
+            error!("Failed to make the rendering context current: {error:?}");
+        }
+    }
+}
+
+impl PlatformWindow for HeadlessWindow {
     fn id(&self) -> ServoShellWindowId {
-        0.into()
+        self.id
     }
 
     fn screen_geometry(&self) -> servo::ScreenGeometry {
@@ -100,7 +116,7 @@ impl PlatformWindow for Window {
 
         // Because we are managing the rendering surface ourselves, there will be no other
         // notification (such as from the display manager) that it has changed size, so we
-        // must notify the compositor here.
+        // must notify `Paint` here.
         webview.resize(PhysicalSize::new(
             new_size.width as u32,
             new_size.height as u32,
@@ -150,14 +166,15 @@ impl PlatformWindow for Window {
         self.inner_size.set(self.screen_size);
         // Because we are managing the rendering surface ourselves, there will be no other
         // notification (such as from the display manager) that it has changed size, so we
-        // must notify the compositor here.
+        // must notify the `Paint` here.
         webview.resize(PhysicalSize::new(
             self.screen_size.width as u32,
             self.screen_size.height as u32,
         ));
     }
 
-    fn focused(&self) -> bool {
-        true
+    fn show_console_message(&self, level: servo::ConsoleLogLevel, message: &str) {
+        println!("{message}");
+        log::log!(level.into(), "{message}");
     }
 }
