@@ -492,7 +492,10 @@ impl Preferences {
             dom_document_dblclick_timeout: 300,
             dom_entries_api_enabled: false,
             dom_exec_command_enabled: false,
-            dom_fontface_enabled: false,
+            // Fork default-on: FontFace JS API sits on top of the already-working @font-face
+            // CSS support, so enabling it costs little and helps sites that load fonts
+            // programmatically.
+            dom_fontface_enabled: true,
             dom_fullscreen_test: false,
             dom_gamepad_enabled: true,
             dom_geolocation_enabled: false,
@@ -503,8 +506,12 @@ impl Preferences {
             dom_geolocation_test_longitude: -12.3111,
             dom_geolocation_test_speed: 0.0,
             dom_wakelock_enabled: false,
-            dom_indexeddb_enabled: false,
-            dom_intersection_observer_enabled: false,
+            // Fork default-on: IndexedDB (WPT ~54.7% pass); partial support is far better than
+            // absent for modern web apps that gate startup on its availability.
+            dom_indexeddb_enabled: true,
+            // Fork default-on: IntersectionObserver is the standard lazy-load/visibility
+            // mechanism; partial support keeps real sites from stalling on scroll observers.
+            dom_intersection_observer_enabled: true,
             dom_microdata_testing_enabled: false,
             dom_navigator_protocol_handlers_enabled: false,
             dom_notification_enabled: false,
@@ -540,7 +547,9 @@ impl Preferences {
                 cfg!(target_env = "ohos"),
             dom_transient_activation_duration_ms: 5000,
             dom_web_animations_enabled: false,
-            dom_webgl2_enabled: false,
+            // Fork default-on: WebGL2 is functional for much real content after the 0.8.0
+            // fixes wave; sites probing for WebGL2 fall back worse without it.
+            dom_webgl2_enabled: true,
             dom_webgpu_enabled: false,
             dom_webgpu_wgpu_backend: String::new(),
             dom_webrtc_enabled: false,
@@ -613,12 +622,20 @@ impl Preferences {
             largest_contentful_paint_enabled: false,
             layout_animations_test_enabled: false,
             layout_css_anchor_positioning_enabled: false,
-            layout_css_aspect_ratio_enabled: false,
-            layout_css_backdrop_filter_enabled: false,
-            layout_css_columns_enabled: false,
+            // Fork default-on: aspect-ratio for non-replaced boxes is implemented in layout
+            // (preferred_aspect_ratio_for_non_replaced); partial but net-positive.
+            layout_css_aspect_ratio_enabled: true,
+            // Fork default-on: backdrop-filter is visual-only and its initial support is
+            // gated behind this pref; worst case is a missing blur, never broken layout.
+            layout_css_backdrop_filter_enabled: true,
+            // Fork default-on: CSS multicol layout is partial, but rendering columns
+            // imperfectly beats stacking column content vertically on real pages.
+            layout_css_columns_enabled: true,
             layout_css_container_queries_enabled: false,
             layout_css_ellipse_corners_enabled: false,
-            layout_css_font_variations_enabled: false,
+            // Fork default-on: variable fonts fixed real sites (lichess, Zulip); Stylo's
+            // variation support is stable enough for daily browsing.
+            layout_css_font_variations_enabled: true,
             layout_css_webkit_text_fill_color_enabled: false,
             layout_css_writing_mode_enabled: false,
             layout_style_sharing_cache_enabled: true,
