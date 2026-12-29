@@ -113,6 +113,16 @@ impl AudioTrackList {
             .for_each(|t| t.remove_track_list());
         self.tracks.safe_borrow_mut(no_gc).clear();
     }
+
+    /// Clears the list without a `NoGC` proof, mirroring `VideoTrackList::clear`, for
+    /// callers detached from any DOM bindings callback (used by `SourceBuffer::detach`).
+    pub(crate) fn clear_tracks(&self) {
+        self.tracks
+            .borrow()
+            .iter()
+            .for_each(|t| t.remove_track_list());
+        self.tracks.borrow_mut().clear();
+    }
 }
 
 impl AudioTrackListMethods<crate::DomTypeHolder> for AudioTrackList {
