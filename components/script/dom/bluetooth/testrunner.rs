@@ -5,7 +5,7 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use profile_traits::generic_channel;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::generic_channel::GenericSender;
 use servo_bluetooth_traits::BluetoothRequest;
 
@@ -17,7 +17,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::globalscope::GlobalScope;
 
-// https://webbluetoothcg.github.io/web-bluetooth/tests#test-runner
+/// <https://github.com/whatwg/bluetooth/blob/29fb315c37f3eecbeca5ca8d17ca50be600dbf33/tests.bs>
 #[dom_struct]
 pub(crate) struct TestRunner {
     reflector_: Reflector,
@@ -31,7 +31,7 @@ impl TestRunner {
     }
 
     pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<TestRunner> {
-        reflect_dom_object_with_cx(Box::new(TestRunner::new_inherited()), global, cx)
+        reflect_dom_object(cx, Box::new(TestRunner::new_inherited()), global)
     }
 
     fn get_bluetooth_thread(&self) -> GenericSender<BluetoothRequest> {
@@ -40,7 +40,7 @@ impl TestRunner {
 }
 
 impl TestRunnerMethods<crate::DomTypeHolder> for TestRunner {
-    // https://webbluetoothcg.github.io/web-bluetooth/tests#setBluetoothMockDataSet
+    /// <https://github.com/whatwg/bluetooth/blob/29fb315c37f3eecbeca5ca8d17ca50be600dbf33/tests.bs>
     #[expect(non_snake_case)]
     fn SetBluetoothMockDataSet(&self, dataSetName: DOMString) -> ErrorResult {
         let (sender, receiver) =

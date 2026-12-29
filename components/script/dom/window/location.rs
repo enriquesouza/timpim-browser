@@ -5,16 +5,20 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use net_traits::request::Referrer;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use script_bindings::dom::MutNullableDom;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
-use servo_url::{MutableOrigin, ServoUrl};
+use servo_url::ServoUrl;
 
 use crate::dom::bindings::codegen::Bindings::LocationBinding::LocationMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::USVString;
+use crate::dom::dissimilaroriginwindow::DissimilarOriginWindow;
 use crate::dom::document::Document;
+use crate::dom::domstringlist::DOMStringList;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::urlhelper::UrlHelper;
 use crate::dom::window::Window;
@@ -39,51 +43,99 @@ pub(crate) enum NavigationType {
     ReloadByConstellation,
 }
 
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+enum LocationWindow {
+    SameOrigin(Dom<Window>),
+    DissimilarOrigin(Dom<DissimilarOriginWindow>),
+}
+
+impl LocationWindow {
+    fn same_origin_window(&self) -> Fallible<&Window> {
+        match self {
+            LocationWindow::SameOrigin(window) => Ok(window),
+            LocationWindow::DissimilarOrigin(..) => Err(Error::Security(Some(
+                "Tried to access same origin window on cross-origin object".into(),
+            ))),
+        }
+    }
+}
+
 #[dom_struct]
 pub(crate) struct Location {
     reflector_: Reflector,
-    window: Dom<Window>,
+    window: LocationWindow,
+    /// <https://html.spec.whatwg.org/multipage/#concept-location-empty-domstringlist>
+    empty_dom_string_list: MutNullableDom<DOMStringList>,
 }
 
 impl Location {
-    fn new_inherited(window: &Window) -> Location {
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    fn new_inherited(window: LocationWindow) -> Self {
         Location {
             reflector_: Reflector::new(),
-            window: Dom::from_ref(window),
+            window,
+            empty_dom_string_list: Default::default(),
         }
     }
 
-    pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<Location> {
-        reflect_dom_object_with_cx(Box::new(Location::new_inherited(window)), window, cx)
+    pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
+        reflect_dom_object(
+            cx,
+            Box::new(Location::new_inherited(LocationWindow::SameOrigin(
+                Dom::from_ref(window),
+            ))),
+            window,
+        )
+    }
+
+    pub(crate) fn new_dissimilar_origin(
+        cx: &mut JSContext,
+        window: &DissimilarOriginWindow,
+    ) -> DomRoot<Self> {
+        reflect_dom_object(
+            cx,
+            Box::new(Location::new_inherited(LocationWindow::DissimilarOrigin(
+                Dom::from_ref(window),
+            ))),
+            window,
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#location-object-navigate>
     fn navigate_a_location(
         &self,
         cx: &mut JSContext,
+        navigable: &Window,
         url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
-    ) {
+    ) -> ErrorResult {
         // Step 1. Let navigable be location's relevant global object's navigable.
-        let navigable = &self.window;
         let navigable_document = navigable.Document();
         // Step 2. Let sourceDocument be the incumbent global object's associated Document.
         let incumbent_global = GlobalScope::incumbent().expect("no incumbent global object");
-        let mut load_data = incumbent_global
-            .as_window()
-            .load_data_for_document(url, incumbent_global.pipeline_id());
+        let incumbent_window = incumbent_global.as_window();
+        let mut load_data =
+            incumbent_window.load_data_for_document(url, incumbent_global.pipeline_id());
         load_data.about_base_url = navigable_document.about_base_url();
         // Step 3. If location's relevant Document is not yet completely loaded,
         // and the incumbent global object does not have transient activation, then set historyHandling to "replace".
-        //
-        // TODO: check for transient activation
-        let history_handling = if !navigable_document.completely_loaded() {
+        let history_handling = if !navigable_document.completely_loaded() &&
+            !incumbent_global.as_window().has_transient_activation()
+        {
             NavigationHistoryBehavior::Replace
         } else {
             history_handling
         };
         // Step 4. Navigate navigable to url using sourceDocument, with exceptionsEnabled set to true and historyHandling set to historyHandling.
-        navigate(cx, navigable, history_handling, false, load_data);
+        navigate(
+            cx,
+            navigable,
+            Some(&*incumbent_window.Document()),
+            history_handling,
+            false,
+            load_data,
+        )
     }
 
     /// Navigate the relevant `Document`'s browsing context.
@@ -94,10 +146,11 @@ impl Location {
     fn navigate(
         &self,
         cx: &mut JSContext,
+        window: &Window,
         url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
         navigation_type: NavigationType,
-    ) {
+    ) -> ErrorResult {
         fn incumbent_window() -> DomRoot<Window> {
             let incumbent_global = GlobalScope::incumbent().expect("no incumbent global object");
             DomRoot::downcast(incumbent_global).expect("global object is not a Window")
@@ -109,7 +162,7 @@ impl Location {
             NavigationType::ReloadByScript | NavigationType::ReloadByConstellation => {
                 // > Navigate the browsing context [...] the source browsing context
                 // > set to the browsing context being navigated.
-                DomRoot::from_ref(&*self.window)
+                DomRoot::from_ref(window)
             },
             NavigationType::Normal => {
                 // > 2. Let `sourceBrowsingContext` be the incumbent global object's
@@ -128,7 +181,7 @@ impl Location {
         // > node document of the element that initiated the navigation.
         let navigation_origin_window = match navigation_type {
             NavigationType::Normal | NavigationType::ReloadByScript => incumbent_window(),
-            NavigationType::ReloadByConstellation => DomRoot::from_ref(&*self.window),
+            NavigationType::ReloadByConstellation => DomRoot::from_ref(window),
         };
         let (load_origin, creator_pipeline_id) = (
             navigation_origin_window.origin().snapshot(),
@@ -142,7 +195,6 @@ impl Location {
         };
 
         // Initiate navigation
-        // TODO: rethrow exceptions, set exceptions enabled flag.
         let load_data = LoadData::new(
             LoadOrigin::Script(load_origin),
             url,
@@ -152,16 +204,21 @@ impl Location {
             referrer_policy,
             None, // Top navigation doesn't inherit secure context
             Some(source_document.insecure_requests_policy()),
+            source_window
+                .as_global_scope()
+                .upgrade_insecure_navigations_set()
+                .clone(),
             source_document.has_trustworthy_ancestor_origin(),
             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
         navigate(
             cx,
-            &self.window,
+            window,
+            Some(&*source_document),
             history_handling,
             reload_triggered,
             load_data,
-        );
+        )
     }
 
     /// Get if this `Location`'s [relevant `Document`][1] is non-null.
@@ -174,7 +231,9 @@ impl Location {
         // > this `Location` object's relevant global object's browsing
         // > context's active document, if this `Location` object's relevant
         // > global object's browsing context is non-null, and null otherwise.
-        self.window.Document().browsing_context().is_some()
+        self.window
+            .same_origin_window()
+            .is_ok_and(|window| window.Document().browsing_context().is_some())
     }
 
     /// Get this `Location` object's [relevant `Document`][1], or
@@ -194,13 +253,15 @@ impl Location {
     ///
     /// [1]: https://html.spec.whatwg.org/multipage/#relevant-document
     fn document_if_same_origin(&self) -> Fallible<Option<DomRoot<Document>>> {
+        let window = self.window.same_origin_window()?;
+
         // <https://html.spec.whatwg.org/multipage/#relevant-document>
         //
         // > A `Location` object has an associated relevant `Document`, which is
         // > this `Location` object's relevant global object's browsing
         // > context's active document, if this `Location` object's relevant
         // > global object's browsing context is non-null, and null otherwise.
-        if let Some(window_proxy) = self.window.Document().browsing_context() {
+        if let Some(window_proxy) = window.Document().browsing_context() {
             // `Location`'s many other operations:
             //
             // > If this `Location` object's relevant `Document` is non-null and
@@ -263,10 +324,11 @@ impl Location {
                 // Step 6: Location-object navigate to copyURL.
                 self.navigate(
                     cx,
+                    document.window(),
                     copy_url,
                     NavigationHistoryBehavior::Push,
                     NavigationType::Normal,
-                );
+                )?;
             }
         }
         Ok(())
@@ -276,23 +338,19 @@ impl Location {
     /// [`reload()`][1]).
     ///
     /// [1]: https://html.spec.whatwg.org/multipage/#dom-location-reload
-    pub(crate) fn reload_without_origin_check(&self, cx: &mut JSContext) {
+    pub(crate) fn reload_without_origin_check(&self, cx: &mut JSContext, window: &Window) {
         // > When a user requests that the active document of a browsing context
         // > be reloaded through a user interface element, the user agent should
         // > navigate the browsing context to the same resource as that
         // > `Document`, with `historyHandling` set to "reload".
-        let url = self.window.get_url();
-        self.navigate(
+        let url = window.get_url();
+        let _ = self.navigate(
             cx,
+            window,
             url,
             NavigationHistoryBehavior::Replace,
             NavigationType::ReloadByConstellation,
         );
-    }
-
-    #[expect(dead_code)]
-    pub(crate) fn origin(&self) -> &MutableOrigin {
-        self.window.origin()
     }
 }
 
@@ -313,18 +371,22 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-reload>
     fn Reload(&self, cx: &mut JSContext) -> ErrorResult {
+        let window = self.window.same_origin_window()?;
         let url = self.get_url_if_same_origin()?;
         self.navigate(
             cx,
+            window,
             url,
             NavigationHistoryBehavior::Replace,
             NavigationType::ReloadByScript,
-        );
-        Ok(())
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-replace>
     fn Replace(&self, cx: &mut JSContext, url: USVString) -> ErrorResult {
+        // TODO: This should eventually support cross-origin operation.
+        let window = self.window.same_origin_window()?;
+
         // Step 1: If this Location object's relevant Document is null, then return.
         if self.has_document() {
             // Step 2. Let urlRecord be the result of encoding-parsing a URL given url, relative to the entry settings object.
@@ -334,7 +396,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
                 Err(e) => return Err(Error::Syntax(Some(format!("Couldn't parse URL: {}", e)))),
             };
             // Step 4. Location-object navigate this to urlRecord given "replace".
-            self.navigate_a_location(cx, url, NavigationHistoryBehavior::Replace);
+            self.navigate_a_location(cx, window, url, NavigationHistoryBehavior::Replace)?;
         }
         Ok(())
     }
@@ -346,6 +408,8 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-hash>
     fn SetHash(&self, cx: &mut JSContext, value: USVString) -> ErrorResult {
+        let window = self.window.same_origin_window()?;
+
         // Step 1. If this's relevant Document is null, then return.
         if self.has_document() {
             // Step 2. If this's relevant Document's origin is not same origin-domain
@@ -369,7 +433,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
             // Step 8. If copyURL's fragment is thisURLFragment, then return.
             if copy_url.fragment() != Some(&this_url_fragment) {
                 // Step 9. Location-object navigate this to copyURL.
-                self.navigate_a_location(cx, copy_url, NavigationHistoryBehavior::Auto);
+                self.navigate_a_location(cx, window, copy_url, NavigationHistoryBehavior::Auto)?;
             }
         }
         Ok(())
@@ -429,6 +493,8 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-href>
     fn SetHref(&self, cx: &mut JSContext, value: USVString) -> ErrorResult {
+        let window = self.window.same_origin_window()?;
+
         // Step 1. If this's relevant Document is null, then return.
         if self.has_document() {
             // Note: no call to self.check_same_origin_domain()
@@ -439,7 +505,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
                 Err(e) => return Err(Error::Syntax(Some(format!("Couldn't parse URL: {}", e)))),
             };
             // Step 4: Location-object navigate this to url.
-            self.navigate_a_location(cx, url, NavigationHistoryBehavior::Auto);
+            self.navigate_a_location(cx, window, url, NavigationHistoryBehavior::Auto)?;
         }
         Ok(())
     }
@@ -550,5 +616,33 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
 
             Ok(Some(copy_url))
         })
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-location-ancestororigins>
+    fn GetAncestorOrigins(&self, cx: &mut JSContext) -> Fallible<DomRoot<DOMStringList>> {
+        let window = self.window.same_origin_window()?;
+
+        // Step 1. If this's relevant Document is null, then return this's empty DOMStringList.
+        if !self.has_document() {
+            return Ok(self
+                .empty_dom_string_list
+                .or_init(|| DOMStringList::new(cx, window.upcast(), vec![])));
+        }
+        // Step 2. If this's relevant Document's origin is not same origin-domain
+        // with the entry settings object's origin, then throw a "SecurityError" DOMException.
+        let document = window.Document();
+        if !document
+            .origin()
+            .same_origin_domain(&self.entry_settings_object().origin())
+        {
+            return Err(Error::Security("Location's relevant Document is not \
+                                                            same origin-domain with the entry settings object's \
+                                                            origin".to_string().into()));
+        }
+        // Step 3. Assert: this's relevant Document's ancestor origins list is not null.
+        // Step 4. Otherwise, return this's relevant Document's ancestor origins list.
+        Ok(document
+            .ancestor_origins_list()
+            .expect("Must always have ancestor origins initialized"))
     }
 }

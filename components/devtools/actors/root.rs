@@ -16,7 +16,7 @@ use malloc_size_of_derive::MallocSizeOf;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry};
+use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry, ActorScope, MemoryCategory};
 use crate::actors::browsing_context::BrowsingContextActor;
 use crate::actors::device::DeviceActor;
 use crate::actors::performance::PerformanceActor;
@@ -176,6 +176,14 @@ impl Actor for RootActor {
         &self.name
     }
 
+    fn scope(&self) -> ActorScope {
+        ActorScope::Server
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Server
+    }
+
     fn handle_message(
         &self,
         request: ClientRequest,
@@ -258,7 +266,7 @@ impl Actor for RootActor {
                             actor: worker_actor.name().into(),
                             scope,
                             url: url.clone(),
-                            registration_state: "".to_string(),
+                            registration_state: String::new(),
                             last_update_time: 0,
                             traits: HashMap::new(),
                             evaluating_worker: None,

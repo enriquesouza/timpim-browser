@@ -8,20 +8,19 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use std::rc::Rc;
 use std::{mem, ptr};
 
-use script_bindings::reflector::reflect_dom_object_with_cx;
-use servo_base::cross_process_instant::CrossProcessInstant;
 use dom_struct::dom_struct;
-use js::context::JSContext;
-use js::realm::CurrentRealm;
 use euclid::{RigidTransform3D, Transform3D, Vector3D};
-use ipc_channel::ipc::IpcReceiver;
-use ipc_channel::router::ROUTER;
+use js::context::{JSContext, NoGC};
 use js::jsapi::JSObject;
+use js::realm::CurrentRealm;
 use js::rust::MutableHandleValue;
 use js::typedarray::HeapFloat32Array;
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use rustc_hash::FxBuildHasher;
+use script_bindings::callback::{RootedCallback, TracedCallback};
+use script_bindings::reflector::reflect_weak_referenceable_dom_object;
 use script_bindings::trace::RootedTraceableBox;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use stylo_atoms::Atom;
 use webxr_api::{
     self, ApiSpace, ContextId as WebXRContextId, Display, EntityTypes, EnvironmentBlendMode,
@@ -31,6 +30,7 @@ use webxr_api::{
 
 use crate::conversions::Convert;
 use crate::canvas_context::CanvasContext;
+use crate::dom::{RootedPromise, TracedPromise};
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::bindings::buffer_source::create_buffer_source;
 use crate::dom::bindings::callback::ExceptionHandling;
@@ -72,7 +72,6 @@ use crate::dom::xrrenderstate::XRRenderState;
 use crate::dom::xrrigidtransform::XRRigidTransform;
 use crate::dom::xrsessionevent::XRSessionEvent;
 use crate::dom::xrspace::XRSpace;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct XRSession {
@@ -92,28 +91,26 @@ pub(crate) struct XRSession {
 
     next_raf_id: Cell<i32>,
     #[ignore_malloc_size_of = "closures are hard"]
-    raf_callback_list: DomRefCell<Vec<(i32, Option<Rc<XRFrameRequestCallback>>)>>,
+    raf_callback_list: DomRefCell<Vec<(i32, Option<TracedCallback<XRFrameRequestCallback>>)>>,
     #[ignore_malloc_size_of = "closures are hard"]
-    current_raf_callback_list: DomRefCell<Vec<(i32, Option<Rc<XRFrameRequestCallback>>)>>,
+    current_raf_callback_list:
+        DomRefCell<Vec<(i32, Option<TracedCallback<XRFrameRequestCallback>>)>>,
     input_sources: Dom<XRInputSourceArray>,
     // Any promises from calling end()
-    #[conditional_malloc_size_of]
-    end_promises: DomRefCell<Vec<Rc<Promise>>>,
+    end_promises: DomRefCell<Vec<TracedPromise>>,
     /// <https://immersive-web.github.io/webxr/#ended>
     ended: Cell<bool>,
     #[no_trace]
     next_hit_test_id: Cell<HitTestId>,
-    #[ignore_malloc_size_of = "Promise"]
     pending_hit_test_promises:
-        DomRefCell<HashMapTracedValues<HitTestId, Rc<Promise>, FxBuildHasher>>,
+        DomRefCell<HashMapTracedValues<HitTestId, TracedPromise, FxBuildHasher>>,
     /// Opaque framebuffers need to know the session is "outside of a requestAnimationFrame"
     /// <https://immersive-web.github.io/webxr/#opaque-framebuffer>
     outside_raf: Cell<bool>,
     #[no_trace]
     input_frames: DomRefCell<HashMap<InputId, InputFrame>>,
     framerate: Cell<f32>,
-    #[conditional_malloc_size_of]
-    update_framerate_promise: DomRefCell<Option<Rc<Promise>>>,
+    update_framerate_promise: DomRefCell<Option<TracedPromise>>,
     reference_spaces: DomRefCell<Vec<Dom<XRReferenceSpace>>>,
 }
 
@@ -157,7 +154,6 @@ impl XRSession {
         window: &Window,
         session: Session,
         mode: XRSessionMode,
-        frame_receiver: IpcReceiver<Frame>,
     ) -> DomRoot<XRSession> {
         let ivfov = if mode == XRSessionMode::Inline {
             Some(FRAC_PI_2)
@@ -166,18 +162,18 @@ impl XRSession {
         };
         let render_state = XRRenderState::new(cx, window, 0.1, 1000.0, ivfov, None, Vec::new());
         let input_sources = XRInputSourceArray::new(cx, window);
-        let ret = reflect_dom_object_with_cx(
-            Box::new(XRSession::new_inherited(
+        let ret = reflect_weak_referenceable_dom_object(
+            cx,
+            Rc::new(XRSession::new_inherited(
                 session,
                 &render_state,
                 &input_sources,
                 mode,
             )),
             window,
-            cx,
         );
-        ret.attach_event_handler();
-        ret.setup_raf_loop(frame_receiver);
+        ret.attach_event_handler(cx);
+        ret.setup_raf_loop(cx);
         ret
     }
 
@@ -201,50 +197,48 @@ impl XRSession {
         false
     }
 
-    fn setup_raf_loop(&self, frame_receiver: IpcReceiver<Frame>) {
+    fn setup_raf_loop(&self, no_gc: &NoGC) {
         let this = Trusted::new(self);
         let global = self.global();
         let task_source = global
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
-        ROUTER.add_typed_route(
-            frame_receiver,
-            Box::new(move |message| {
-                let frame: Frame = message.unwrap();
-                let time = CrossProcessInstant::now();
-                let this = this.clone();
-                task_source.queue(task!(xr_raf_callback: move |cx| {
-                    this.root().raf_callback(cx, frame, time);
-                }));
-            }),
-        );
+        let callback = ProfileGenericCallback::new(move |message| {
+            let frame: Frame = message.unwrap();
+            let time = CrossProcessInstant::now();
+            let this = this.clone();
+            task_source.queue(task!(xr_raf_callback: move |cx| {
+                this.root().raf_callback(cx, frame, time);
+            }));
+        })
+        .expect("Could not create callback");
+        self.session.safe_borrow_mut(no_gc).set_frame_dest(callback);
 
-        self.session.borrow_mut().start_render_loop();
+        self.session.safe_borrow_mut(no_gc).start_render_loop();
     }
 
     pub(crate) fn is_outside_raf(&self) -> bool {
         self.outside_raf.get()
     }
 
-    fn attach_event_handler(&self) {
+    fn attach_event_handler(&self, no_gc: &NoGC) {
         let this = Trusted::new(self);
         let global = self.global();
         let task_source = global
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
-        let callback =
-            ProfileGenericCallback::new(global.time_profiler_chan().clone(), move |message| {
-                let this = this.clone();
-                task_source.queue(task!(xr_event_callback: move |cx| {
-                    this.root().event_callback(cx, message.unwrap());
-                }))
-            })
-            .expect("Could not create callback");
+        let callback = ProfileGenericCallback::new(move |message| {
+            let this = this.clone();
+            task_source.queue(task!(xr_event_callback: move |no_gc| {
+                this.root().event_callback(no_gc, message.unwrap());
+            }))
+        })
+        .expect("Could not create callback");
 
         // request animation frame
-        self.session.borrow_mut().set_event_dest(callback);
+        self.session.safe_borrow_mut(no_gc).set_event_dest(callback);
     }
 
     // Must be called after the promise for session creation is resolved
@@ -281,15 +275,16 @@ impl XRSession {
                 // Step 3-4
                 self.global()
                     .as_window()
-                    .Navigator()
+                    .Navigator(cx)
                     .Xr(cx)
                     .end_session(self);
                 // Step 5: We currently do not have any such promises
                 // Step 6 is happening n the XR session
                 // https://immersive-web.github.io/webxr/#dom-xrsession-end step 3
-                for promise in self.end_promises.borrow_mut().drain(..) {
+                for promise in self.end_promises.borrow().iter() {
                     promise.resolve_native(cx, &());
                 }
+                self.end_promises.safe_borrow_mut(cx.no_gc()).clear();
                 // Step 7
                 let event = XRSessionEvent::new(
                     cx,
@@ -382,7 +377,7 @@ impl XRSession {
                     .add_remove_input_source(cx, self, id, source);
             },
             XREvent::InputChanged(id, frame) => {
-                self.input_frames.borrow_mut().insert(id, frame);
+                self.input_frames.safe_borrow_mut(cx).insert(id, frame);
             },
             XREvent::ReferenceSpaceChanged(base_space, transform) => {
                 self.reference_spaces
@@ -433,7 +428,7 @@ impl XRSession {
             // Step 6-7: XXXManishearth handle inlineVerticalFieldOfView
 
             if !self.is_immersive() {
-                self.update_inline_projection_matrix()
+                self.update_inline_projection_matrix(cx)
             }
         }
 
@@ -457,7 +452,7 @@ impl XRSession {
             // This can result in flickering when the render state is changed.
             // TODO: it would be better to not render anything until the next frame.
             warn!("Rendering blank XR frame");
-            self.session.borrow_mut().render_animation_frame();
+            self.session.safe_borrow_mut(cx).render_animation_frame();
             return;
         }
 
@@ -465,12 +460,18 @@ impl XRSession {
 
         // Step 6-7
         {
-            let mut current = self.current_raf_callback_list.borrow_mut();
+            let mut current = self.current_raf_callback_list.safe_borrow_mut(cx);
             assert!(current.is_empty());
-            mem::swap(&mut *self.raf_callback_list.borrow_mut(), &mut current);
+            mem::swap(
+                &mut *self.raf_callback_list.safe_borrow_mut(cx),
+                &mut current,
+            );
         }
 
-        let time = self.global().performance().to_dom_high_res_time_stamp(time);
+        let time = self
+            .global()
+            .performance(cx)
+            .to_dom_high_res_time_stamp(time);
         let frame = XRFrame::new(cx, self.global().as_window(), self, frame);
 
         // Step 8-9
@@ -478,7 +479,7 @@ impl XRSession {
         frame.set_animation_frame(true);
 
         // Step 10
-        self.apply_frame_updates(&frame);
+        self.apply_frame_updates(cx, &frame);
 
         // TODO: how does this fit with the webxr and xr layers specs?
         self.layers_begin_frame(cx, &frame);
@@ -487,13 +488,13 @@ impl XRSession {
         self.outside_raf.set(false);
         let len = self.current_raf_callback_list.borrow().len();
         for i in 0..len {
-            let callback = self.current_raf_callback_list.borrow()[i].1.clone();
-            if let Some(callback) = callback {
+            rooted!(&in(cx) let callback = self.current_raf_callback_list.borrow()[i].1.clone());
+            if let Some(ref callback) = *callback {
                 let _ = callback.Call__(cx, time, &frame, ExceptionHandling::Report);
             }
         }
         self.outside_raf.set(true);
-        *self.current_raf_callback_list.borrow_mut() = vec![];
+        *self.current_raf_callback_list.safe_borrow_mut(cx) = vec![];
 
         // TODO: how does this fit with the webxr and xr layers specs?
         self.layers_end_frame(&frame);
@@ -502,10 +503,10 @@ impl XRSession {
         frame.set_active(false);
 
         // TODO: how does this fit the webxr spec?
-        self.session.borrow_mut().render_animation_frame();
+        self.session.safe_borrow_mut(cx).render_animation_frame();
     }
 
-    fn update_inline_projection_matrix(&self) {
+    fn update_inline_projection_matrix(&self, no_gc: &NoGC) {
         debug_assert!(!self.is_immersive());
         let render_state = self.active_render_state.get();
         let size = if let Some(base) = render_state.GetBaseLayer() {
@@ -513,20 +514,23 @@ impl XRSession {
         } else {
             return;
         };
+
         let mut clip_planes = util::ClipPlanes::default();
         let near = *render_state.DepthNear() as f32;
         let far = *render_state.DepthFar() as f32;
         clip_planes.update(near, far);
-        let top = *render_state
+
+        let vertical_fov = *render_state
             .GetInlineVerticalFieldOfView()
-            .expect("IVFOV should be non null for inline sessions") /
-            2.;
-        let top = near * top.tan() as f32;
-        let bottom = top;
-        let left = top * size.width as f32 / size.height as f32;
-        let right = left;
+            .expect("IVFOV should be non null for inline sessions")
+            as f32;
+        let aspect = size.width as f32 / size.height as f32;
+        let top = near * (vertical_fov / 2.0).tan();
+        let bottom = -top;
+        let right = top * aspect;
+        let left = -right;
         let matrix = util::frustum_to_projection_matrix(left, right, top, bottom, clip_planes);
-        *self.inline_projection_matrix.borrow_mut() = matrix;
+        *self.inline_projection_matrix.safe_borrow_mut(no_gc) = matrix;
     }
 
     /// Constructs a View suitable for inline sessions using the inlineVerticalFieldOfView and canvas size
@@ -574,9 +578,9 @@ impl XRSession {
     }
 
     /// <https://immersive-web.github.io/webxr/#xrframe-apply-frame-updates>
-    fn apply_frame_updates(&self, _frame: &XRFrame) {
+    fn apply_frame_updates(&self, no_gc: &NoGC, _frame: &XRFrame) {
         // <https://www.w3.org/TR/webxr-gamepads-module-1/#xrframe-apply-gamepad-frame-updates>
-        for (id, frame) in self.input_frames.borrow_mut().drain() {
+        for (id, frame) in self.input_frames.safe_borrow_mut(no_gc).drain() {
             let source = self.input_sources.find(id);
             if let Some(source) = source {
                 source.update_gamepad_state(frame);
@@ -587,7 +591,8 @@ impl XRSession {
     fn handle_frame_event(&self, cx: &mut JSContext, event: FrameUpdateEvent) {
         match event {
             FrameUpdateEvent::HitTestSourceAdded(id) => {
-                if let Some(promise) = self.pending_hit_test_promises.borrow_mut().remove(&id) {
+                rooted!(&in(cx) let promise = self.pending_hit_test_promises.safe_borrow_mut(cx).remove(&id));
+                if let Some(ref promise) = *promise {
                     let hit_test_source =
                         XRHitTestSource::new(cx, self.global().as_window(), id, self);
                     promise.resolve_native(cx, &hit_test_source);
@@ -598,7 +603,7 @@ impl XRSession {
                     )
                 }
             },
-            _ => self.session.borrow_mut().apply_event(event),
+            _ => self.session.safe_borrow_mut(cx).apply_event(event),
         }
     }
 
@@ -730,7 +735,7 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
                     Some((context_id, layer_id))
                 })
                 .collect();
-            self.session.borrow_mut().set_layers(layers);
+            self.session.safe_borrow_mut(cx).set_layers(layers);
         }
 
         // End of https://immersive-web.github.io/layers/#updaterenderstatechanges
@@ -780,12 +785,12 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
                     Some((context_id, layer_id))
                 })
                 .collect();
-            self.session.borrow_mut().set_layers(layers);
+            self.session.safe_borrow_mut(cx).set_layers(layers);
         }
 
         if init.depthFar.is_some() || init.depthNear.is_some() {
             self.session
-                .borrow_mut()
+                .safe_borrow_mut(cx)
                 .update_clip_planes(*pending.DepthNear() as f32, *pending.DepthFar() as f32);
         }
 
@@ -793,20 +798,24 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
     }
 
     /// <https://immersive-web.github.io/webxr/#dom-xrsession-requestanimationframe>
-    fn RequestAnimationFrame(&self, callback: Rc<XRFrameRequestCallback>) -> i32 {
+    fn RequestAnimationFrame(
+        &self,
+        cx: &mut JSContext,
+        callback: RootedCallback<XRFrameRequestCallback>,
+    ) -> i32 {
         // queue up RAF callback, obtain ID
         let raf_id = self.next_raf_id.get();
         self.next_raf_id.set(raf_id + 1);
         self.raf_callback_list
-            .borrow_mut()
-            .push((raf_id, Some(callback)));
+            .safe_borrow_mut(cx)
+            .push((raf_id, Some(callback.to_traced())));
 
         raf_id
     }
 
     /// <https://immersive-web.github.io/webxr/#dom-xrsession-cancelanimationframe>
-    fn CancelAnimationFrame(&self, frame: i32) {
-        let mut list = self.raf_callback_list.borrow_mut();
+    fn CancelAnimationFrame(&self, cx: &mut JSContext, frame: i32) {
+        let mut list = self.raf_callback_list.safe_borrow_mut(cx);
         if let Some(pair) = list.iter_mut().find(|pair| pair.0 == frame) {
             pair.1 = None;
         }
@@ -832,7 +841,7 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
         &self,
         cx: &mut CurrentRealm,
         ty: XRReferenceSpaceType,
-    ) -> Rc<Promise> {
+    ) -> RootedPromise {
         let p = Promise::new_in_realm(cx);
 
         // https://immersive-web.github.io/webxr/#create-a-reference-space
@@ -871,13 +880,13 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
                 if ty == XRReferenceSpaceType::Bounded_floor {
                     let space = XRBoundedReferenceSpace::new(cx, self.global().as_window(), self);
                     self.reference_spaces
-                        .borrow_mut()
+                        .safe_borrow_mut(cx)
                         .push(Dom::from_ref(space.reference_space()));
                     p.resolve_native(cx, &space);
                 } else {
                     let space = XRReferenceSpace::new(cx, self.global().as_window(), self, ty);
                     self.reference_spaces
-                        .borrow_mut()
+                        .safe_borrow_mut(cx)
                         .push(Dom::from_ref(&*space));
                     p.resolve_native(cx, &space);
                 }
@@ -892,7 +901,7 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
     }
 
     /// <https://immersive-web.github.io/webxr/#dom-xrsession-end>
-    fn End(&self, cx: &mut CurrentRealm) -> Rc<Promise> {
+    fn End(&self, cx: &mut CurrentRealm) -> RootedPromise {
         let p = Promise::new_in_realm(cx);
         if self.ended.get() && self.end_promises.borrow().is_empty() {
             // If the session has completely ended and all end promises have been resolved,
@@ -907,17 +916,17 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
             p.resolve_native(cx, &());
             return p;
         }
-        self.end_promises.borrow_mut().push(p.clone());
+        self.end_promises.safe_borrow_mut(cx).push(p.to_traced());
         // This is duplicated in event_callback since this should
         // happen ASAP for end() but can happen later if the device
         // shuts itself down
         self.ended.set(true);
         self.global()
             .as_window()
-            .Navigator()
+            .Navigator(cx)
             .Xr(cx)
             .end_session(self);
-        self.session.borrow_mut().end_session();
+        self.session.safe_borrow_mut(cx).end_session();
         // Disconnect any still-attached XRInputSources
         for source in 0..self.input_sources.Length() {
             self.input_sources
@@ -931,7 +940,7 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
         &self,
         cx: &mut CurrentRealm,
         options: &XRHitTestOptionsInit,
-    ) -> Rc<Promise> {
+    ) -> RootedPromise {
         let p = Promise::new_in_realm(cx);
 
         if !self
@@ -979,8 +988,8 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
             types,
         };
         self.pending_hit_test_promises
-            .borrow_mut()
-            .insert(id, p.clone());
+            .safe_borrow_mut(cx)
+            .insert(id, p.to_traced());
 
         self.session.borrow().request_hit_test(source);
 
@@ -989,9 +998,11 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
 
     /// <https://www.w3.org/TR/webxr-ar-module-1/#dom-xrsession-interactionmode>
     fn InteractionMode(&self) -> XRInteractionMode {
-        // Until Servo supports WebXR sessions on mobile phones or similar non-XR devices,
-        // this should always be world space
-        XRInteractionMode::World_space
+        if !self.is_immersive() {
+            XRInteractionMode::Screen_space
+        } else {
+            XRInteractionMode::World_space
+        }
     }
 
     /// <https://www.w3.org/TR/webxr/#dom-xrsession-framerate>
@@ -1016,13 +1027,8 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
             let framerates = session.supported_frame_rates();
             rooted!(&in(cx) let mut array = ptr::null_mut::<JSObject>());
             Some(
-                create_buffer_source(
-                    cx.into(),
-                    framerates,
-                    array.handle_mut(),
-                    CanGc::from_cx(cx),
-                )
-                .expect("Failed to construct supported frame rates array"),
+                create_buffer_source(cx, framerates, array.handle_mut())
+                    .expect("Failed to construct supported frame rates array"),
             )
         }
     }
@@ -1042,7 +1048,7 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
     }
 
     /// <https://www.w3.org/TR/webxr/#dom-xrsession-updatetargetframerate>
-    fn UpdateTargetFrameRate(&self, cx: &mut CurrentRealm, rate: Finite<f32>) -> Rc<Promise> {
+    fn UpdateTargetFrameRate(&self, cx: &mut CurrentRealm, rate: Finite<f32>) -> RootedPromise {
         let promise = Promise::new_in_realm(cx);
         {
             let session = self.session.borrow();
@@ -1062,7 +1068,7 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
             }
         }
 
-        *self.update_framerate_promise.borrow_mut() = Some(promise.clone());
+        *self.update_framerate_promise.safe_borrow_mut(cx) = Some(promise.to_traced());
 
         let this = Trusted::new(self);
         let global = self.global();
@@ -1071,20 +1077,22 @@ impl XRSessionMethods<crate::DomTypeHolder> for XRSession {
             .dom_manipulation_task_source()
             .to_sendable();
 
-        let callback =
-            ProfileGenericCallback::new(global.time_profiler_chan().clone(), move |message| {
-                let this = this.clone();
-                task_source.queue(task!(update_session_framerate: move |cx| {
-                    let session = this.root();
-                    session.apply_nominal_framerate(cx, message.unwrap());
-                    if let Some(promise) = session.update_framerate_promise.borrow_mut().take() {
-                        promise.resolve_native(cx, &());
-                    };
-                }));
-            })
-            .expect("Could not create callback");
+        let callback = ProfileGenericCallback::new(move |message| {
+            let this = this.clone();
+            task_source.queue(task!(update_session_framerate: move |cx| {
+                let session = this.root();
+                session.apply_nominal_framerate(cx, message.unwrap());
+                rooted!(&in(cx) let promise = session.update_framerate_promise.safe_borrow_mut(cx).take());
+                if let Some(ref promise) = *promise {
+                    promise.resolve_native(cx, &());
+                };
+            }));
+        })
+        .expect("Could not create callback");
 
-        self.session.borrow_mut().update_frame_rate(*rate, callback);
+        self.session
+            .safe_borrow_mut(cx)
+            .update_frame_rate(*rate, callback);
 
         promise
     }
@@ -1100,11 +1108,10 @@ pub(crate) struct BaseSpace;
 
 pub(crate) type BaseTransform = RigidTransform3D<f32, webxr_api::Native, BaseSpace>;
 
-#[expect(unsafe_code)]
 pub(crate) fn cast_transform<T, U, V, W>(
     transform: RigidTransform3D<f32, T, U>,
 ) -> RigidTransform3D<f32, V, W> {
-    unsafe { mem::transmute(transform) }
+    transform.cast_unit()
 }
 
 impl Convert<XREnvironmentBlendMode> for EnvironmentBlendMode {

@@ -52,7 +52,7 @@ impl ServoUrl {
     }
 
     pub fn into_string(self) -> String {
-        String::from(self.into_url())
+        String::from(self.as_url().as_str())
     }
 
     pub fn into_url(self) -> Url {
@@ -236,7 +236,7 @@ impl ServoUrl {
     /// <https://w3c.github.io/webappsec-secure-contexts/#potentially-trustworthy-url>
     pub fn is_potentially_trustworthy(&self) -> bool {
         // Step 1. If url is "about:blank" or "about:srcdoc", return "Potentially Trustworthy".
-        if self.as_str() == "about:blank" || self.as_str() == "about:srcdoc" {
+        if self.as_str() == "about:blank" || self.is_about_srcdoc() {
             return true;
         }
 
@@ -250,14 +250,16 @@ impl ServoUrl {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#matches-about:blank>
-    pub fn matches_about_blank(&self) -> bool {
-        // A URL matches about:blank if
-
+    /// <https://html.spec.whatwg.org/multipage/#matches-about:srcdoc>
+    fn matches_about_url(&self, path_string: &str) -> bool {
         // its scheme is "about",
-        let scheme_is_about = self.scheme() == "about";
+        if self.scheme() != "about" {
+            return false;
+        }
 
         // its path contains a single string "blank",
-        let path_is_blank = self.0.path() == "blank";
+        // its path contains a single string "srcdoc",
+        let path_matches = self.0.path() == path_string;
 
         // its username and password are the empty string,
         let empty_username_and_password =
@@ -266,7 +268,28 @@ impl ServoUrl {
         // and its host is null.
         let null_host = self.0.host().is_none();
 
-        scheme_is_about && path_is_blank && empty_username_and_password && null_host
+        path_matches && empty_username_and_password && null_host
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#matches-about:blank>
+    pub fn matches_about_blank(&self) -> bool {
+        self.matches_about_url("blank")
+    }
+
+    /// Whether this is the URL of an iframe srcdoc document. It can have a fragment.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#matches-about:srcdoc>
+    pub fn matches_about_srcdoc(&self) -> bool {
+        // > its query is null
+        self.matches_about_url("srcdoc") && self.0.query().is_none()
+    }
+
+    /// Whether this is exactly `about:srcdoc`, the URL that srcdoc content is loaded with.
+    ///
+    /// Use this where a specification says that a URL "is about:srcdoc", and
+    /// [`Self::matches_about_srcdoc`] to find out if a document is an iframe srcdoc document.
+    pub fn is_about_srcdoc(&self) -> bool {
+        self.as_str() == "about:srcdoc"
     }
 }
 

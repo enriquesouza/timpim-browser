@@ -7,6 +7,7 @@ use std::cell::Cell;
 use bitflags::bitflags;
 use dom_struct::dom_struct;
 use euclid::{Rect, Scale, Size2D};
+use js::context::JSContext;
 use paint_api::PinchZoomInfos;
 use script_bindings::codegen::GenericBindings::VisualViewportBinding::VisualViewportMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
@@ -14,7 +15,6 @@ use script_bindings::inheritance::Castable;
 use script_bindings::num::Finite;
 use script_bindings::reflector::reflect_dom_object;
 use script_bindings::root::{Dom, DomRoot};
-use script_bindings::script_runtime::CanGc;
 use style_traits::CSSPixel;
 use webrender_api::units::DevicePixel;
 
@@ -67,18 +67,18 @@ impl VisualViewport {
     /// The initial visual viewport based on a layout viewport relative to the initial containing block, where
     /// the dimension would be the same as layout viewport leaving the offset and the scale to its default value.
     pub(crate) fn new_from_layout_viewport(
+        cx: &mut JSContext,
         window: &Window,
         viewport_size: Size2D<f32, CSSPixel>,
-        can_gc: CanGc,
     ) -> DomRoot<Self> {
         reflect_dom_object(
+            cx,
             Box::new(Self::new_inherited(
                 window,
                 Rect::from_size(viewport_size),
                 Scale::identity(),
             )),
             window,
-            can_gc,
         )
     }
 
@@ -156,7 +156,7 @@ impl VisualViewportMethods<crate::DomTypeHolder> for VisualViewport {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-visualviewport-pageleft>
-    fn PageLeft(&self) -> Finite<f64> {
+    fn PageLeft(&self, cx: &mut JSContext) -> Finite<f64> {
         // > 1. If the visual viewport’s associated document is not fully active, return 0.
         if !self.window.Document().is_fully_active() {
             return Finite::wrap(0.);
@@ -164,12 +164,12 @@ impl VisualViewportMethods<crate::DomTypeHolder> for VisualViewport {
 
         // > 2. Otherwise, return the offset of the left edge of the visual viewport from the left edge of the
         // >    initial containing block of the layout viewport’s document.
-        let page_left = self.viewport_rect.get().min_x() + self.window.scroll_offset().x;
+        let page_left = self.viewport_rect.get().min_x() + self.window.scroll_offset(cx).x;
         Finite::wrap(page_left as f64)
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-visualviewport-pagetop>
-    fn PageTop(&self) -> Finite<f64> {
+    fn PageTop(&self, cx: &mut JSContext) -> Finite<f64> {
         // > 1. If the visual viewport’s associated document is not fully active, return 0.
         if !self.window.Document().is_fully_active() {
             return Finite::wrap(0.);
@@ -177,7 +177,7 @@ impl VisualViewportMethods<crate::DomTypeHolder> for VisualViewport {
 
         // > 2. Otherwise, return the offset of the top edge of the visual viewport from the top edge of the
         // >    initial containing block of the layout viewport’s document.
-        let page_top = self.viewport_rect.get().min_y() + self.window.scroll_offset().y;
+        let page_top = self.viewport_rect.get().min_y() + self.window.scroll_offset(cx).y;
         Finite::wrap(page_top as f64)
     }
 

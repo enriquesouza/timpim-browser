@@ -3,17 +3,17 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 use std::time::Duration;
 
 use app_units::Au;
-use cssparser::{Parser, ParserInput};
+use cssparser::Parser;
 use dom_struct::dom_struct;
 use euclid::{Rect, SideOffsets2D, Size2D, Vector2D};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::{HandleObject, MutableHandleValue};
+use script_bindings::callback::{RootedCallback, TracedCallback};
 use script_bindings::cell::DomRefCell;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
+use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_geometry::f32_rect_to_au_rect;
 use style::parser::Parse;
@@ -21,13 +21,13 @@ use style::stylesheets::CssRuleType;
 use style::values::computed::Overflow;
 use style::values::specified::intersection_observer::IntersectionObserverMargin;
 use style_traits::{CSSPixel, ParsingMode, ToCss};
-use url::Url;
 
-use crate::css::parser_context_for_anonymous_content;
+use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
 use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::IntersectionObserverBinding::{
     IntersectionObserverCallback, IntersectionObserverInit, IntersectionObserverMethods,
 };
+use crate::dom::bindings::codegen::Bindings::IntersectionObserverEntryBinding::IntersectionObserverEntryMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::{DoubleOrDoubleSequence, ElementOrDocument};
 use crate::dom::bindings::error::{Error, Fallible};
@@ -43,11 +43,60 @@ use crate::dom::intersectionobserverentry::IntersectionObserverEntry;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
 
+/// The spec leaves the "lazy load scroll margin" implementation-defined.
+/// 600px on every side is the value Firefox uses.
+const LAZY_LOAD_SCROLL_MARGIN: &str = "600px";
+
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+#[derive(JSTraceable, MallocSizeOf)]
+pub(crate) enum UnrootedElementOrDocument {
+    Element(Dom<Element>),
+    Document(Dom<Document>),
+}
+
+impl From<&ElementOrDocument> for UnrootedElementOrDocument {
+    fn from(value: &ElementOrDocument) -> Self {
+        match value {
+            ElementOrDocument::Document(document) => {
+                UnrootedElementOrDocument::Document(document.as_traced())
+            },
+            ElementOrDocument::Element(element) => {
+                UnrootedElementOrDocument::Element(element.as_traced())
+            },
+        }
+    }
+}
+
+impl From<&UnrootedElementOrDocument> for ElementOrDocument {
+    fn from(value: &UnrootedElementOrDocument) -> Self {
+        match value {
+            UnrootedElementOrDocument::Document(document) => {
+                ElementOrDocument::Document(document.as_rooted())
+            },
+            UnrootedElementOrDocument::Element(element) => {
+                ElementOrDocument::Element(element.as_rooted())
+            },
+        }
+    }
+}
+
 /// > The intersection root for an IntersectionObserver is the value of its root attribute if the attribute is non-null;
 /// > otherwise, it is the top-level browsing context’s document node, referred to as the implicit root.
 ///
 /// <https://w3c.github.io/IntersectionObserver/#intersectionobserver-intersection-root>
-pub type IntersectionRoot = Option<ElementOrDocument>;
+pub type IntersectionRoot = Option<UnrootedElementOrDocument>;
+
+/// What an [`IntersectionObserver`] does when it has queued entries to deliver.
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+#[derive(JSTraceable, MallocSizeOf)]
+pub(crate) enum IntersectionObserverCallbackKind {
+    /// A JavaScript function passed to `new IntersectionObserver(callback)`.
+    Script(TracedCallback<IntersectionObserverCallback>),
+    /// The observer used for lazy-loading iframes and images. It runs Rust code instead of a
+    /// script callback.
+    /// <https://html.spec.whatwg.org/multipage/#lazy-load-intersection-observer>
+    LazyLoad,
+}
 
 /// The Intersection Observer interface
 ///
@@ -72,8 +121,7 @@ pub(crate) struct IntersectionObserver {
     /// > with the intersection root, as per the processing model.
     ///
     /// <https://w3c.github.io/IntersectionObserver/#intersection-observer-callback>
-    #[conditional_malloc_size_of]
-    callback: Rc<IntersectionObserverCallback>,
+    callback: IntersectionObserverCallbackKind,
 
     /// <https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-queuedentries-slot>
     queued_entries: DomRefCell<Vec<Dom<IntersectionObserverEntry>>>,
@@ -105,17 +153,18 @@ pub(crate) struct IntersectionObserver {
 }
 
 impl IntersectionObserver {
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn new_inherited(
         window: &Window,
-        callback: Rc<IntersectionObserverCallback>,
-        root: IntersectionRoot,
+        callback: IntersectionObserverCallbackKind,
+        root: &Option<ElementOrDocument>,
         root_margin: IntersectionObserverMargin,
         scroll_margin: IntersectionObserverMargin,
     ) -> Self {
         Self {
             reflector_: Reflector::new(),
             owner_doc: window.Document().as_traced(),
-            root,
+            root: root.as_ref().map(|root| root.into()),
             callback,
             queued_entries: Default::default(),
             observation_targets: Default::default(),
@@ -129,11 +178,12 @@ impl IntersectionObserver {
     }
 
     /// <https://w3c.github.io/IntersectionObserver/#initialize-new-intersection-observer>
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn new(
         cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        callback: Rc<IntersectionObserverCallback>,
+        callback: IntersectionObserverCallbackKind,
         init: &IntersectionObserverInit,
     ) -> Fallible<DomRoot<Self>> {
         // Step 3.
@@ -159,23 +209,38 @@ impl IntersectionObserver {
         // > 2. Set this’s internal [[callback]] slot to callback.
         // > 3. ... set this’s internal [[rootMargin]] slot to that.
         // > 4. ... set this’s internal [[scrollMargin]] slot to that.
-        let observer = reflect_dom_object_with_proto_and_cx(
+        let observer = reflect_dom_object_with_proto(
+            cx,
             Box::new(Self::new_inherited(
                 window,
                 callback,
-                init.root.clone(),
+                &init.root,
                 root_margin,
                 scroll_margin,
             )),
             window,
             proto,
-            cx,
         );
 
         // Step 5-13
         observer.init_observer(init)?;
 
         Ok(observer)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#start-intersection-observing-a-lazy-loading-element>
+    pub(crate) fn new_lazy_load(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
+        let mut init = IntersectionObserverInit::empty();
+        init.scrollMargin = Some(DOMString::from(LAZY_LOAD_SCROLL_MARGIN));
+
+        Self::new(
+            cx,
+            window,
+            None,
+            IntersectionObserverCallbackKind::LazyLoad,
+            &init,
+        )
+        .expect("Parsing shouldn't fail as the lazy load scroll margin is a valid constant")
     }
 
     /// Step 5-13 of <https://w3c.github.io/IntersectionObserver/#initialize-new-intersection-observer>
@@ -246,7 +311,7 @@ impl IntersectionObserver {
     }
 
     /// <https://w3c.github.io/IntersectionObserver/#observe-target-element>
-    fn observe_target_element(&self, target: &Element) {
+    fn observe_target_element(&self, target: &Element, no_gc: &NoGC) {
         // Step 1
         // > If target is in observer’s internal [[ObservationTargets]] slot, return.
         let is_present = self
@@ -264,7 +329,7 @@ impl IntersectionObserver {
         // > a previousIsIntersecting property set to false, and a previousIsVisible property set to false.
         // Step 3
         // > Append intersectionObserverRegistration to target’s internal [[RegisteredIntersectionObservers]] slot.
-        target.add_initial_intersection_observer_registration(self);
+        target.add_initial_intersection_observer_registration(self, no_gc);
 
         if self.observation_targets.borrow().is_empty() {
             self.connect_to_owner();
@@ -273,7 +338,7 @@ impl IntersectionObserver {
         // Step 4
         // > Add target to observer’s internal [[ObservationTargets]] slot.
         self.observation_targets
-            .borrow_mut()
+            .safe_borrow_mut(no_gc)
             .push(Dom::from_ref(target));
 
         target
@@ -285,18 +350,18 @@ impl IntersectionObserver {
     }
 
     /// <https://w3c.github.io/IntersectionObserver/#unobserve-target-element>
-    fn unobserve_target_element(&self, target: &Element) {
+    fn unobserve_target_element(&self, target: &Element, no_gc: &NoGC) {
         // Step 1
         // > Remove the IntersectionObserverRegistration record whose observer property is equal to
         // > this from target’s internal [[RegisteredIntersectionObservers]] slot, if present.
         target
-            .registered_intersection_observers_mut()
+            .registered_intersection_observers_mut(no_gc)
             .retain(|registration| &*registration.observer != self);
 
         // Step 2
         // > Remove target from this’s internal [[ObservationTargets]] slot, if present
         self.observation_targets
-            .borrow_mut()
+            .safe_borrow_mut(no_gc)
             .retain(|element| &**element != target);
 
         // Should disconnect from owner if it is not observing anything.
@@ -338,14 +403,15 @@ impl IntersectionObserver {
 
         // Step 1. Construct an IntersectionObserverEntry, passing in time, rootBounds,
         // >    boundingClientRect, intersectionRect, isIntersecting, and target.
+        let time = document
+            .owner_global()
+            .performance(cx)
+            .to_dom_high_res_time_stamp(time);
         let entry = IntersectionObserverEntry::new(
             cx,
             self.owner_doc.window(),
             None,
-            document
-                .owner_global()
-                .performance()
-                .to_dom_high_res_time_stamp(time),
+            time,
             Some(&root_bounds),
             &bounding_client_rect,
             &intersection_rect,
@@ -356,7 +422,9 @@ impl IntersectionObserver {
         );
 
         // Step 2. Append it to observer's internal [[QueuedEntries]] slot.
-        self.queued_entries.borrow_mut().push(entry.as_traced());
+        self.queued_entries
+            .safe_borrow_mut(cx.no_gc())
+            .push(entry.as_traced());
 
         // Step 3. Queue an intersection observer task for document.
         document.queue_an_intersection_observer_task();
@@ -380,9 +448,34 @@ impl IntersectionObserver {
             .collect();
 
         // Step 4-5
-        let _ = self
-            .callback
-            .Call_(cx, self, queued_entries, self, ExceptionHandling::Report);
+        match &self.callback {
+            IntersectionObserverCallbackKind::Script(callback) => {
+                let _ = callback.Call_(cx, self, queued_entries, self, ExceptionHandling::Report);
+            },
+            IntersectionObserverCallbackKind::LazyLoad => {
+                // <https://html.spec.whatwg.org/multipage/#lazy-load-intersection-observer>
+                //
+                // `queued_entries` is a Rust Vec, so no page script can
+                // interfere with the iteration.
+                for entry in &queued_entries {
+                    // Step 1. If entry.isIntersecting is true, ...
+                    if !entry.IsIntersecting() {
+                        continue;
+                    }
+                    let target = entry.Target();
+                    // Step 2. If resumptionSteps is null, then continue.
+                    if !target.has_lazy_load_resumption_steps() {
+                        continue;
+                    }
+                    // Step 3. Stop intersection-observing entry.target.
+                    target
+                        .owner_document()
+                        .stop_intersection_observing_a_lazy_loading_element(cx.no_gc(), &target);
+                    // Steps 4-5. Set the resumption steps to null and invoke them.
+                    target.resume_lazy_load(cx);
+                }
+            },
+        }
     }
 
     /// Connect the observer itself into owner doc if it is unconnected.
@@ -399,6 +492,7 @@ impl IntersectionObserver {
     fn disconnect_from_owner(&self) {
         if self.connected_to_document.get() {
             self.owner_doc.remove_intersection_observer(self);
+            self.connected_to_document.set(false);
         }
     }
 
@@ -467,7 +561,7 @@ impl IntersectionObserver {
     // TODO: Currently we are unable to get the cross `ScriptThread` document.
     fn concrete_root(&self) -> Option<ElementOrDocument> {
         match &self.root {
-            Some(root) => Some(root.clone()),
+            Some(root) => Some(root.into()),
             None => self
                 .owner_doc
                 .window()
@@ -486,6 +580,7 @@ impl IntersectionObserver {
     /// <https://www.w3.org/TR/intersection-observer/>
     fn maybe_compute_intersection_output(
         &self,
+        cx: &mut JSContext,
         target: &Element,
         maybe_root_bounds: Option<Rect<Au, CSSPixel>>,
     ) -> IntersectionObservationOutput {
@@ -496,10 +591,12 @@ impl IntersectionObserver {
         // > If the intersection root is an Element, and target is not a descendant of
         // > the intersection root in the containing block chain, skip to step 11.
         match &self.root {
-            Some(ElementOrDocument::Document(document)) if document != &target.owner_document() => {
+            Some(UnrootedElementOrDocument::Document(document))
+                if document.as_rooted() != target.owner_document() =>
+            {
                 return IntersectionObservationOutput::default_skipped();
             },
-            Some(ElementOrDocument::Element(element)) => {
+            Some(UnrootedElementOrDocument::Element(element)) => {
                 // To ensure consistency, we also check for elements right now, but we can depend on the
                 // layout query later.
                 if element.owner_document() != target.owner_document() {
@@ -537,6 +634,7 @@ impl IntersectionObserver {
         // > Let intersectionRect be the result of running the compute the intersection algorithm on
         // > target and observer’s intersection root.
         let maybe_intersection_rect = compute_the_intersection(
+            cx,
             target,
             &root_intersection,
             root_bounds,
@@ -639,7 +737,8 @@ impl IntersectionObserver {
             registration.last_update_time.set(time);
 
             // step 4-14
-            let intersection_output = self.maybe_compute_intersection_output(target, root_bounds);
+            let intersection_output =
+                self.maybe_compute_intersection_output(cx, target, root_bounds);
 
             // Step 15-17
             // > 15. Let previousThresholdIndex be the registration’s previousThresholdIndex property.
@@ -710,7 +809,7 @@ impl IntersectionObserverMethods<crate::DomTypeHolder> for IntersectionObserver 
     ///
     /// <https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-root>
     fn GetRoot(&self) -> Option<ElementOrDocument> {
-        self.root.clone()
+        self.root.as_ref().map(|root| root.into())
     }
 
     /// > Offsets applied to the root intersection rectangle, effectively growing or
@@ -760,27 +859,27 @@ impl IntersectionObserverMethods<crate::DomTypeHolder> for IntersectionObserver 
     /// > Run the observe a target Element algorithm, providing this and target.
     ///
     /// <https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-observe>
-    fn Observe(&self, target: &Element) {
-        self.observe_target_element(target);
+    fn Observe(&self, no_gc: &NoGC, target: &Element) {
+        self.observe_target_element(target, no_gc);
     }
 
     /// > Run the unobserve a target Element algorithm, providing this and target.
     ///
     /// <https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-unobserve>
-    fn Unobserve(&self, target: &Element) {
-        self.unobserve_target_element(target);
+    fn Unobserve(&self, no_gc: &NoGC, target: &Element) {
+        self.unobserve_target_element(target, no_gc);
     }
 
     /// <https://w3c.github.io/IntersectionObserver/#dom-intersectionobserver-disconnect>
-    fn Disconnect(&self) {
+    fn Disconnect(&self, no_gc: &NoGC) {
         // > For each target in this’s internal [[ObservationTargets]] slot:
         self.observation_targets.borrow().iter().for_each(|target| {
             // > 1. Remove the IntersectionObserverRegistration record whose observer property is equal to
             // >    this from target’s internal [[RegisteredIntersectionObservers]] slot.
-            target.remove_intersection_observer(self);
+            target.remove_intersection_observer(self, no_gc);
         });
         // > 2. Remove target from this’s internal [[ObservationTargets]] slot.
-        self.observation_targets.borrow_mut().clear();
+        self.observation_targets.safe_borrow_mut(no_gc).clear();
 
         // We should remove this observer from the event loop.
         self.disconnect_from_owner();
@@ -801,10 +900,16 @@ impl IntersectionObserverMethods<crate::DomTypeHolder> for IntersectionObserver 
         cx: &mut JSContext,
         window: &Window,
         proto: Option<HandleObject>,
-        callback: Rc<IntersectionObserverCallback>,
+        callback: RootedCallback<IntersectionObserverCallback>,
         init: &IntersectionObserverInit,
     ) -> Fallible<DomRoot<IntersectionObserver>> {
-        Self::new(cx, window, proto, callback, init)
+        Self::new(
+            cx,
+            window,
+            proto,
+            IntersectionObserverCallbackKind::Script(callback.to_traced()),
+            init,
+        )
     }
 }
 
@@ -854,12 +959,13 @@ fn parse_a_margin(value: Option<&DOMString>) -> Result<IntersectionObserverMargi
     };
 
     // Create necessary style ParserContext and utilize stylo's IntersectionObserverMargin
-    let mut input = ParserInput::new(value);
-    let mut parser = Parser::new(&mut input);
+    let mut parser = Parser::new(value);
 
-    let url = Url::parse("about:blank").unwrap().into();
-    let context =
-        parser_context_for_anonymous_content(CssRuleType::Style, ParsingMode::DEFAULT, &url);
+    let context = parser_context_for_anonymous_content(
+        CssRuleType::Style,
+        ParsingMode::DEFAULT,
+        &ANONYMOUS_CONTENT_URL_DATA,
+    );
 
     parser
         .parse_entirely(|p| IntersectionObserverMargin::parse(&context, p))
@@ -883,6 +989,7 @@ fn intersect_rectangle(
 /// space of the target's owning [`Document`]. Additionally, we assume that both the target and the root is connected.
 /// <https://w3c.github.io/IntersectionObserver/#compute-the-intersection>
 fn compute_the_intersection(
+    cx: &mut JSContext,
     target: &Element,
     root: &ElementOrDocument,
     root_bounds: Rect<Au, CSSPixel>,
@@ -920,16 +1027,11 @@ fn compute_the_intersection(
                         containing_document.window().viewport_details().size,
                     ));
 
-                    if let Some(rect) = intersect_rectangle(&intersection_rect, &viewport_rect) {
-                        intersection_rect = rect;
-                    } else {
-                        return None;
-                    }
+                    intersection_rect = intersect_rectangle(&intersection_rect, &viewport_rect)?;
 
                     let current_offset = frame_container
                         .upcast::<Node>()
-                        .padding_box()
-                        .unwrap()
+                        .padding_box(cx)?
                         .origin
                         .to_vector();
                     intersection_rect.origin += current_offset;
@@ -962,21 +1064,18 @@ fn compute_the_intersection(
                 .upcast::<Node>()
                 .padding_box_without_reflow()
         {
-            let container_padding_box = if containing_element.establishes_scroll_container() {
-                let margin = IntersectionObserver::resolve_percentages_with_basis(
-                    scroll_margin,
-                    container_padding_box,
-                );
-                container_padding_box.outer_rect(margin)
-            } else {
-                container_padding_box
-            };
+            let container_padding_box =
+                if containing_element.establishes_scroll_container_without_reflow() {
+                    let margin = IntersectionObserver::resolve_percentages_with_basis(
+                        scroll_margin,
+                        container_padding_box,
+                    );
+                    container_padding_box.outer_rect(margin)
+                } else {
+                    container_padding_box
+                };
 
-            if let Some(rect) = intersect_rectangle(&intersection_rect, &container_padding_box) {
-                intersection_rect = rect;
-            } else {
-                return None;
-            }
+            intersection_rect = intersect_rectangle(&intersection_rect, &container_padding_box)?;
         }
 
         // > 3.5. If container is the root element of a browsing context, update container to be the
@@ -1073,3 +1172,5 @@ impl IntersectionObservationOutput {
         }
     }
 }
+
+impl script_bindings::callback::OwnerWindow<crate::DomTypeHolder> for IntersectionObserver {}

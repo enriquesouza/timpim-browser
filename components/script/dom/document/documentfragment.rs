@@ -3,8 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
+use script_bindings::dom::UnrootedDom;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::DocumentFragmentBinding::DocumentFragmentMethods;
@@ -12,8 +13,8 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::NodeOrString;
 use crate::dom::bindings::error::{ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
-use crate::dom::bindings::str::DOMString;
+use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom, ToLayoutOptional};
+use crate::dom::bindings::str::{BorrowedDOMString, DOMString};
 use crate::dom::document::Document;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
 use crate::dom::element::Element;
@@ -32,6 +33,7 @@ pub(crate) struct DocumentFragment {
     id_map: TreeOrderedIndexMap,
     /// <https://dom.spec.whatwg.org/#concept-documentfragment-host>
     host: MutNullableDom<Element>,
+    children: MutNullableDom<HTMLCollection>,
 }
 
 impl DocumentFragment {
@@ -41,6 +43,7 @@ impl DocumentFragment {
             node: Node::new_inherited(document),
             id_map: TreeOrderedIndexMap::id(),
             host: MutNullableDom::new(host),
+            children: Default::default(),
         }
     }
 
@@ -72,6 +75,10 @@ impl DocumentFragment {
         self.host.get()
     }
 
+    pub(crate) fn host_unrooted<'a>(&self, no_gc: &'a NoGC) -> Option<UnrootedDom<'a, Element>> {
+        self.host.get_unrooted(no_gc)
+    }
+
     pub(crate) fn set_host(&self, host: &Element) {
         self.host.set(Some(host));
     }
@@ -86,7 +93,7 @@ impl<'dom> LayoutDom<'dom, DocumentFragment> {
             // > Shadow roots’s associated host is never null.
             self.unsafe_get()
                 .host
-                .get_inner_as_layout()
+                .to_layout()
                 .expect("Shadow roots's associated host is never null")
         }
     }
@@ -106,8 +113,10 @@ impl DocumentFragmentMethods<crate::DomTypeHolder> for DocumentFragment {
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-children>
     fn Children(&self, cx: &mut js::context::JSContext) -> DomRoot<HTMLCollection> {
-        let window = self.owner_window();
-        HTMLCollection::children(cx, &window, self.upcast())
+        self.children.or_init(|| {
+            let window = self.owner_window();
+            HTMLCollection::children(cx, &window, self.upcast())
+        })
     }
 
     /// <https://dom.spec.whatwg.org/#dom-nonelementparentnode-getelementbyid>
@@ -128,8 +137,8 @@ impl DocumentFragmentMethods<crate::DomTypeHolder> for DocumentFragment {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-childelementcount>
-    fn ChildElementCount(&self) -> u32 {
-        self.upcast::<Node>().child_elements().count() as u32
+    fn ChildElementCount(&self, no_gc: &NoGC) -> u32 {
+        self.upcast::<Node>().child_elements_unrooted(no_gc).count() as u32
     }
 
     /// <https://dom.spec.whatwg.org/#dom-parentnode-prepend>
@@ -156,7 +165,7 @@ impl DocumentFragmentMethods<crate::DomTypeHolder> for DocumentFragment {
     fn QuerySelector(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<Option<DomRoot<Element>>> {
         self.upcast::<Node>().query_selector(cx.no_gc(), selectors)
     }
@@ -165,10 +174,9 @@ impl DocumentFragmentMethods<crate::DomTypeHolder> for DocumentFragment {
     fn QuerySelectorAll(
         &self,
         cx: &mut JSContext,
-        selectors: DOMString,
+        selectors: BorrowedDOMString<'_>,
     ) -> Fallible<DomRoot<NodeList>> {
-        self.upcast::<Node>()
-            .query_selector_all(cx.no_gc(), selectors)
+        self.upcast::<Node>().query_selector_all(cx, selectors)
     }
 }
 

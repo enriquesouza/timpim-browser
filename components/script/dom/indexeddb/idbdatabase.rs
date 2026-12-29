@@ -6,11 +6,11 @@ use std::cell::Cell;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use profile_traits::generic_channel::channel;
 use script_bindings::cell::DomRefCell;
-use script_bindings::reflector::reflect_dom_object_with_cx;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::reflect_dom_object;
 use servo_base::generic_channel::{GenericSend, GenericSender};
-use storage_traits::indexeddb::{IndexedDBThreadMsg, KeyPath, SyncOperation};
+use storage_traits::indexeddb::{AsyncSchemaOperation, IndexedDBThreadMsg, KeyPath, SyncOperation};
 use stylo_atoms::Atom;
 use uuid::Uuid;
 
@@ -30,22 +30,21 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::indexeddb::idbobjectstore::{IDBObjectStore, IDBObjectStoreAbortState};
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::idbversionchangeevent::IDBVersionChangeEvent;
-use crate::indexeddb::is_valid_key_path;
+use crate::dom::indexeddb::key::is_valid_key_path;
 
 #[dom_struct]
 pub struct IDBDatabase {
     eventtarget: EventTarget,
     /// <https://w3c.github.io/IndexedDB/#database-name>
-    name: DOMString,
+    name: TracedDOMString,
     /// <https://w3c.github.io/IndexedDB/#database-version>
     version: Cell<u64>,
     /// <https://w3c.github.io/IndexedDB/#object-store>
-    object_store_names: DomRefCell<Vec<DOMString>>,
+    object_store_names: DomRefCell<Vec<TracedDOMString>>,
     /// <https://w3c.github.io/IndexedDB/#database-upgrade-transaction>
     upgrade_transaction: MutNullableDom<IDBTransaction>,
 
     #[no_trace]
-    #[ignore_malloc_size_of = "Uuid"]
     id: Uuid,
 
     // Flags
@@ -62,7 +61,7 @@ impl IDBDatabase {
     ) -> IDBDatabase {
         IDBDatabase {
             eventtarget: EventTarget::new_inherited(),
-            name,
+            name: name.traced(),
             id,
             version: Cell::new(version),
             object_store_names: DomRefCell::new(
@@ -81,7 +80,8 @@ impl IDBDatabase {
         version: u64,
         object_store_names: Vec<String>,
     ) -> DomRoot<IDBDatabase> {
-        reflect_dom_object_with_cx(
+        reflect_dom_object(
+            cx,
             Box::new(IDBDatabase::new_inherited(
                 name,
                 id,
@@ -89,7 +89,6 @@ impl IDBDatabase {
                 object_store_names,
             )),
             global,
-            cx,
         )
     }
 
@@ -98,38 +97,55 @@ impl IDBDatabase {
     }
 
     pub fn get_name(&self) -> DOMString {
-        self.name.clone()
+        self.name.clone().root()
     }
 
     pub fn object_stores(&self, cx: &mut JSContext) -> DomRoot<DOMStringList> {
-        DOMStringList::new(cx, &self.global(), self.object_store_names.borrow().clone())
+        DOMStringList::new(
+            cx,
+            &self.global(),
+            self.object_store_names
+                .borrow()
+                .clone()
+                .into_iter()
+                .map(|domstring| domstring.root())
+                .collect(),
+        )
     }
 
     pub(crate) fn object_store_names_snapshot(&self) -> Vec<DOMString> {
         // https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction
         // Step 4. Set connection’s object store set to the set of object stores in database if database previously existed,
         // or the empty set if database was newly created.
-        self.object_store_names.borrow().clone()
+        self.object_store_names
+            .borrow()
+            .clone()
+            .into_iter()
+            .map(|domstring| domstring.root())
+            .collect()
     }
 
     pub(crate) fn restore_object_store_names(&self, names: Vec<DOMString>) {
         // https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction
         // Step 4. NOTE: This reverts the value of objectStoreNames returned by the IDBDatabase object.
-        *self.object_store_names.borrow_mut() = names;
+        *self.object_store_names.borrow_mut() = names
+            .into_iter()
+            .map(|domstring| domstring.traced())
+            .collect();
     }
 
-    pub(crate) fn rename_object_store_name(&self, old_name: &DOMString, new_name: DOMString) {
+    pub(crate) fn rename_object_store_name(&self, old_name: &TracedDOMString, new_name: DOMString) {
         let mut object_store_names = self.object_store_names.borrow_mut();
-        if let Some(position) = object_store_names.iter().position(|name| name == old_name) {
-            object_store_names[position] = new_name;
+        if let Some(position) = object_store_names
+            .iter()
+            .position(|name| *name == *old_name)
+        {
+            object_store_names[position] = new_name.traced();
         }
     }
 
-    pub(crate) fn object_store_exists(&self, name: &DOMString) -> bool {
-        self.object_store_names
-            .borrow()
-            .iter()
-            .any(|store_name| store_name == name)
+    pub(crate) fn object_store_exists(&self, name: &TracedDOMString) -> bool {
+        self.object_store_names.borrow().contains(name)
     }
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbdatabase-version>
@@ -176,6 +192,23 @@ impl IDBDatabase {
             old_version,
             new_version,
         );
+    }
+
+    /// <https://w3c.github.io/IndexedDB/#close-a-database-connection>
+    pub(crate) fn close_a_database_connection(&self, _forced: bool) {
+        // Step 1: Set connection’s close pending flag to true.
+        self.close_pending.set(true);
+
+        // Note: rest of the steps run in the storage backend.
+        // TODO: `_forced` either needs to be used here or passed to the backend.
+        let operation = SyncOperation::CloseDatabase(
+            self.global().origin().immutable().clone(),
+            self.id,
+            self.name.to_string(),
+        );
+        let _ = self
+            .get_idb_thread()
+            .send(IndexedDBThreadMsg::Sync(operation));
     }
 }
 
@@ -243,7 +276,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
         // https://w3c.github.io/IndexedDB/#transaction-concept
         // A transaction optionally has a cleanup event loop which is an event loop.
         self.global()
-            .get_indexeddb(cx)
+            .ensure_indexeddb_factory(cx)
             .register_indexeddb_transaction(&transaction);
 
         // Step 9. Return an IDBTransaction object representing transaction.
@@ -314,7 +347,7 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
         let object_store = IDBObjectStore::new(
             cx,
             &self.global(),
-            self.name.clone(),
+            self.name.clone().root(),
             name.clone(),
             Some(options),
             IDBObjectStoreAbortState {
@@ -325,37 +358,32 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
             &transaction,
         );
 
-        let (sender, receiver) = channel(self.global().time_profiler_chan().clone()).unwrap();
-
         let key_paths = key_path.map(|p| match p {
             StringOrStringSequence::String(s) => KeyPath::String(s.to_string()),
             StringOrStringSequence::StringSequence(s) => {
                 KeyPath::Sequence(s.iter().map(|s| s.to_string()).collect())
             },
         });
-        let operation = SyncOperation::CreateObjectStore(
-            sender,
-            self.global().origin().immutable().clone(),
-            self.name.to_string(),
-            name.to_string(),
-            key_paths,
+
+        let operation = AsyncSchemaOperation::CreateObjectStore {
+            callback: transaction.create_abort_callback(),
+            key_path: key_paths,
             auto_increment,
-        );
-
-        self.get_idb_thread()
-            .send(IndexedDBThreadMsg::Sync(operation))
-            .unwrap();
-
-        if receiver
-            .recv()
-            .expect("Could not receive object store creation status")
-            .is_err()
-        {
-            warn!("Object store creation failed in idb thread");
-            return Err(Error::InvalidState(None));
         };
 
-        self.object_store_names.borrow_mut().push(name);
+        self.get_idb_thread()
+            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin: self.global().origin().immutable().clone(),
+                database_name: self.name.to_string(),
+                store_name: name.to_string(),
+                operation,
+                transaction_serial_number: transaction.get_serial_number(),
+            })
+            .unwrap();
+
+        self.object_store_names
+            .safe_borrow_mut(cx.no_gc())
+            .push(name.traced());
         transaction.register_object_store_handle(&object_store.get_name(), &object_store);
 
         // Step 10. Return a new object store handle associated with store and transaction.
@@ -384,39 +412,31 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
         // Step 5
         self.object_store_names
             .borrow_mut()
-            .retain(|store_name| *store_name != name);
+            .retain(|store_name| *store_name != *name);
 
         // Step 6
         // FIXME:(arihant2math) Remove from index set ...
 
         // Step 7
-        let (sender, receiver) = channel(self.global().time_profiler_chan().clone()).unwrap();
-
-        let operation = SyncOperation::DeleteObjectStore(
-            sender,
-            self.global().origin().immutable().clone(),
-            self.name.to_string(),
-            String::from(name),
-        );
-
+        let operation = AsyncSchemaOperation::DeleteObjectStore {
+            callback: transaction.create_abort_callback(),
+        };
         self.get_idb_thread()
-            .send(IndexedDBThreadMsg::Sync(operation))
+            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin: self.global().origin().immutable().clone(),
+                database_name: self.name.to_string(),
+                store_name: name.to_string(),
+                operation,
+                transaction_serial_number: transaction.get_serial_number(),
+            })
             .unwrap();
 
-        if receiver
-            .recv()
-            .expect("Could not receive object store deletion status")
-            .is_err()
-        {
-            warn!("Object store deletion failed in idb thread");
-            return Err(Error::InvalidState(None));
-        };
         Ok(())
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbdatabase-name>
     fn Name(&self) -> DOMString {
-        self.name.clone()
+        self.name.clone().root()
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbdatabase-version>
@@ -431,21 +451,8 @@ impl IDBDatabaseMethods<crate::DomTypeHolder> for IDBDatabase {
 
     /// <https://w3c.github.io/IndexedDB/#dom-idbdatabase-close>
     fn Close(&self) {
-        // Step 1: Run close a database connection with this connection.
-
-        // <https://w3c.github.io/IndexedDB/#close-a-database-connection>
-        // Step 1: Set connection’s close pending flag to true.
-        self.close_pending.set(true);
-
-        // Note: rest of algo runs in-parallel.
-        let operation = SyncOperation::CloseDatabase(
-            self.global().origin().immutable().clone(),
-            self.id,
-            self.name.to_string(),
-        );
-        let _ = self
-            .get_idb_thread()
-            .send(IndexedDBThreadMsg::Sync(operation));
+        // Step 1. Run close a database connection with this connection.
+        self.close_a_database_connection(false);
     }
 
     // https://www.w3.org/TR/IndexedDB-3/#dom-idbdatabase-onabort

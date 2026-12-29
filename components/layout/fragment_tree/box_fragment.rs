@@ -2,13 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::LazyCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use app_units::{Au, MAX_AU, MIN_AU};
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use euclid::Rect;
+use itertools::Itertools;
 use malloc_size_of_derive::MallocSizeOf;
 use once_cell::race::OnceBox;
 use servo_arc::Arc as ServoArc;
@@ -16,22 +16,24 @@ use servo_base::id::{AtomicOptionScrollTreeNodeId, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
 use servo_geometry::f32_rect_to_au_rect;
 use style::Zero;
+use style::computed_values::baseline_source::T as BaselineSource;
 use style::computed_values::border_collapse::T as BorderCollapse;
 use style::computed_values::overflow_x::T as ComputedOverflow;
-use style::computed_values::position::T as ComputedPosition;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use style::values::computed::OutlineStyle;
 
 use super::{BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentFlags};
 use crate::SharedStyle;
 use crate::display_list::{ClipId, ToWebRender};
 use crate::formatting_contexts::Baselines;
-use crate::fragment_tree::ContainingBlockCalculation;
+use crate::fragment_tree::debug::{PrintableRect, PrintableSides};
+use crate::fragment_tree::{CumulativeContentRectCalculation, FragmentChildren};
 use crate::geom::{
-    AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides,
-    SyncPhysicalRectAu, ToLogical,
+    AuOrAuto, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize,
+    SyncPhysicalRectAu,
 };
-use crate::style_ext::ComputedValuesExt;
+use crate::style_ext::{ComputedValuesExt, PaddingBorderMargin};
 use crate::table::SpecificTableGridInfo;
 use crate::taffy::SpecificTaffyGridInfo;
 
@@ -112,23 +114,88 @@ impl BoxFragmentRareData {
     }
 }
 
+/// Physical padding, border, and margin expressed in [`Au`].
+#[derive(Clone, Copy, Default, MallocSizeOf, PartialEq)]
+pub(crate) struct PhysicalBoxSides {
+    pub padding: PhysicalSides<Au>,
+    pub border: PhysicalSides<Au>,
+    pub margin: PhysicalSides<Au>,
+}
+
+impl PhysicalBoxSides {
+    pub(crate) fn zero() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn from_pbm(
+        pbm: &PaddingBorderMargin,
+        margin: LogicalSides<Au>,
+        writing_mode: WritingMode,
+    ) -> Self {
+        Self::from_logical(pbm.padding, pbm.border, margin, writing_mode)
+    }
+
+    pub(crate) fn from_logical(
+        padding: LogicalSides<Au>,
+        border: LogicalSides<Au>,
+        margin: LogicalSides<Au>,
+        writing_mode: WritingMode,
+    ) -> Self {
+        Self {
+            padding: padding.to_physical(writing_mode),
+            border: border.to_physical(writing_mode),
+            margin: margin.to_physical(writing_mode),
+        }
+    }
+}
+
+impl std::fmt::Debug for PhysicalBoxSides {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let print_sides = |prefix: &str, sides: PhysicalSides<Au>| -> Option<String> {
+            let side_debug = format!("{:?}", PrintableSides(sides));
+            if side_debug.is_empty() {
+                return None;
+            }
+            Some(format!("{prefix}={side_debug}"))
+        };
+
+        write!(
+            f,
+            "{}",
+            [
+                print_sides("padding", self.padding),
+                print_sides("border", self.border),
+                print_sides("margin", self.margin),
+            ]
+            .into_iter()
+            .flatten()
+            .join(" "),
+        )
+    }
+}
+
 #[derive(MallocSizeOf)]
 pub(crate) struct BoxFragment {
     pub base: BaseFragment,
 
+    /// The style for this [`BoxFragment`].
+    pub style: SharedStyle,
+
     pub children: Vec<Fragment>,
 
-    /// This [`BoxFragment`]'s containing block rectangle in coordinates relative to
-    /// the initial containing block, but not taking into account any transforms.
-    pub cumulative_containing_block_rect: SyncPhysicalRectAu,
+    /// The cumulative content rect of this [`BoxFragment`]'s parent in coordinates
+    /// relative to the initial containing block, but not taking into account any
+    /// transforms.
+    pub cumulative_parent_content_rect: SyncPhysicalRectAu,
 
-    pub padding: PhysicalSides<Au>,
-    pub border: PhysicalSides<Au>,
-    pub margin: PhysicalSides<Au>,
+    /// The physical padding, border, and margin of this [`BoxFragment`].
+    sides: PhysicalBoxSides,
 
     /// When this [`BoxFragment`] is for content that has a baseline, this tracks
     /// the first and last baselines of that content. This is used to propagate baselines
     /// to things such as tables and inline formatting contexts.
+    // Note this is private to ensure it's only set via [`BoxFragment::with_baselines()`],
+    // which adjusts the baselines depending on various conditions.
     baselines: Baselines,
 
     /// The scrollable overflow of this box fragment in the same coordiante system as
@@ -154,42 +221,59 @@ pub(crate) struct BoxFragment {
 }
 
 impl BoxFragment {
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         base_fragment_info: BaseFragmentInfo,
         style: ServoArc<ComputedValues>,
-        children: Vec<Fragment>,
-        content_rect: PhysicalRect<Au>,
-        padding: PhysicalSides<Au>,
-        border: PhysicalSides<Au>,
-        margin: PhysicalSides<Au>,
+        children: FragmentChildren,
+        content_size: PhysicalSize<Au>,
+        sides: PhysicalBoxSides,
         specific_layout_info: Option<SpecificLayoutInfo>,
     ) -> Self {
-        let rare_data = BoxFragmentRareData::new(specific_layout_info);
-        Self {
-            base: BaseFragment::new(base_fragment_info, style.into(), content_rect),
+        let writing_mode = style.writing_mode;
+        Self::new_with_writing_mode_override(
+            base_fragment_info,
+            style,
             children,
-            cumulative_containing_block_rect: Default::default(),
-            padding,
-            border,
-            margin,
+            content_size,
+            sides,
+            specific_layout_info,
+            writing_mode,
+        )
+    }
+
+    pub(crate) fn new_with_writing_mode_override(
+        base_fragment_info: BaseFragmentInfo,
+        style: ServoArc<ComputedValues>,
+        children: FragmentChildren,
+        content_size: PhysicalSize<Au>,
+        sides: PhysicalBoxSides,
+        specific_layout_info: Option<SpecificLayoutInfo>,
+        writing_mode: WritingMode,
+    ) -> Self {
+        let rare_data = BoxFragmentRareData::new(specific_layout_info);
+        let children = children.into_physical_fragments(
+            writing_mode,
+            LogicalVec2::from_physical_size(&content_size, writing_mode),
+        );
+
+        Self {
+            base: BaseFragment::new(base_fragment_info, content_size),
+            style: style.into(),
+            children,
+            cumulative_parent_content_rect: Default::default(),
+            sides,
             baselines: Baselines::default(),
             scrollable_overflow: Default::default(),
             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
             background_mode: BackgroundMode::Normal,
             rare_data,
             block_level_layout_info: None,
-            spatial_tree_node: AtomicOptionScrollTreeNodeId::new(None),
+            spatial_tree_node: Default::default(),
         }
     }
 
-    pub(crate) fn with_baselines(mut self, baselines: Baselines) -> Self {
-        self.baselines = baselines;
-        self
-    }
-
     pub(crate) fn style<'a>(&'a self) -> AtomicRef<'a, ServoArc<ComputedValues>> {
-        self.base.style()
+        self.style.borrow()
     }
 
     pub(crate) fn with_style(self: &Arc<Self>) -> BoxFragmentWithStyle<'_> {
@@ -199,37 +283,68 @@ impl BoxFragment {
         }
     }
 
-    /// Get the baselines for this [`BoxFragment`] if they are compatible with the given [`WritingMode`].
-    /// If they are not compatible, [`Baselines::default()`] is returned.
-    pub(crate) fn baselines(&self, writing_mode: WritingMode) -> Baselines {
-        let style = self.style();
-        let mut baselines = if writing_mode.is_horizontal() == style.writing_mode.is_horizontal() {
-            self.baselines
-        } else {
+    /// Get the baselines for this [`BoxFragment`].
+    pub(crate) fn baselines(&self) -> Baselines {
+        self.baselines
+    }
+
+    /// Set the baselines for this [`BoxFragment`], adjusting the provided value as needed.
+    pub(crate) fn with_baselines(
+        mut self,
+        mut baselines: Baselines,
+        container_writing_mode: WritingMode,
+        is_block_container: bool,
+    ) -> Self {
+        let style = self.style.borrow();
+        if container_writing_mode.is_horizontal() != style.writing_mode.is_horizontal() {
             // If the writing mode of the container requesting baselines is not
             // compatible, ensure that the baselines established by this fragment are
             // not used.
-            Baselines::default()
+            baselines = Baselines::default();
         };
 
-        // From the https://drafts.csswg.org/css-align-3/#baseline-export section on "block containers":
+        // From the <https://drafts.csswg.org/css-align-3/#baseline-export> section on "block containers":
         // > However, for legacy reasons if its baseline-source is auto (the initial
         // > value) a block-level or inline-level block container that is a scroll container
         // > always has a last baseline set, whose baselines all correspond to its block-end
         // > margin edge.
         //
         // This applies even if there is no baseline set, so we unconditionally set the value here
-        // and ignore anything that is set via [`Self::with_baselines`].
+        // and ignore anything that is set via [`Self::with_baselines`]. However, buttons are excluded
+        // from this this legacy behavior, see <https://github.com/w3c/csswg-drafts/issues/15105>.
+        //
+        // Also from <https://drafts.csswg.org/css-align-3/#baseline-export>:
+        // > if the position of a scroll container’s first/last baseline is outside its border edge,
+        // > that baseline’s position is clamped to the border edge.
+        //
+        // TODO(#50726): For now we clamp the first baseline here, but e.g. flex layout doesn't use this
+        // method, so it remains unclamped.
         if style.establishes_scroll_container(self.base.flags) {
-            let content_rect_size = self.content_rect().size.to_logical(writing_mode);
-            let padding = self.padding.to_logical(writing_mode);
-            let border = self.border.to_logical(writing_mode);
-            let margin = self.margin.to_logical(writing_mode);
-            baselines.last = Some(
-                content_rect_size.block + padding.block_end + border.block_end + margin.block_end,
-            )
+            let content_rect_size =
+                LogicalVec2::from_physical_size(&self.content_rect().size, container_writing_mode);
+            let padding = LogicalSides::from_physical(&self.sides.padding, container_writing_mode);
+            let border = LogicalSides::from_physical(&self.sides.border, container_writing_mode);
+            let margin = LogicalSides::from_physical(&self.sides.margin, container_writing_mode);
+            let block_start_border_edge = -padding.block_start - border.block_start;
+            let block_end_border_edge =
+                content_rect_size.block + padding.block_end + border.block_end;
+            if let Some(ref mut baseline) = baselines.first {
+                *baseline = (*baseline).clamp(block_start_border_edge, block_end_border_edge);
+            }
+            if is_block_container &&
+                *style.get_baseline_source() == BaselineSource::Auto &&
+                !self.base.flags.contains(FragmentFlags::IS_BUTTON)
+            {
+                let block_end_margin_edge = block_end_border_edge + margin.block_end;
+                baselines.last = Some(block_end_margin_edge);
+            } else if let Some(ref mut baseline) = baselines.last {
+                *baseline = (*baseline).clamp(block_start_border_edge, block_end_border_edge);
+            }
         }
-        baselines
+        drop(style);
+
+        self.baselines = baselines;
+        self
     }
 
     pub(crate) fn add_extra_background(&mut self, extra_background: ExtraBackground) {
@@ -253,6 +368,15 @@ impl BoxFragment {
         AtomicRef::filter_map(rare_data, |rare_data| {
             rare_data.specific_layout_info.as_ref()
         })
+    }
+
+    pub(crate) fn clear_stacking_context_tree_traversal_data(&self) {
+        if let Some(rare_data) = self.rare_data.get() {
+            let mut rare_data = rare_data.borrow_mut();
+            rare_data.generated_clip_id = None;
+            rare_data.generated_scroll_tree_node_id = None;
+            rare_data.resolved_sticky_insets = None;
+        }
     }
 
     pub(crate) fn resolved_sticky_insets(
@@ -309,38 +433,59 @@ impl BoxFragment {
     }
 
     #[inline]
-    pub(crate) fn set_containing_block(&self, containing_block: &PhysicalRect<Au>) {
-        self.cumulative_containing_block_rect.set(*containing_block);
+    pub(crate) fn set_cumulative_content_rect(&self, content_rect: &PhysicalRect<Au>) {
+        self.cumulative_parent_content_rect.set(*content_rect);
     }
 
-    pub(crate) fn offset_by_containing_block(
+    pub(crate) fn offset_by_cumulative_content_offset(
         &self,
         rect: &PhysicalRect<Au>,
-        containing_block_computation: ContainingBlockCalculation<'_>,
+        cumulative_content_rect_calculation: CumulativeContentRectCalculation<'_>,
     ) -> PhysicalRect<Au> {
-        containing_block_computation.ensure();
-        rect.translate(self.cumulative_containing_block_rect.origin().to_vector())
+        cumulative_content_rect_calculation.ensure();
+        rect.translate(self.cumulative_parent_content_rect.origin().to_vector())
     }
 
     pub(crate) fn cumulative_content_box_rect(
         &self,
-        containing_block_computation: ContainingBlockCalculation<'_>,
+        cumulative_content_rect_calculation: CumulativeContentRectCalculation<'_>,
     ) -> PhysicalRect<Au> {
-        self.offset_by_containing_block(&self.base.rect(), containing_block_computation)
+        self.offset_by_cumulative_content_offset(
+            &self.base.rect(),
+            cumulative_content_rect_calculation,
+        )
     }
 
     pub(crate) fn cumulative_padding_box_rect(
         &self,
-        containing_block_computation: ContainingBlockCalculation<'_>,
+        cumulative_content_rect_calculation: CumulativeContentRectCalculation<'_>,
     ) -> PhysicalRect<Au> {
-        self.offset_by_containing_block(&self.padding_rect(), containing_block_computation)
+        self.offset_by_cumulative_content_offset(
+            &self.padding_rect(),
+            cumulative_content_rect_calculation,
+        )
     }
 
     pub(crate) fn cumulative_border_box_rect(
         &self,
-        containing_block_computation: ContainingBlockCalculation<'_>,
+        cumulative_content_rect_calculation: CumulativeContentRectCalculation<'_>,
     ) -> PhysicalRect<Au> {
-        self.offset_by_containing_block(&self.border_rect(), containing_block_computation)
+        self.offset_by_cumulative_content_offset(
+            &self.border_rect(),
+            cumulative_content_rect_calculation,
+        )
+    }
+
+    pub(crate) fn padding(&self) -> PhysicalSides<Au> {
+        self.sides.padding
+    }
+
+    pub(crate) fn border(&self) -> PhysicalSides<Au> {
+        self.sides.border
+    }
+
+    pub(crate) fn margin(&self) -> PhysicalSides<Au> {
+        self.sides.margin
     }
 
     pub(crate) fn content_rect(&self) -> PhysicalRect<Au> {
@@ -348,19 +493,19 @@ impl BoxFragment {
     }
 
     pub(crate) fn padding_rect(&self) -> PhysicalRect<Au> {
-        self.content_rect().outer_rect(self.padding)
+        self.content_rect().outer_rect(self.sides.padding)
     }
 
     pub(crate) fn border_rect(&self) -> PhysicalRect<Au> {
-        self.padding_rect().outer_rect(self.border)
+        self.padding_rect().outer_rect(self.sides.border)
     }
 
     pub(crate) fn margin_rect(&self) -> PhysicalRect<Au> {
-        self.border_rect().outer_rect(self.margin)
+        self.border_rect().outer_rect(self.sides.margin)
     }
 
     pub(crate) fn padding_border_margin(&self) -> PhysicalSides<Au> {
-        self.margin + self.border + self.padding
+        self.sides.padding + self.sides.border + self.sides.margin
     }
 
     pub(crate) fn is_root_element(&self) -> bool {
@@ -373,125 +518,36 @@ impl BoxFragment {
             .intersects(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT)
     }
 
-    pub(crate) fn print(self: &Arc<Self>, tree: &mut PrintTree) {
+    pub(crate) fn print(self: &Arc<Self>, tree: &mut PrintTree, kind: &str) {
         let with_style = self.with_style();
-        tree.new_level(format!(
-            "Box\
-                \nbase={:?}\
-                \ncontent={:?}\
-                \npadding rect={:?}\
-                \nborder rect={:?}\
-                \nmargin={:?}\
-                \nscrollable_overflow={:?}\
-                \nbaselines={:?}\
-                \noverflow={:?}",
-            self.base,
-            self.content_rect(),
-            self.padding_rect(),
-            self.border_rect(),
-            self.margin,
-            with_style.scrollable_overflow(),
-            self.baselines,
-            with_style.style().effective_overflow(self.base.flags),
-        ));
+        let content_rect = self.content_rect();
+
+        let overflow = with_style.style().effective_overflow(self.base.flags);
+        let overflow = (overflow.x != ComputedOverflow::Visible ||
+            overflow.y != ComputedOverflow::Visible)
+            .then(|| format!("overflow={overflow:?}"));
+
+        let scrollable_overflow = PrintableRect(with_style.scrollable_overflow());
+        let scrollable_overflow = (scrollable_overflow.0 != content_rect)
+            .then(|| format!("scrollable-overflow={scrollable_overflow:?}"));
+
+        let baselines = (self.baselines.first.is_some() || self.baselines.last.is_some())
+            .then(|| format!("baselines={:?}", self.baselines));
+        let sides = self.sides;
+        let sides = (sides != PhysicalBoxSides::zero()).then(|| format!("{sides:?}"));
+        let mut other_values = [sides, overflow, scrollable_overflow, baselines]
+            .iter()
+            .flatten()
+            .join(" ");
+        if !other_values.is_empty() {
+            other_values = format!("\n{other_values}");
+        }
+        tree.new_level(format!("{kind} {:?} {other_values}", self.base));
 
         for child in &self.children {
             child.print(tree);
         }
         tree.end_level();
-    }
-
-    pub(crate) fn calculate_resolved_insets_if_positioned(
-        &self,
-        containing_block_computation: ContainingBlockCalculation<'_>,
-    ) -> PhysicalSides<AuOrAuto> {
-        let style = self.style();
-        let position = style.get_box().position;
-        debug_assert_ne!(
-            position,
-            ComputedPosition::Static,
-            "Should not call this method on statically positioned box."
-        );
-
-        if let Some(resolved_sticky_insets) = self.resolved_sticky_insets() {
-            return **resolved_sticky_insets;
-        }
-
-        let convert_to_au_or_auto = |sides: PhysicalSides<Au>| {
-            PhysicalSides::new(
-                AuOrAuto::LengthPercentage(sides.top),
-                AuOrAuto::LengthPercentage(sides.right),
-                AuOrAuto::LengthPercentage(sides.bottom),
-                AuOrAuto::LengthPercentage(sides.left),
-            )
-        };
-
-        let containing_block_size = LazyCell::new(|| {
-            containing_block_computation.ensure();
-            self.cumulative_containing_block_rect.size()
-        });
-
-        // "A resolved value special case property like top defined in another
-        // specification If the property applies to a positioned element and the
-        // resolved value of the display property is not none or contents, and
-        // the property is not over-constrained, then the resolved value is the
-        // used value. Otherwise the resolved value is the computed value."
-        // https://drafts.csswg.org/cssom/#resolved-values
-        let insets = style.physical_box_offsets();
-        if position == ComputedPosition::Relative {
-            let get_resolved_axis = |start: &LengthPercentageOrAuto,
-                                     end: &LengthPercentageOrAuto,
-                                     container_length: Au| {
-                let start = start.map(|value| value.to_used_value(container_length));
-                let end = end.map(|value| value.to_used_value(container_length));
-                match (start.non_auto(), end.non_auto()) {
-                    (None, None) => (Au::zero(), Au::zero()),
-                    (None, Some(end)) => (-end, end),
-                    (Some(start), None) => (start, -start),
-                    // This is the overconstrained case, for which the resolved insets will
-                    // simply be the computed insets.
-                    (Some(start), Some(end)) => (start, end),
-                }
-            };
-
-            let (left, right) =
-                get_resolved_axis(&insets.left, &insets.right, containing_block_size.width);
-            let (top, bottom) =
-                get_resolved_axis(&insets.top, &insets.bottom, containing_block_size.height);
-            return convert_to_au_or_auto(PhysicalSides::new(top, right, bottom, left));
-        }
-
-        debug_assert!(position.is_absolutely_positioned());
-
-        let margin_rect = self.margin_rect();
-        let (top, bottom) = match (&insets.top, &insets.bottom) {
-            (
-                LengthPercentageOrAuto::LengthPercentage(top),
-                LengthPercentageOrAuto::LengthPercentage(bottom),
-            ) => (
-                top.to_used_value(containing_block_size.height),
-                bottom.to_used_value(containing_block_size.height),
-            ),
-            _ => (
-                margin_rect.origin.y,
-                containing_block_size.height - margin_rect.max_y(),
-            ),
-        };
-        let (left, right) = match (&insets.left, &insets.right) {
-            (
-                LengthPercentageOrAuto::LengthPercentage(left),
-                LengthPercentageOrAuto::LengthPercentage(right),
-            ) => (
-                left.to_used_value(containing_block_size.width),
-                right.to_used_value(containing_block_size.width),
-            ),
-            _ => (
-                margin_rect.origin.x,
-                containing_block_size.width - margin_rect.max_x(),
-            ),
-        };
-
-        convert_to_au_or_auto(PhysicalSides::new(top, right, bottom, left))
     }
 
     /// Whether or this is a flex or grid item.
@@ -525,6 +581,41 @@ impl BoxFragment {
 
     pub(crate) fn spatial_tree_node(&self) -> Option<ScrollTreeNodeId> {
         self.spatial_tree_node.get()
+    }
+
+    /// Compute a physical containing block rectangle relative to the content box of this
+    /// fragment for absolutely positioned boxes for which this fragment establishes a
+    /// containing block.
+    ///
+    /// - For grid containers: the grid area rectangle.
+    /// - For everything else: the padding box of the box that establishes the containing block.
+    pub(crate) fn containing_block_rect_for_absolute(
+        &self,
+        item_style: &ComputedValues,
+    ) -> PhysicalRect<Au> {
+        self.grid_info()
+            .map(|grid_info| {
+                // Resolve the hoisted node's grid area from its own grid position styles
+                // into a rectangle in `Au` units relative to the container's content box.
+                grid_info.resolve_grid_area(self, item_style)
+            })
+            .unwrap_or_else(|| {
+                // Get the padding box of this fragment relative to the content box.
+                PhysicalRect::new(PhysicalPoint::origin(), self.content_rect().size)
+                    .outer_rect(self.sides.padding)
+            })
+    }
+
+    pub(crate) fn grid_info(&self) -> Option<AtomicRef<'_, SpecificTaffyGridInfo>> {
+        let rare_data = self.rare_data.get().map(|ref_cell| ref_cell.borrow());
+        rare_data.and_then(|rare_data| {
+            AtomicRef::filter_map(rare_data, |rare_data| {
+                match rare_data.specific_layout_info.as_ref() {
+                    Some(SpecificLayoutInfo::Grid(grid_info)) => Some(&**grid_info),
+                    _ => None,
+                }
+            })
+        })
     }
 }
 
@@ -661,7 +752,8 @@ impl<'a> BoxFragmentWithStyle<'a> {
         // table tracks with `visibility: collapse`) should not contribute to scrollable
         // overflow. This behavior matches Chrome, but not Firefox.
         // See https://github.com/w3c/csswg-drafts/issues/12689
-        if self.base.flags.contains(FragmentFlags::IS_COLLAPSED) {
+        let flags = self.base.flags;
+        if flags.contains(FragmentFlags::IS_COLLAPSED) {
             return Rect::zero();
         }
 
@@ -724,9 +816,8 @@ impl<'a> BoxFragmentWithStyle<'a> {
         //
         // TODO: For input elements, we also disable the padding in the inline direction, as we
         // do not have a way to scroll the textual input element in inline direction yet.
-        let should_include_additional_padding =
-            self.style().establishes_scroll_container(self.base.flags) &&
-                !self.base.flags.intersects(FragmentFlags::IS_INPUT_ELEMENT);
+        let should_include_additional_padding = self.style().establishes_scroll_container(flags) &&
+            !flags.intersects(FragmentFlags::IS_TEXTUAL_OR_PASSWORD_INPUT_ELEMENT);
 
         if should_include_additional_padding {
             scrollable_overflow = self
@@ -741,7 +832,7 @@ impl<'a> BoxFragmentWithStyle<'a> {
 
                     let padding_contribution = padding_contribution
                         .translate(content_origin)
-                        .outer_rect(self.padding);
+                        .outer_rect(self.sides.padding);
 
                     // Applying padding could also cause the rectangle to overflow to
                     // the wholly unreachable scrollable overflow, clipping the overflow
@@ -784,6 +875,8 @@ impl<'a> BoxFragmentWithStyle<'a> {
     pub(crate) fn has_outline(&self) -> bool {
         let style = self.style();
         let outline = style.get_outline();
-        !outline.outline_style.none_or_hidden() && !outline.outline_width.0.is_zero()
+        !outline.outline_style.none_or_hidden() &&
+            (matches!(outline.outline_style, OutlineStyle::Auto) ||
+                !outline.outline_width.0.is_zero())
     }
 }

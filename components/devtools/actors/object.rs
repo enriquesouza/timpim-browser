@@ -4,12 +4,15 @@
 
 use std::collections::HashMap;
 
+use atomic_refcell::AtomicRefCell;
 use devtools_traits::{DebuggerValue, PropertyDescriptor};
 use malloc_size_of_derive::MallocSizeOf;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry, new_actor_name};
+use crate::actor::{
+    Actor, ActorEncode, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name,
+};
 use crate::actors::property_iterator::{PropertyIteratorActor, PropertyIteratorEntry};
 use crate::actors::symbol_iterator::SymbolIteratorActor;
 use crate::protocol::ClientRequest;
@@ -39,7 +42,7 @@ struct EnumReply {
 #[derive(Serialize)]
 struct PrototypeReply {
     from: String,
-    prototype: ObjectActorMsg,
+    prototype: Value,
 }
 
 #[derive(Serialize)]
@@ -112,10 +115,11 @@ pub(crate) struct ObjectPropertyDescriptor {
 impl ObjectPropertyDescriptor {
     pub(crate) fn from_property_descriptor(
         registry: &ActorRegistry,
+        scope: ActorScope,
         prop: &PropertyDescriptor,
     ) -> Self {
         Self {
-            value: debugger_value_to_json(registry, prop.value.clone()),
+            value: debugger_value_to_json(registry, scope, prop.value.clone()),
             configurable: Some(prop.configurable),
             enumerable: prop.enumerable,
             writable: Some(prop.writable),
@@ -124,18 +128,36 @@ impl ObjectPropertyDescriptor {
     }
 }
 
-#[derive(MallocSizeOf)]
-pub(crate) struct ObjectActor {
-    name: String,
-    _uuid: Option<String>,
+#[derive(Clone, MallocSizeOf)]
+struct ObjectActorData {
     class: String,
     own_property_length: Option<u32>,
     preview: Option<devtools_traits::ObjectPreview>,
+    prototype: Option<DebuggerValue>,
+}
+
+#[derive(MallocSizeOf)]
+pub(crate) struct ObjectActor {
+    name: String,
+    scope: ActorScope,
+    data: AtomicRefCell<ObjectActorData>,
 }
 
 impl Actor for ObjectActor {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Objects
+    }
+
+    fn is_client_session_actor(&self) -> bool {
+        true
     }
 
     // https://searchfox.org/firefox-main/source/devtools/shared/specs/object.js
@@ -149,7 +171,8 @@ impl Actor for ObjectActor {
     ) -> Result<(), ActorError> {
         match msg_type {
             "enumProperties" => {
-                let properties = self.preview.as_ref().map_or_else(Vec::new, |preview| {
+                let preview = self.data.borrow().preview.clone();
+                let properties = preview.as_ref().map_or_else(Vec::new, |preview| {
                     if preview.kind == "ArrayLike" {
                         // For arrays, convert items to indexed properties
                         // <https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/getOwnPropertyDescriptor#description>
@@ -197,18 +220,19 @@ impl Actor for ObjectActor {
 
             "enumEntries" => {
                 let mut entries = Vec::new();
-                if let Some(preview) = &self.preview &&
-                    let Some(map_entries) = &preview.entries
+                let preview = self.data.borrow().preview.clone();
+                if let Some(preview) = preview &&
+                    let Some(map_entries) = preview.entries
                 {
                     for (key, value) in map_entries {
-                        entries.push(PropertyIteratorEntry::MapEntry(key.clone(), value.clone()));
+                        entries.push(PropertyIteratorEntry::MapEntry(key, value));
                     }
                 }
                 self.reply_property_iterator(request, registry, entries)?
             },
 
             "enumSymbols" => {
-                let symbol_iterator_actor = SymbolIteratorActor::register(registry);
+                let symbol_iterator_actor = SymbolIteratorActor::register(registry, self.scope);
                 let msg = EnumReply {
                     from: self.name().into(),
                     iterator: EnumIterator {
@@ -221,9 +245,15 @@ impl Actor for ObjectActor {
             },
 
             "prototype" => {
+                let prototype = self
+                    .data
+                    .borrow()
+                    .prototype
+                    .clone()
+                    .unwrap_or(DebuggerValue::NullValue(false));
                 let msg = PrototypeReply {
                     from: self.name().into(),
-                    prototype: self.encode(registry),
+                    prototype: debugger_value_to_json(registry, self.scope, prototype),
                 };
                 request.reply_final(&msg)?
             },
@@ -241,7 +271,8 @@ impl ObjectActor {
         registry: &ActorRegistry,
         entries: Vec<PropertyIteratorEntry>,
     ) -> Result<(), ActorError> {
-        let property_iterator_actor = PropertyIteratorActor::register(registry, entries);
+        let property_iterator_actor =
+            PropertyIteratorActor::register(registry, self.scope, entries);
         let msg = EnumReply {
             from: self.name().into(),
             iterator: EnumIterator {
@@ -255,60 +286,65 @@ impl ObjectActor {
 
     pub fn register(
         registry: &ActorRegistry,
-        uuid: Option<String>,
+        scope: ActorScope,
+        actor_name: Option<String>,
         class: String,
         own_property_length: Option<u32>,
         preview: Option<devtools_traits::ObjectPreview>,
+        prototype: Option<DebuggerValue>,
     ) -> String {
-        let Some(uuid) = uuid else {
-            let name = new_actor_name::<Self>();
-            let actor = ObjectActor {
-                name: name.clone(),
-                _uuid: None,
-                class,
-                own_property_length,
-                preview,
-            };
-            registry.register(actor);
-            return name;
-        };
-        if !registry.script_actor_registered(&uuid) {
-            let name = new_actor_name::<Self>();
-            let actor = ObjectActor {
-                name: name.clone(),
-                _uuid: Some(uuid.clone()),
-                class,
-                own_property_length,
-                preview,
-            };
+        if let Some(ref name) = actor_name &&
+            let Some(actor) = registry.try_find::<Self>(name)
+        {
+            let mut data = actor.data.borrow_mut();
 
-            registry.register_script_actor(uuid, name.clone());
-            registry.register(actor);
+            data.class = class;
+            data.own_property_length = own_property_length;
 
-            name
-        } else {
-            registry.script_to_actor(&uuid)
+            if preview.is_some() || data.preview.is_none() {
+                data.preview = preview;
+            }
+            if prototype.is_some() || data.prototype.is_none() {
+                data.prototype = prototype;
+            }
+
+            return name.clone();
         }
+
+        let name = actor_name.unwrap_or_else(new_actor_name::<Self>);
+        let actor = ObjectActor {
+            name: name.clone(),
+            scope,
+            data: AtomicRefCell::new(ObjectActorData {
+                class,
+                own_property_length,
+                preview,
+                prototype,
+            }),
+        };
+        registry.register(actor);
+        name
     }
 }
 
 impl ActorEncode<ObjectActorMsg> for ObjectActor {
     fn encode(&self, registry: &ActorRegistry) -> ObjectActorMsg {
+        let data = self.data.borrow().clone();
         let mut msg = ObjectActorMsg {
             actor: self.name().into(),
             type_: "object".into(),
-            class: self.class.clone(),
+            class: data.class.clone(),
             extensible: true,
             frozen: false,
             sealed: false,
             function: None,
             preview: None,
-            own_property_length: self.own_property_length,
+            own_property_length: data.own_property_length,
         };
 
         // Build preview
         // <https://searchfox.org/firefox-main/source/devtools/server/actors/object/previewers.js#849>
-        let Some(preview) = self.preview.clone() else {
+        let Some(preview) = data.preview.clone() else {
             return msg;
         };
 
@@ -320,7 +356,7 @@ impl ActorEncode<ObjectActorMsg> for ObjectActor {
             is_generator: function.is_generator,
         });
 
-        if self.class == "Function" {
+        if data.class == "Function" {
             msg.function = function.clone();
         }
 
@@ -332,8 +368,8 @@ impl ActorEncode<ObjectActorMsg> for ObjectActor {
                     .iter()
                     .map(|(key, value)| {
                         (
-                            debugger_value_to_json(registry, key.clone()),
-                            debugger_value_to_json(registry, value.clone()),
+                            debugger_value_to_json(registry, self.scope, key.clone()),
+                            debugger_value_to_json(registry, self.scope, value.clone()),
                         )
                     })
                     .collect()
@@ -344,7 +380,9 @@ impl ActorEncode<ObjectActorMsg> for ObjectActor {
                     .map(|prop| {
                         (
                             prop.name.clone(),
-                            ObjectPropertyDescriptor::from_property_descriptor(registry, prop),
+                            ObjectPropertyDescriptor::from_property_descriptor(
+                                registry, self.scope, prop,
+                            ),
                         )
                     })
                     .collect()
@@ -355,7 +393,7 @@ impl ActorEncode<ObjectActorMsg> for ObjectActor {
             items: preview.items.map(|items| {
                 items
                     .iter()
-                    .map(|item| debugger_value_to_json(registry, item.clone()))
+                    .map(|item| debugger_value_to_json(registry, self.scope, item.clone()))
                     .collect()
             }),
         };

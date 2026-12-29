@@ -5,41 +5,45 @@
 use std::sync::Arc;
 
 use log::debug;
-use malloc_size_of::MallocSizeOfOps;
+use malloc_size_of::{MallocSizeOf as MallocSizeOfTrait, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::CrossProcessPaintApi;
-use pixels::{CorsStatus, ImageMetadata, RasterImage};
+use pixels::{CorsStatus, DecodedRasterImage, ImageCodec, ImageMetadata, RasterImage};
 use profile_traits::mem::Report;
 use serde::{Deserialize, Serialize};
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_url::{ImmutableOrigin, ServoUrl};
+use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::DeviceIntSize;
 
 use crate::FetchResponseMsg;
 use crate::request::CorsSettings;
 
-// ======================================================================
-// Aux structs and enums.
-// ======================================================================
+/// An interface for resolving font families and styles for SVG images.
+pub trait FontResolver: resvg::usvg::FontResolver + Sync + Send + MallocSizeOfTrait {}
 
 pub type VectorImageId = PendingImageId;
 
-// Represents either a raster image for which the pixel data is available
-// or a vector image for which only the natural dimensions are available
-// and thus requires a further rasterization step to render.
+/// Represents either a raster image for which the pixel data is available or a vector image for
+/// which only the natural dimensions are available and thus requires a further rasterization step
+/// to render.
 #[derive(Clone, Debug, MallocSizeOf)]
 pub enum Image {
+    /// A rasterized image. Pixel data is stored with premultiplied alpha.
     Raster(#[conditional_malloc_size_of] Arc<RasterImage>),
+    /// A vector image that must be rasterized before it can be displayed.
     Vector(VectorImage),
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct VectorImage {
     pub id: VectorImageId,
-    pub svg_id: Option<String>,
+    pub svg_id: Option<Uuid>,
     pub metadata: ImageMetadata,
     pub cors_status: CorsStatus,
+    pub load_time: Option<CrossProcessInstant>,
 }
 
 impl Image {
@@ -63,6 +67,13 @@ impl Image {
             Image::Vector(..) => None,
         }
     }
+
+    pub fn load_time(&self) -> Option<CrossProcessInstant> {
+        match self {
+            Image::Raster(image) => image.load_time,
+            Image::Vector(image) => image.load_time,
+        }
+    }
 }
 
 /// Indicating either entire image or just metadata availability
@@ -70,6 +81,17 @@ impl Image {
 pub enum ImageOrMetadataAvailable {
     ImageAvailable { image: Image, url: ServoUrl },
     MetadataAvailable(ImageMetadata, PendingImageId),
+}
+
+/// The result of requesting vector image rasterization.
+#[derive(Clone, Debug, MallocSizeOf)]
+pub enum RasterizationResult {
+    /// The raster image is already available in the cache.
+    Image(RasterImage),
+    /// The image is being rasterized asynchronously.
+    PendingRasterization,
+    /// Rasterization was not started because the requested parameters were invalid.
+    InvalidSvgParameters,
 }
 
 pub type ImageCacheResponseCallback = Box<dyn Fn(ImageCacheResponseMessage) + Send + 'static>;
@@ -166,6 +188,7 @@ pub trait ImageCacheFactory: Sync + Send {
         webview_id: WebViewId,
         pipeline_id: PipelineId,
         paint_api: &CrossProcessPaintApi,
+        font_resolver: Arc<dyn FontResolver>,
     ) -> Arc<dyn ImageCache>;
 }
 
@@ -195,20 +218,21 @@ pub trait ImageCache: Sync + Send {
     fn get_cached_image_status(
         &self,
         url: ServoUrl,
-        origin: ImmutableOrigin,
+        origin: &ImmutableOrigin,
         cors_setting: Option<CorsSettings>,
     ) -> ImageCacheResult;
 
-    /// Returns `Some` if the given `image_id` has already been rasterized at the given `size`.
-    /// Otherwise, triggers a new job to perform the rasterization. If a notification
-    /// is needed after rasterization is completed, the `add_rasterization_complete_listener`
+    /// Returns `RasterizationResult::Image` if the given `image_id` has already been rasterized at the given `size`.
+    /// Returns `RasterizationResult::PendingRasterization` if a new job was triggered to perform the rasterization.
+    /// If a notification is needed after rasterization is completed, the `add_rasterization_complete_listener`
     /// API below can be used to add a listener.
+    /// Returns `RasterizationResult::InvalidSvgParameters` if the parameters were invalid & no job was started.
     fn rasterize_vector_image(
         &self,
         image_id: VectorImageId,
         size: DeviceIntSize,
-        svg_id: Option<String>,
-    ) -> Option<RasterImage>;
+        svg_id: Option<Uuid>,
+    ) -> RasterizationResult;
 
     /// Adds a new listener to be notified once the given `image_id` has been rasterized at
     /// the given `size`. The listener will receive a `VectorImageRasterizationComplete`
@@ -223,7 +247,7 @@ pub trait ImageCache: Sync + Send {
     );
 
     /// Removes the rasterized image from the image_cache, identified by the id of the SVG
-    fn evict_rasterized_image(&self, svg_id: &str);
+    fn evict_rasterized_image(&self, svg_id: &Uuid);
 
     /// Removes the completed image from the image_cache, identified by url, origin, and cors
     fn evict_completed_image(
@@ -249,4 +273,10 @@ pub trait ImageCache: Sync + Send {
 
     /// Clear the image cache.
     fn clear(&self);
+
+    /// Takes an encoded image as a buffer of bytes and returns a decoded [`DecodedImage`].
+    fn decode_image(&self, buffer: &[u8]) -> Option<DecodedRasterImage>;
+
+    /// Returns the ImageCodec directly.
+    fn codec(&self) -> Arc<dyn ImageCodec>;
 }

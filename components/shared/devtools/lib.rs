@@ -18,23 +18,22 @@
 
 use core::fmt;
 use std::collections::HashMap;
-use std::fmt::Display;
 use std::net::TcpStream;
-use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use embedder_traits::ConsoleLogLevel;
 use embedder_traits::Theme;
 use http::{HeaderMap, Method};
 use malloc_size_of_derive::MallocSizeOf;
+use net_traits::TlsSecurityInfo;
 use net_traits::http_status::HttpStatus;
 use net_traits::request::Destination;
-use net_traits::{DebugVec, TlsSecurityInfo};
 use profile_traits::mem::ReportsChan;
 use serde::de::{Error, Visitor};
 use serde::{Deserialize, Serialize};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSender;
+pub use servo_base::id::WorkerId;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_url::ServoUrl;
 use uuid::Uuid;
@@ -80,7 +79,7 @@ pub enum ChromeToDevtoolsControlMsg {
     ServerExitMsg,
     /// A network event occurred (request, reply, etc.). The actor with the
     /// provided name should be notified.
-    NetworkEvent(String, NetworkEvent),
+    NetworkEvent(Uuid, NetworkEvent),
     /// Perform a memory report.
     CollectMemoryReport(ReportsChan),
 }
@@ -140,9 +139,19 @@ pub enum ScriptToDevtoolsControlMsg {
     /// Get frame information from script
     CreateFrameActor(GenericSender<String>, PipelineId, FrameInfo),
 
+    /// Get object information from script
+    CreateObjectActor(
+        GenericSender<String>,
+        PipelineId,
+        Option<WorkerId>,
+        DebuggerValue,
+    ),
+
     /// Get environment information from script
     CreateEnvironmentActor(
         GenericSender<String>,
+        PipelineId,
+        Option<WorkerId>,
         EnvironmentInfo,
         Option<String>,
         Option<String>,
@@ -166,7 +175,7 @@ pub struct ObjectPreview {
     pub entries: Option<Vec<(DebuggerValue, DebuggerValue)>>,
     pub own_properties: Option<Vec<PropertyDescriptor>>,
     pub own_properties_length: Option<u32>,
-    pub function: Option<FunctionPreview>,
+    pub function: Option<Box<FunctionPreview>>,
     pub array_length: Option<u32>,
     pub items: Option<Vec<DebuggerValue>>,
 }
@@ -179,10 +188,6 @@ pub struct FunctionPreview {
     pub parameter_names: Vec<String>,
     pub is_async: Option<bool>,
     pub is_generator: Option<bool>,
-}
-
-fn debugger_value_uuid() -> String {
-    Uuid::new_v4().to_string()
 }
 
 struct DebuggerNumberVisitor;
@@ -235,11 +240,12 @@ pub enum DebuggerValue {
     NumberValue(#[serde(deserialize_with = "deserialize_debugger_number")] f64),
     StringValue(String),
     ObjectValue {
-        #[serde(default = "debugger_value_uuid")]
-        uuid: String,
+        actor: Option<String>,
         class: String,
         own_property_length: Option<u32>,
         preview: Option<Box<ObjectPreview>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prototype: Option<Box<DebuggerValue>>,
     },
 }
 
@@ -403,6 +409,14 @@ pub enum DevtoolScriptControlMsg {
     GetDocumentElement(PipelineId, GenericSender<Option<NodeInfo>>),
     /// Retrieve the details of the child nodes of the given node in the given pipeline.
     GetChildren(PipelineId, String, GenericSender<Option<Vec<NodeInfo>>>),
+    /// Find the first node matching a CSS selector under the given node,
+    /// with its ancestors up to that node.
+    QuerySelector(
+        PipelineId,
+        String,
+        String,
+        GenericSender<Option<Vec<NodeInfo>>>,
+    ),
     /// Retrieve the CSS style properties defined in the attribute tag for the given node.
     GetAttributeStyle(PipelineId, String, GenericSender<Option<Vec<NodeStyle>>>),
     /// Retrieve the CSS style properties defined in an stylesheet for the given selector.
@@ -431,6 +445,11 @@ pub enum DevtoolScriptControlMsg {
     ),
     /// Get a unique XPath selector for the node.
     GetXPath(PipelineId, String, GenericSender<String>),
+    /// Get a unique css selector for the node.
+    GetUniqueSelector(PipelineId, String, GenericSender<String>),
+    /// Get the computed background color of the node or
+    /// its nearest ancestor with a non-transparent background.
+    GetBackgroundColor(PipelineId, String, GenericSender<Vec<f32>>),
     /// Get inner/outer HTML on a node.
     GetInnerOrOuterHTML(
         PipelineId,
@@ -466,10 +485,12 @@ pub enum DevtoolScriptControlMsg {
     GoForward(PipelineId),
     /// Direct the given pipeline to reload the current page.
     Reload(PipelineId),
+    /// Retrieve the favicon bytes for the given pipeline.
+    GetFavicon(PipelineId, GenericSender<Option<Vec<u8>>>),
     /// Gets the list of all allowed CSS rules and possible values.
     GetCssDatabase(GenericSender<HashMap<String, CssDatabaseProperty>>),
     /// Simulates a light or dark color scheme for the given pipeline
-    SimulateColorScheme(PipelineId, Theme),
+    SimulateColorScheme(PipelineId, Option<Theme>),
     /// Highlight the given DOM node
     HighlightDomNode(PipelineId, Option<String>),
 
@@ -477,6 +498,7 @@ pub enum DevtoolScriptControlMsg {
         String,
         PipelineId,
         Option<String>,
+        bool,
         GenericSender<EvaluateJSReply>,
     ),
     GetPossibleBreakpoints(u32, GenericSender<Vec<RecommendedBreakpointLocation>>),
@@ -485,9 +507,15 @@ pub enum DevtoolScriptControlMsg {
     Interrupt,
     Resume(Option<String>, Option<String>),
     ListFrames(PipelineId, u32, u32, GenericSender<Vec<String>>),
-    GetEnvironment(String, GenericSender<String>),
+    GetEnvironment(GetEnvironmentRequest, GenericSender<String>),
     Blackbox(u32, BlackboxCoverage),
     Unblackbox(u32, BlackboxCoverage),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub enum GetEnvironmentRequest {
+    Global(PipelineId),
+    Frame(String),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -564,7 +592,7 @@ pub struct HttpRequest {
     pub url: ServoUrl,
     pub method: Method,
     pub headers: HeaderMap,
-    pub body: Option<DebugVec>,
+    pub body: Option<bytes::Bytes>,
     pub pipeline_id: PipelineId,
     pub started_date_time: SystemTime,
     pub time_stamp: i64,
@@ -576,11 +604,20 @@ pub struct HttpRequest {
 }
 
 #[derive(Debug, PartialEq, MallocSizeOf)]
+pub struct HttpResponseBody {
+    pub data: bytes::Bytes,
+    pub truncated: bool,
+    /// Total number of (decompressed) bytes received from the network,
+    /// including any bytes that were dropped due to the truncation limit.
+    /// When `truncated` is false this equals `data.len()`.
+    pub content_size: usize,
+}
+
+#[derive(Debug, PartialEq, MallocSizeOf)]
 pub struct HttpResponse {
-    #[ignore_malloc_size_of = "Http type"]
     pub headers: Option<HeaderMap>,
     pub status: HttpStatus,
-    pub body: Option<DebugVec>,
+    pub body: Option<HttpResponseBody>,
     pub from_cache: bool,
     pub pipeline_id: PipelineId,
     pub browsing_context_id: BrowsingContextId,
@@ -632,21 +669,6 @@ impl StartedTimelineMarker {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
-pub struct WorkerId(pub Uuid);
-impl Display for WorkerId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-impl FromStr for WorkerId {
-    type Err = uuid::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(Self(s.parse()?))
-    }
-}
-
 #[derive(Debug, Deserialize, Serialize, MallocSizeOf)]
 #[serde(rename_all = "camelCase")]
 pub struct CssDatabaseProperty {

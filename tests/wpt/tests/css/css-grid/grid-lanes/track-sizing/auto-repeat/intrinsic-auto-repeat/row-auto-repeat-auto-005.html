@@ -8,13 +8,13 @@
 .grid-lanes {
     display: grid-lanes;
     background: gray;
-    flow-tolerance: 0;
+    fit-tolerance: 0;
+    grid-template-rows: auto auto;
     /*
       This is not currently a valid track definition and will fall back to
-      none.
+      the earlier definition.
     */
     grid-template-rows: auto repeat(auto-fill, auto) auto;
-    grid-lanes-direction: row;
     width: 300px;
     height: 300px;
 }

@@ -7,11 +7,9 @@
 # option. This file may not be copied, modified, or distributed
 # except according to those terms.
 
-import configparser
 import fnmatch
 import functools
 import glob
-import io
 import itertools
 import json
 import os
@@ -19,14 +17,13 @@ import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
-from typing import Any, TypedDict, LiteralString
-from collections.abc import Iterator, Callable
+import tomllib
 import types
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import Any, LiteralString, TypedDict
 
 import colorama
-import wpt.manifestupdate
-import tomllib
 
 from .licenseck import APACHE, COPYRIGHT, MPL, OLD_MPL, licenses_toml
 from .linting_report import GitHubAnnotationManager
@@ -38,9 +35,12 @@ WPT_CONFIG_INI_PATH = os.path.join(WPT_PATH, "config.ini")
 # regex source https://stackoverflow.com/questions/6883049/
 URL_REGEX = re.compile(rb"https?://(?:[-\w.]|(?:%[\da-fA-F]{2}))+")
 UTF8_URL_REGEX = re.compile(r"https?://(?:[-\w.]|(?:%[\da-fA-F]{2}))+")
+ERROR_REGEX = re.compile(r"Error::\w+\(None\)")
 CARGO_LOCK_FILE = os.path.join(TOPDIR, "Cargo.lock")
 CARGO_DENY_CONFIG_FILE = os.path.join(TOPDIR, "deny.toml")
 ROOT_CARGO_TOML = os.path.join(TOPDIR, "Cargo.toml")
+
+ERROR_CRATES_TO_CHECK = ["script", "script_bindings", "script_webgpu"]
 
 ERROR_RAW_URL_IN_RUSTDOC = "Found raw link in rustdoc. Please escape it with angle brackets or use a markdown link."
 
@@ -116,15 +116,14 @@ WEBIDL_STANDARDS = [
     b"//developer.mozilla.org/en-US/docs/Web/API",
     b"//dev.w3.org/2006/webapi",
     b"//dev.w3.org/csswg",
-    b"//dev.w3.org/fxtf",
     b"//dvcs.w3.org/hg",
     b"//www.w3.org/TR/trusted-types/",
     b"//www.w3.org/TR/credential-management",
     b"//www.w3.org/TR/geolocation",
+    b"//www.w3.org/TR/service-workers",
     b"//dom.spec.whatwg.org",
     b"//drafts.csswg.org",
     b"//drafts.css-houdini.org",
-    b"//drafts.fxtf.org",
     b"//console.spec.whatwg.org",
     b"//encoding.spec.whatwg.org",
     b"//fetch.spec.whatwg.org",
@@ -501,11 +500,23 @@ def run_cargo_deny_lints() -> Iterator[tuple[str, int, str]]:
 
     errors = []
     for line in result.stderr.splitlines():
-        error_fields = json.loads(str(line))["fields"]
+        # Ignore empty lines. This is only relevant when `cargo-deny` crashed and we need to below print
+        # what the corrupt line is.
+        if not line.strip():
+            continue
+        try:
+            error_fields = json.loads(line)["fields"]
+        except json.JSONDecodeError as e:
+            # This can happen when `cargo-deny` crashes itself and doesn't produce any output
+            # If we don't catch the exception, we would get no output at all to debug the failure.
+            print(f"Failed to decode {line} as JSON")
+            raise e
         error_code = error_fields.get("code", "unknown")
         error_severity = error_fields.get("severity", "unknown")
         message = error_fields.get("message", "")
         labels = error_fields.get("labels", [])
+        advisory = error_fields.get("advisory")
+        advisory_id = advisory.get("id") if isinstance(advisory, dict) else None
 
         span = ""
         line = 1
@@ -532,6 +543,8 @@ def run_cargo_deny_lints() -> Iterator[tuple[str, int, str]]:
         # This detects any other problem, typically caused by an unnecessary exception
         # in the deny.toml file.
         elif error_severity in ["warning", "error"]:
+            if advisory_id:
+                message = f"{advisory_id}: {message}"
             errors.append((CARGO_DENY_CONFIG_FILE, line, f"{message}: {span}"))
 
     # If there are no known errors but cargo-deny still failed, ensure test-tidy also fails.
@@ -552,6 +565,7 @@ def check_toml(file_name: str, lines: list[bytes]) -> Iterator[tuple[int, str]]:
     if not file_name.endswith("Cargo.toml"):
         return
     ok_licensed = False
+    lints_inherited = False
     decoded_lines = [line.decode("utf-8") for line in lines]
     for idx, line in enumerate(decoded_lines):
         if idx == 0 and "[workspace]" in line:
@@ -563,8 +577,18 @@ def check_toml(file_name: str, lines: list[bytes]) -> Iterator[tuple[int, str]]:
             ok_licensed |= license_line in line
         if "license.workspace" in line:
             ok_licensed = True
+        if "[lints]" in line and len(decoded_lines) > idx + 1 and decoded_lines[idx + 1].startswith("workspace = true"):
+            lints_inherited = True
     if not ok_licensed:
         yield (0, ".toml file should contain a valid license.")
+    if (
+        not any(file_name.startswith(folder) for folder in ["./support/crown/", "./ffi/capi/"])
+        # Required for the tests of tidy itself, where we don't want to lint any of the `Cargo.toml`
+        # except for the `Cargo.toml` for this specific check, which are in `lints-configuration/`.
+        and ("/tests/" not in file_name or "lints-configuration" in file_name)
+        and not lints_inherited
+    ):
+        yield (0, ".toml file should turn on lints from workspace.")
 
     normalized_file_name = os.path.abspath(file_name)
     if normalized_file_name != ROOT_CARGO_TOML:
@@ -722,7 +746,7 @@ def check_shell(file_name: str, lines: list[bytes]) -> Iterator[tuple[int, str]]
         yield (line, f"shellcheck SC{code}: {message}")
 
 
-def check_rust(file_name: str, lines: list[bytes]) -> Iterator[tuple[int, str]]:
+def check_rust(file_name: str, lines: list[bytes], error_exceptions: dict[Any, int] = {}) -> Iterator[tuple[int, str]]:
     if (
         not file_name.endswith(".rs")
         or file_name.endswith(".mako.rs")
@@ -730,6 +754,9 @@ def check_rust(file_name: str, lines: list[bytes]) -> Iterator[tuple[int, str]]:
         or file_name.endswith(os.path.join("unit", "style", "stylesheets.rs"))
     ):
         return
+
+    errors_without_messages = 0
+    check_errors = any([f"/{crate}/" in file_name for crate in ERROR_CRATES_TO_CHECK])
 
     for idx, line in enumerate(map(lambda line: line.decode("utf-8"), lines)):
         for match in re.finditer(r"(;|\s|^)//\w", line):
@@ -751,6 +778,23 @@ def check_rust(file_name: str, lines: list[bytes]) -> Iterator[tuple[int, str]]:
         for pattern, message in rules:
             for match in re.finditer(pattern, line):
                 yield (idx + 1, message.format(*match.groups(), **match.groupdict()))
+
+        if check_errors and re.search(ERROR_REGEX, line):
+            errors_without_messages += 1
+
+    allowed_exceptions = error_exceptions.get(file_name, 0)
+    if errors_without_messages > allowed_exceptions:
+        new_uses = errors_without_messages - allowed_exceptions
+        yield (
+            0,
+            f"{new_uses} new uses of Error enum without error messages; please add missing error messages.",
+        )
+    elif errors_without_messages < allowed_exceptions:
+        yield (
+            0,
+            "Uses of Error enum without error messages is lower than allowed exceptions; great job! "
+            f"Please reduce allowed exceptions in error_message_exceptions.txt to {errors_without_messages}.",
+        )
 
 
 def check_webidl_spec(file_name: str, contents: bytes) -> Iterator[tuple[int, str]]:
@@ -780,34 +824,6 @@ def check_webidl_spec(file_name: str, contents: bytes) -> Iterator[tuple[int, st
         if contents.find(i) != -1:
             return
     yield (0, "No specification link found.")
-
-
-def check_that_manifests_exist() -> Iterator[tuple[str, int, str]]:
-    # Determine the metadata and test directories from the configuration file.
-    metadata_dirs = []
-    config = configparser.ConfigParser()
-    config.read(WPT_CONFIG_INI_PATH)
-    for key in config:
-        if key.startswith("manifest:"):
-            metadata_dirs.append(os.path.join("./tests/wpt/", config[key]["metadata"]))
-
-    for directory in metadata_dirs:
-        manifest_path = os.path.join(TOPDIR, directory, "MANIFEST.json")
-        if not os.path.isfile(manifest_path):
-            yield (WPT_CONFIG_INI_PATH, 0, f"Path in config was not found: {manifest_path}")
-
-
-def check_that_manifests_are_clean() -> Iterator[tuple[str, int, str]]:
-    from wptrunner import wptlogging
-
-    print("\r ➤  Checking WPT manifests for cleanliness...")
-    output_stream = io.StringIO("")
-    logger = wptlogging.setup({}, {"mach": output_stream})
-    if wpt.manifestupdate.update(check_clean=True, logger=logger):
-        for line in output_stream.getvalue().splitlines():
-            if "ERROR" in line:
-                yield (WPT_CONFIG_INI_PATH, 0, line)
-        yield (WPT_CONFIG_INI_PATH, 0, "WPT manifest is dirty. Run `./mach update-manifest`.")
 
 
 def lint_wpt_test_files() -> Iterator[tuple[str, int, str]]:
@@ -854,12 +870,6 @@ def run_wpt_lints(only_changed_files: bool) -> Iterator[tuple[str, int, str]]:
             print("\r ➤  Skipping WPT lint checks, because no relevant files changed.")
             return
 
-    manifests_exist_errors = list(check_that_manifests_exist())
-    if manifests_exist_errors:
-        yield from manifests_exist_errors
-        return
-
-    yield from check_that_manifests_are_clean()
     yield from lint_wpt_test_files()
     yield from check_flake8_lints()
 
@@ -928,8 +938,13 @@ def check_config_file(config_file: LiteralString, print_text: bool = True) -> It
     skip_dirs = ["./target", "./tests", "./support/crown/target"]
     invalid_dirs = [d for d in exclude_dirs if not os.path.isdir(d) and not any(s in d for s in skip_dirs)]
 
-    # Check for invalid listed ignored files
-    invalid_files = [f for f in exclude.get("files", []) if not os.path.exists(f)]
+    # Check for invalid listed ignored files, but ignore any file listed in the skipped
+    # directories -- these kinds of file are typically generated automatically.
+    invalid_files = [
+        file
+        for file in exclude.get("files", [])
+        if not os.path.exists(file) and not any(skip_dir in file for skip_dir in skip_dirs)
+    ]
 
     current_table = ""
     for idx, line in enumerate(lines):
@@ -1066,13 +1081,18 @@ def scan(only_changed_files: bool = False, progress: bool = False, github_annota
     directory_errors = check_directory_files(config["check_ext"])
     # standard checks
     files_to_check = filter_files(".", only_changed_files, progress)
+    error_message_exceptions = {}
+    with open(os.path.join(os.path.dirname(__file__), "error_message_exceptions.txt")) as f:
+        for line in f.readlines():
+            (path, allowed) = line.split(" ")
+            error_message_exceptions[path] = int(allowed)
     checking_functions: tuple[CheckingFunction, ...] = (check_webidl_spec,)
     line_checking_functions: tuple[LineCheckingFunction, ...] = (
         check_license,
         check_by_line,
         check_toml,
         check_shell,
-        check_rust,
+        lambda file_name, lines: check_rust(file_name, lines, error_message_exceptions),
         check_spec,
         check_modeline,
         check_feature_annotation,
@@ -1086,7 +1106,13 @@ def scan(only_changed_files: bool = False, progress: bool = False, github_annota
 
     # chain all the iterators
     errors = itertools.chain(
-        config_errors, directory_errors, file_errors, python_errors, python_type_check, wpt_errors, cargo_lock_errors
+        config_errors,
+        directory_errors,
+        file_errors,
+        python_errors,
+        python_type_check,
+        wpt_errors,
+        cargo_lock_errors,
     )
 
     colorama.init()

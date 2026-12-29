@@ -14,6 +14,7 @@ use layout_api::{
 };
 use net_traits::image_cache::{
     Image as CachedImage, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, PendingImageId,
+    RasterizationResult,
 };
 use net_traits::request::InternalRequest;
 use parking_lot::{Mutex, RwLock};
@@ -25,6 +26,9 @@ use style::context::SharedStyleContext;
 use style::dom::OpaqueNode;
 use style::values::computed::color::Color;
 use style::values::computed::image::{Gradient, Image};
+use style_traits::DevicePixel;
+use uuid::Uuid;
+use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
@@ -56,6 +60,9 @@ pub(crate) struct LayoutContext<'a> {
     /// The minimum size a job needs to be to be counted when determining if the number of
     /// jobs exceeds [`Self::parallelism_job_count_minimum`].
     pub parallelism_job_size_minimum: usize,
+
+    /// The device dimensions on which this layout is running, in device pixels.
+    pub device_size: Size2D<f32, DevicePixel>,
 }
 
 impl LayoutContext<'_> {
@@ -79,6 +86,7 @@ pub enum ResolvedImage<'a> {
     Image {
         image: CachedImage,
         size: DeviceSize,
+        url: ServoUrl,
     },
 }
 
@@ -159,7 +167,7 @@ impl ImageResolver {
         // Check for available image or start tracking.
         let cache_result =
             self.image_cache
-                .get_cached_image_status(url.clone(), self.origin.clone(), None);
+                .get_cached_image_status(url.clone(), &self.origin, None);
 
         match cache_result {
             ImageCacheResult::Available(img_or_meta) => {
@@ -250,21 +258,41 @@ impl ImageResolver {
         image_id: PendingImageId,
         size: DeviceIntSize,
         node: OpaqueNode,
-        svg_id: Option<String>,
+        svg_id: Option<Uuid>,
     ) -> Option<RasterImage> {
-        let result = self
+        match self
             .image_cache
-            .rasterize_vector_image(image_id, size, svg_id);
-        if result.is_none() {
-            self.pending_rasterization_images
-                .lock()
-                .push(PendingRasterizationImage {
-                    id: image_id,
-                    node: node.into(),
-                    size,
-                });
+            .rasterize_vector_image(image_id, size, svg_id)
+        {
+            RasterizationResult::Image(raster_image) => Some(raster_image),
+            RasterizationResult::PendingRasterization => {
+                self.pending_rasterization_images
+                    .lock()
+                    .push(PendingRasterizationImage {
+                        id: image_id,
+                        node: node.into(),
+                        size,
+                    });
+                None
+            },
+            RasterizationResult::InvalidSvgParameters => None,
         }
-        result
+    }
+
+    /// Resolve a cached image to a WebRender [`ImageKey`]
+    pub(crate) fn image_key_from_cached_image(
+        &self,
+        image: &CachedImage,
+        size: DeviceIntSize,
+        node: Option<OpaqueNode>,
+    ) -> Option<ImageKey> {
+        match image {
+            CachedImage::Raster(raster_image) => raster_image.id,
+            CachedImage::Vector(vector_image) => node.and_then(|node| {
+                self.rasterize_vector_image(vector_image.id, size, node, vector_image.svg_id)
+                    .and_then(|rasterized_image| rasterized_image.id)
+            }),
+        }
     }
 
     pub(crate) fn queue_svg_element_for_serialization(&self, element: ServoLayoutNode<'_>) {
@@ -302,7 +330,11 @@ impl ImageResolver {
                 )?;
                 let metadata = image.metadata();
                 let size = Size2D::new(metadata.width, metadata.height).to_f32();
-                Ok(ResolvedImage::Image { image, size })
+                Ok(ResolvedImage::Image {
+                    image,
+                    size,
+                    url: image_url.clone().into(),
+                })
             },
             Image::ImageSet(image_set) => {
                 image_set
@@ -314,6 +346,7 @@ impl ImageResolver {
                             .map(|info| match info {
                                 ResolvedImage::Image {
                                     image: cached_image,
+                                    url,
                                     ..
                                 } => {
                                     // From <https://drafts.csswg.org/css-images-4/#image-set-notation>:
@@ -337,6 +370,7 @@ impl ImageResolver {
                                     ResolvedImage::Image {
                                         image: cached_image,
                                         size,
+                                        url,
                                     }
                                 },
                                 _ => info,

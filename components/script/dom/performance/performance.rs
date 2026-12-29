@@ -12,6 +12,7 @@ use js::jsval::NullValue;
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
 use script_bindings::codegen::GenericBindings::PerformanceBinding::PerformanceMarkOptions;
+use script_bindings::codegen::GenericBindings::PerformanceEntryBinding::PerformanceEntryMethods;
 use script_bindings::codegen::GenericBindings::PerformanceMarkBinding::PerformanceMarkMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::codegen::GenericUnionTypes::StringOrPerformanceMeasureOptions;
@@ -23,11 +24,10 @@ use super::performanceentry::{EntryType, PerformanceEntry};
 use super::performancemark::PerformanceMark;
 use super::performancemeasure::PerformanceMeasure;
 use super::performancenavigation::PerformanceNavigation;
-use super::performancenavigationtiming::PerformanceNavigationTiming;
 use super::performanceobserver::PerformanceObserver as DOMPerformanceObserver;
 use crate::dom::PERFORMANCE_TIMING_ATTRIBUTES;
 use crate::dom::bindings::codegen::Bindings::PerformanceBinding::{
-    DOMHighResTimeStamp, PerformanceEntryList as DOMPerformanceEntryList, PerformanceMethods,
+    DOMHighResTimeStamp, PerformanceMethods,
 };
 use crate::dom::bindings::codegen::UnionTypes::StringOrDouble;
 use crate::dom::bindings::error::{Error, Fallible};
@@ -35,26 +35,28 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
-use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::performance::performancetiming::PerformanceTiming;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 /// Implementation of a list of PerformanceEntry items shared by the
 /// Performance and PerformanceObserverEntryList interfaces implementations.
 #[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) struct PerformanceEntryList {
     /// <https://w3c.github.io/performance-timeline/#dfn-performance-entry-buffer>
-    entries: DOMPerformanceEntryList,
+    entries: Vec<Dom<PerformanceEntry>>,
 }
 
 impl PerformanceEntryList {
-    pub(crate) fn new(entries: DOMPerformanceEntryList) -> Self {
-        PerformanceEntryList { entries }
+    pub(crate) fn new(entries: Vec<DomRoot<PerformanceEntry>>) -> Self {
+        PerformanceEntryList {
+            entries: entries.into_iter().map(|entry| entry.as_traced()).collect(),
+        }
     }
 
     /// <https://www.w3.org/TR/performance-timeline/#dfn-filter-buffer-map-by-name-and-type>
@@ -67,12 +69,12 @@ impl PerformanceEntryList {
             .entries
             .iter()
             .filter(|e| {
-                name.as_ref().is_none_or(|name_| *e.name() == *name_) &&
+                name.as_ref().is_none_or(|name_| e.Name() == *name_) &&
                     entry_type
                         .as_ref()
                         .is_none_or(|type_| e.entry_type() == *type_)
             })
-            .cloned()
+            .map(|entry| entry.as_rooted())
             .collect::<Vec<DomRoot<PerformanceEntry>>>();
 
         // Step 6. Sort results's entries in chronological order with respect to startTime
@@ -92,7 +94,7 @@ impl PerformanceEntryList {
         entry_type: EntryType,
     ) {
         self.entries.retain(|e| {
-            e.entry_type() != entry_type || name.as_ref().is_some_and(|name_| e.name() != name_)
+            e.entry_type() != entry_type || name.as_ref().is_some_and(|name_| e.Name() != *name_)
         });
     }
 
@@ -104,23 +106,15 @@ impl PerformanceEntryList {
         self.entries
             .iter()
             .rev()
-            .find(|e| e.entry_type() == entry_type && *e.name() == name)
+            .find(|e| e.entry_type() == entry_type && e.Name() == name)
             .and_then(|entry| entry.start_time())
     }
 }
 
-impl IntoIterator for PerformanceEntryList {
-    type Item = DomRoot<PerformanceEntry>;
-    type IntoIter = ::std::vec::IntoIter<DomRoot<PerformanceEntry>>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.into_iter()
-    }
-}
-
 #[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct PerformanceObserver {
-    observer: DomRoot<DOMPerformanceObserver>,
+    observer: Dom<DOMPerformanceObserver>,
     entry_types: Vec<EntryType>,
 }
 
@@ -143,11 +137,22 @@ pub(crate) struct Performance {
     /// <https://w3c.github.io/resource-timing/#performance-resource-timing-buffer-full-event-pending-flag>
     resource_timing_buffer_pending_full_event: Cell<bool>,
     /// <https://w3c.github.io/resource-timing/#performance-resource-timing-secondary-buffer>
-    resource_timing_secondary_entries: DomRefCell<VecDeque<DomRoot<PerformanceEntry>>>,
+    resource_timing_secondary_entries: DomRefCell<VecDeque<Dom<PerformanceEntry>>>,
+    /// The buffer index of the navigation timing entry.
+    navigation_entry_index: Cell<Option<usize>>,
+    /// Whether the navigation timing entry has already been queued for
+    /// observers.
+    navigation_entry_queued: Cell<bool>,
+    timing: Dom<PerformanceTiming>,
+    navigation: Dom<PerformanceNavigation>,
 }
 
 impl Performance {
-    fn new_inherited(time_origin: CrossProcessInstant) -> Performance {
+    fn new_inherited(
+        time_origin: CrossProcessInstant,
+        timing: &PerformanceTiming,
+        navigation: &PerformanceNavigation,
+    ) -> Performance {
         Performance {
             eventtarget: EventTarget::new_inherited(),
             buffer: DomRefCell::new(PerformanceEntryList::new(Vec::new())),
@@ -158,18 +163,28 @@ impl Performance {
             resource_timing_buffer_current_size: Cell::new(0),
             resource_timing_buffer_pending_full_event: Cell::new(false),
             resource_timing_secondary_entries: DomRefCell::new(VecDeque::new()),
+            navigation_entry_index: Cell::new(None),
+            navigation_entry_queued: Cell::new(false),
+            timing: Dom::from_ref(timing),
+            navigation: Dom::from_ref(navigation),
         }
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         navigation_start: CrossProcessInstant,
-        can_gc: CanGc,
     ) -> DomRoot<Performance> {
+        let timing = PerformanceTiming::new(cx, global);
+        let navigation = PerformanceNavigation::new(cx, global);
         reflect_dom_object(
-            Box::new(Performance::new_inherited(navigation_start)),
+            cx,
+            Box::new(Performance::new_inherited(
+                navigation_start,
+                &timing,
+                &navigation,
+            )),
             global,
-            can_gc,
         )
     }
 
@@ -197,6 +212,8 @@ impl Performance {
     pub(crate) fn clear_and_disable_performance_entry_buffer(&self) {
         let mut buffer = self.buffer.borrow_mut();
         buffer.entries.clear();
+        self.navigation_entry_index.set(None);
+        self.navigation_entry_queued.set(false);
         self.resource_timing_buffer_size_limit.set(0);
     }
 
@@ -215,7 +232,7 @@ impl Performance {
             Some(p) => observers[p].entry_types = entry_types,
             // Otherwise, we create and insert the new PerformanceObserver.
             None => observers.push(PerformanceObserver {
-                observer: DomRoot::from_ref(observer),
+                observer: Dom::from_ref(observer),
                 entry_types,
             }),
         };
@@ -229,17 +246,19 @@ impl Performance {
     ) {
         if buffered {
             let buffer = self.buffer.borrow();
-            let mut new_entries = buffer.get_entries_by_name_and_type(None, Some(entry_type));
-            if !new_entries.is_empty() {
-                let mut obs_entries = observer.entries();
-                obs_entries.append(&mut new_entries);
-                observer.set_entries(obs_entries);
+            let new_entries = buffer.get_entries_by_name_and_type(None, Some(entry_type));
+            // The navigation timing entry is replaced at the end of the response,
+            // so do not prefill observers with the early received entries.
+            let navigation_entry_ready =
+                entry_type != EntryType::Navigation || self.navigation_entry_queued.get();
+            if navigation_entry_ready && !new_entries.is_empty() {
+                let new_entries = new_entries.into_iter().map(|entry| entry.as_traced());
+                observer.entries_mut().extend(new_entries);
             }
 
             if !self.pending_notification_observers_task.get() {
                 self.pending_notification_observers_task.set(true);
-                let global = &self.global();
-                let owner = Trusted::new(&*global.performance());
+                let owner = Trusted::new(self);
                 self.global()
                     .task_manager()
                     .performance_timeline_task_source()
@@ -260,7 +279,7 @@ impl Performance {
             },
             // Otherwise, we create and insert the new PerformanceObserver.
             None => observers.push(PerformanceObserver {
-                observer: DomRoot::from_ref(observer),
+                observer: Dom::from_ref(observer),
                 entry_types: vec![entry_type],
             }),
         };
@@ -277,6 +296,24 @@ impl Performance {
         observers.remove(index);
     }
 
+    /// Queue a low priority task to notify the observers about newly queued
+    /// entries.
+    fn queue_observer_notification_task(&self) {
+        if self.pending_notification_observers_task.get() {
+            return;
+        }
+
+        self.pending_notification_observers_task.set(true);
+
+        let owner = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .performance_timeline_task_source()
+            .queue(task!(notify_performance_observers: move |cx| {
+                owner.root().notify_observers(cx);
+            }));
+    }
+
     /// Queue a notification for each performance observer interested in
     /// this type of performance entry and queue a low priority task to
     /// notify the observers if no other notification task is already queued.
@@ -285,10 +322,10 @@ impl Performance {
     /// <https://w3c.github.io/performance-timeline/#queue-a-performanceentry>
     /// Also this algorithm has been extented according to :
     /// <https://w3c.github.io/resource-timing/#sec-extensions-performance-interface>
-    pub(crate) fn queue_entry(&self, entry: &PerformanceEntry) -> Option<usize> {
+    pub(crate) fn queue_entry(&self, entry: &PerformanceEntry) {
         // https://w3c.github.io/performance-timeline/#dfn-determine-eligibility-for-adding-a-performance-entry
         if entry.entry_type() == EntryType::Resource && !self.should_queue_resource_entry(entry) {
-            return None;
+            return;
         }
 
         // Steps 1-3.
@@ -306,33 +343,78 @@ impl Performance {
 
         // Step 4.
         // add the new entry to the buffer.
-        self.buffer
-            .borrow_mut()
-            .entries
-            .push(DomRoot::from_ref(entry));
+        self.buffer.borrow_mut().entries.push(Dom::from_ref(entry));
 
-        let entry_last_index = self.buffer.borrow_mut().entries.len() - 1;
+        // Steps 5-6.
+        self.queue_observer_notification_task();
+    }
 
-        // Step 5.
-        // If there is already a queued notification task, we just bail out.
-        if self.pending_notification_observers_task.get() {
-            return None;
+    /// Add the current document's navigation timing entry to the performance
+    /// entry buffer without notifying observers.
+    ///
+    /// <https://w3c.github.io/navigation-timing/#dfn-create-the-navigation-timing-entry>
+    pub(crate) fn add_navigation_entry(&self, entry: &PerformanceEntry) {
+        debug_assert!(entry.entry_type() == EntryType::Navigation);
+
+        let index = {
+            let mut buffer = self.buffer.borrow_mut();
+            buffer.entries.push(Dom::from_ref(entry));
+            buffer.entries.len() - 1
+        };
+
+        self.navigation_entry_index.set(Some(index));
+        self.navigation_entry_queued.set(false);
+    }
+
+    /// Queue the document's navigation timing entry for observers.
+    ///
+    /// The entry was already added to the performance entry buffer when the
+    /// document was created, so this only notifies observers.
+    ///
+    /// <https://w3c.github.io/navigation-timing/#dfn-queue-the-navigation-timing-entry>
+    pub(crate) fn queue_navigation_entry(&self) {
+        if self.navigation_entry_queued.get() {
+            return;
         }
 
-        // Step 6.
-        // Queue a new notification task.
-        self.pending_notification_observers_task.set(true);
+        let Some(index) = self.navigation_entry_index.get() else {
+            return;
+        };
+        let entry = {
+            let buffer = self.buffer.borrow();
+            buffer
+                .entries
+                .get(index)
+                .filter(|entry| entry.entry_type() == EntryType::Navigation)
+                .map(|entry| entry.as_rooted())
+                .or_else(|| {
+                    buffer
+                        .entries
+                        .iter()
+                        .rev()
+                        .find(|entry| entry.entry_type() == EntryType::Navigation)
+                        .map(|entry| entry.as_rooted())
+                })
+        };
+        let Some(entry) = entry else {
+            return;
+        };
+        self.navigation_entry_queued.set(true);
 
-        let global = &self.global();
-        let owner = Trusted::new(&*global.performance());
-        self.global()
-            .task_manager()
-            .performance_timeline_task_source()
-            .queue(task!(notify_performance_observers: move |cx| {
-                owner.root().notify_observers(cx);
-            }));
+        let mut entry_was_queued = false;
+        for observer in self
+            .observers
+            .borrow()
+            .iter()
+            .filter(|o| o.entry_types.contains(&EntryType::Navigation))
+        {
+            observer.observer.queue_entry(&entry);
+            entry_was_queued = true;
+        }
 
-        Some(entry_last_index)
+        if entry_was_queued {
+            self.queue_observer_notification_task();
+        }
     }
 
     /// Observers notifications task.
@@ -374,16 +456,13 @@ impl Performance {
         // Step 1. While resource timing secondary buffer is not empty and can add resource timing entry returns true, run the following substeps:
         while self.can_add_resource_timing_entry() {
             // Step 1.1. Let entry be the oldest PerformanceResourceTiming in resource timing secondary buffer.
-            let entry = self
+            if let Some(ref entry) = self
                 .resource_timing_secondary_entries
                 .borrow_mut()
-                .pop_front();
-            if let Some(ref entry) = entry {
+                .pop_front()
+            {
                 // Step 1.2. Add entry to the end of performance entry buffer.
-                self.buffer
-                    .borrow_mut()
-                    .entries
-                    .push(DomRoot::from_ref(entry));
+                self.buffer.borrow_mut().entries.push(Dom::from_ref(entry));
                 // Step 1.3. Increment resource timing buffer current size by 1.
                 self.resource_timing_buffer_current_size
                     .set(self.resource_timing_buffer_current_size.get() + 1);
@@ -444,17 +523,11 @@ impl Performance {
         // Step 3. Add new entry to the resource timing secondary buffer.
         self.resource_timing_secondary_entries
             .borrow_mut()
-            .push_back(DomRoot::from_ref(entry));
+            .push_back(Dom::from_ref(entry));
 
         // Step 4. Increase resource timing secondary buffer current size by 1.
         //   This is tracked automatically via `.len()`.
         false
-    }
-
-    pub(crate) fn update_entry(&self, index: usize, entry: &PerformanceEntry) {
-        if let Some(e) = self.buffer.borrow_mut().entries.get_mut(index) {
-            *e = DomRoot::from_ref(entry);
-        }
     }
 
     /// <https://w3c.github.io/user-timing/#convert-a-name-to-a-timestamp>
@@ -535,21 +608,13 @@ impl Performance {
 
 impl PerformanceMethods<crate::DomTypeHolder> for Performance {
     /// <https://w3c.github.io/navigation-timing/#dom-performance-timing>
-    fn Timing(&self) -> DomRoot<PerformanceNavigationTiming> {
-        let entries = self.GetEntriesByType(DOMString::from("navigation"));
-        if !entries.is_empty() {
-            return DomRoot::from_ref(
-                entries[0]
-                    .downcast::<PerformanceNavigationTiming>()
-                    .unwrap(),
-            );
-        }
-        unreachable!("Are we trying to expose Performance.timing in workers?");
+    fn Timing(&self) -> DomRoot<PerformanceTiming> {
+        DomRoot::from_ref(&*self.timing)
     }
 
     /// <https://w3c.github.io/navigation-timing/#dom-performance-navigation>
     fn Navigation(&self) -> DomRoot<PerformanceNavigation> {
-        PerformanceNavigation::new(&self.global(), CanGc::deprecated_note())
+        DomRoot::from_ref(&*self.navigation)
     }
 
     /// <https://w3c.github.io/hr-time/#dom-performance-now>
@@ -606,7 +671,7 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
         &self,
         cx: &mut JSContext,
         mark_name: DOMString,
-        mark_options: RootedTraceableBox<PerformanceMarkOptions>,
+        mark_options: &PerformanceMarkOptions,
     ) -> Fallible<DomRoot<PerformanceMark>> {
         // Step 1. Run the PerformanceMark constructor and let entry be the newly created object.
         let entry =
@@ -756,6 +821,7 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
         // The resulting duration value MAY be negative.
 
         let entry = PerformanceMeasure::new(
+            cx,
             &self.global(),
             measure_name,
             start_time,
@@ -770,7 +836,7 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
             !options.detail.get().is_null_or_undefined()
         {
             // Step 9.1.1. Let record be the result of calling the StructuredSerialize algorithm on startOrMeasureOptions’s detail.
-            let record = structuredclone::write(cx, options.detail.handle(), None)?;
+            let record = structuredclone::write(cx, options.detail.as_handle_value(), None)?;
 
             // Step 9.1.2. Set entry’s detail to the result of calling the StructuredDeserialize algorithm on record and the current realm.
             structuredclone::read(cx, &self.global(), record, detail.handle_mut())?;

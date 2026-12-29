@@ -2,25 +2,28 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::borrow::Cow;
+
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::JSVal;
 use js::rust::{HandleObject, HandleValue, MutableHandleValue};
 use script_bindings::cell::DomRefCell;
-use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::reflect_dom_object_with_proto;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
-use crate::dom::bindings::codegen::Bindings::MessageEventBinding;
-use crate::dom::bindings::codegen::Bindings::MessageEventBinding::MessageEventMethods;
+use crate::dom::bindings::codegen::Bindings::MessageEventBinding::{
+    MessageEventInit, MessageEventMethods,
+};
 use crate::dom::bindings::codegen::UnionTypes::WindowProxyOrMessagePortOrServiceWorker;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::frozenarray::CachedFrozenArray;
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::root::{AsHandleValue, Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
-use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
@@ -58,11 +61,10 @@ pub(crate) struct MessageEvent {
     event: Event,
     #[ignore_malloc_size_of = "mozjs"]
     data: Heap<JSVal>,
-    origin: DomRefCell<DOMString>,
+    origin: DomRefCell<TracedDOMString>,
     source: DomRefCell<Option<SrcObject>>,
-    lastEventId: DomRefCell<DOMString>,
+    lastEventId: DomRefCell<TracedDOMString>,
     ports: DomRefCell<Vec<Dom<MessagePort>>>,
-    #[ignore_malloc_size_of = "mozjs"]
     frozen_ports: CachedFrozenArray,
 }
 
@@ -78,8 +80,8 @@ impl MessageEvent {
             event: Event::new_inherited(),
             data: Heap::default(),
             source: DomRefCell::new(source.map(|source| source.into())),
-            origin: DomRefCell::new(origin),
-            lastEventId: DomRefCell::new(lastEventId),
+            origin: DomRefCell::new(origin.traced()),
+            lastEventId: DomRefCell::new(lastEventId.traced()),
             ports: DomRefCell::new(
                 ports
                     .into_iter()
@@ -114,7 +116,7 @@ impl MessageEvent {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new_initialized(
         cx: &mut JSContext,
         global: &GlobalScope,
@@ -131,13 +133,13 @@ impl MessageEvent {
             lastEventId,
             ports,
         ));
-        let ev = reflect_dom_object_with_proto_and_cx(ev, global, proto, cx);
+        let ev = reflect_dom_object_with_proto(cx, ev, global, proto);
         ev.data.set(data.get());
 
         ev
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
@@ -165,7 +167,7 @@ impl MessageEvent {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new_with_proto(
         cx: &mut JSContext,
         global: &GlobalScope,
@@ -201,7 +203,7 @@ impl MessageEvent {
         target: &EventTarget,
         scope: &GlobalScope,
         message: HandleValue,
-        origin: Option<&str>,
+        origin: Option<Cow<'_, str>>,
         source: Option<&WindowProxy>,
         ports: Vec<DomRoot<MessagePort>>,
     ) {
@@ -212,7 +214,7 @@ impl MessageEvent {
             false,
             false,
             message,
-            DOMString::from(origin.unwrap_or("")),
+            origin.map(|origin| origin.into()).unwrap_or_default(),
             source
                 .map(|source| {
                     WindowProxyOrMessagePortOrServiceWorker::WindowProxy(DomRoot::from_ref(source))
@@ -225,18 +227,18 @@ impl MessageEvent {
     }
 
     pub(crate) fn dispatch_error(cx: &mut JSContext, target: &EventTarget, scope: &GlobalScope) {
-        let init = MessageEventBinding::MessageEventInit::empty();
+        let init = MessageEventInit::empty();
         let messageevent = MessageEvent::new(
             cx,
             scope,
             atom!("messageerror"),
             init.parent.bubbles,
             init.parent.cancelable,
-            init.data.handle(),
+            init.data.as_handle_value(),
             init.origin.clone(),
             init.source.as_ref(),
             init.lastEventId.clone(),
-            init.ports.clone(),
+            Vec::new(),
         );
         messageevent.upcast::<Event>().fire(cx, target);
     }
@@ -249,8 +251,9 @@ impl MessageEventMethods<crate::DomTypeHolder> for MessageEvent {
         global: &GlobalScope,
         proto: Option<HandleObject>,
         type_: DOMString,
-        init: RootedTraceableBox<MessageEventBinding::MessageEventInit>,
+        init: &MessageEventInit,
     ) -> Fallible<DomRoot<MessageEvent>> {
+        let ports = init.ports.iter().map(Dom::as_rooted).collect();
         let ev = MessageEvent::new_with_proto(
             cx,
             global,
@@ -258,11 +261,11 @@ impl MessageEventMethods<crate::DomTypeHolder> for MessageEvent {
             Atom::from(type_),
             init.parent.bubbles,
             init.parent.cancelable,
-            init.data.handle(),
+            init.data.as_handle_value(),
             init.origin.clone(),
             init.source.as_ref(),
             init.lastEventId.clone(),
-            init.ports.clone(),
+            ports,
         );
         Ok(ev)
     }
@@ -274,7 +277,7 @@ impl MessageEventMethods<crate::DomTypeHolder> for MessageEvent {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageevent-origin>
     fn Origin(&self) -> DOMString {
-        self.origin.borrow().clone()
+        self.origin.borrow().clone().root()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageevent-source>
@@ -295,7 +298,7 @@ impl MessageEventMethods<crate::DomTypeHolder> for MessageEvent {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-messageevent-lasteventid>
     fn LastEventId(&self) -> DOMString {
-        self.lastEventId.borrow().clone()
+        self.lastEventId.borrow().clone().root()
     }
 
     /// <https://dom.spec.whatwg.org/#dom-event-istrusted>
@@ -322,7 +325,7 @@ impl MessageEventMethods<crate::DomTypeHolder> for MessageEvent {
     #[expect(non_snake_case)]
     fn InitMessageEvent(
         &self,
-        _cx: &mut JSContext,
+        cx: &mut JSContext,
         type_: DOMString,
         bubbles: bool,
         cancelable: bool,
@@ -333,10 +336,10 @@ impl MessageEventMethods<crate::DomTypeHolder> for MessageEvent {
         ports: Vec<DomRoot<MessagePort>>,
     ) {
         self.data.set(data.get());
-        *self.origin.borrow_mut() = origin;
-        *self.source.borrow_mut() = source.as_ref().map(|source| source.into());
-        *self.lastEventId.borrow_mut() = lastEventId;
-        *self.ports.borrow_mut() = ports
+        *self.origin.safe_borrow_mut(cx.no_gc()) = origin.traced();
+        *self.source.safe_borrow_mut(cx.no_gc()) = source.as_ref().map(|source| source.into());
+        *self.lastEventId.safe_borrow_mut(cx.no_gc()) = lastEventId.traced();
+        *self.ports.safe_borrow_mut(cx.no_gc()) = ports
             .into_iter()
             .map(|port| Dom::from_ref(&*port))
             .collect();

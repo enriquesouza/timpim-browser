@@ -4,24 +4,28 @@
 
 //! Messages send from the ScriptThread to the Constellation.
 
+use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
-use devtools_traits::{DevtoolScriptControlMsg, ScriptToDevtoolsControlMsg, WorkerId};
+#[cfg(feature = "devtools")]
+use devtools_traits::{DevtoolScriptControlMsg, ScriptToDevtoolsControlMsg};
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{
     AnimationState, FocusSequenceNumber, JSValue, JavaScriptEvaluationError,
-    JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, Theme, ViewportDetails,
-    WakeLockType,
+    JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, ViewportDetails, WakeLockType,
 };
 use encoding_rs::Encoding;
 use euclid::default::Size2D as UntypedSize2D;
 use fonts_traits::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
-use ipc_channel::ipc::IpcSender;
 use malloc_size_of_derive::MallocSizeOf;
+use net_traits::image_cache::ImageCacheFactory;
 use net_traits::policy_container::PolicyContainer;
-use net_traits::request::{Destination, InsecureRequestsPolicy, Referrer, RequestBody};
+use net_traits::request::{
+    Destination, InsecureRequestsPolicy, Referrer, RequestBody, UpgradeInsecureNavigations,
+};
 use net_traits::{ReferrerPolicy, ResourceThreads};
 use paint_api::CrossProcessPaintApi;
 use profile_traits::mem::MemoryReportResult;
@@ -33,12 +37,14 @@ use servo_base::generic_channel::{GenericCallback, GenericReceiver, GenericSende
 use servo_base::id::{
     BroadcastChannelRouterId, BrowsingContextId, HistoryStateId, MessagePortId,
     MessagePortRouterId, PipelineId, ScriptEventLoopId, ServiceWorkerId,
-    ServiceWorkerRegistrationId, WebViewId,
+    ServiceWorkerRegistrationId, WebViewId, WorkerId,
 };
 use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
+#[cfg(feature = "webgl")]
 use servo_canvas_traits::webgl::WebGLChan;
-use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
+use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
+use storage_traits::client_storage::connection::ToClient;
 use storage_traits::webstorage_thread::WebStorageType;
 use strum::IntoStaticStr;
 #[cfg(feature = "webgpu")]
@@ -46,7 +52,8 @@ use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
 use crate::{
-    LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, TraversalDirection, WindowSizeType,
+    LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
+    SharedWorkerConnect, WindowSizeType,
 };
 
 pub type ScriptToConstellationSender =
@@ -82,6 +89,46 @@ pub enum LoadOrigin {
     Script(OriginSnapshot),
 }
 
+/// Messages sent from the service worker manager to the constellation.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum ServiceWorkerManagerMsg {
+    /// <https://w3c.github.io/ServiceWorker/#update-worker-state>
+    UpdateWorkerState {
+        /// The identity of the service worker.
+        worker_id: ServiceWorkerId,
+        /// The new state of the service worker.
+        state: ServiceWorkerState,
+        /// The script url origin.
+        origin: ImmutableOrigin,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-updatefound-event>
+    UpdateFound {
+        /// The identity of the service worker registration.
+        registration_id: ServiceWorkerRegistrationId,
+        /// The script url origin.
+        origin: ImmutableOrigin,
+    },
+}
+
+/// <https://w3c.github.io/ServiceWorker/#dfn-state>
+/// A service worker has an associated state, which is one of:
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub enum ServiceWorkerState {
+    /// "parsed".
+    /// It is initially "parsed".
+    Parsed,
+    /// "installing".
+    Installing,
+    /// "installed".
+    Installed,
+    /// "activating".
+    Activating,
+    /// "activated".
+    Activated,
+    /// "redundant".
+    Redundant,
+}
+
 /// can be passed to `LoadUrl` to load a page with GET/POST
 /// parameters or headers
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -108,6 +155,12 @@ pub struct LoadData {
     pub headers: HeaderMap,
     /// The data that will be used as the body of the request.
     pub data: Option<RequestBody>,
+    /// <https://fetch.spec.whatwg.org/#concept-request-reload-navigation-flag>
+    /// A request has an associated reload-navigation flag. Unless stated otherwise, it is unset.
+    pub reload_navigation: bool,
+    /// <https://fetch.spec.whatwg.org/#concept-request-history-navigation-flag>
+    /// A request has an associated history-navigation flag. Unless stated otherwise, it is unset.
+    pub history_navigation: bool,
     /// The result of evaluating a javascript scheme url.
     pub js_eval_result: Option<String>,
     /// The referrer.
@@ -115,7 +168,7 @@ pub struct LoadData {
     /// The referrer policy.
     pub referrer_policy: ReferrerPolicy,
     /// The policy container.
-    pub policy_container: Option<PolicyContainer>,
+    pub policy_container: Option<Arc<PolicyContainer>>,
 
     /// The source to use instead of a network response for a srcdoc document.
     pub srcdoc: String,
@@ -123,6 +176,8 @@ pub struct LoadData {
     pub inherited_secure_context: Option<bool>,
     /// The inherited policy for upgrading insecure requests; None if not inherited.
     pub inherited_insecure_requests_policy: Option<InsecureRequestsPolicy>,
+    /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
+    pub inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
     /// Whether the page's ancestors have potentially trustworthy origin
     pub has_trustworthy_ancestor_origin: bool,
     /// Servo internal: if crash details are present, trigger a crash error page with these details.
@@ -135,6 +190,10 @@ pub struct LoadData {
     /// If this is a load operation for an `<iframe>` whose origin is same-origin with its
     /// container documents origin then this is the encoding of the container document.
     pub container_document_encoding: Option<&'static Encoding>,
+    /// If this request is for the initial about:blank document.
+    pub is_initial_about_blank: bool,
+    /// <https://html.spec.whatwg.org/multipage/#source-snapshot-params-activation>
+    pub has_transient_activation: bool,
 }
 
 impl LoadData {
@@ -149,6 +208,7 @@ impl LoadData {
         referrer_policy: ReferrerPolicy,
         inherited_secure_context: Option<bool>,
         inherited_insecure_requests_policy: Option<InsecureRequestsPolicy>,
+        inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
         has_trustworthy_ancestor_origin: bool,
         creation_sandboxing_flag_set: SandboxingFlagSet,
     ) -> Self {
@@ -160,18 +220,23 @@ impl LoadData {
             method: Method::GET,
             headers: HeaderMap::new(),
             data: None,
+            reload_navigation: false,
+            history_navigation: false,
             js_eval_result: None,
             referrer,
             referrer_policy,
             policy_container: None,
-            srcdoc: "".to_string(),
+            srcdoc: String::new(),
             inherited_secure_context,
             crash: None,
             inherited_insecure_requests_policy,
+            inherited_upgrade_insecure_navigations_set,
             has_trustworthy_ancestor_origin,
             destination: Destination::Document,
             creation_sandboxing_flag_set,
             container_document_encoding: None,
+            is_initial_about_blank: false,
+            has_transient_activation: false,
         }
     }
 
@@ -187,6 +252,7 @@ impl LoadData {
             ReferrerPolicy::EmptyString,
             None,
             None,
+            HashSet::new(),
             false,
             SandboxingFlagSet::empty(),
         )
@@ -218,8 +284,10 @@ pub struct ScopeThings {
     /// base resources required to create worker global scopes
     pub init: WorkerGlobalScopeInit,
     /// the port to receive devtools message from
+    #[cfg(feature = "devtools")]
     pub devtools_chan: Option<GenericCallback<ScriptToDevtoolsControlMsg>>,
     /// service worker id
+    #[cfg(feature = "devtools")]
     pub worker_id: WorkerId,
     /// the browsing context id of the page that registered the service worker
     pub browsing_context_id: BrowsingContextId,
@@ -240,6 +308,8 @@ pub struct DOMMessage {
 /// Channels to allow service worker manager to communicate with constellation and resource thread
 #[derive(Deserialize, Serialize)]
 pub struct SWManagerSenders {
+    /// Sender of messages to the constellation.
+    pub constellation_sender: GenericSender<ServiceWorkerManagerMsg>,
     /// [`ResourceThreads`] for initating fetches or using i/o.
     pub resource_threads: ResourceThreads,
     /// [`CrossProcessPaintApi`] for communicating with `Paint`.
@@ -267,6 +337,9 @@ pub enum ServiceWorkerMsg {
     },
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
     HandleAlgorithm(ServiceWorkerAlgorithm),
+    FinishInstall(ServiceWorkerId),
+    SetNetworkOnlineState(bool),
+    ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
     /// Exit the service worker manager
     Exit,
 }
@@ -424,20 +497,15 @@ impl PartialEq for Job {
     }
 }
 
-/// Used to determine if a script has any pending asynchronous activity.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-pub enum DocumentState {
-    /// The document has been loaded and is idle.
-    Idle,
-    /// The document is either loading or waiting on an event.
-    Pending,
-}
-
 /// This trait allows creating a `ServiceWorkerManager` without depending on the `script`
 /// crate.
 pub trait ServiceWorkerManagerFactory {
     /// Create a `ServiceWorkerManager`.
-    fn create(sw_senders: SWManagerSenders, origin: ImmutableOrigin);
+    fn create(
+        sw_senders: SWManagerSenders,
+        origin: ImmutableOrigin,
+        image_cache_factory: Arc<dyn ImageCacheFactory>,
+    );
 }
 
 /// Specifies the information required to load an auxiliary browsing context.
@@ -485,6 +553,8 @@ pub struct IFrameLoadInfo {
     /// A snapshot of the navigation-related parameters of the target
     /// of this navigation.
     pub target_snapshot_params: TargetSnapshotParams,
+    /// Name of this iframe, if any
+    pub name: Option<String>,
 }
 
 /// Specifies the information required to load a URL in an iframe.
@@ -498,8 +568,6 @@ pub struct IFrameLoadInfoWithData {
     pub old_pipeline_id: Option<PipelineId>,
     /// The initial viewport size for this iframe.
     pub viewport_details: ViewportDetails,
-    /// The [`Theme`] to use within this iframe.
-    pub theme: Theme,
 }
 
 /// Resources required by workerglobalscopes
@@ -514,8 +582,10 @@ pub struct WorkerGlobalScopeInit {
     /// Chan to the time profiler
     pub time_profiler_chan: profile_time::ProfilerChan,
     /// To devtools sender
+    #[cfg(feature = "devtools")]
     pub to_devtools_sender: Option<GenericCallback<ScriptToDevtoolsControlMsg>>,
     /// From devtools sender
+    #[cfg(feature = "devtools")]
     pub from_devtools_sender: Option<GenericSender<DevtoolScriptControlMsg>>,
     /// Messages to send to constellation
     pub script_to_constellation_chan: ScriptToConstellationSender,
@@ -523,17 +593,28 @@ pub struct WorkerGlobalScopeInit {
     pub script_to_embedder_chan: ScriptToEmbedderChan,
     /// The worker id
     pub worker_id: WorkerId,
+    /// Whether this worker's `AnimationFrameProvider` is supported.
+    pub animation_frame_provider_supported: bool,
     /// The pipeline id
     pub pipeline_id: PipelineId,
     /// The origin
     pub origin: ImmutableOrigin,
     /// True if secure context
     pub inherited_secure_context: Option<bool>,
+    /// <https://w3c.github.io/webappsec-upgrade-insecure-requests/#upgrade-insecure-navigations-set>
+    pub inherited_upgrade_insecure_navigations_set: HashSet<UpgradeInsecureNavigations>,
     /// Unminify Javascript.
     pub unminify_js: bool,
     /// Handle for communicating messages to the WebGL thread, if available.
+    #[cfg(feature = "webgl")]
     pub webgl_chan: Option<WebGLChan>,
+    /// Whether or not Servo is online.
+    pub online: bool,
 }
+
+/// Message delivered to a worker event loop to run animation frame callbacks.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct WorkerAnimationFrameTick;
 
 /// Common entities representing a network load origin
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -601,6 +682,8 @@ pub enum ConstellationInterest {
 /// Messages from the script to the constellation.
 #[derive(Deserialize, IntoStaticStr, Serialize)]
 pub enum ScriptToConstellationMessage {
+    ConnectSharedWorker(Box<SharedWorkerConnect>),
+    ServiceWorkerStateUpdateDone(ServiceWorkerId, PipelineId),
     ServiceWorkerAlgorithm(ServiceWorkerAlgorithm),
     /// Request to complete the transfer of a set of ports to a router.
     CompleteMessagePortTransfer(MessagePortRouterId, Vec<MessagePortId>),
@@ -639,6 +722,10 @@ pub enum ScriptToConstellationMessage {
     ),
     /// A global has stopped managing broadcast-channels.
     RemoveBroadcastChannelRouter(BroadcastChannelRouterId, ImmutableOrigin),
+    /// A global wants to open a connection to the client storage thread for
+    /// its origin. The constellation checks the origin and hands the client's
+    /// end of the connection over to the client storage thread.
+    NewClientStorageConnection(ImmutableOrigin, GenericCallback<ToClient>),
     /// A global started managing broadcast channels for a given channel-name.
     NewBroadcastChannelNameInRouter(BroadcastChannelRouterId, String, ImmutableOrigin),
     /// A global stopped managing broadcast channels for a given channel-name.
@@ -663,6 +750,12 @@ pub enum ScriptToConstellationMessage {
     ),
     /// Indicates whether this pipeline is currently running animations.
     ChangeRunningAnimationsState(AnimationState),
+    /// Register a dedicated worker that can receive animation frame ticks.
+    RegisterWorkerAnimationFrameProvider(WorkerId, GenericSender<WorkerAnimationFrameTick>),
+    /// Unregister a dedicated worker animation frame provider.
+    UnregisterWorkerAnimationFrameProvider(WorkerId),
+    /// Indicates whether a dedicated worker has pending animation frame callbacks.
+    ChangeWorkerAnimationFrameProviderState(WorkerId, bool),
     /// Requests that a new 2D canvas thread be created. (This is done in the constellation because
     /// 2D canvases may use the GPU and we don't want to give untrusted content access to the GPU.)
     CreateCanvasPaintThread(
@@ -697,17 +790,32 @@ pub enum ScriptToConstellationMessage {
         PipelineId,
         GenericSender<Option<(BrowsingContextId, Option<PipelineId>)>>,
     ),
-    /// Get the nth child browsing context ID for a given browsing context, sorted in tree order.
+    /// Get the count of child browsing contexts for a given browsing context.
+    GetChildBrowsingContextCount(BrowsingContextId, GenericSender<usize>),
+    /// Get the nth child browsing context ID for a given browsing context, when sorted in
+    /// insertion order.
     GetChildBrowsingContextId(
         BrowsingContextId,
         usize,
         GenericSender<Option<BrowsingContextId>>,
     ),
     /// Get the origin of the document corresponding to the given pipeline
-    GetDocumentOrigin(PipelineId, GenericSender<Option<String>>),
-    /// All pending loads are complete, and the `load` event for this pipeline
-    /// has been dispatched.
-    LoadComplete,
+    GetDocumentOrigin(PipelineId, GenericSender<Option<OriginSnapshot>>),
+    /// If the document corresponding to the given pipeline is fully active
+    IsCurrentlyFullyActive(PipelineId, GenericSender<bool>),
+    /// Get the origin and internal ancestor origin objects list of the `Document`
+    /// corresponding to the given `PipelineId`.
+    GetDocumentOriginDetails(
+        PipelineId,
+        GenericSender<Option<(OriginSnapshot, Vec<ImmutableOrigin>)>>,
+    ),
+    /// Inform the constellation that this pipeline's pending loads are finished, either because
+    /// they were completed or because the load has been aborted. In the case it has not been
+    /// aborted this indicates that the pipeline's `load` event has already been dispatched.
+    LoadFinished {
+        aborted: bool,
+        initial_about_blank: bool,
+    },
     /// A new load has been requested, with an option to replace the current entry once loaded
     /// instead of adding a new entry.
     LoadUrl(LoadData, NavigationHistoryBehavior, TargetSnapshotParams),
@@ -730,7 +838,7 @@ pub enum ScriptToConstellationMessage {
     /// Inform the constellation that a fragment was navigated to and whether or not it was a replacement navigation.
     NavigatedToFragment(ServoUrl, NavigationHistoryBehavior),
     /// HTMLIFrameElement Forward or Back traversal.
-    TraverseHistory(TraversalDirection),
+    TraverseHistory(SessionHistoryTraversalRequest),
     /// Inform the constellation of a pushed history state.
     PushHistoryState(HistoryStateId, ServoUrl),
     /// Inform the constellation of a replaced history state.
@@ -739,9 +847,7 @@ pub enum ScriptToConstellationMessage {
     JointSessionHistoryLength(GenericSender<u32>),
     /// Notification that this iframe should be removed.
     /// Returns a list of pipelines which were closed.
-    RemoveIFrame(BrowsingContextId, IpcSender<Vec<PipelineId>>),
-    /// Successful response to [crate::ConstellationControlMsg::SetThrottled].
-    SetThrottledComplete(bool),
+    RemoveIFrame(BrowsingContextId, GenericSender<Vec<PipelineId>>),
     /// A load has been requested in an IFrame.
     ScriptLoadedURLInIFrame(IFrameLoadInfoWithData),
     /// A load of the initial `about:blank` has been completed in an IFrame.
@@ -750,8 +856,8 @@ pub enum ScriptToConstellationMessage {
     CreateAuxiliaryWebView(AuxiliaryWebViewCreationRequest),
     /// Mark a new document as active
     ActivateDocument,
-    /// Set the document state for a pipeline (used by screenshot / reftests)
-    SetDocumentState(DocumentState),
+    /// Mark a document as having parsed its `<head>` if it's a top-level.
+    TopLevelHeadParsed,
     /// Update the pipeline Url, which can change after redirections.
     SetFinalUrl(ServoUrl),
     /// A log entry, with the top-level browsing context id and thread name
@@ -772,8 +878,8 @@ pub enum ScriptToConstellationMessage {
     /// Create a WebGPU Adapter instance
     RequestAdapter(
         GenericCallback<WebGPUAdapterResponse>,
-        wgpu_core::instance::RequestAdapterOptions,
-        wgpu_core::id::AdapterId,
+        webgpu_traits::RequestAdapterOptions,
+        webgpu_traits::id::AdapterId,
     ),
     #[cfg(feature = "webgpu")]
     /// Get WebGPU channel
@@ -803,6 +909,8 @@ pub enum ScriptToConstellationMessage {
     /// aggregate lock count and notify the provider only when the count transitions from N to 0.
     /// <https://w3c.github.io/screen-wake-lock/#dfn-release-wake-lock>
     ReleaseWakeLock(WakeLockType),
+    /// Add tuple to upgrade insecure navigations set to keep in sync with global scope.
+    AddTupleToUpgradeInsecureNavigationsSet(UpgradeInsecureNavigations),
 }
 
 impl fmt::Debug for ScriptToConstellationMessage {
@@ -828,6 +936,44 @@ impl Default for TargetSnapshotParams {
             iframe_element_referrer_policy: ReferrerPolicy::EmptyString,
         }
     }
+}
+
+/// <https://html.spec.whatwg.org/multipage/#determining-the-origin>
+pub fn determine_the_origin(
+    url: Option<&ServoUrl>,
+    sandbox_flags: SandboxingFlagSet,
+    source_origin: Option<MutableOrigin>,
+) -> MutableOrigin {
+    // Step 1. If sandboxFlags has its sandboxed origin browsing context flag set, then return a new opaque origin.
+    let is_sandboxed =
+        sandbox_flags.contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+    if is_sandboxed {
+        return MutableOrigin::new(ImmutableOrigin::new_opaque());
+    }
+
+    // Step 2. If url is null, then return a new opaque origin.
+    let Some(url) = url else {
+        return MutableOrigin::new(ImmutableOrigin::new_opaque());
+    };
+
+    // Step 3. If url is about:srcdoc, then:
+    if url.is_about_srcdoc() {
+        // Step 3.1 Assert: sourceOrigin is non-null.
+        let source_origin =
+            source_origin.expect("Can't have a null source origin for about:srcdoc");
+        // Step 3.2 Return sourceOrigin
+        return source_origin;
+    }
+
+    // Step 4. If url matches about:blank and sourceOrigin is non-null, then return sourceOrigin.
+    if url.matches_about_blank() &&
+        let Some(source_origin) = source_origin
+    {
+        return source_origin;
+    }
+
+    // Step 5. Return url's origin.
+    MutableOrigin::new(url.origin())
 }
 
 /// <https://html.spec.whatwg.org/multipage/#sequential-focus-direction>

@@ -5,7 +5,8 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
-use script_bindings::reflector::reflect_dom_object_with_proto_and_cx;
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::reflect_dom_object_with_proto;
 use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::BluetoothAdvertisingEventBinding::{
@@ -21,12 +22,12 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::window::Window;
 
-// https://webbluetoothcg.github.io/web-bluetooth/#bluetoothadvertisingevent
+/// <https://webbluetoothcg.github.io/web-bluetooth/#bluetoothadvertisingevent>
 #[dom_struct]
 pub(crate) struct BluetoothAdvertisingEvent {
     event: Event,
     device: Dom<BluetoothDevice>,
-    name: Option<DOMString>,
+    name: Option<TracedDOMString>,
     appearance: Option<u16>,
     tx_power: Option<i8>,
     rssi: Option<i8>,
@@ -44,7 +45,7 @@ impl BluetoothAdvertisingEvent {
         BluetoothAdvertisingEvent {
             event: Event::new_inherited(),
             device: Dom::from_ref(device),
-            name,
+            name: name.map(|domstring| domstring.traced()),
             appearance,
             tx_power,
             rssi,
@@ -65,13 +66,13 @@ impl BluetoothAdvertisingEvent {
         txPower: Option<i8>,
         rssi: Option<i8>,
     ) -> DomRoot<BluetoothAdvertisingEvent> {
-        let ev = reflect_dom_object_with_proto_and_cx(
+        let ev = reflect_dom_object_with_proto(
+            cx,
             Box::new(BluetoothAdvertisingEvent::new_inherited(
                 device, name, appearance, txPower, rssi,
             )),
             global,
             proto,
-            cx,
         );
         {
             let event = ev.upcast::<Event>();
@@ -82,7 +83,7 @@ impl BluetoothAdvertisingEvent {
 }
 
 impl BluetoothAdvertisingEventMethods<crate::DomTypeHolder> for BluetoothAdvertisingEvent {
-    // https://webbluetoothcg.github.io/web-bluetooth/#dom-bluetoothadvertisingevent-bluetoothadvertisingevent
+    /// <https://webbluetoothcg.github.io/web-bluetooth/#dom-bluetoothadvertisingevent-bluetoothadvertisingevent>
     #[expect(non_snake_case)]
     fn Constructor(
         cx: &mut JSContext,
@@ -119,7 +120,7 @@ impl BluetoothAdvertisingEventMethods<crate::DomTypeHolder> for BluetoothAdverti
 
     /// <https://webbluetoothcg.github.io/web-bluetooth/#dom-bluetoothadvertisingevent-name>
     fn GetName(&self) -> Option<DOMString> {
-        self.name.clone()
+        self.name.clone().map(|domstring| domstring.root())
     }
 
     /// <https://webbluetoothcg.github.io/web-bluetooth/#dom-bluetoothadvertisingevent-appearance>

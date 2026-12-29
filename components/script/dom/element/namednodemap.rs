@@ -5,6 +5,7 @@
 use dom_struct::dom_struct;
 use html5ever::LocalName;
 use js::context::{JSContext, NoGC};
+use rustc_hash::FxHashSet;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::dom::attr::Attr;
@@ -16,7 +17,6 @@ use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::Element;
 use crate::dom::window::Window;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct NamedNodeMap {
@@ -32,8 +32,12 @@ impl NamedNodeMap {
         }
     }
 
-    pub(crate) fn new(window: &Window, elem: &Element, can_gc: CanGc) -> DomRoot<NamedNodeMap> {
-        reflect_dom_object(Box::new(NamedNodeMap::new_inherited(elem)), window, can_gc)
+    pub(crate) fn new(
+        cx: &mut JSContext,
+        window: &Window,
+        elem: &Element,
+    ) -> DomRoot<NamedNodeMap> {
+        reflect_dom_object(cx, Box::new(NamedNodeMap::new_inherited(elem)), window)
     }
 }
 
@@ -85,7 +89,9 @@ impl NamedNodeMapMethods<crate::DomTypeHolder> for NamedNodeMap {
         let name = self.owner.parsed_name(name);
         self.owner
             .remove_attribute_by_name(cx, &name)
-            .ok_or(Error::NotFound(None))
+            .ok_or(Error::NotFound(Some(
+                "No attribute with the given name".into(),
+            )))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-namednodemap-removenameditemns>
@@ -98,7 +104,9 @@ impl NamedNodeMapMethods<crate::DomTypeHolder> for NamedNodeMap {
         let ns = namespace_from_domstring(namespace);
         self.owner
             .remove_attribute(cx, &ns, &LocalName::from(local_name))
-            .ok_or(Error::NotFound(None))
+            .ok_or(Error::NotFound(Some(
+                "No attribute with the given namespace and local name".into(),
+            )))
     }
 
     /// <https://dom.spec.whatwg.org/#dom-namednodemap-item>
@@ -114,15 +122,16 @@ impl NamedNodeMapMethods<crate::DomTypeHolder> for NamedNodeMap {
     /// <https://heycam.github.io/webidl/#dfn-supported-property-names>
     fn SupportedPropertyNames(&self, _: &NoGC) -> Vec<DOMString> {
         let mut names = vec![];
+        let mut seen: FxHashSet<&LocalName> = FxHashSet::default();
         let html_element_in_html_document = self.owner.html_element_in_html_document();
         for attr in self.owner.attrs().borrow().iter() {
-            let s = &**attr.name();
-            if html_element_in_html_document && !s.bytes().all(|b| b.to_ascii_lowercase() == b) {
+            let name = attr.name();
+            if html_element_in_html_document && !name.bytes().all(|b| b.to_ascii_lowercase() == b) {
                 continue;
             }
 
-            if !names.iter().any(|name| name == s) {
-                names.push(DOMString::from(s));
+            if seen.insert(name) {
+                names.push(DOMString::from(&**name));
             }
         }
         names

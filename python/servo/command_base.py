@@ -19,26 +19,25 @@ import shutil
 import subprocess
 import sys
 import tarfile
-from tarfile import TarInfo
 import zipfile
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from enum import Enum
 from glob import glob
 from os import path
 from subprocess import CompletedProcess
-from typing import Any, Optional, Union, cast, List
-from collections.abc import Generator, Callable
+from tarfile import TarInfo
+from typing import Any, List, Optional, Union, cast
 
 import toml
 from mach.decorators import CommandArgument, CommandArgumentGroup
 
 import servo.platform
 import servo.util as util
-from servo.platform.build_target import AndroidTarget, BuildTarget, OpenHarmonyTarget
-from servo.util import get_default_cache_dir
-
 from python.servo.platform.build_target import SanitizerKind
 from python.servo.util import get_target_dir
+from servo.platform.build_target import AndroidTarget, BuildTarget, OpenHarmonyTarget
+from servo.util import get_default_cache_dir
 
 ASAN_LEAK_SUPPRESSION_FILE = "support/suppressed_leaks_for_asan.txt"
 
@@ -383,13 +382,6 @@ class CommandBase(object):
                 if platform.is_macos:
                     util.prepend_paths_to_env(env, "DYLD_FALLBACK_LIBRARY_PATH", os.path.join(gstreamer_root, "lib"))
 
-        if sys.platform != "win32":
-            env.setdefault("CC", "clang")
-            env.setdefault("CXX", "clang++")
-        else:
-            env.setdefault("CC", "clang-cl.exe")
-            env.setdefault("CXX", "clang-cl.exe")
-
         if self.config["build"]["incremental"]:
             env["CARGO_INCREMENTAL"] = "1"
         elif self.config["build"]["incremental"] is not None:
@@ -421,12 +413,6 @@ class CommandBase(object):
                 print("Error: Cross-compiling servo on windows requires the Ninja tool to be installed and in PATH.")
                 print("Hint: Ninja-build is available on github at: https://github.com/ninja-build/ninja/releases")
                 exit(1)
-
-        # Increase stylo thread stack size to 8 MiB for all builds
-        # to match the recursion depth of Chromium.
-        # This only reserves virtual memory space and has almost no overhead.
-        # See https://github.com/servo/servo/pull/43888
-        env["SERVO_STYLE_THREAD_STACK_SIZE_KB"] = env.get("SERVO_STYLE_THREAD_STACK_SIZE_KB", str(8 * 1024))
 
         return env
 
@@ -602,10 +588,19 @@ class CommandBase(object):
 
                 if binary_selection:
                     if "servo_binary" not in kwargs:
-                        kwargs["servo_binary"] = kwargs.get("bin") or self.get_binary_path(
-                            cast(BuildType, kwargs.get("build_type")),
-                            sanitizer=cast(SanitizerKind, kwargs.get("sanitizer")),
-                        )
+                        # For packaged targets (Android, OpenHarmony) the binary is not important,
+                        # since we can't run it directly. We could return the shared library object,
+                        # but that doesn't seem very useful.
+                        if self.target.needs_packaging():
+                            if kwargs.get("bin") is not None:
+                                print(f"`--bin` cannot be used with the '{self.target.triple()}' target.")
+                                sys.exit(1)
+                            kwargs["servo_binary"] = None
+                        else:
+                            kwargs["servo_binary"] = kwargs.get("bin") or self.get_binary_path(
+                                cast(BuildType, kwargs.get("build_type")),
+                                sanitizer=cast(SanitizerKind, kwargs.get("sanitizer")),
+                            )
                     kwargs.pop("bin")
                     kwargs.pop("nightly")
                     if not build_type:
@@ -624,6 +619,7 @@ class CommandBase(object):
 
     @staticmethod
     def allow_target_configuration(original_function: Callable) -> Callable:
+        @functools.wraps(original_function)
         def target_configuration_decorator(self: CommandBase, *args: Any, **kwargs: Any) -> Callable:
             self.configure_build_target(kwargs, suppress_log=True)
             kwargs.pop("target", False)
@@ -715,10 +711,6 @@ class CommandBase(object):
             if self.config["build"]["media-stack"] != "auto":
                 media_stack = self.config["build"]["media-stack"]
                 assert media_stack
-            elif not self.target.is_cross_build():
-                media_stack = "gstreamer"
-            else:
-                media_stack = "dummy"
 
         # This is a workaround for Ubuntu 20.04, which doesn't support a new enough GStreamer.
         # Once we drop support for this platform (it's currently needed for wpt.fyi runners),
@@ -741,6 +733,8 @@ class CommandBase(object):
         use_crown: bool = False,
         capture_output: bool = False,
         target_override: Optional[str] = None,
+        subcommand: str | None = None,
+        build_type: Optional[BuildType] = None,
         **_kwargs: Any,
     ) -> CompletedProcess[bytes] | int:
         env = cast(dict[str, str], env or self.build_env())
@@ -748,13 +742,14 @@ class CommandBase(object):
         # NB: On non-Linux platforms we cannot check whether GStreamer is installed until
         # environment variables are set via `self.build_env()`.
         platform = servo.platform.get()
-        if self.enable_media and not platform.is_gstreamer_installed(self.target):
+        if not self.target.is_cross_build() and self.enable_media and not platform.is_gstreamer_installed(self.target):
             raise FileNotFoundError(
                 "GStreamer libraries not found (>= version 1.18).Please see installation instructions in README.md"
             )
 
         args = []
-        if "--manifest-path" not in cargo_args:
+        has_manifest = any(arg.startswith("--manifest-path") for arg in cargo_args)
+        if not has_manifest:
             args += [
                 "--manifest-path",
                 path.join(self.context.topdir, "ports", "servoshell", "Cargo.toml"),
@@ -770,7 +765,10 @@ class CommandBase(object):
         elif target_override:
             args += ["--target", target_override]
 
-        features = []
+        features = list(self.features)
+        # Packages other than servoshell may not have the features that are added below.
+        has_package = any(arg.startswith(("-p", "--package")) for arg in cargo_args)
+        use_servoshell_features = not (has_manifest or has_package)
 
         if use_crown:
             if "CARGO_BUILD_RUSTC" in env:
@@ -787,23 +785,40 @@ class CommandBase(object):
             # `cargo check` to rebuild. To work around this bug use a `crown` feature
             # to invalidate caches and force a rebuild / relint.
             # See https://github.com/servo/servo/issues/35072#issuecomment-2600749483
-            features += ["crown"]
+            if use_servoshell_features:
+                features += ["crown"]
 
-        if "-p" not in cargo_args:  # We're building specific package, that may not have features
-            features += list(self.features)
-            if self.enable_media:
-                features.append("media-gstreamer")
+        if use_servoshell_features:
+            if not self.enable_media:
+                if "--no-default-features" not in cargo_args:
+                    cargo_args.insert(0, "--no-default-features")
+                    features.append("default_base")
+                else:
+                    print(
+                        "Info: Explicit `--no-default-features` passed in a `--media-stack dummy` build."
+                        " Skipping `mach` override of default features. If you are not sure what"
+                        " you are doing, consider removing `--no-default-features` from your invocation."
+                    )
+
             if self.config["build"]["debug-mozjs"] or debug_mozjs:
                 features.append("debugmozjs")
 
             if with_frame_pointer:
-                env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C force-frame-pointers=yes"
                 features.append("profilemozjs")
             if self.config["build"]["webgl-backtrace"]:
                 features.append("webgl-backtrace")
             if self.config["build"]["dom-backtrace"]:
                 features.append("js_backtrace")
+            # Builds that are shipped leave out the conformance check of the
+            # storage SQL implementation, which is only for development and CI.
+            if build_type is None or not build_type.is_prod():
+                features.append("storage-sql-conformance")
+
+        if features:
             args += ["--features", " ".join(features)]
+
+        if with_frame_pointer:
+            env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C force-frame-pointers=yes"
 
         if with_debug_assertions or self.config["build"]["debug-assertions"]:
             env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C debug_assertions"
@@ -812,10 +827,14 @@ class CommandBase(object):
         # but uv venv on Windows only provides a `python`, not `python3`.
         env["PYTHON3"] = "python"
 
-        if capture_output:
-            return subprocess.run(["cargo", command] + args + cargo_args, env=env, capture_output=capture_output)
+        command_args = [command]
+        if subcommand:
+            command_args.append(subcommand)
 
-        return call(["cargo", command] + args + cargo_args, env=env, verbose=verbose)
+        if capture_output:
+            return subprocess.run(["cargo"] + command_args + args + cargo_args, env=env, capture_output=capture_output)
+
+        return call(["cargo"] + command_args + args + cargo_args, env=env, verbose=verbose)
 
     def android_adb_path(self, env: dict[str, Any]) -> str:
         if "ANDROID_SDK_ROOT" in env:

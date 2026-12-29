@@ -10,6 +10,7 @@ import tempfile
 import time
 from abc import ABCMeta, abstractmethod
 from http.client import HTTPConnection
+from typing import Tuple
 
 import mozinfo
 import mozleak
@@ -110,7 +111,11 @@ def browser_kwargs(logger, test_type, run_info_data, config, subsuite, **kwargs)
     browser_kwargs = {"binary": kwargs["binary"],
                       "package_name": None,
                       "prefs_root": kwargs["prefs_root"],
-                      "extra_prefs": kwargs["extra_prefs"].copy(),
+                      "extra_prefs": get_async_input_prefs(get_async_input_sources(
+                          logger,
+                          kwargs["enable_async_input"],
+                          [test_type],
+                          ProfileCreator.async_input_default)) + kwargs["extra_prefs"],
                       "debug_info": kwargs["debug_info"],
                       "symbols_path": kwargs["symbols_path"],
                       "stackwalk_binary": kwargs["stackwalk_binary"],
@@ -128,6 +133,9 @@ def browser_kwargs(logger, test_type, run_info_data, config, subsuite, **kwargs)
                       "allow_list_paths": kwargs["allow_list_paths"],
                       "gmp_path": kwargs["gmp_path"] if "gmp_path" in kwargs else None,
                       "debug_test": kwargs["debug_test"]}
+
+    if test_type == "aamtest":
+        browser_kwargs["env"] = {"GNOME_ACCESSIBILITY": "1"}
 
     if test_type in ("wdspec", "aamtest"):
         browser_kwargs["webdriver_binary"] = kwargs["webdriver_binary"]
@@ -225,6 +233,7 @@ def env_options():
 
 
 def get_bool_pref(default_prefs, extra_prefs, pref):
+    """Resolve a boolean preference for run info purposes."""
     for key, value in extra_prefs + default_prefs:
         if pref == key:
             if isinstance(value, str):
@@ -234,12 +243,83 @@ def get_bool_pref(default_prefs, extra_prefs, pref):
     return False
 
 
-def run_info_extras(logger, default_prefs=None, **kwargs):
+def has_openh264_gmp(gmp_path):
+    """Whether a MOZ_GMP_PATH holds the real OpenH264 plugin.
+
+    Gecko requires each entry to be <dir>/gmp-<name>/<version>, so the parent
+    directory name is what identifies the plugin.
+    """
+    return any(os.path.basename(os.path.dirname(entry)) == "gmp-gmpopenh264"
+               for entry in gmp_path.split(os.pathsep) if entry)
+
+
+def has_vmp_signature(binary):
+    """Whether the Firefox binary has a Widevine Verified Media Path (VMP)
+    signature, i.e. the .sig file that signing places alongside it.
+
+    On macOS the signature files live in the bundle's Resources directory
+    rather than next to the binary.
+    """
+    if not binary:
+        return False
+    binary = os.path.abspath(binary)
+    if binary.endswith(".app"):
+        return os.path.isfile(os.path.join(binary, "Contents", "Resources",
+                                           "firefox.sig"))
+    name = os.path.basename(binary) + ".sig"
+    return any(os.path.isfile(path) for path in (
+        os.path.join(os.path.dirname(binary), name),
+        os.path.join(os.path.dirname(os.path.dirname(binary)), "Resources", name),
+    ))
+
+
+def get_async_input_sources(logger, enable_async_input, test_types, default):
+    """Input sources that dispatch async widget events.
+
+    :param logger: Logger to report when the default input sources are ignored.
+    :param enable_async_input: List of input sources from --enable-async-input,
+                               or None to use the default for the test types.
+    :param test_types: List of test types, or None for all test types.
+    :param default: Input sources that dispatch async widget events by default.
+    """
+    if enable_async_input is not None:
+        return set(enable_async_input) - {"none"}
+
+    # Async widget events stay disabled for wdspec until they can be
+    # enabled for all input sources.
+    if test_types is not None and all(
+            test_type in ("wdspec", "aamtest") for test_type in test_types):
+        logger.info("Async widget events are disabled by default for wdspec and aamtest "
+                    "tests, use --enable-async-input to enable them")
+        return set()
+
+    return set(default)
+
+
+def get_async_input_prefs(sources):
+    return [(f"remote.events.async.{source}.enabled", source in sources)
+            for source in ("mouse", "touch", "wheel")]
+
+
+def run_info_extras(logger, default_prefs=None, async_input_default=None, **kwargs):
     extra_prefs = kwargs.get("extra_prefs", [])
     default_prefs = list(default_prefs.items()) if default_prefs is not None else []
+    if async_input_default is None:
+        async_input_default = ProfileCreator.async_input_default
+    async_input = get_async_input_sources(logger,
+                                          kwargs.get("enable_async_input"),
+                                          kwargs.get("test_types"),
+                                          async_input_default)
 
     def bool_pref(pref):
         return get_bool_pref(default_prefs, extra_prefs, pref)
+
+    def prefers_openh264():
+        """Whether the OpenH264 plugin is present and preferred."""
+        return (has_openh264_gmp(kwargs.get("gmp_path") or
+                                 os.environ.get("MOZ_GMP_PATH", "")) and
+                bool_pref("media.gmp.encoder.preferred") and
+                bool_pref("media.gmp.decoder.preferred"))
 
     # Default fission to on, unless we get --disable-fission
     rv = {"e10s": kwargs["gecko_e10s"],
@@ -250,10 +330,19 @@ def run_info_extras(logger, default_prefs=None, **kwargs):
           "sessionHistoryInParent": True,
           "swgl": bool_pref("gfx.webrender.software"),
           "useDrawSnapshot": bool_pref("reftest.use-draw-snapshot"),
+          "nativePrinter": any(key == "remote.print.printer_name" and value
+                               for key, value in extra_prefs + default_prefs),
           "privateBrowsing": bool_pref("browser.privatebrowsing.autostart"),
-          "remoteAsyncEvents": (bool_pref("remote.events.async.mouse.enabled") or
-                                bool_pref("remote.events.async.wheel.enabled")),
+          "remoteAsyncMouseEvents": "mouse" in async_input,
+          "remoteAsyncTouchEvents": "touch" in async_input,
+          "remoteAsyncWheelEvents": "wheel" in async_input,
           "incOriginInit": os.environ.get("MOZ_ENABLE_INC_ORIGIN_INIT") == "1",
+          "openh264": prefers_openh264(),
+          "isolated_process": kwargs.get("isolated_process"),
+          "vmpSigned": has_vmp_signature(kwargs.get("binary")),
+          "playready": bool_pref("media.eme.playready.enabled"),
+          "csp_url_hashes": bool_pref("security.csp.url-hashes.enabled"),
+          "csp_strict_dynamic_url": bool_pref("security.csp.strict-dynamic-url.enabled"),
           }
     rv.update(run_info_browser_version(**kwargs))
 
@@ -286,9 +375,15 @@ def update_properties():
             "useDrawSnapshot",
             "asan",
             "tsan",
-            "remoteAsyncEvents",
+            "remoteAsyncMouseEvents",
+            "remoteAsyncTouchEvents",
+            "remoteAsyncWheelEvents",
             "sessionHistoryInParent",
+            "openh264",
+            "playready",
             "subsuite",
+            "csp_url_hashes",
+            "csp_strict_dynamic_url",
         ],
         {"os": ["display", "version", "os_version"], "processor": ["bits"]},
     )
@@ -411,10 +506,14 @@ class FirefoxInstanceManager:
         env = get_environ(self.logger, self.binary, self.debug_info,
                           self.headless, self.gmp_path, self.chaos_mode_flags,
                           self.e10s)
+        # Allow Marionette to execute commands in the chrome scope of the
+        # application. Not set in get_environ() because for wdspec tests the
+        # environment is forwarded to geckodriver via capabilities, which
+        # rejects this variable.
+        env["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"] = "1"
 
         args = self.binary_args[:] if self.binary_args else []
-        args += [cmd_arg("marionette"),
-                 cmd_arg("remote-allow-system-access"), "about:blank"]
+        args += [cmd_arg("marionette"), "about:blank"]
 
         debug_args, cmd = browser_command(self.binary,
                                           args,
@@ -591,6 +690,7 @@ class FirefoxOutputHandler(OutputHandler):
 
         # These are filled in after configure_handlers() is called
         self.lsan_handler = None
+        self.asan_handler = None
         self.mozleak_allowed = None
         self.mozleak_thresholds = None
         self.group_metadata = None
@@ -609,12 +709,22 @@ class FirefoxOutputHandler(OutputHandler):
                                                   allowed=lsan_allowed,
                                                   maxNumRecordedFrames=lsan_max_stack_depth,
                                                   allowAll=lsan_disabled)
+            # mozleak < 2.1 has no AddressSanitizer report parser, and the
+            # action it logs needs a mozlog that knows it.
+            asan_parser = getattr(mozleak, "ASanErrorParser", None)
+            if asan_parser and hasattr(self.logger, "asan_error"):
+                self.asan_handler = asan_parser(self.logger, scope=group_metadata.scope)
+            else:
+                self.asan_handler = None
         else:
             self.lsan_handler = None
+            self.asan_handler = None
         super().start()
 
     def after_process_stop(self, clean_shutdown=True):
         super().after_process_stop(clean_shutdown)
+        if self.asan_handler:
+            self.asan_handler.flush()
         if self.lsan_handler:
             self.lsan_handler.process()
         if self.leak_report_file is not None:
@@ -654,6 +764,8 @@ class FirefoxOutputHandler(OutputHandler):
             data = line.decode("utf8", "replace")
             if self.stack_fixer:
                 data = self.stack_fixer(data)
+            if self.asan_handler:
+                self.asan_handler.log(data, pid=self.pid)
             if self.lsan_handler:
                 data = self.lsan_handler.log(data)
             if data is not None:
@@ -689,6 +801,9 @@ class GeckodriverOutputHandler(FirefoxOutputHandler):
 
 
 class ProfileCreator:
+    # Input sources that dispatch async widget events by default.
+    async_input_default: Tuple[str, ...] = ("touch", "wheel")
+
     def __init__(self, logger, prefs_root, config, test_type, extra_prefs,
                  disable_fission, debug_test, browser_channel, binary,
                  package_name, certutil_binary, ca_certificate_path,
@@ -774,6 +889,11 @@ class ProfileCreator:
         }
 
     def _get_default_prefs(self):
+        """Preferences that are applied to the profile of a test run.
+
+        These are not visible to "run_info_extras", which only sees preferences
+        given via "--setpref", so a run info flag does not reflect them.
+        """
         prefs = {
             "dom.file.createInChild": True,
             "places.history.enabled": False,
@@ -793,13 +913,33 @@ class ProfileCreator:
                         "https://web-platform.test:8444/webdriver/tests/support/http_handlers/geolocation_override.py",
                 }
             )
-        else:
-            # Except for wdspec dispatch wheel scroll as widget event by default.
-            prefs["remote.events.async.wheel.enabled"] = True
 
         if self.debug_test:
             prefs["devtools.console.stdout.content"] = True
 
+        prefs.update(self._get_address_space_override_prefs())
+
+        return prefs
+
+    def _get_address_space_override_prefs(self):
+        """Classify the `http(s)-local` and `http(s)-public` servers in the
+        appropriate IP address spaces for Local Network Access tests.
+
+        See https://github.com/web-platform-tests/rfcs/blob/master/rfcs/address_space_overrides.md
+        """
+        address_space_ports = {
+            "private": ["http-local", "https-local"],
+            "public": ["http-public", "https-public"],
+        }
+        prefs = {}
+        for address_space, port_names in address_space_ports.items():
+            overrides = ",".join(
+                f"127.0.0.1:{port}"
+                for port_name in port_names
+                for port in self.config.ports.get(port_name, [])
+            )
+            if overrides:
+                prefs[f"network.lna.address_space.{address_space}.override"] = overrides
         return prefs
 
     def _setup_ssl(self, profile):
@@ -965,6 +1105,9 @@ class FirefoxBrowser(Browser):
                                  "testdriver": self._settings["testdriver"]}
 
     def check_crash(self, process, test):
+        asan_handler = self.instance.output_handler.asan_handler
+        if asan_handler is not None:
+            asan_handler.attribute(test)
         return log_gecko_crashes(self.logger,
                                  process,
                                  test,
@@ -980,7 +1123,7 @@ class FirefoxPytestBrowser(WebDriverBrowser):
                  disable_fission=False, stackfix_dir=None, leak_check=False,
                  asan=False, chaos_mode_flags=None, config=None, browser_channel="nightly",
                  headless=None, debug_test=False, profile_creator_cls=ProfileCreator,
-                 allow_list_paths=None, gmp_path=None, **kwargs):
+                 allow_list_paths=None, gmp_path=None, isolated_process=False, **kwargs):
 
         super().__init__(logger, binary, webdriver_binary, webdriver_args, **kwargs)
         self.binary = binary
@@ -995,7 +1138,7 @@ class FirefoxPytestBrowser(WebDriverBrowser):
         self.leak_check = leak_check
         self.leak_report_file = None
 
-        self.env = self.get_env(binary, debug_info, headless, gmp_path, chaos_mode_flags, e10s)
+        self.env = self.get_env(binary, debug_info, headless, gmp_path, chaos_mode_flags, e10s, isolated_process)
 
         # Todo: need test type to use "aam" test in profile_creator_cls
         profile_creator = profile_creator_cls(logger,
@@ -1015,7 +1158,7 @@ class FirefoxPytestBrowser(WebDriverBrowser):
         self.profile = profile_creator.create()
         self.marionette_port = None
 
-    def get_env(self, binary, debug_info, headless, gmp_path, chaos_mode_flags, e10s):
+    def get_env(self, binary, debug_info, headless, gmp_path, chaos_mode_flags, e10s, isolated_process):
         env = get_environ(self.logger,
                           binary,
                           debug_info,

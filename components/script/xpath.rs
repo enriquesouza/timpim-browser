@@ -4,17 +4,14 @@
 
 //! Bindings to the `xpath` crate
 
-use std::cell::Ref;
 use std::cmp::Ordering;
 use std::fmt::Debug;
-use std::rc::Rc;
 
 use html5ever::{LocalName, Namespace, Prefix};
 use js::context::JSContext;
-use script_bindings::callback::ExceptionHandling;
+use script_bindings::callback::{ExceptionHandling, RootedCallback};
 use script_bindings::codegen::GenericBindings::AttrBinding::AttrMethods;
 use script_bindings::codegen::GenericBindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
-use script_bindings::root::Dom;
 use script_bindings::str::DOMString;
 use style::Atom;
 use style::dom::OpaqueNode;
@@ -45,7 +42,7 @@ pub(crate) struct XPathImplementation;
 impl xpath::Dom for XPathImplementation {
     type Context = JSContext;
     type Node = XPathWrapper<DomRoot<Node>>;
-    type NamespaceResolver = XPathWrapper<Rc<XPathNSResolver>>;
+    type NamespaceResolver = XPathWrapper<RootedCallback<XPathNSResolver>>;
 }
 
 impl xpath::Node for XPathWrapper<DomRoot<Node>> {
@@ -90,10 +87,10 @@ impl xpath::Node for XPathWrapper<DomRoot<Node>> {
         self.0.children().map(XPathWrapper)
     }
 
-    fn compare_tree_order(&self, other: &Self) -> Ordering {
+    fn compare_tree_order(&self, cx: &mut JSContext, other: &Self) -> Ordering {
         if self == other {
             Ordering::Equal
-        } else if self.0.is_before(&other.0) {
+        } else if self.0.is_before(cx.no_gc(), &other.0) {
             Ordering::Less
         } else {
             Ordering::Greater
@@ -178,30 +175,14 @@ impl xpath::Node for XPathWrapper<DomRoot<Node>> {
 impl xpath::Document for XPathWrapper<DomRoot<Document>> {
     type Node = XPathWrapper<DomRoot<Node>>;
 
-    fn get_elements_with_id(
+    fn get_element_by_id(
         &self,
         cx: &mut JSContext,
         id: &str,
-    ) -> impl Iterator<Item = XPathWrapper<DomRoot<Element>>> {
-        struct ElementIterator<'a> {
-            elements: Ref<'a, [Dom<Element>]>,
-            position: usize,
-        }
-
-        impl<'a> Iterator for ElementIterator<'a> {
-            type Item = XPathWrapper<DomRoot<Element>>;
-
-            fn next(&mut self) -> Option<Self::Item> {
-                let element = self.elements.get(self.position)?;
-                self.position += 1;
-                Some(element.as_rooted().into())
-            }
-        }
-
-        ElementIterator {
-            elements: self.0.get_elements_with_id(cx, &Atom::from(id)),
-            position: 0,
-        }
+    ) -> Option<XPathWrapper<DomRoot<Element>>> {
+        self.0
+            .get_element_by_id(cx.no_gc(), &Atom::from(id))
+            .map(XPathWrapper)
     }
 }
 
@@ -280,7 +261,7 @@ impl xpath::Attribute for XPathWrapper<DomRoot<Attr>> {
     }
 }
 
-impl xpath::NamespaceResolver for XPathWrapper<Rc<XPathNSResolver>> {
+impl xpath::NamespaceResolver for XPathWrapper<RootedCallback<XPathNSResolver>> {
     type Context = JSContext;
 
     fn resolve_namespace_prefix(&self, cx: &mut JSContext, prefix: &str) -> Option<String> {
@@ -304,16 +285,10 @@ impl<T> From<T> for XPathWrapper<T> {
     }
 }
 
-impl<T> XPathWrapper<T> {
-    pub(crate) fn into_inner(self) -> T {
-        self.0
-    }
-}
-
 pub(crate) fn parse_expression(
     cx: &mut JSContext,
     expression: &str,
-    resolver: Option<Rc<XPathNSResolver>>,
+    resolver: Option<RootedCallback<XPathNSResolver>>,
     is_in_html_document: bool,
 ) -> Fallible<xpath::Expression> {
     xpath::parse(

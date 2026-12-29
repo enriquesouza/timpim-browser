@@ -5,17 +5,19 @@
 #![expect(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::borrow::Cow;
 use std::fmt;
 
+use atomic_refcell::AtomicRef;
 use layout_api::{
     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutDataTrait, LayoutElement, LayoutNode,
-    LayoutNodeType, PseudoElementChain, SVGElementData, SharedSelection, TrustedNodeAddress,
+    LayoutNodeType, PseudoElementChain, SVGElementData, TextAreaSize, TrustedNodeAddress,
 };
 use net_traits::image_cache::Image;
 use pixels::ImageMetadata;
 use servo_arc::Arc;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{BrowsingContextId, PipelineId};
+use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_url::ServoUrl;
 use style;
 use style::context::SharedStyleContext;
@@ -25,7 +27,10 @@ use style::selector_parser::PseudoElement;
 
 use super::ServoLayoutElement;
 use crate::dom::bindings::root::LayoutDom;
+use crate::dom::document::Document;
 use crate::dom::element::Element;
+use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+use crate::dom::html::htmltextareaelement::HTMLTextAreaElement;
 use crate::dom::layout_dom::NodeTypeIdWrapper;
 use crate::dom::node::{Node, NodeFlags};
 use crate::layout_dom::{
@@ -138,6 +143,17 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
             .map(|parent_element| parent_element.upcast().into())
     }
 
+    unsafe fn dangerous_flat_tree_parent_considering_pseudos(self) -> Option<Self> {
+        if let Some(pseudo_element_chain) = self.pseudo_element_chain.without_innermost() {
+            Some(ServoLayoutNode {
+                pseudo_element_chain,
+                node: self.node,
+            })
+        } else {
+            unsafe { self.dangerous_flat_tree_parent() }
+        }
+    }
+
     fn is_connected(&self) -> bool {
         unsafe { self.node.get_flag(NodeFlags::IS_CONNECTED) }
     }
@@ -162,55 +178,54 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
         }
     }
 
+    fn is_document(&self) -> bool {
+        self.node.is::<Document>()
+    }
+
     fn style(&self, context: &SharedStyleContext) -> Arc<ComputedValues> {
         if let Some(element) = self.as_element() {
             element.style(context)
         } else {
-            // Text nodes are not styled during traversal,instead we simply
+            // Text nodes are not styled during traversal, instead we simply
             // return parent style here and do cascading during layout.
             debug_assert!(self.is_text_node());
             self.parent_style(context)
+                .expect("Text nodes must have a parent element")
         }
     }
 
-    fn parent_style(&self, context: &SharedStyleContext) -> Arc<ComputedValues> {
-        if let Some(chain) = self.pseudo_element_chain.without_innermost() {
-            let mut parent = *self;
-            parent.pseudo_element_chain = chain;
-            return parent.style(context);
-        }
-        unsafe { self.dangerous_flat_tree_parent() }
-            .unwrap()
-            .style(context)
+    fn parent_style(&self, context: &SharedStyleContext) -> Option<Arc<ComputedValues>> {
+        unsafe { self.dangerous_flat_tree_parent_considering_pseudos() }
+            .map(|parent| parent.style(context))
+    }
+
+    fn parent_element_style(&self, context: &SharedStyleContext) -> Option<Arc<ComputedValues>> {
+        unsafe { self.dangerous_flat_tree_parent() }.map(|parent| parent.style(context))
     }
 
     fn selected_style(&self, context: &SharedStyleContext) -> Arc<ComputedValues> {
+        // This is a workaround for handling the `::selection` pseudos where it would not
+        // propagate to the children and Shadow DOM elements. For this case, UA widget
+        // inner elements should follow the originating element in terms of selection.
+        if self.node.is_in_ua_widget() &&
+            let Some(shadow_root) = self.node.containing_shadow_root_for_layout()
+        {
+            return Self::from(shadow_root.get_host_for_layout().upcast()).selected_style(context);
+        }
+
         let Some(element) = self.as_element() else {
-            // TODO(stshine): What should the selected style be for text?
-            debug_assert!(self.is_text_node());
-            return self.parent_style(context);
+            return unsafe { self.dangerous_flat_tree_parent() }
+                .expect("Non-element should always have parent")
+                .selected_style(context);
         };
 
-        let style_data = &element.element_data().styles;
-        let get_selected_style = || {
-            // This is a workaround for handling the `::selection` pseudos where it would not
-            // propagate to the children and Shadow DOM elements. For this case, UA widget
-            // inner elements should follow the originating element in terms of selection.
-            if self.node.is_in_ua_widget() {
-                return Some(
-                    Self::from(
-                        self.node
-                            .containing_shadow_root_for_layout()?
-                            .get_host_for_layout()
-                            .upcast(),
-                    )
-                    .selected_style(context),
-                );
-            }
-            style_data.pseudos.get(&PseudoElement::Selection).cloned()
-        };
-
-        get_selected_style().unwrap_or_else(|| style_data.primary().clone())
+        let selected_style = element
+            .element_data()
+            .styles
+            .pseudos
+            .get(&PseudoElement::Selection)
+            .cloned();
+        selected_style.unwrap_or_else(|| self.style(context))
     }
 
     fn initialize_layout_data<RequestedLayoutDataType: LayoutDataTrait>(&self) {
@@ -242,12 +257,29 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
             .filter(|element| element.is_html_element())
     }
 
-    fn text_content(self) -> Cow<'dom, str> {
+    fn text_content(self) -> AtomicRef<'dom, str> {
         self.node.text_content()
     }
 
-    fn selection(&self) -> Option<SharedSelection> {
-        self.node.selection()
+    fn text_node_selection(&self) -> Option<RangeAny<Utf32CodeUnits>> {
+        // Pseudo-elements do not ever have a selection.
+        if !self.pseudo_element_chain.is_empty() {
+            return None;
+        }
+
+        self.node.selection_for_text_node()
+    }
+
+    fn text_node_paints_caret(&self) -> bool {
+        self.node.text_node_paints_caret()
+    }
+
+    fn text_node_needs_caret_placeholder(&self) -> bool {
+        self.node.text_node_needs_caret_placeholder()
+    }
+
+    fn replaced_is_selected(&self) -> bool {
+        self.node.replaced_is_selected()
     }
 
     fn image_url(&self) -> Option<ServoUrl> {
@@ -264,6 +296,10 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
 
     fn image_data(&self) -> Option<(Option<Image>, Option<ImageMetadata>)> {
         self.node.image_data()
+    }
+
+    fn load_time(&self) -> Option<CrossProcessInstant> {
+        self.node.load_time()
     }
 
     fn canvas_data(&self) -> Option<HTMLCanvasData> {
@@ -302,6 +338,32 @@ impl<'dom> LayoutNode<'dom> for ServoLayoutNode<'dom> {
         self.node
             .downcast::<Element>()
             .and_then(|element| element.get_rowspan())
+    }
+
+    fn textarea_size(&self) -> Option<TextAreaSize> {
+        if self.pseudo_element_chain().is_empty() {
+            let textarea = self.node.downcast::<HTMLTextAreaElement>()?;
+            Some(TextAreaSize {
+                rows: textarea.get_rows(),
+                columns: textarea.get_cols(),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn input_size(&self) -> Option<u32> {
+        if self.pseudo_element_chain().is_empty() {
+            self.node.downcast::<HTMLInputElement>()?.size_for_layout()
+        } else {
+            None
+        }
+    }
+
+    fn is_textual_or_password_input(&self) -> bool {
+        self.node
+            .downcast::<HTMLInputElement>()
+            .is_some_and(|input| input.is_textual_or_password())
     }
 
     fn set_uses_content_attribute_with_attr(&self, uses_content_attribute_with_attr: bool) {

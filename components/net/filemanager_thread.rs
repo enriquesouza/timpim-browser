@@ -9,12 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool, AtomicUsize, Ordering};
 
+use bytes::{Bytes, BytesMut};
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, FilePickerRequest, GenericEmbedderProxy,
     SelectedFile,
 };
 use headers::{ContentLength, ContentRange, ContentType, HeaderMap, HeaderMapExt, Range};
-use ipc_channel::ipc::IpcSender;
 use log::warn;
 use mime::Mime;
 use net_traits::blob_url_store::{BlobBuf, BlobTokenCommunicator, BlobURLStoreError};
@@ -24,6 +24,7 @@ use net_traits::filemanager_thread::{
 };
 use net_traits::response::{Response, ResponseBody};
 use parking_lot::{Mutex, RwLock};
+use profile_traits::generic_callback::GenericCallback;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_arc::Arc as ServoArc;
 use servo_base::generic_channel::GenericSender;
@@ -32,6 +33,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
 use tokio::task::yield_now;
 use uuid::Uuid;
+use walkdir::WalkDir;
 
 use crate::async_runtime::spawn_task;
 use crate::embedder::NetToEmbedderMsg;
@@ -99,7 +101,7 @@ impl FileManager {
 
     fn read_file(
         &self,
-        sender: IpcSender<FileManagerResult<ReadFileProgress>>,
+        sender: GenericCallback<FileManagerResult<ReadFileProgress>>,
         id: Uuid,
         origin: ImmutableOrigin,
     ) {
@@ -185,7 +187,7 @@ impl FileManager {
             FileManagerThreadMsg::ActivateBlobURL(id, sender, origin) => {
                 let _ = sender.send(self.store.set_blob_url_validity(true, &id, &origin));
             },
-            FileManagerThreadMsg::GetTokenForFile(id, _origin, sender) => {
+            FileManagerThreadMsg::GetTokenForFile(id, sender) => {
                 let token = match self.get_token_for_file(&id, false) {
                     FileTokenCheck::Required(token) => Some(token),
                     _ => None,
@@ -207,7 +209,7 @@ impl FileManager {
     pub fn fetch_file_in_chunks(
         &self,
         done_sender: &mut TokioSender<Data>,
-        mut reader: BufReader<File>,
+        mut reader: impl BufRead + Send + 'static,
         res_body: ServoArc<Mutex<ResponseBody>>,
         cancellation_listener: Arc<CancellationListener>,
         range: RelativePos,
@@ -221,7 +223,7 @@ impl FileManager {
                     return;
                 }
                 let length = {
-                    let buffer = reader.fill_buf().unwrap().to_vec();
+                    let buffer = reader.fill_buf().unwrap();
                     let mut buffer_len = buffer.len();
                     if let ResponseBody::Receiving(ref mut body) = *res_body.lock() {
                         let offset = usize::min(
@@ -248,7 +250,8 @@ impl FileManager {
                         );
                         let chunk = &buffer[0..offset];
                         body.extend_from_slice(chunk);
-                        let _ = done_sender.send(Data::Payload(chunk.to_vec()));
+                        let _ =
+                            done_sender.send(Data::Payload(Bytes::copy_from_slice(chunk), None));
                     }
                     buffer_len
                 };
@@ -314,10 +317,10 @@ impl FileManager {
                     content_range,
                 );
 
-                let mut bytes = vec![];
-                bytes.extend_from_slice(buf.bytes.index(range));
-
-                let _ = done_sender.send(Data::Payload(bytes));
+                let _ = done_sender.send(Data::Payload(
+                    Bytes::copy_from_slice(buf.bytes.index(range)),
+                    None,
+                ));
                 let _ = done_sender.send(Data::Done);
 
                 Ok(())
@@ -576,18 +579,14 @@ impl FileManagerStore {
             },
         };
 
+        let mut files = Vec::with_capacity(paths.len());
         let mut failed = false;
-        let files: Vec<_> = paths
-            .into_iter()
-            .filter_map(|path| match self.create_entry(&path, origin.clone()) {
-                Ok(entry) => Some(entry),
-                Err(error) => {
-                    failed = true;
-                    warn!("Failed to create entry for selected file: {error:?}");
-                    None
-                },
-            })
-            .collect();
+        for path in paths {
+            if let Err(error) = self.create_entries(&path, origin.clone(), &mut files) {
+                failed = true;
+                warn!("Failed to create entries for selected path: {error:?}");
+            }
+        }
 
         // From <https://w3c.github.io/webdriver/#dfn-element-send-keys>:
         //
@@ -605,15 +604,45 @@ impl FileManagerStore {
         EmbedderControlResponse::FilePicker(Some(files))
     }
 
+    /// Appends the entries for `path`, expanding a directory into its files.
+    ///
+    /// <https://wicg.github.io/entries-api/#html-forms>
+    fn create_entries(
+        &self,
+        path: &Path,
+        origin: ImmutableOrigin,
+        files: &mut Vec<SelectedFile>,
+    ) -> Result<(), FileManagerThreadError> {
+        if !path.is_dir() {
+            files.push(self.create_entry(path, origin, None)?);
+            return Ok(());
+        }
+        let root_name = path
+            .file_name()
+            .ok_or(FileManagerThreadError::FileSystemError(
+                "Invalid filepath".to_string(),
+            ))?;
+        let entries = walk_directory(path);
+        files.reserve(entries.len());
+        for (path, relative_path) in entries {
+            // A relative path starts from, and includes, the selected directory.
+            let relative_path = Path::new(root_name).join(relative_path);
+            // Paths in the entries API always use "/" as separator.
+            let relative_path = relative_path.to_string_lossy().replace('\\', "/");
+            files.push(self.create_entry(&path, origin.clone(), Some(relative_path))?);
+        }
+        Ok(())
+    }
+
     fn create_entry(
         &self,
         file_path: &Path,
         origin: ImmutableOrigin,
+        relative_path: Option<String>,
     ) -> Result<SelectedFile, FileManagerThreadError> {
         use net_traits::filemanager_thread::FileManagerThreadError::FileSystemError;
 
-        let file = File::open(file_path).map_err(|e| FileSystemError(e.to_string()))?;
-        let metadata = file
+        let metadata = file_path
             .metadata()
             .map_err(|e| FileSystemError(e.to_string()))?;
         let modified = metadata
@@ -646,7 +675,7 @@ impl FileManagerStore {
         let filename_path = Path::new(file_name);
         let type_string = match mime_guess::from_path(filename_path).first() {
             Some(x) => format!("{}", x),
-            None => "".to_string(),
+            None => String::new(),
         };
 
         Ok(SelectedFile {
@@ -655,12 +684,13 @@ impl FileManagerStore {
             modified,
             size: file_size,
             type_string,
+            relative_path,
         })
     }
 
     async fn get_blob_buf(
         &self,
-        sender: &IpcSender<FileManagerResult<ReadFileProgress>>,
+        sender: &GenericCallback<FileManagerResult<ReadFileProgress>>,
         id: &Uuid,
         file_token: &FileTokenCheck,
         origin_in: &ImmutableOrigin,
@@ -674,7 +704,7 @@ impl FileManagerStore {
                     filename: None,
                     type_string: buf.type_string,
                     size: range.len() as u64,
-                    bytes: buf.bytes.index(range).to_vec(),
+                    bytes: buf.bytes.slice(range),
                 };
 
                 let _ = sender.send(Ok(ReadFileProgress::Meta(buf)));
@@ -695,7 +725,7 @@ impl FileManagerStore {
                     .and_then(|osstr| osstr.to_str())
                     .map(|s| s.to_string());
 
-                let mime = mime_guess::from_path(metadata.path.clone()).first();
+                let mime = mime_guess::from_path(&metadata.path).first();
                 let range = rel_pos.to_abs_range(metadata.size as usize);
 
                 let mut file = tokio::fs::File::open(&metadata.path)
@@ -709,7 +739,7 @@ impl FileManagerStore {
                 if seeked_start == (range.start as u64) {
                     let type_string = match mime {
                         Some(x) => format!("{}", x),
-                        None => "".to_string(),
+                        None => String::new(),
                     };
 
                     read_file_in_chunks(sender, file, range.len(), opt_filename, type_string).await;
@@ -736,7 +766,7 @@ impl FileManagerStore {
     // Convenient wrapper over get_blob_buf
     async fn try_read_file(
         &self,
-        sender: &IpcSender<FileManagerResult<ReadFileProgress>>,
+        sender: &GenericCallback<FileManagerResult<ReadFileProgress>>,
         id: Uuid,
         origin_in: ImmutableOrigin,
     ) -> Result<(), BlobURLStoreError> {
@@ -867,14 +897,14 @@ impl FileManagerStore {
 }
 
 async fn read_file_in_chunks(
-    sender: &IpcSender<FileManagerResult<ReadFileProgress>>,
+    sender: &GenericCallback<FileManagerResult<ReadFileProgress>>,
     mut file: tokio::fs::File,
     size: usize,
     opt_filename: Option<String>,
     type_string: String,
 ) {
     // First chunk
-    let mut buf = vec![0; FILE_CHUNK_SIZE];
+    let mut buf = BytesMut::zeroed(FILE_CHUNK_SIZE);
     match file.read(&mut buf).await {
         Ok(n) => {
             buf.truncate(n);
@@ -882,7 +912,7 @@ async fn read_file_in_chunks(
                 filename: opt_filename,
                 type_string,
                 size: size as u64,
-                bytes: buf,
+                bytes: buf.freeze(),
             };
             let _ = sender.send(Ok(ReadFileProgress::Meta(blob_buf)));
         },
@@ -923,4 +953,26 @@ fn set_blob_response_headers(
         headers.typed_insert(content_range);
     }
     headers.typed_insert(ContentType::from(mime));
+}
+
+/// Returns `(absolute path, path relative to root)` for each regular file under `root`.
+fn walk_directory(root: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root) {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn!("Skipping an unreadable entry while walking a directory: {error}");
+                continue;
+            },
+        };
+        if entry.file_type().is_file() {
+            let relative_path = entry
+                .path()
+                .strip_prefix(root)
+                .expect("walked entries are under root");
+            files.push((entry.path().to_path_buf(), relative_path.to_path_buf()));
+        }
+    }
+    files
 }

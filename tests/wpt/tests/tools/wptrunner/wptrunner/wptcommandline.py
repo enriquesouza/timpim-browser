@@ -3,7 +3,6 @@
 import argparse
 import os
 import sys
-from collections import OrderedDict
 from shutil import which
 from datetime import timedelta
 from typing import Mapping, Optional
@@ -168,6 +167,12 @@ scheme host and port.""")
                                       help="Enable tests that require WebTransport over HTTP/3 server (default: false)")
     test_selection_group.add_argument("--no-enable-webtransport-h3", action="store_false", dest="enable_webtransport_h3",
                                       help="Do not enable WebTransport tests on experimental channels")
+    test_selection_group.add_argument("--enable-websocket-h3", action="store_true",
+                                      default=None,
+                                      help="Enable the WebSocket over HTTP/3 server (default: false)")
+    test_selection_group.add_argument("--no-enable-websocket-h3", action="store_false",
+                                      dest="enable_websocket_h3",
+                                      help="Disable the WebSocket over HTTP/3 server")
     test_selection_group.add_argument("--enable-dns",
                                       action="store_true",
                                       default=None,
@@ -333,6 +338,12 @@ scheme host and port.""")
                              help="Run tests without electrolysis preferences")
     gecko_group.add_argument("--disable-fission", action="store_true",
                              help="Disable fission in Gecko.")
+    gecko_group.add_argument("--enable-async-input", action="append",
+                             choices=["mouse", "touch", "wheel", "none"],
+                             help="Input source that dispatches async widget events. Can be "
+                             "specified multiple times, or \"none\" to disable all input "
+                             "sources. Defaults to the product's default, and none for wdspec "
+                             "tests.")
     gecko_group.add_argument("--stackfix-dir",
                              help="Path to directory containing assertion stack fixing scripts")
     gecko_group.add_argument("--specialpowers-path",
@@ -354,6 +365,9 @@ scheme host and port.""")
     gecko_view_group = parser.add_argument_group("GeckoView-specific")
     gecko_view_group.add_argument("--setenv", dest="env", action="append", default=[],
                                   help="Set target environment variable, like FOO=BAR")
+    gecko_view_group.add_argument("--enable-isolated-process", dest="isolated_process",
+                                  action="store_true", default=False,
+                                  help="Enable content service isolated process.")
 
     servo_group = parser.add_argument_group("Servo-specific")
     servo_group.add_argument("--user-stylesheet",
@@ -446,7 +460,7 @@ scheme host and port.""")
 
     commandline.add_logging_group(parser)
 
-    for product_name in products.get_all_products():
+    for product_name in product_choices:
         try:
             product = products.Product.from_product_name(product_name)
         except Exception as e:
@@ -526,7 +540,7 @@ def get_test_paths(config: Mapping[str, config.ConfigDict],
                    metadata_path_override: Optional[str] = None,
                    manifest_path_override: Optional[str] = None) -> TestPaths:
     # Set up test_paths
-    test_paths = OrderedDict()
+    test_paths = {}
 
     for section in config.keys():
         if section.startswith("manifest:"):

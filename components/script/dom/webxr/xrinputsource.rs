@@ -3,13 +3,16 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
+#[cfg(feature = "gamepad")]
 use embedder_traits::GamepadSupportedHapticEffects;
 use js::context::JSContext;
+use js::conversions::ToJSValConvertible;
 use js::jsapi::Heap;
 use js::jsval::{JSVal, UndefinedValue};
 use js::rust::MutableHandleValue;
-use script_bindings::conversions::SafeToJSValConvertible;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+#[cfg(feature = "gamepad")]
+use script_bindings::codegen::GenericBindings::GamepadBinding::GamepadMappingType;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use webxr_api::{Handedness, InputFrame, InputId, InputSource, TargetRayMode};
 
 use crate::dom::bindings::codegen::Bindings::XRInputSourceBinding::{
@@ -17,13 +20,13 @@ use crate::dom::bindings::codegen::Bindings::XRInputSourceBinding::{
 };
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
+#[cfg(feature = "gamepad")]
 use crate::dom::gamepad::Gamepad;
 use crate::dom::window::Window;
 use crate::dom::xrhand::XRHand;
 use crate::dom::xrsession::XRSession;
 use crate::dom::xrspace::XRSpace;
 use crate::realms::enter_auto_realm;
-use crate::script_runtime::JSContext as SafeJSContext;
 
 #[dom_struct]
 pub(crate) struct XRInputSource {
@@ -36,31 +39,16 @@ pub(crate) struct XRInputSource {
     hand: MutNullableDom<XRHand>,
     #[ignore_malloc_size_of = "mozjs"]
     profiles: Heap<JSVal>,
-    gamepad: DomRoot<Gamepad>,
+    #[cfg(feature = "gamepad")]
+    gamepad: Dom<Gamepad>,
 }
 
 impl XRInputSource {
-    pub(crate) fn new_inherited(
-        cx: &mut JSContext,
-        window: &Window,
+    fn new_inherited(
         session: &XRSession,
         info: InputSource,
+        #[cfg(feature = "gamepad")] gamepad: &Gamepad,
     ) -> XRInputSource {
-        // <https://www.w3.org/TR/webxr-gamepads-module-1/#gamepad-differences>
-        let gamepad = Gamepad::new(
-            cx,
-            window,
-            0,
-            "".into(),
-            "xr-standard".into(),
-            (-1.0, 1.0),
-            (0.0, 1.0),
-            GamepadSupportedHapticEffects {
-                supports_dual_rumble: false,
-                supports_trigger_rumble: false,
-            },
-            true,
-        );
         XRInputSource {
             reflector: Reflector::new(),
             session: Dom::from_ref(session),
@@ -69,7 +57,8 @@ impl XRInputSource {
             grip_space: Default::default(),
             hand: Default::default(),
             profiles: Heap::default(),
-            gamepad,
+            #[cfg(feature = "gamepad")]
+            gamepad: Dom::from_ref(gamepad),
         }
     }
 
@@ -79,19 +68,38 @@ impl XRInputSource {
         session: &XRSession,
         info: InputSource,
     ) -> DomRoot<XRInputSource> {
-        let source = reflect_dom_object_with_cx(
-            Box::new(XRInputSource::new_inherited(cx, window, session, info)),
-            window,
+        // <https://www.w3.org/TR/webxr-gamepads-module-1/#gamepad-differences>
+        #[cfg(feature = "gamepad")]
+        let gamepad = Gamepad::new(
             cx,
+            window,
+            0,
+            String::new(),
+            GamepadMappingType::Xr_standard,
+            (-1.0, 1.0),
+            (0.0, 1.0),
+            GamepadSupportedHapticEffects {
+                supports_dual_rumble: false,
+                supports_trigger_rumble: false,
+            },
+            true,
+        );
+
+        let source = reflect_dom_object(
+            cx,
+            Box::new(XRInputSource::new_inherited(
+                session,
+                info,
+                #[cfg(feature = "gamepad")]
+                &gamepad,
+            )),
+            window,
         );
 
         let mut realm = enter_auto_realm(cx, window);
         let cx = &mut realm.current_realm();
         rooted!(&in(cx) let mut profiles = UndefinedValue());
-        source
-            .info
-            .profiles
-            .safe_to_jsval(cx, profiles.handle_mut());
+        source.info.profiles.to_jsval(cx, profiles.handle_mut());
         source.profiles.set(profiles.get());
         source
     }
@@ -105,19 +113,23 @@ impl XRInputSource {
     }
 
     pub(crate) fn update_gamepad_state(&self, frame: InputFrame) {
-        frame
-            .button_values
-            .iter()
-            .enumerate()
-            .for_each(|(i, value)| {
-                self.gamepad.map_and_normalize_buttons(i, *value as f64);
+        #[cfg(feature = "gamepad")]
+        {
+            frame
+                .button_values
+                .iter()
+                .enumerate()
+                .for_each(|(i, value)| {
+                    self.gamepad.map_and_normalize_buttons(i, *value as f64);
+                });
+            frame.axis_values.iter().enumerate().for_each(|(i, value)| {
+                self.gamepad.map_and_normalize_axes(i, *value as f64);
             });
-        frame.axis_values.iter().enumerate().for_each(|(i, value)| {
-            self.gamepad.map_and_normalize_axes(i, *value as f64);
-        });
+        }
     }
 
-    pub(crate) fn gamepad(&self) -> &DomRoot<Gamepad> {
+    #[cfg(feature = "gamepad")]
+    pub(crate) fn gamepad(&self) -> &Gamepad {
         &self.gamepad
     }
 }
@@ -162,7 +174,7 @@ impl XRInputSourceMethods<crate::DomTypeHolder> for XRInputSource {
         }
     }
     /// <https://immersive-web.github.io/webxr/#dom-xrinputsource-profiles>
-    fn Profiles(&self, _cx: SafeJSContext, mut retval: MutableHandleValue) {
+    fn Profiles(&self, mut retval: MutableHandleValue) {
         retval.set(self.profiles.get())
     }
 
@@ -174,6 +186,7 @@ impl XRInputSourceMethods<crate::DomTypeHolder> for XRInputSource {
     }
 
     /// <https://www.w3.org/TR/webxr-gamepads-module-1/#xrinputsource-interface>
+    #[cfg(feature = "gamepad")]
     fn GetGamepad(&self) -> Option<DomRoot<Gamepad>> {
         Some(DomRoot::from_ref(&*self.gamepad))
     }

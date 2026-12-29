@@ -4,15 +4,16 @@
 
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use serde::{Deserialize, Serialize};
-pub use wgpu_core::id::markers::{
+pub use wgpu_core_remote_types::id::markers::{
     ComputePassEncoder as ComputePass, RenderPassEncoder as RenderPass,
 };
-use wgpu_core::id::{
+use wgpu_core_remote_types::id::{
     AdapterId, BindGroupId, BindGroupLayoutId, BufferId, CommandBufferId, CommandEncoderId,
-    ComputePipelineId, DeviceId, PipelineLayoutId, QuerySetId, QueueId, RenderBundleId,
-    RenderPipelineId, SamplerId, ShaderModuleId, SurfaceId, TextureId, TextureViewId,
+    ComputePipelineId, DeviceId, ExternalTextureId, PipelineLayoutId, QuerySetId, QueueId,
+    RenderBundleEncoderId, RenderBundleId, RenderPipelineId, SamplerId, ShaderModuleId, SurfaceId,
+    TextureId, TextureViewId,
 };
-pub use wgpu_core::id::{
+pub use wgpu_core_remote_types::id::{
     ComputePassEncoderId as ComputePassId, RenderPassEncoderId as RenderPassId,
 };
 
@@ -52,3 +53,5 @@ webgpu_resource!(WebGPUComputePass, ComputePassId);
 webgpu_resource!(WebGPURenderPass, RenderPassId);
 webgpu_resource!(WebGPUContextId, u64);
 webgpu_resource!(WebGPUQuerySet, QuerySetId);
+webgpu_resource!(WebGPUExternalTexture, ExternalTextureId);
+webgpu_resource!(WebGPURenderBundleEncoder, RenderBundleEncoderId);

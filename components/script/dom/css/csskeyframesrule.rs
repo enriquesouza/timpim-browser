@@ -4,10 +4,11 @@
 
 use std::cell::RefCell;
 
-use cssparser::{Parser, ParserInput};
+use cssparser::Parser;
 use dom_struct::dom_struct;
-use js::context::JSContext;
-use script_bindings::reflector::reflect_dom_object_with_cx;
+use js::context::{JSContext, NoGC};
+use script_bindings::domstring::TracedDOMString;
+use script_bindings::reflector::reflect_dom_object;
 use servo_arc::Arc;
 use style::shared_lock::{Locked, SharedRwLockReadGuard, ToCssWithGuard};
 use style::stylesheets::keyframes_rule::{Keyframe, KeyframeSelectors, KeyframesRule};
@@ -24,6 +25,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::cssgroupingrule::CSSGroupingRule;
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -37,11 +39,12 @@ pub(crate) struct CSSKeyframesRule {
 
 impl CSSKeyframesRule {
     fn new_inherited(
+        parent_rule: Option<&CSSGroupingRule>,
         parent_stylesheet: &CSSStyleSheet,
         keyframesrule: Arc<Locked<KeyframesRule>>,
     ) -> CSSKeyframesRule {
         CSSKeyframesRule {
-            css_rule: CSSRule::new_inherited(parent_stylesheet),
+            css_rule: CSSRule::new_inherited(parent_rule, parent_stylesheet),
             keyframes_rule: RefCell::new(keyframesrule),
             rule_list: MutNullableDom::new(None),
         }
@@ -50,16 +53,18 @@ impl CSSKeyframesRule {
     pub(crate) fn new(
         cx: &mut JSContext,
         window: &Window,
+        parent_rule: Option<&CSSGroupingRule>,
         parent_stylesheet: &CSSStyleSheet,
         keyframesrule: Arc<Locked<KeyframesRule>>,
     ) -> DomRoot<CSSKeyframesRule> {
-        reflect_dom_object_with_cx(
+        reflect_dom_object(
+            cx,
             Box::new(CSSKeyframesRule::new_inherited(
+                parent_rule,
                 parent_stylesheet,
                 keyframesrule,
             )),
             window,
-            cx,
         )
     }
 
@@ -69,6 +74,7 @@ impl CSSKeyframesRule {
             CSSRuleList::new(
                 cx,
                 self.global().as_window(),
+                None,
                 parent_stylesheet,
                 RulesSource::Keyframes(self.keyframes_rule.borrow().clone()),
             )
@@ -78,8 +84,7 @@ impl CSSKeyframesRule {
     /// Given a keyframe selector, finds the index of the first corresponding rule if any
     fn find_rule(&self, selector: &DOMString) -> Option<usize> {
         let selector = selector.str();
-        let mut input = ParserInput::new(&selector);
-        let mut input = Parser::new(&mut input);
+        let mut input = Parser::new(&selector);
         if let Ok(sel) = KeyframeSelectors::parse(&mut input) {
             let guard = self.css_rule.shared_lock().read();
             // This finds the *last* element matching a selector
@@ -115,7 +120,7 @@ impl CSSKeyframesRuleMethods<crate::DomTypeHolder> for CSSKeyframesRule {
     }
 
     /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-appendrule>
-    fn AppendRule(&self, cx: &mut JSContext, rule: DOMString) {
+    fn AppendRule(&self, no_gc: &NoGC, rule: DOMString) {
         let style_stylesheet = self.css_rule.parent_stylesheet().style_stylesheet();
         let rule = rule.str();
         let rule = {
@@ -128,8 +133,7 @@ impl CSSKeyframesRuleMethods<crate::DomTypeHolder> for CSSKeyframesRule {
         };
 
         if let Ok(rule) = rule {
-            self.css_rule.parent_stylesheet().will_modify(cx);
-
+            self.css_rule.parent_stylesheet().will_modify(no_gc);
             {
                 let mut guard = self.css_rule.shared_lock().write();
                 self.keyframes_rule
@@ -139,8 +143,13 @@ impl CSSKeyframesRuleMethods<crate::DomTypeHolder> for CSSKeyframesRule {
                     .push(rule);
             }
 
-            self.rulelist(cx).append_lazy_dom_rule();
-            self.css_rule.parent_stylesheet().notify_invalidations();
+            if let Some(rulelist) = self.rule_list.get() {
+                rulelist.append_lazy_dom_rule();
+            }
+
+            self.css_rule
+                .parent_stylesheet()
+                .notify_invalidations(no_gc);
         }
     }
 
@@ -162,29 +171,42 @@ impl CSSKeyframesRuleMethods<crate::DomTypeHolder> for CSSKeyframesRule {
             .and_then(DomRoot::downcast)
     }
 
-    /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-name>
-    fn Name(&self) -> DOMString {
+    /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-length>
+    fn Length(&self) -> u32 {
         let guard = self.css_rule.shared_lock().read();
-        DOMString::from(
-            &**self
-                .keyframes_rule
-                .borrow()
-                .read_with(&guard)
-                .name
-                .as_atom(),
-        )
+        self.keyframes_rule
+            .borrow()
+            .read_with(&guard)
+            .keyframes
+            .len() as u32
     }
 
     /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-name>
-    fn SetName(&self, cx: &mut JSContext, value: DOMString) -> ErrorResult {
+    fn Name(&self) -> DOMString {
+        let guard = self.css_rule.shared_lock().read();
+        TracedDOMString::from(
+            self.keyframes_rule
+                .borrow()
+                .read_with(&guard)
+                .name
+                .as_atom()
+                .clone(),
+        )
+        .root()
+    }
+
+    /// <https://drafts.csswg.org/css-animations/#dom-csskeyframesrule-name>
+    fn SetName(&self, no_gc: &NoGC, value: DOMString) -> ErrorResult {
         // Spec deviation: https://github.com/w3c/csswg-drafts/issues/801
         // Setting this property to a CSS-wide keyword or `none` does not throw,
         // it stores a value that serializes as a quoted string.
-        self.css_rule.parent_stylesheet().will_modify(cx);
+        self.css_rule.parent_stylesheet().will_modify(no_gc);
         let name = KeyframesName::from_ident(&value.str());
         let mut guard = self.css_rule.shared_lock().write();
         self.keyframes_rule.borrow().write_with(&mut guard).name = name;
-        self.css_rule.parent_stylesheet().notify_invalidations();
+        self.css_rule
+            .parent_stylesheet()
+            .notify_invalidations(no_gc);
         Ok(())
     }
 }

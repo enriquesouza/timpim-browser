@@ -2,28 +2,37 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 use devtools_traits::{
     BlackboxCoverage, DebuggerValue, DevtoolScriptControlMsg, EvaluateJSReply,
-    ScriptToDevtoolsControlMsg, SourceInfo, WorkerId,
+    GetEnvironmentRequest, ScriptToDevtoolsControlMsg, SourceInfo,
 };
 use dom_struct::dom_struct;
 use embedder_traits::ScriptToEmbedderChan;
 use embedder_traits::resources::{self, Resource};
 use js::context::JSContext;
+use js::rust::HandleValue;
 use js::rust::wrappers2::JS_DefineDebuggerObject;
 use net_traits::ResourceThreads;
 use profile_traits::{mem, time};
+use script_bindings::callback::{RootedCallback, TracedCallback};
+use script_bindings::cell::DomRefCell;
+use script_bindings::interfaces::HasOrigin;
 use script_bindings::reflector::DomObject;
 use servo_base::generic_channel::{GenericCallback, GenericSender, channel};
-use servo_base::id::{Index, PipelineId, PipelineNamespaceId};
+use servo_base::id::{Index, PipelineId, PipelineNamespaceId, WorkerId};
 use servo_constellation_traits::ScriptToConstellationSender;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 
+use crate::dom::bindings::callback::ExceptionHandling;
 use crate::dom::bindings::codegen::Bindings::DebuggerGetEnvironmentEventBinding::EnvironmentInfo;
 use crate::dom::bindings::codegen::Bindings::DebuggerGlobalScopeBinding;
+use crate::dom::bindings::codegen::Bindings::DebuggerGlobalScopeBinding::GetFunctionParameterNames;
 use crate::dom::bindings::codegen::Bindings::DebuggerInterruptEventBinding::{
     FrameInfo, FrameOffset, PauseReason,
 };
@@ -50,9 +59,9 @@ use crate::dom::types::{
 };
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
+use crate::event_loop::script_thread::with_script_thread;
 use crate::realms::enter_auto_realm;
-use crate::script_runtime::{CanGc, IntroductionType};
-use crate::script_thread::with_script_thread;
+use crate::runtime::script_runtime::IntroductionType;
 
 #[dom_struct]
 /// Global scope for interacting with the devtools Debugger API.
@@ -71,8 +80,12 @@ pub(crate) struct DebuggerGlobalScope {
     get_list_frame_result_sender: RefCell<Option<GenericSender<Vec<String>>>>,
     #[no_trace]
     get_environment_result_sender: RefCell<Option<GenericSender<String>>>,
+    /// Callback registered by debugger.js that returns the parameter names of a debuggee function.
+    get_function_parameter_names: DomRefCell<Option<TracedCallback<GetFunctionParameterNames>>>,
     #[no_trace]
     pipeline_id: PipelineId,
+    #[no_trace]
+    origin: MutableOrigin,
 }
 
 impl DebuggerGlobalScope {
@@ -84,7 +97,7 @@ impl DebuggerGlobalScope {
     /// - in web worker threads, it should be set to the pipeline id of the page that created the thread, because
     ///   those threads can’t generate pipeline ids, and they only contain one debuggee from one pipeline
     #[expect(unsafe_code, clippy::too_many_arguments)]
-    pub(crate) fn new(
+    fn new(
         debugger_pipeline_id: PipelineId,
         script_to_devtools_sender: Option<GenericCallback<ScriptToDevtoolsControlMsg>>,
         devtools_to_script_sender: GenericSender<DevtoolScriptControlMsg>,
@@ -106,24 +119,26 @@ impl DebuggerGlobalScope {
                 script_to_embedder_chan,
                 resource_threads,
                 storage_threads,
-                MutableOrigin::new(ImmutableOrigin::new_opaque()),
                 ServoUrl::parse_with_base(None, "about:internal/debugger")
                     .expect("Guaranteed by argument"),
                 None,
                 #[cfg(feature = "webgpu")]
                 gpu_id_hub,
                 None,
+                HashSet::new(),
                 false,
-                None, // font_context
             ),
             devtools_to_script_sender,
             get_possible_breakpoints_result_sender: RefCell::new(None),
             get_list_frame_result_sender: RefCell::new(None),
             get_environment_result_sender: RefCell::new(None),
+            get_function_parameter_names: Default::default(),
             eval_result_sender: RefCell::new(None),
             pipeline_id: debugger_pipeline_id,
+            origin: MutableOrigin::new(ImmutableOrigin::new_opaque()),
         });
-        let global = DebuggerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(cx, global);
+        let global =
+            DebuggerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(cx, &global.origin(), global);
 
         let mut realm = enter_auto_realm(cx, &*global);
         let mut realm = realm.current_realm();
@@ -136,6 +151,54 @@ impl DebuggerGlobalScope {
         global
     }
 
+    /// Create a new heap-allocated `DebuggerGlobalScope` if the devtools_to_script_sender is not None.
+    /// Otherwise return None.
+    ///
+    /// `debugger_pipeline_id` is the pipeline id to use when creating the debugger’s [`GlobalScope`]:
+    /// - in normal script threads, it should be set to `PipelineId::new()`, because those threads can generate
+    ///   pipeline ids, and they may contain debuggees from more than one pipeline
+    /// - in web worker threads, it should be set to the pipeline id of the page that created the thread, because
+    ///   those threads can’t generate pipeline ids, and they only contain one debuggee from one pipeline
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new_if_needed(
+        cx: &mut JSContext,
+        debugger_pipeline_id: PipelineId,
+        script_to_devtools_sender: &Option<GenericCallback<ScriptToDevtoolsControlMsg>>,
+        devtools_to_script_sender: &Option<GenericSender<DevtoolScriptControlMsg>>,
+        mem_profiler_chan: &mem::ProfilerChan,
+        time_profiler_chan: &time::ProfilerChan,
+        script_to_constellation_sender: &ScriptToConstellationSender,
+        script_to_embedder_chan: &ScriptToEmbedderChan,
+        resource_threads: &ResourceThreads,
+        storage_threads: &StorageThreads,
+        #[cfg(feature = "webgpu")] gpu_id_hub: &std::sync::Arc<IdentityHub>,
+    ) -> Option<DomRoot<Self>> {
+        if let Some(devtools_to_script_sender) = devtools_to_script_sender {
+            let debugger_global = Self::new(
+                debugger_pipeline_id,
+                script_to_devtools_sender.clone(),
+                devtools_to_script_sender.clone(),
+                mem_profiler_chan.clone(),
+                time_profiler_chan.clone(),
+                script_to_constellation_sender.clone(),
+                script_to_embedder_chan.clone(),
+                resource_threads.clone(),
+                storage_threads.clone(),
+                #[cfg(feature = "webgpu")]
+                gpu_id_hub.clone(),
+                cx,
+            );
+            debugger_global.execute(cx);
+            Some(debugger_global)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn origin(&self) -> MutableOrigin {
+        self.origin.clone()
+    }
+
     pub(crate) fn as_global_scope(&self) -> &GlobalScope {
         self.upcast::<GlobalScope>()
     }
@@ -144,9 +207,12 @@ impl DebuggerGlobalScope {
         let mut realm = enter_auto_realm(cx, self);
         let cx = &mut realm.current_realm();
 
+        let bytes = resources::read_bytes(Resource::DebuggerJS);
         let _ = self.global_scope.evaluate_js_on_global(
             cx,
-            resources::read_string(Resource::DebuggerJS).into(),
+            str::from_utf8(bytes.as_ref())
+                .expect("Should have DebuggerJS resource")
+                .into(),
             "",
             None,
             None,
@@ -162,11 +228,8 @@ impl DebuggerGlobalScope {
     ) {
         let mut realm = enter_auto_realm(cx, self);
         let cx = &mut realm;
-        let debuggee_pipeline_id = crate::dom::pipelineid::PipelineId::new(
-            self.upcast(),
-            debuggee_pipeline_id,
-            CanGc::from_cx(cx),
-        );
+        let debuggee_pipeline_id =
+            crate::dom::pipelineid::PipelineId::new(cx, self.upcast(), debuggee_pipeline_id);
         let event = DomRoot::upcast::<Event>(DebuggerAddDebuggeeEvent::new(
             cx,
             self.upcast(),
@@ -180,6 +243,7 @@ impl DebuggerGlobalScope {
         );
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn fire_eval(
         &self,
         cx: &mut JSContext,
@@ -187,6 +251,7 @@ impl DebuggerGlobalScope {
         debuggee_pipeline_id: PipelineId,
         debuggee_worker_id: Option<WorkerId>,
         frame_actor_id: Option<String>,
+        eager: bool,
         result_sender: GenericSender<EvaluateJSReply>,
     ) {
         assert!(
@@ -196,18 +261,16 @@ impl DebuggerGlobalScope {
         );
         let mut realm = enter_auto_realm(cx, self);
         let cx = &mut realm;
-        let debuggee_pipeline_id = crate::dom::pipelineid::PipelineId::new(
-            self.upcast(),
-            debuggee_pipeline_id,
-            CanGc::from_cx(cx),
-        );
+        let debuggee_pipeline_id =
+            crate::dom::pipelineid::PipelineId::new(cx, self.upcast(), debuggee_pipeline_id);
         let event = DomRoot::upcast::<Event>(DebuggerEvalEvent::new(
+            cx,
             self.upcast(),
             code,
             &debuggee_pipeline_id,
             debuggee_worker_id.map(|id| id.to_string().into()),
             frame_actor_id.map(|id| id.into()),
-            CanGc::from_cx(cx),
+            eager,
         ));
         assert!(
             event.fire(cx, self.upcast()),
@@ -229,9 +292,9 @@ impl DebuggerGlobalScope {
         let mut realm = enter_auto_realm(cx, self);
         let cx = &mut realm.current_realm();
         let event = DomRoot::upcast::<Event>(DebuggerGetPossibleBreakpointsEvent::new(
+            cx,
             self.upcast(),
             spidermonkey_id,
-            CanGc::from_cx(cx),
         ));
         assert!(
             event.fire(cx, self.upcast()),
@@ -247,11 +310,11 @@ impl DebuggerGlobalScope {
         offset: u32,
     ) {
         let event = DomRoot::upcast::<Event>(DebuggerSetBreakpointEvent::new(
+            cx,
             self.upcast(),
             spidermonkey_id,
             script_id,
             offset,
-            CanGc::from_cx(cx),
         ));
         assert!(
             event.fire(cx, self.upcast()),
@@ -260,10 +323,7 @@ impl DebuggerGlobalScope {
     }
 
     pub(crate) fn fire_interrupt(&self, cx: &mut js::context::JSContext) {
-        let event = DomRoot::upcast::<Event>(DebuggerInterruptEvent::new(
-            self.upcast(),
-            CanGc::from_cx(cx),
-        ));
+        let event = DomRoot::upcast::<Event>(DebuggerInterruptEvent::new(cx, self.upcast()));
         assert!(
             event.fire(cx, self.upcast()),
             "Guaranteed by DebuggerInterruptEvent::new"
@@ -285,14 +345,13 @@ impl DebuggerGlobalScope {
         );
         let mut realm = enter_auto_realm(cx, self);
         let cx = &mut realm.current_realm();
-        let pipeline_id =
-            crate::dom::pipelineid::PipelineId::new(self.upcast(), pipeline_id, CanGc::from_cx(cx));
+        let pipeline_id = crate::dom::pipelineid::PipelineId::new(cx, self.upcast(), pipeline_id);
         let event = DomRoot::upcast::<Event>(DebuggerFrameEvent::new(
+            cx,
             self.upcast(),
             &pipeline_id,
             start,
             count,
-            CanGc::from_cx(cx),
         ));
         assert!(
             event.fire(cx, self.upcast()),
@@ -303,7 +362,7 @@ impl DebuggerGlobalScope {
     pub(crate) fn fire_get_environment(
         &self,
         cx: &mut JSContext,
-        frame_actor_id: String,
+        request: GetEnvironmentRequest,
         result_sender: GenericSender<String>,
     ) {
         assert!(
@@ -313,11 +372,8 @@ impl DebuggerGlobalScope {
         );
         let mut realm = enter_auto_realm(cx, self);
         let cx = &mut realm.current_realm();
-        let event = DomRoot::upcast::<Event>(DebuggerGetEnvironmentEvent::new(
-            self.upcast(),
-            frame_actor_id.into(),
-            CanGc::from_cx(cx),
-        ));
+
+        let event = DomRoot::upcast::<Event>(DebuggerGetEnvironmentEvent::new(cx, self, request));
         assert!(
             event.fire(cx, self.upcast()),
             "Guaranteed by DebuggerGetEnvironmentEvent::new"
@@ -331,10 +387,10 @@ impl DebuggerGlobalScope {
         frame_actor_id: Option<String>,
     ) {
         let event = DomRoot::upcast::<Event>(DebuggerResumeEvent::new(
+            cx,
             self.upcast(),
             resume_limit_type.map(DOMString::from),
             frame_actor_id.map(DOMString::from),
-            CanGc::from_cx(cx),
         ));
         assert!(
             event.fire(cx, self.upcast()),
@@ -350,11 +406,11 @@ impl DebuggerGlobalScope {
         offset: u32,
     ) {
         let event = DomRoot::upcast::<Event>(DebuggerClearBreakpointEvent::new(
+            cx,
             self.upcast(),
             spidermonkey_id,
             script_id,
             offset,
-            CanGc::from_cx(cx),
         ));
         assert!(
             event.fire(cx, self.upcast()),
@@ -369,10 +425,10 @@ impl DebuggerGlobalScope {
         coverage: BlackboxCoverage,
     ) {
         let event = DomRoot::upcast::<Event>(DebuggerBlackboxEvent::new(
+            cx,
             self.upcast(),
             spidermonkey_id,
             coverage,
-            CanGc::from_cx(cx),
         ));
         assert!(
             event.fire(cx, self.upcast()),
@@ -387,10 +443,10 @@ impl DebuggerGlobalScope {
         coverage: BlackboxCoverage,
     ) {
         let event = DomRoot::upcast::<Event>(DebuggerUnblackboxEvent::new(
+            cx,
             self.upcast(),
             spidermonkey_id,
             coverage,
-            CanGc::from_cx(cx),
         ));
         assert!(
             event.fire(cx, self.upcast()),
@@ -400,6 +456,24 @@ impl DebuggerGlobalScope {
 
     pub(crate) fn pipeline_id(&self) -> PipelineId {
         self.pipeline_id
+    }
+
+    /// Get the parameter names of a debuggee function, using the callback registered by debugger.js.
+    /// Returns `None` if no callback has been registered or the callback fails.
+    pub(crate) fn function_parameter_names(
+        &self,
+        cx: &mut JSContext,
+        function: HandleValue,
+    ) -> Option<Vec<String>> {
+        let callback = self
+            .get_function_parameter_names
+            .borrow()
+            .as_ref()
+            .map(|callback| callback.root(cx))?;
+        let names = callback
+            .Call__(cx, function, ExceptionHandling::Report)
+            .ok()?;
+        Some(names.into_iter().map(String::from).collect())
     }
 }
 
@@ -560,6 +634,35 @@ impl DebuggerGlobalScopeMethods<crate::DomTypeHolder> for DebuggerGlobalScope {
         let _ = sender.send(reply);
     }
 
+    fn RegisterObjectActor(
+        &self,
+        pipeline_id: &PipelineIdInit,
+        worker_id: Option<DOMString>,
+        serialized_value: DOMString,
+    ) -> Option<DOMString> {
+        let pipeline_id = PipelineId {
+            namespace_id: PipelineNamespaceId(pipeline_id.namespaceId),
+            index: Index::new(pipeline_id.index).expect("`pipelineId.index` must not be zero"),
+        };
+        let worker_id = worker_id.and_then(|id| id.str().parse().ok());
+        let chan = self.upcast::<GlobalScope>().devtools_chan()?;
+        let (tx, rx) = channel::<String>().unwrap();
+
+        let value =
+            match serde_json::from_str::<devtools_traits::DebuggerValue>(&serialized_value.str()) {
+                Ok(value) => value,
+                Err(error) => {
+                    warn!("Failed to parse serialized debugger object value: {error}");
+                    return None;
+                },
+            };
+
+        let msg = ScriptToDevtoolsControlMsg::CreateObjectActor(tx, pipeline_id, worker_id, value);
+        let _ = chan.send(msg);
+
+        rx.recv().ok().map(DOMString::from)
+    }
+
     fn PauseAndRespond(
         &self,
         pipeline_id: &PipelineIdInit,
@@ -643,10 +746,17 @@ impl DebuggerGlobalScopeMethods<crate::DomTypeHolder> for DebuggerGlobalScope {
 
     fn RegisterEnvironmentActor(
         &self,
+        pipeline_id: &PipelineIdInit,
+        worker_id: Option<DOMString>,
         environment: &EnvironmentInfo,
         parent: Option<DOMString>,
         actor: Option<DOMString>,
     ) -> Option<DOMString> {
+        let pipeline_id = PipelineId {
+            namespace_id: PipelineNamespaceId(pipeline_id.namespaceId),
+            index: Index::new(pipeline_id.index).expect("`pipelineId.index` must not be zero"),
+        };
+        let worker_id = worker_id.and_then(|id| id.str().parse().ok());
         let chan = self.upcast::<GlobalScope>().devtools_chan()?;
         let (tx, rx) = channel::<String>().unwrap();
 
@@ -681,6 +791,8 @@ impl DebuggerGlobalScopeMethods<crate::DomTypeHolder> for DebuggerGlobalScope {
 
         let msg = ScriptToDevtoolsControlMsg::CreateEnvironmentActor(
             tx,
+            pipeline_id,
+            worker_id,
             environment,
             parent.map(String::from),
             actor.map(String::from),
@@ -690,6 +802,13 @@ impl DebuggerGlobalScopeMethods<crate::DomTypeHolder> for DebuggerGlobalScope {
         rx.recv().ok().map(DOMString::from)
     }
 
+    fn SetGetFunctionParameterNamesCallback(
+        &self,
+        callback: RootedCallback<GetFunctionParameterNames>,
+    ) {
+        *self.get_function_parameter_names.borrow_mut() = Some(callback.to_traced());
+    }
+
     fn GetEnvironmentResult(&self, environment_actor_id: DOMString) {
         let sender = self
             .get_environment_result_sender
@@ -697,5 +816,11 @@ impl DebuggerGlobalScopeMethods<crate::DomTypeHolder> for DebuggerGlobalScope {
             .expect("Guaranteed by Self::fire_get_environment()");
 
         let _ = sender.send(environment_actor_id.into());
+    }
+}
+
+impl HasOrigin for DebuggerGlobalScope {
+    fn origin(&self) -> MutableOrigin {
+        DebuggerGlobalScope::origin(self)
     }
 }

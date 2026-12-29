@@ -16,6 +16,7 @@ use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLFontElementBinding::HTMLFontElementMethods;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::css::cssstyledeclaration::CSSStyleDeclaration;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
 use crate::dom::execcommand::commands::backcolor::execute_backcolor_command;
@@ -28,9 +29,16 @@ use crate::dom::execcommand::commands::fontsize::{
     execute_fontsize_command, font_size_loosely_equivalent, value_for_fontsize_command,
 };
 use crate::dom::execcommand::commands::forecolor::execute_forecolor_command;
+use crate::dom::execcommand::commands::forwarddelete::execute_forward_delete_command;
 use crate::dom::execcommand::commands::hilitecolor::execute_hilitecolor_command;
+use crate::dom::execcommand::commands::indent::execute_indent_command;
+use crate::dom::execcommand::commands::inserthorizontalrule::execute_insert_horizontal_rule_command;
+use crate::dom::execcommand::commands::insertimage::execute_insert_image_command;
+use crate::dom::execcommand::commands::insertlinebreak::execute_insert_line_break_command;
 use crate::dom::execcommand::commands::insertparagraph::execute_insert_paragraph_command;
+use crate::dom::execcommand::commands::inserttext::execute_insert_text_command;
 use crate::dom::execcommand::commands::italic::execute_italic_command;
+use crate::dom::execcommand::commands::outdent::execute_outdent_command;
 use crate::dom::execcommand::commands::removeformat::execute_removeformat_command;
 use crate::dom::execcommand::commands::strikethrough::execute_strikethrough_command;
 use crate::dom::execcommand::commands::stylewithcss::execute_style_with_css_command;
@@ -42,6 +50,7 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlfontelement::HTMLFontElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
+use crate::dom::range::Range;
 use crate::dom::selection::Selection;
 
 #[derive(Default, Clone, Copy, MallocSizeOf)]
@@ -63,8 +72,8 @@ impl DefaultSingleLineContainerName {
 impl From<DefaultSingleLineContainerName> for DOMString {
     fn from(default_single_line_container_name: DefaultSingleLineContainerName) -> Self {
         match default_single_line_container_name {
-            DefaultSingleLineContainerName::Div => DOMString::from("div"),
-            DefaultSingleLineContainerName::Paragraph => DOMString::from("p"),
+            DefaultSingleLineContainerName::Div => DOMString::from_static("div"),
+            DefaultSingleLineContainerName::Paragraph => DOMString::from_static("p"),
         }
     }
 }
@@ -92,16 +101,17 @@ pub(crate) struct RecordedStateOfCommand {
 }
 
 impl RecordedStateOfCommand {
-    pub(crate) fn for_command_node(command: CommandName, node: &Node) -> Self {
-        let value = node.effective_command_value(&command).into();
+    pub(crate) fn for_command_node(cx: &mut JSContext, command: CommandName, node: &Node) -> Self {
+        let value = node.effective_command_value(cx, &command).into();
         Self { command, value }
     }
 
     pub(crate) fn for_command_node_with_inline_activated_values(
+        cx: &mut JSContext,
         command: CommandName,
         node: &Node,
     ) -> Self {
-        let effective_command_value = node.effective_command_value(&command);
+        let effective_command_value = node.effective_command_value(cx, &command);
         let value = effective_command_value
             .is_some_and(|effective_command_value| {
                 command
@@ -147,13 +157,17 @@ pub(crate) enum CssPropertyName {
 }
 
 impl CssPropertyName {
-    pub(crate) fn resolved_value_for_node(&self, element: &Element) -> Option<DOMString> {
-        let style = element.style()?;
+    pub(crate) fn resolved_value_for_node(
+        &self,
+        cx: &mut JSContext,
+        element: &Element,
+    ) -> Option<DOMString> {
+        let style = element.style(cx)?;
 
         Some(
             match self {
                 CssPropertyName::BackgroundColor => {
-                    let background_color = style.clone_background_color();
+                    let background_color = style.get_background_color();
                     if let Some(absolute_color) = background_color.as_absolute() {
                         // Used as an early-exit when figuring out on which element to resolve
                         // the style in `effective_command_value`
@@ -182,7 +196,7 @@ impl CssPropertyName {
                             return Some(color);
                         }
                     }
-                    style.clone_color().to_css_string()
+                    style.get_color().to_css_string()
                 },
                 CssPropertyName::FontFamily => {
                     // Detached font elements (e.g. does created with `document.createElement`
@@ -197,7 +211,7 @@ impl CssPropertyName {
                             return Some(face);
                         }
                     }
-                    style.clone_font_family().to_css_string()
+                    style.get_font_family().to_css_string()
                 },
                 CssPropertyName::FontSize => {
                     // Font size is special, in that it can't use the resolved styles to compute
@@ -228,8 +242,8 @@ impl CssPropertyName {
                             Some(format!("{}px", pixels).into())
                         });
                 },
-                CssPropertyName::FontWeight => style.clone_font_weight().to_css_string(),
-                CssPropertyName::FontStyle => style.clone_font_style().to_css_string(),
+                CssPropertyName::FontWeight => style.get_font_weight().to_css_string(),
+                CssPropertyName::FontStyle => style.get_font_style().to_css_string(),
                 CssPropertyName::TextDecoration => unreachable!("Should use longhands instead"),
                 CssPropertyName::TextDecorationLine => {
                     let text_decoration_line = style.get_text().text_decoration_line;
@@ -301,11 +315,19 @@ impl CssPropertyName {
     ) {
         let style = element.Style(cx);
 
-        let _ = style.SetProperty(cx, self.property_name(), new_value, "".into());
+        let _ = style.upcast::<CSSStyleDeclaration>().SetProperty(
+            cx,
+            self.property_name(),
+            new_value,
+            DOMString::new(),
+        );
     }
 
     pub(crate) fn remove_from_element(&self, cx: &mut JSContext, element: &HTMLElement) {
-        let _ = element.Style(cx).RemoveProperty(cx, self.property_name());
+        let _ = element
+            .Style(cx)
+            .upcast::<CSSStyleDeclaration>()
+            .RemoveProperty(cx, self.property_name());
     }
 }
 
@@ -366,16 +388,16 @@ impl CommandName {
         let Some(selection) = document.GetSelection(cx) else {
             return false;
         };
-        let Some(active_range) = selection.active_range() else {
+        let Some(active_range) = selection.active_range(cx) else {
             return false;
         };
         let mut at_least_two_different_effective_values = false;
         let mut previous_effective_value: Option<DOMString> = None;
-        active_range.for_each_effectively_contained_child(|node| {
-            if at_least_two_different_effective_values || !node.is_formattable(cx.no_gc()) {
+        active_range.for_each_effectively_contained_child(cx, |cx, node| {
+            if at_least_two_different_effective_values || !node.is_formattable(cx) {
                 return;
             }
-            if let Some(effective_command_value) = node.effective_command_value(self) {
+            if let Some(effective_command_value) = node.effective_command_value(cx, self) {
                 // https://w3c.github.io/editing/docs/execCommand/#the-subscript-command
                 // https://w3c.github.io/editing/docs/execCommand/#the-superscript-command
                 // > or if there is some formattable node effectively contained in
@@ -417,16 +439,16 @@ impl CommandName {
                     return None;
                 }
                 let selection = document.GetSelection(cx)?;
-                let active_range = selection.active_range()?;
+                let active_range = selection.active_range(cx)?;
                 let mut at_least_one_child_is_formattable = false;
                 let mut all_children_have_matching_command_values = true;
-                active_range.for_each_effectively_contained_child(|node| {
-                    if !node.is_formattable(cx.no_gc()) {
+                active_range.for_each_effectively_contained_child(cx, |cx, node| {
+                    if !node.is_formattable(cx) {
                         return;
                     }
                     at_least_one_child_is_formattable = true;
                     all_children_have_matching_command_values &= node
-                        .effective_command_value(self)
+                        .effective_command_value(cx, self)
                         .is_some_and(|effective_value| {
                             inline_command_activated_values.contains(&&*effective_value.str())
                         });
@@ -436,7 +458,7 @@ impl CommandName {
                 } else {
                     active_range
                         .start_container()
-                        .effective_command_value(self)
+                        .effective_command_value(cx, self)
                         .is_some_and(|effective_value| {
                             inline_command_activated_values.contains(&&*effective_value.str())
                         })
@@ -465,12 +487,12 @@ impl CommandName {
                 // > the effective command value of the active range's start node;
                 // > or if that is null, the empty string.
                 let selection = document.GetSelection(cx)?;
-                let active_range = selection.active_range()?;
+                let active_range = selection.active_range(cx)?;
 
                 active_range
-                    .first_formattable_contained_node(cx.no_gc())
+                    .first_formattable_contained_node(cx)
                     .unwrap_or_else(|| active_range.start_container())
-                    .effective_command_value(self)
+                    .effective_command_value(cx, self)
                     .unwrap_or_default()
             },
             _ => return None,
@@ -549,7 +571,7 @@ impl CommandName {
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#record-current-overrides>
-    fn record_current_overrides(document: &Document) -> Vec<RecordedStateOfCommand> {
+    pub(crate) fn record_current_overrides(document: &Document) -> Vec<RecordedStateOfCommand> {
         // Step 1. Let overrides be a list of (string, string or boolean) ordered pairs, initially empty.
         let mut overrides = vec![];
         // Step 2. If there is a value override for "createLink",
@@ -612,9 +634,13 @@ impl CommandName {
         })
     }
 
-    pub(crate) fn resolved_value_for_node(&self, element: &Element) -> Option<DOMString> {
+    pub(crate) fn resolved_value_for_node(
+        &self,
+        cx: &mut JSContext,
+        element: &Element,
+    ) -> Option<DOMString> {
         let property = self.relevant_css_property()?;
-        property.resolved_value_for_node(element)
+        property.resolved_value_for_node(cx, element)
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#standard-inline-value-command>
@@ -626,6 +652,46 @@ impl CommandName {
                 CommandName::ForeColor |
                 CommandName::HiliteColor
         )
+    }
+
+    pub(crate) fn is_enabled(&self, cx: &JSContext, range: &Range, editing_host: &Node) -> bool {
+        match self {
+            // The delete command is not enabled in the situation that the cursor is inside the
+            // editing host at the start, where a backspace would do nothing. However, if the
+            // editing host itself is selected then it is enabled.
+            //
+            // Therefore, start at the start_container and traverse its ancestors up to editing
+            // host. If the index remains 0, then there is no effective character to delete and
+            // the command is disabled.
+            CommandName::Delete => {
+                if !range.collapsed() {
+                    return true;
+                }
+                let start_container = range.start_container();
+                if *start_container == *editing_host {
+                    // TODO: This should return true. However, that crashes deletes at the start
+                    // of the editing host. There currently is no way to distinguish between a
+                    // range that is collapsed to a full node and set to before a node. Chromium
+                    // tracks this with a concept of "anchor position before/after node":
+                    // https://source.chromium.org/chromium/chromium/src/+/main:third_party/blink/renderer/core/editing/position.h;l=39;drc=a5c6d7b223bfc6028ecae4b1f17d711374238c0d
+                    return false;
+                }
+                let mut current_offset = range.start_offset();
+                for current_ancestor in
+                    start_container.inclusive_ancestors_unrooted(cx, ShadowIncluding::Yes)
+                {
+                    if current_offset != 0 {
+                        return true;
+                    }
+                    if *current_ancestor == editing_host {
+                        return false;
+                    }
+                    current_offset = current_ancestor.index();
+                }
+                false
+            },
+            _ => true,
+        }
     }
 
     pub(crate) fn is_enabled_in_plaintext_only_state(&self) -> bool {
@@ -699,11 +765,24 @@ impl CommandName {
             CommandName::FontName => execute_fontname_command(cx, document, selection, value),
             CommandName::FontSize => execute_fontsize_command(cx, document, selection, value),
             CommandName::ForeColor => execute_forecolor_command(cx, document, selection, value),
+            CommandName::ForwardDelete => execute_forward_delete_command(cx, document, selection),
             CommandName::HiliteColor => execute_hilitecolor_command(cx, document, selection, value),
+            CommandName::Indent => execute_indent_command(cx, document, selection),
+            CommandName::InsertHorizontalRule => {
+                execute_insert_horizontal_rule_command(cx, document, selection)
+            },
+            CommandName::InsertImage => {
+                execute_insert_image_command(cx, document, selection, value)
+            },
+            CommandName::InsertLineBreak => {
+                execute_insert_line_break_command(cx, document, selection)
+            },
             CommandName::InsertParagraph => {
                 execute_insert_paragraph_command(cx, document, selection)
             },
+            CommandName::InsertText => execute_insert_text_command(cx, document, selection, value),
             CommandName::Italic => execute_italic_command(cx, document, selection),
+            CommandName::Outdent => execute_outdent_command(cx, document, selection),
             CommandName::RemoveFormat => execute_removeformat_command(cx, document, selection),
             CommandName::Strikethrough => execute_strikethrough_command(cx, document, selection),
             CommandName::StyleWithCss => execute_style_with_css_command(document, value),
@@ -718,7 +797,7 @@ impl CommandName {
         // > After taking the action, if the active range is collapsed,
         // > it must restore states and values from the recorded list.
         if let Some(active_range) = selection
-            .active_range()
+            .active_range(cx)
             .filter(|active_range| active_range.collapsed())
         {
             active_range.restore_states_and_values(cx, selection, document, overrides);

@@ -6,16 +6,17 @@
 //! <http://tools.ietf.org/html/rfc6265>
 
 use std::borrow::ToOwned;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 
-use cookie::Cookie;
+use cookie::{Cookie, SameSite};
 use log::{Level, debug, log_enabled};
-use net_traits::CookieSource;
-use net_traits::pub_domains::is_pub_domain;
+use malloc_size_of_derive::MallocSizeOf;
+use net_traits::pub_domains::{is_pub_domain, reg_suffix};
+use net_traits::{CookieSource, ends_with_ignore_ascii_case};
 use nom::branch::alt;
 use nom::bytes::complete::{tag, tag_no_case, take, take_while_m_n};
-use nom::combinator::{opt, recognize};
+use nom::combinator::{opt, recognize, value};
 use nom::multi::{many0, many1, separated_list1};
 use nom::sequence::{delimited, preceded, terminated};
 use nom::{IResult, Parser};
@@ -26,7 +27,7 @@ use time::{Date, Duration, Month, OffsetDateTime, Time};
 /// A stored cookie that wraps the definition in cookie-rs. This is used to implement
 /// various behaviours defined in the spec that rely on an associated request URL,
 /// which cookie-rs and hyper's header parsing do not support.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct ServoCookie {
     #[serde(
         deserialize_with = "hyper_serde::deserialize",
@@ -86,7 +87,10 @@ impl ServoCookie {
 
             // The user agent MUST limit the maximum value of the Max-Age attribute.
             // The limit SHOULD NOT be greater than 400 days (34560000 seconds) in the future.
-            let clamped_max_age = max_age.min(Duration::seconds(34_560_000));
+            // While the spec allows negative max_ages, we currently do not support these and clamp them to zero.
+            let clamped_max_age = max_age
+                .min(Duration::seconds(34_560_000))
+                .max(Duration::ZERO);
 
             // 2. Set the cookie's expiry-time to attribute-value of the last
             // attribute in the cookie-attribute-list with an attribute-name of "Max-Age".
@@ -121,14 +125,16 @@ impl ServoCookie {
             expiry_time = None;
         }
 
-        let url_host = request.host_str().unwrap_or("").to_owned();
+        let url_host = request.host_str().unwrap_or("");
 
         // Step 7. If the cookie-attribute-list contains an attribute with an attribute-name of "Domain":
         let mut domain = if let Some(domain) = cookie.domain() {
             // 1. Let the domain-attribute be the attribute-value of the last attribute in the
             // cookie-attribute-list [..]
             // NOTE: This is done by the cookie crate
-            domain.to_owned()
+            // <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#name-the-domain-attribute-2>
+            // requires the cookie-domain to be converted to lower case.
+            domain.to_ascii_lowercase()
         }
         // Otherwise:
         else {
@@ -159,7 +165,7 @@ impl ServoCookie {
         let host_only;
         if !domain.is_empty() {
             // 1. If the canonicalized request-host does not domain-match the domain-attribute:
-            if !ServoCookie::domain_match(&url_host, &domain) {
+            if !ServoCookie::domain_match(url_host, &domain) {
                 // 1. Abort these steps and ignore the cookie entirely.
                 return None;
             } else {
@@ -176,7 +182,7 @@ impl ServoCookie {
             host_only = true;
 
             // 2. Set the cookie's domain to the canonicalized request-host.
-            cookie.set_domain(url_host);
+            cookie.set_domain(url_host.to_owned());
         };
 
         // Step 11. If the cookie-attribute-list contains an attribute with an attribute-name of "Path",
@@ -219,7 +225,26 @@ impl ServoCookie {
 
         // TODO: Step 16, Ignore cookies from insecure request uris based on existing cookies
 
-        // TODO: Steps 17-19, same-site-flag
+        // Step 17. If the cookie-attribute-list contains an attribute with an attribute-name of
+        // "SameSite", set the cookie's same-site-flag to the attribute-value of the last
+        // attribute in the cookie-attribute-list with an attribute-name of "SameSite".
+        // NOTE: This is done by the cookie crate: `cookie.same_site()` yields "Strict"
+        // (strict-dominant: an explicit attribute always wins), "Lax" or "None" for an explicit
+        // attribute, and `None` (in the Option sense) otherwise, which stands for the
+        // "Default" flag of the storage model. The "Default" flag follows the same rules as
+        // "Lax" (lax-by-default); see `same_site_applies`.
+
+        // TODO: Step 18. Ignore cookies that are not received same-site: a cookie whose
+        // same-site-flag is not "None" is ignored when received from a "non-HTTP" API whose
+        // document's site for cookies is not same-site with the top-level origin, or from a
+        // request that is neither same-site nor a top-level navigation. This needs the
+        // site-for-cookies context of the request, which is not threaded through to this layer.
+
+        // Step 19. If the cookie's same-site-flag is "None" and the cookie's secure-only-flag is
+        // false, abort these steps and ignore the cookie entirely.
+        if cookie.same_site() == Some(SameSite::None) && !secure_only {
+            return None;
+        }
 
         // Step 20. If the cookie-name begins with a case-insensitive match for the string "__Secure-",
         // abort these steps and ignore the cookie entirely unless the cookie's secure-only-flag is true.
@@ -249,7 +274,6 @@ impl ServoCookie {
 
             // 3. The cookie-attribute-list contains an attribute with an attribute-name of "Path",
             // and the cookie's path is /.
-            #[allow(clippy::nonminimal_bool)]
             if !has_path_specified || !cookie.path().is_some_and(|path| path == "/") {
                 return None;
             }
@@ -326,11 +350,8 @@ impl ServoCookie {
 
     /// <http://tools.ietf.org/html/rfc6265#section-5.1.3>
     pub fn domain_match(string: &str, domain_string: &str) -> bool {
-        let string = &string.to_lowercase();
-        let domain_string = &domain_string.to_lowercase();
-
-        string == domain_string ||
-            (string.ends_with(domain_string) &&
+        string.eq_ignore_ascii_case(domain_string) ||
+            (ends_with_ignore_ascii_case(string, domain_string) &&
                 string.as_bytes()[string.len() - domain_string.len() - 1] == b'.' &&
                 string.parse::<Ipv4Addr>().is_err() &&
                 string.parse::<Ipv6Addr>().is_err())
@@ -379,10 +400,95 @@ impl ServoCookie {
         if self.cookie.http_only().unwrap_or(false) && source == CookieSource::NonHTTP {
             return false;
         }
-        // TODO: Apply same site checks
+
+        // Exclude the cookie if its same-site-flag does not allow this retrieval
+        // (RFC 6265bis, retrieval algorithm). The retrieval's HTTP method and whether it
+        // targets the active browsing context or a top-level traversable are not threaded
+        // through to this layer yet, so they are treated conservatively as unsafe and
+        // non-top-level.
+        if !self.same_site_applies(url, source, None, false) {
+            return false;
+        }
         // TOOD: Apply Partitioning checks
 
         true
+    }
+
+    /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#name-retrieval-step>
+    ///
+    /// Returns false if the cookie's same-site-flag excludes it from this retrieval:
+    /// "Strict" cookies are only sent same-site; "Lax" (and "Default") cookies are also sent
+    /// for cross-site HTTP retrievals that use a "safe" method and target the active browsing
+    /// context or a top-level traversable; "None" cookies are always sent.
+    ///
+    /// `method` is the retrieval's HTTP method, if known, and `is_top_level_navigation` whether
+    /// the retrieval targets the active browsing context or a top-level traversable. Callers
+    /// without this context should pass `None` and `false`, which is the conservative choice:
+    /// the "Lax" cross-site exception is then never taken.
+    ///
+    /// The same-site status of the retrieval is computed by comparing the site (registrable
+    /// domain, eTLD+1) of the retrieval's URI with the cookie's site. The full algorithm
+    /// instead compares the site for cookies of the request's client with the retrieval URI's
+    /// origin; that context is not threaded through to this layer yet.
+    pub fn same_site_applies(
+        &self,
+        url: &ServoUrl,
+        source: CookieSource,
+        method: Option<&str>,
+        is_top_level_navigation: bool,
+    ) -> bool {
+        let same_site = self.cookie.same_site();
+
+        // SameSite="None" cookies are not subject to the same-site exclusion. They can only
+        // have been stored with the secure-only-flag set (see the creation steps above).
+        if same_site == Some(SameSite::None) {
+            return true;
+        }
+
+        // If the retrieval's URI is same-site with the cookie, the cookie is not subject to
+        // the same-site exclusion.
+        if ServoCookie::same_site_hosts(
+            url.host_str().unwrap_or(""),
+            self.cookie.domain().unwrap_or_default(),
+        ) {
+            return true;
+        }
+
+        // The retrieval is cross-site: "Strict" and "Default" cookies are always excluded,
+        // while a "Lax" cookie is only allowed for a "safe" HTTP method targeting the active
+        // browsing context or a top-level traversable. A cookie without a same-site-flag
+        // (e.g. one persisted before the flag was computed) stands for the "Default" flag and
+        // follows the same rules as "Lax".
+        source == CookieSource::HTTP &&
+            is_top_level_navigation &&
+            ServoCookie::is_safe_method(method) &&
+            same_site != Some(SameSite::Strict)
+    }
+
+    /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#section-2.3>
+    /// The "safe" HTTP methods: GET, HEAD, OPTIONS, TRACE.
+    fn is_safe_method(method: Option<&str>) -> bool {
+        method.is_some_and(|method| matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE"))
+    }
+
+    /// Returns true if `host_a` and `host_b` belong to the same site: for domain hosts the
+    /// comparison uses their registrable domain (eTLD+1), IP address hosts have to be equal.
+    fn same_site_hosts(host_a: &str, host_b: &str) -> bool {
+        ServoCookie::site_host(host_a) == ServoCookie::site_host(host_b)
+    }
+
+    /// The host used for same-site comparisons: the registrable domain (eTLD+1) of a domain
+    /// host, or the address itself for an IP address host. Mirrors `reg_host` in
+    /// `cookie_storage.rs`.
+    fn site_host(host: &str) -> String {
+        let host_for_ip_parse = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(address) = host_for_ip_parse.parse::<IpAddr>() {
+            return address.to_string();
+        }
+        reg_suffix(host).to_lowercase()
     }
 
     /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-20.html#name-dates>
@@ -464,18 +570,18 @@ impl ServoCookie {
         let month = |input| {
             terminated(
                 alt((
-                    tag_no_case("jan"),
-                    tag_no_case("feb"),
-                    tag_no_case("mar"),
-                    tag_no_case("apr"),
-                    tag_no_case("may"),
-                    tag_no_case("jun"),
-                    tag_no_case("jul"),
-                    tag_no_case("aug"),
-                    tag_no_case("sep"),
-                    tag_no_case("oct"),
-                    tag_no_case("nov"),
-                    tag_no_case("dec"),
+                    value(Month::January, tag_no_case("jan")),
+                    value(Month::February, tag_no_case("feb")),
+                    value(Month::March, tag_no_case("mar")),
+                    value(Month::April, tag_no_case("apr")),
+                    value(Month::May, tag_no_case("may")),
+                    value(Month::June, tag_no_case("jun")),
+                    value(Month::July, tag_no_case("jul")),
+                    value(Month::August, tag_no_case("aug")),
+                    value(Month::September, tag_no_case("sep")),
+                    value(Month::October, tag_no_case("oct")),
+                    value(Month::November, tag_no_case("nov")),
+                    value(Month::December, tag_no_case("dec")),
                 )),
                 any_octets,
             )
@@ -540,25 +646,7 @@ impl ServoCookie {
                 let Ok((_, result)) = month(date_token)
             {
                 // set the found-month flag and set the month-value to the month denoted by the date-token.
-                month_value = match std::str::from_utf8(result)
-                    .unwrap()
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    "jan" => Some(Month::January),
-                    "feb" => Some(Month::February),
-                    "mar" => Some(Month::March),
-                    "apr" => Some(Month::April),
-                    "may" => Some(Month::May),
-                    "jun" => Some(Month::June),
-                    "jul" => Some(Month::July),
-                    "aug" => Some(Month::August),
-                    "sep" => Some(Month::September),
-                    "oct" => Some(Month::October),
-                    "nov" => Some(Month::November),
-                    "dec" => Some(Month::December),
-                    _ => None,
-                };
+                month_value = Some(result);
                 // Skip the remaining sub-steps and continue to the next date-token.
                 continue;
             }

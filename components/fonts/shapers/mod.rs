@@ -2,25 +2,42 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-mod harfbuzz;
-
 use app_units::Au;
 use euclid::default::Point2D;
-pub(crate) use harfbuzz::Shaper;
+use fonts_traits::tag::{
+    AFRC, CALT, CLIG, CWSH, DLIG, FRAC, FWID, HIST, HLIG, JP04, JP78, JP83, JP90, KERN, LIGA, LNUM,
+    NALT, ONUM, ORDN, ORNM, PNUM, PWID, RUBY, SALT, SMCP, SMPL, SUBS, SUPS, SWSH, TNUM, TRAD, VKRN,
+    ZERO,
+};
 use read_fonts::types::Tag;
-use rustc_hash::FxHashMap;
+use skrifa::GlyphId;
+use smallvec::SmallVec;
 use style::computed_values::font_variant_position::T as FontVariantPosition;
-use style::properties::generated::font_face::Descriptors as FontFaceRuleDescriptors;
-use style::values::computed::{FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric};
-
-use crate::{
-    AFRC, CALT, CLIG, DLIG, FRAC, FWID, GlyphId, HLIG, JP04, JP78, JP83, JP90, KERN, LIGA, LNUM,
-    ONUM, ORDN, PNUM, PWID, RUBY, SMPL, SUBS, SUPS, ShapingFlags, ShapingOptions, TNUM, TRAD, ZERO,
+use style::values::computed::{
+    FontVariantCaps, FontVariantEastAsian, FontVariantLigatures, FontVariantNumeric,
 };
 
-/// Utility function to convert a `unicode_script::Script` enum into the corresponding `c_uint` tag that
-/// harfbuzz uses to represent unicode scipts.
-fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> u32 {
+use crate::{Font, ShapingFlags, ShapingOptions};
+
+mod harfrust;
+pub(crate) use harfrust::Shaper;
+
+/// The highest acceptable value for `styleset` values in `font-variant-alternates`.
+///
+/// <https://drafts.csswg.org/css-fonts/#font-variant-alternates-prop>:
+/// > OpenType currently defines ss01 through ss20
+const HIGHEST_DEFINED_STYLESET_INDEX: u32 = 20;
+
+/// The highest acceptable value for `character-variant` values in
+/// `font-variant-alternates`.
+///
+/// <https://drafts.csswg.org/css-fonts/#font-variant-alternates-prop>:
+/// > OpenType currently defines cv01 through cv99
+const HIGHEST_DEFINED_CHARACTER_VARIANT_INDEX: u32 = 99;
+
+/// Utility function to convert a `unicode_script::Script` enum into the corresponding [`Tag`] that
+/// HarfRust uses to represent Unicode scripts.
+pub(crate) fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> Tag {
     let bytes: [u8; 4] = match script {
         unicode_script::Script::Unknown => *b"Zzzz",
         _ => {
@@ -29,10 +46,10 @@ fn unicode_script_to_iso15924_tag(script: unicode_script::Script) -> u32 {
         },
     };
 
-    u32::from_be_bytes(bytes)
+    Tag::new(&bytes)
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct ShapedGlyph {
     /// The actual glyph to render for this [`ShapedGlyph`].
     pub glyph_id: GlyphId,
@@ -62,13 +79,16 @@ pub(crate) trait GlyphShapingResult {
 /// The order of precedence for resolving font-specific font feature properties is specified in
 /// <https://drafts.csswg.org/css-fonts-4/#apply-font-matching-variations>.
 pub(crate) fn compute_used_font_features(
+    font: &Font,
     options: &ShapingOptions,
-    font_face_rule: Option<&FontFaceRuleDescriptors>,
 ) -> impl Iterator<Item = (Tag, u32)> {
-    let mut features = FxHashMap::default();
+    let template = font.template.borrow();
+    let font_face_rule = template.font_face_rule.as_deref();
+    let mut features: SmallVec<[(Tag, u32); 8]> = SmallVec::new();
 
-    let mut add_feature = |tag, value| {
-        features.entry(tag).insert_entry(value);
+    let mut add_feature = |tag, value| match features.iter_mut().find(|(set, _)| *set == tag) {
+        Some(feature) => feature.1 = value,
+        None => features.push((tag, value)),
     };
 
     // Step 1. Font features enabled by default are applied, including features required
@@ -79,7 +99,7 @@ pub(crate) fn compute_used_font_features(
     // Step 7. If the font is defined via an @font-face rule, the font features implied
     // by the font-feature-settings descriptor in the @font-face rule are applied.
     if let Some(font_feature_settings) =
-        font_face_rule.and_then(|rule| rule.font_feature_settings.as_ref())
+        font_face_rule.and_then(|rule| rule.descriptors.font_feature_settings.as_ref())
     {
         for feature_setting in font_feature_settings.0.iter() {
             add_feature(
@@ -95,6 +115,10 @@ pub(crate) fn compute_used_font_features(
     // Step 10. Font features implied by the value of the font-variant property,
     // the related font-variant subproperties and any other CSS property that uses
     // OpenType features (e.g. the font-kerning property) are applied.
+    if font.descriptor.variant == FontVariantCaps::SmallCaps {
+        add_feature(SMCP, 1);
+    }
+
     if options.ligatures == FontVariantLigatures::NONE {
         add_feature(LIGA, 0);
         add_feature(CLIG, 0);
@@ -227,11 +251,61 @@ pub(crate) fn compute_used_font_features(
         FontVariantPosition::Super => add_feature(SUPS, 1),
     }
 
+    if options.alternates.historical_forms {
+        add_feature(HIST, 1);
+    }
+
+    if let Some(stylistic) = &options.alternates.stylistic {
+        add_feature(SALT, stylistic.0);
+    }
+
+    for styleset in &options.alternates.styleset {
+        if *styleset > HIGHEST_DEFINED_STYLESET_INDEX {
+            continue;
+        }
+
+        let tag = Tag::new(&[
+            b's',
+            b's',
+            b'0' + (*styleset / 10) as u8,
+            b'0' + (*styleset % 10) as u8,
+        ]);
+        add_feature(tag, 1);
+    }
+
+    for character_variant in &options.alternates.character_variant {
+        if character_variant.0 > HIGHEST_DEFINED_CHARACTER_VARIANT_INDEX {
+            continue;
+        }
+
+        let tag = Tag::new(&[
+            b'c',
+            b'v',
+            b'0' + (character_variant.0 / 10) as u8,
+            b'0' + (character_variant.0 % 10) as u8,
+        ]);
+        add_feature(tag, character_variant.1.unwrap_or(1));
+    }
+
+    if let Some(swash) = &options.alternates.swash {
+        add_feature(SWSH, swash.0);
+        add_feature(CWSH, swash.0);
+    }
+
+    if let Some(ornaments) = &options.alternates.ornaments {
+        add_feature(ORNM, ornaments.0);
+    }
+
+    if let Some(annotation) = &options.alternates.annotation {
+        add_feature(NALT, annotation.0);
+    }
+
     if options
         .flags
         .contains(ShapingFlags::DISABLE_KERNING_SHAPING_FLAG)
     {
         add_feature(KERN, 0);
+        add_feature(VKRN, 0);
     }
 
     // Step 13. Font features implied by the value of font-feature-settings property are applied.

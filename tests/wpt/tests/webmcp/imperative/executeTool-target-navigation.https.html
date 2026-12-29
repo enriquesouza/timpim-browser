@@ -15,7 +15,6 @@ const host_info = get_host_info();
 promise_test(async t => {
   const iframe = document.createElement('iframe');
   iframe.src = 'resources/iframe-register-tool.html';
-  iframe.allow = 'tools *';
 
   const load_promise = new Promise(resolve => iframe.onload = resolve);
   document.body.appendChild(iframe);
@@ -40,12 +39,11 @@ promise_test(async t => {
   // Invoke tool and immediately navigate iframe away.
   const tools = await document.modelContext.getTools();
   const tool = tools.find(t => t.name === 'iframe_tool');
-  const promise = document.modelContext.executeTool(tool, '{}');
+  const promise = document.modelContext.executeTool(tool);
   iframe.src = 'about:blank';
 
   // The promise should be rejected because the target document died.
-  // We expect AbortError or similar. Let's assume AbortError for now.
-  await promise_rejects_dom(t, 'UnknownError', promise, 'Promise should be rejected when target document dies');
+  await promise_rejects_dom(t, 'AbortError', promise, 'Promise should be rejected when target document dies');
 }, 'executeTool() rejects when target document navigates away');
 </script>
 </body>

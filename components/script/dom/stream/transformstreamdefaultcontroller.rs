@@ -7,16 +7,15 @@ use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{
-    ExceptionStackBehavior, Heap, JS_IsExceptionPending, JS_SetPendingException, JSObject,
-};
+use js::jsapi::{ExceptionStackBehavior, Heap, JSObject};
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject as SafeHandleObject, HandleValue as SafeHandleValue};
 use script_bindings::cell::DomRefCell;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use script_bindings::js::{JS_IsExceptionPending, JS_SetPendingException};
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 
-use crate::dom::bindings::callback::ExceptionHandling;
+use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::TransformStreamDefaultControllerBinding::TransformStreamDefaultControllerMethods;
 use crate::dom::bindings::codegen::Bindings::TransformerBinding::{
     Transformer, TransformerCancelCallback, TransformerFlushCallback, TransformerTransformCallback,
@@ -36,7 +35,7 @@ use crate::dom::encoding::textencoderstream::{
     Encoder, encode_and_enqueue_a_chunk, encode_and_flush,
 };
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::promise::Promise;
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::types::{DecompressionStream, TransformStream};
 use crate::realms::enter_auto_realm;
@@ -63,26 +62,28 @@ impl Callback for TransformTransformPromiseRejection {
 }
 
 /// The type of transformer algorithms we are using
-#[derive(JSTraceable)]
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 pub(crate) enum TransformerType {
     /// Algorithms provided by Js callbacks
     Js {
         /// <https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-cancelalgorithm>
-        cancel: RefCell<Option<Rc<TransformerCancelCallback>>>,
+        cancel: RefCell<Option<TracedCallback<TransformerCancelCallback>>>,
 
         /// <https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-flushalgorithm>
-        flush: RefCell<Option<Rc<TransformerFlushCallback>>>,
+        flush: RefCell<Option<TracedCallback<TransformerFlushCallback>>>,
 
         /// <https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-transformalgorithm>
-        transform: RefCell<Option<Rc<TransformerTransformCallback>>>,
+        transform: RefCell<Option<TracedCallback<TransformerTransformCallback>>>,
 
         /// The JS object used as `this` when invoking sink algorithms.
+        #[ignore_malloc_size_of = "mozjs"]
         transform_obj: Heap<*mut JSObject>,
     },
     /// Algorithms supporting `TextDecoderStream` are implemented in Rust
     ///
     /// <https://encoding.spec.whatwg.org/#textdecodercommon>
-    Decoder(Rc<TextDecoderCommon>),
+    Decoder(#[conditional_malloc_size_of] Rc<TextDecoderCommon>),
     /// Algorithms supporting `TextEncoderStream` are implemented in Rust
     ///
     /// <https://encoding.spec.whatwg.org/#textencoderstream-encoder>
@@ -90,11 +91,11 @@ pub(crate) enum TransformerType {
     /// Algorithms supporting `CompressionStream` are implemented in Rust
     ///
     /// <https://compression.spec.whatwg.org/#compressionstream>
-    Compressor(DomRoot<CompressionStream>),
+    Compressor(Dom<CompressionStream>),
     /// Algorithms supporting `DecompressionStream` are implemented in Rust
     ///
     /// <https://compression.spec.whatwg.org/#decompressionstream>
-    Decompressor(DomRoot<DecompressionStream>),
+    Decompressor(Dom<DecompressionStream>),
 }
 
 impl TransformerType {
@@ -115,18 +116,17 @@ pub struct TransformStreamDefaultController {
 
     /// The type of the underlying transformer used. Besides the JS variant,
     /// there will be other variant(s) for `TextDecoderStream`
-    #[ignore_malloc_size_of = "transformer_type"]
     transformer_type: TransformerType,
 
     /// <https://streams.spec.whatwg.org/#TransformStreamDefaultController-stream>
     stream: MutNullableDom<TransformStream>,
 
     /// <https://streams.spec.whatwg.org/#transformstreamdefaultcontroller-finishpromise>
-    #[conditional_malloc_size_of]
-    finish_promise: DomRefCell<Option<Rc<Promise>>>,
+    finish_promise: DomRefCell<Option<TracedPromise>>,
 }
 
 impl TransformStreamDefaultController {
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn new_inherited(transformer_type: TransformerType) -> TransformStreamDefaultController {
         TransformStreamDefaultController {
             reflector_: Reflector::new(),
@@ -136,17 +136,18 @@ impl TransformStreamDefaultController {
         }
     }
 
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
         transformer_type: TransformerType,
     ) -> DomRoot<TransformStreamDefaultController> {
-        reflect_dom_object_with_cx(
+        reflect_dom_object(
+            cx,
             Box::new(TransformStreamDefaultController::new_inherited(
                 transformer_type,
             )),
             global,
-            cx,
         )
     }
 
@@ -165,12 +166,15 @@ impl TransformStreamDefaultController {
         self.stream.set(Some(stream));
     }
 
-    pub(crate) fn get_finish_promise(&self) -> Option<Rc<Promise>> {
-        self.finish_promise.borrow().clone()
+    pub(crate) fn get_finish_promise(&self, cx: &JSContext) -> Option<RootedPromise> {
+        self.finish_promise
+            .borrow()
+            .as_ref()
+            .map(|promise| promise.root(cx))
     }
 
-    pub(crate) fn set_finish_promise(&self, promise: Rc<Promise>) {
-        *self.finish_promise.borrow_mut() = Some(promise);
+    pub(crate) fn set_finish_promise(&self, promise: &RootedPromise) {
+        *self.finish_promise.borrow_mut() = Some(promise.to_traced());
     }
 
     /// <https://streams.spec.whatwg.org/#transform-stream-default-controller-perform-transform>
@@ -179,7 +183,7 @@ impl TransformStreamDefaultController {
         cx: &mut JSContext,
         global: &GlobalScope,
         chunk: SafeHandleValue,
-    ) -> Fallible<Rc<Promise>> {
+    ) -> Fallible<RootedPromise> {
         // Let transformPromise be the result of performing controller.[[transformAlgorithm]], passing chunk.
         let transform_promise = self.perform_transform(cx, global, chunk)?;
 
@@ -206,7 +210,7 @@ impl TransformStreamDefaultController {
         cx: &mut JSContext,
         global: &GlobalScope,
         chunk: SafeHandleValue,
-    ) -> Fallible<Rc<Promise>> {
+    ) -> Fallible<RootedPromise> {
         let result = match &self.transformer_type {
             // <https://streams.spec.whatwg.org/#set-up-transform-stream-default-controller-from-transformer>
             TransformerType::Js {
@@ -219,8 +223,8 @@ impl TransformStreamDefaultController {
                 // chunk and returns the result of invoking
                 // transformerDict["transform"] with argument list « chunk,
                 // controller » and callback this value transformer.
-                let algo = transform.borrow().clone();
-                if let Some(transform) = algo {
+                rooted!(&in(cx) let algo = transform.borrow().clone());
+                if let Some(ref transform) = *algo {
                     rooted!(&in(cx) let this_object = transform_obj.get());
                     transform
                         .Call_(
@@ -354,7 +358,7 @@ impl TransformStreamDefaultController {
         cx: &mut JSContext,
         global: &GlobalScope,
         chunk: SafeHandleValue,
-    ) -> Fallible<Rc<Promise>> {
+    ) -> Fallible<RootedPromise> {
         let result = match &self.transformer_type {
             // <https://streams.spec.whatwg.org/#set-up-transform-stream-default-controller-from-transformer>
             TransformerType::Js {
@@ -367,8 +371,8 @@ impl TransformStreamDefaultController {
                 // reason and returns the result of invoking
                 // transformerDict["cancel"] with argument list « reason » and
                 // callback this value transformer.
-                let algo = cancel.borrow().clone();
-                if let Some(cancel) = algo {
+                rooted!(&in(cx) let algo = cancel.borrow().clone());
+                if let Some(ref cancel) = *algo {
                     rooted!(&in(cx) let this_object = transform_obj.get());
                     cancel
                         .Call_(cx, &this_object.handle(), chunk, ExceptionHandling::Rethrow)
@@ -435,7 +439,7 @@ impl TransformStreamDefaultController {
         &self,
         cx: &mut JSContext,
         global: &GlobalScope,
-    ) -> Fallible<Rc<Promise>> {
+    ) -> Fallible<RootedPromise> {
         let result = match &self.transformer_type {
             // <https://streams.spec.whatwg.org/#set-up-transform-stream-default-controller-from-transformer>
             TransformerType::Js {
@@ -447,8 +451,8 @@ impl TransformStreamDefaultController {
                 // algorithm which returns the result of invoking
                 // transformerDict["flush"] with argument list « controller »
                 // and callback this value transformer.
-                let algo = flush.borrow().clone();
-                if let Some(flush) = algo {
+                rooted!(&in(cx) let algo = flush.borrow().clone());
+                if let Some(ref flush) = *algo {
                     rooted!(&in(cx) let this_object = transform_obj.get());
                     flush
                         .Call_(cx, &this_object.handle(), self, ExceptionHandling::Rethrow)
@@ -565,7 +569,6 @@ impl TransformStreamDefaultController {
     }
 
     /// <https://streams.spec.whatwg.org/#transform-stream-default-controller-enqueue>
-    #[expect(unsafe_code)]
     pub(crate) fn enqueue(
         &self,
         cx: &mut JSContext,
@@ -598,17 +601,11 @@ impl TransformStreamDefaultController {
             stream.error_writable_and_unblock_write(cx, global, rooted_error.handle());
 
             // Throw stream.[[readable]].[[storedError]].
-            unsafe {
-                if !JS_IsExceptionPending(cx.raw_cx()) {
-                    rooted!(&in(cx) let mut stored_error = UndefinedValue());
-                    readable.get_stored_error(stored_error.handle_mut());
+            if !JS_IsExceptionPending(cx) {
+                rooted!(&in(cx) let mut stored_error = UndefinedValue());
+                readable.get_stored_error(stored_error.handle_mut());
 
-                    JS_SetPendingException(
-                        cx.raw_cx(),
-                        stored_error.handle().into(),
-                        ExceptionStackBehavior::Capture,
-                    );
-                }
+                JS_SetPendingException(cx, stored_error.handle(), ExceptionStackBehavior::Capture);
             }
             return Err(error);
         }

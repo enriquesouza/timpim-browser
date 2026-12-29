@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 from argparse import ArgumentParser
 from contextlib import chdir
 from pathlib import Path
@@ -33,10 +35,12 @@ from mach.decorators import (
     CommandProvider,
 )
 
+import servo.command_base_tests
 import servo.devtools_tests
 import servo.try_parser
 from servo.command_base import BuildType, CommandBase, call, check_call
-from servo.post_build_commands import PostBuildCommands
+from servo.platform.build_target import AndroidTarget, is_android, is_openharmony
+from servo.post_build_commands import ANDROID_APP_NAME, PostBuildCommands, shell_quote
 from servo.util import delete
 
 SCRIPT_PATH = os.path.split(__file__)[0]
@@ -201,6 +205,7 @@ class MachCommands(CommandBase):
             "servo-layout-api",
             "servo",
             "servo-metrics",
+            "servo-media-gstreamer",
             "servo-net",
             "servo-net-traits",
             "servo-paint",
@@ -217,10 +222,20 @@ class MachCommands(CommandBase):
             "servo-xpath",
             "servo-deny-public-fields",
             "servo-dom-struct",
+            "servo-webvtt",
+            "servo-webgl",
+            "vedro-sql",
+            "vedro-sqlite",
         ]
         if not packages:
             packages = set(os.listdir(path.join(self.context.topdir, "tests", "unit"))) - set([".DS_Store"])
             packages |= set(self_contained_tests)
+
+        # Servoshell is meant as an app library and links in NAPI, which
+        # is not available when running unit-tests.
+        if is_openharmony(self.target) and "servoshell" in packages:
+            print("Skipping servoshell unit tests on OpenHarmony.")
+            packages.remove("servoshell")
 
         in_crate_packages = []
         for crate in self_contained_tests:
@@ -255,12 +270,14 @@ class MachCommands(CommandBase):
 
         if nocapture:
             args += ["--nocapture"]
-        args += ["--no-fail-fast"]
+        if "--no-run" not in args:
+            args += ["--no-fail-fast"]
 
         env = self.build_env()
 
         crown_cargo_command: List[str] = ["cargo"]
         cargo_command: str
+        cargo_subcommand: str | None = None
         if bench:
             cargo_command = "bench"
             if code_coverage:
@@ -280,19 +297,20 @@ class MachCommands(CommandBase):
             crown_cargo_command.extend(["llvm-cov", "nextest"])
             crown_cargo_command.extend(cargo_llvm_cov_options)
             cargo_command = "llvm-cov"
-            args.insert(0, "nextest")
+            cargo_subcommand = "nextest"
             args.extend(cargo_llvm_cov_options)
         elif use_nextest:
             crown_cargo_command.extend(["nextest", "run"])
             cargo_command = "nextest"
-            args.insert(0, "run")
+            cargo_subcommand = "run"
         else:
             crown_cargo_command.extend(["test"])
             cargo_command = "test"
-        result = call(crown_cargo_command, cwd="support/crown")
-        if result != 0:
-            return result
-        result = self.run_cargo_build_like_command(cargo_command, args, env=env, **kwargs)
+        if not self.target.is_cross_build():
+            result = call(crown_cargo_command, cwd="support/crown")
+            if result != 0:
+                return result
+        result = self.run_cargo_build_like_command(cargo_command, args, subcommand=cargo_subcommand, env=env, **kwargs)
         assert isinstance(result, int)
         return result
 
@@ -363,6 +381,9 @@ class MachCommands(CommandBase):
 
         print("Running try_parser tests...")
         passed = try_parser.run_tests() and passed
+
+        print("Running command_base tests...")
+        passed = servo.command_base_tests.run_tests() and passed
 
         print("Running WPT tests...")
         passed = wpt.run_tests() and passed
@@ -465,8 +486,13 @@ class MachCommands(CommandBase):
         action="store_true",
         help="Update test expectations after test run",
     )
+    # Keep `allow_target_configuration` above `common_command_arguments`: binary_selection requires the
+    # target to be configured already.
+    @CommandBase.allow_target_configuration
     @CommandBase.common_command_arguments(binary_selection=True)
-    def test_wpt(self, servo_binary: str, multiprocess: bool, update_expectations: bool, **kwargs: Any) -> int:
+    def test_wpt(
+        self, servo_binary: Optional[str], multiprocess: bool, update_expectations: bool, **kwargs: Any
+    ) -> int:
         if update_expectations:
             if kwargs["log_raw"]:
                 print("Do not specify --log-raw when updating tests directly")
@@ -474,7 +500,12 @@ class MachCommands(CommandBase):
             with tempfile.TemporaryDirectory() as temp_dir:
                 kwargs["log_raw"] = [os.path.join(temp_dir, "wpt.log")]
 
-        test_return_value = self._test_wpt(servo_binary, multiprocess, **kwargs)
+        if self.target.is_cross_build():
+            print("test-wpt doesn't support any cross build targets (yet).")
+            return 1
+        else:
+            assert servo_binary is not None, "servo_binary should only be none on Android / OpenHarmony"
+            test_return_value = self._test_wpt(servo_binary, multiprocess, **kwargs)
 
         # We should only update when the tests actually failed. In any other case
         # such as incorrect command parameters, we shouldn't run the update command.
@@ -488,31 +519,37 @@ class MachCommands(CommandBase):
 
     @CommandBase.allow_target_configuration
     def _test_wpt(self, servo_binary: str, multiprocess: bool, **kwargs: Any) -> int:
-        # TODO(mrobinson): Why do we pass the wrong binary path in when running WPT on Android?
         return_value = wpt.run.run_tests(servo_binary, multiprocess, **kwargs)
         return return_value if not kwargs["always_succeed"] else 0
 
     @Command(
         "update-manifest",
-        description="Run test-wpt --manifest-update SKIP_TESTS to regenerate MANIFEST.json",
+        description="Update the cached MANIFEST.json files",
         category="testing",
         parser=wpt.manifestupdate.create_parser,
     )
     def update_manifest(self, **kwargs: Any) -> int:
-        return wpt.manifestupdate.update(check_clean=False)
+        return wpt.manifestupdate.update(**kwargs)
 
     @Command("fmt", description="Format Rust, Python, and TOML files", category="testing")
-    def format_code(self) -> int:
+    @CommandArgument(
+        "--check",
+        dest="check_only",
+        default=False,
+        action="store_true",
+        help="Check formatting without changing any files",
+    )
+    def format_code(self, check_only: bool) -> int:
         with chdir(self.context.topdir):
-            result = format_python_files_with_ruff(check_only=False)
+            result = format_python_files_with_ruff(check_only=check_only)
             if result != 0:
                 return result
 
-            result = format_toml_files_with_taplo(check_only=False)
+            result = format_toml_files_with_taplo(check_only=check_only)
             if result != 0:
                 return result
 
-            return format_with_rustfmt(check_only=False)
+            return format_with_rustfmt(check_only=check_only)
 
     @Command(
         "update-wpt", description="Update the web platform tests", category="testing", parser=wpt.update.create_parser
@@ -611,11 +648,11 @@ class MachCommands(CommandBase):
                 l2 = cur_op.readline()
                 if not l1:
                     break
-                result["Test"].append(str(l1).split("|")[0].strip())
-                result["Prev_Time"].append(float(str(l1).split("|")[1].strip()))
-                result["Cur_Time"].append(float(str(l2).split("|")[1].strip()))
-                a = float(str(l1).split("|")[1].strip())
-                b = float(str(l2).split("|")[1].strip())
+                result["Test"].append(l1.split("|")[0].strip())
+                result["Prev_Time"].append(float(l1.split("|")[1].strip()))
+                result["Cur_Time"].append(float(l2.split("|")[1].strip()))
+                a = float(l1.split("|")[1].strip())
+                b = float(l2.split("|")[1].strip())
                 result["Difference(%)"].append(((b - a) / a) * 100)
 
             width_col1 = max([len(x) for x in result["Test"]])
@@ -867,15 +904,110 @@ class MachCommands(CommandBase):
     )
     @CommandArgument("params", nargs="...", help="Command-line arguments to be passed through to Servo")
     @CommandArgument("--multiprocess", "-M", default=False, action="store_true", help="Run in multiprocess mode")
-    @CommandBase.common_command_arguments(binary_selection=True)
-    def smoketest(self, servo_binary: str, multiprocess: bool, params: list[str], **kwargs: Any) -> int | None:
+    @CommandArgument(
+        "--android",
+        default=None,
+        action="store_true",
+        help="Run the smoketest on a connected Android device or emulator "
+        f"(defaults to the `{AndroidTarget.DEFAULT_TRIPLE}` target).",
+    )
+    @CommandArgument(
+        "--target",
+        "-t",
+        default=None,
+        help="Run the smoketest for the given cross-compilation target (e.g. `x86_64-linux-android`).",
+    )
+    # Keep `allow_target_configuration` above `common_command_arguments`: binary_selection requires the
+    # target to be configured already.
+    @CommandBase.allow_target_configuration
+    @CommandBase.common_command_arguments(binary_selection=True, build_type=True)
+    def smoketest(
+        self, servo_binary: Optional[str], build_type: BuildType, multiprocess: bool, params: list[str], **kwargs: Any
+    ) -> int | None:
+        if is_android(self.target):
+            return self.android_smoketest(self.target, build_type)
+        elif is_openharmony(self.target):
+            print(f"mach smoketest is not implemented yet for OpenHarmony targets ({self.target.triple()})")
+            return 1
+
+        assert servo_binary is not None, "servo_binary may only be None on cross-builds (Android / OpenHarmony)"
         # We pass `-f` here so that any thread panic will cause Servo to exit,
         # preventing a panic from hanging execution. This means that these kind
         # of panics won't cause timeouts on CI.
-        args = ["-f", "tests/html/close-on-load.html"]
+        args = ["-f", "tests/manual/close-on-load.html"]
         if multiprocess:
             args.append("-M")
         return PostBuildCommands(self.context)._run(servo_binary, params + args)
+
+    def android_smoketest(self, target: AndroidTarget, build_type: BuildType) -> int:
+        adb = self.android_adb_path(dict(os.environ))
+        apk_path = target.get_package_path(build_type.directory_name())
+        if not path.exists(apk_path):
+            print(f"APK not found at {apk_path}. Did you forget to run `./mach build --target {target.triple()}`?")
+            return 1
+
+        # `adb wait-for-device` blocks forever if nothing ever connects
+        device_wait_secs = 5
+        try:
+            subprocess.run([adb, "wait-for-device"], timeout=device_wait_secs, check=True)
+        except subprocess.TimeoutExpired:
+            print(f"No Android device or emulator found within {device_wait_secs}s.")
+            return 1
+        check_call([adb, "install", "-r", apk_path])
+
+        marker = "SERVO_ANDROID_SMOKETEST_OK"
+        url = f"data:text/html,<script>console.log('{marker}')</script>"
+
+        call([adb, "shell", "am", "force-stop", ANDROID_APP_NAME])
+        check_call([adb, "logcat", "-c"])
+
+        component = f"{ANDROID_APP_NAME}/{ANDROID_APP_NAME}.MainActivity"
+        check_call([adb, "shell", f"am start -a android.intent.action.VIEW -d {shell_quote(url)} {component}"])
+
+        # The timeout should be long enough for CI. 30s is a bit arbitrary,
+        # but we can adjust that in the future.
+        timeout_secs = 30
+        # Besides `servoshell` we also log error / fatal levels of things potentially
+        # relevant for a crash. `*:S` silences everything else.
+        logcat = subprocess.Popen(
+            [adb, "logcat", "--format=raw", "servoshell:D", "AndroidRuntime:E", "libc:F", "DEBUG:F", "*:S"],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        watchdog = threading.Timer(timeout_secs, logcat.terminate)
+        watchdog.start()
+
+        crash_markers = ("Panic in Rust code", "FATAL EXCEPTION", "Fatal signal")
+        passed = False
+        crashed = False
+        try:
+            assert logcat.stdout is not None
+            for line in logcat.stdout:
+                sys.stdout.write(line)
+                if marker in line:
+                    passed = True
+                    break
+                if any(crash_marker in line for crash_marker in crash_markers):
+                    crashed = True
+                    # Wait a moment for relevant logs to appear in logcat.
+                    time.sleep(1)
+                    logcat.terminate()
+                    sys.stdout.write(logcat.stdout.read())
+                    break
+        finally:
+            watchdog.cancel()
+            if logcat.poll() is None:
+                logcat.terminate()
+            call([adb, "shell", "am", "force-stop", ANDROID_APP_NAME])
+
+        if passed:
+            print("Android smoketest passed.")
+            return 0
+        if crashed:
+            print("Android smoketest failed: Servo crashed during startup (see logcat output above).")
+        else:
+            print(f"Android smoketest failed: did not observe '{marker}' in logcat output within {timeout_secs}s.")
+        return 1
 
     @Command(
         "try",
@@ -884,7 +1016,7 @@ class MachCommands(CommandBase):
 
         Try strings:
 
-          Platforms (combine with modifiers, e.g. linux-wpt):
+          Platforms (combine with modifiers, e.g. linux-wpt, default: linux):
             linux
             mac/macos
             mac-arm/macos-arm64
@@ -893,13 +1025,14 @@ class MachCommands(CommandBase):
             ohos/openharmony
             lint/tidy
 
-          Modifiers (runs on linux by default if no platform given):
+          Modifiers (runs on checked-release if no profile given):
             unit-tests          Run unit tests
             build-libservo      Build libservo library
             wpt                 Run web-platform-tests
             bencher             Run benchmarking
             coverage            Run code coverage
             capi                Run C API build
+            perf-analysis       Page load benchmarks via perf-analysis-tools (default: release)
             production          Use production build profile
             release             Use release build profile
             debug               Use dev build profile
@@ -908,7 +1041,6 @@ class MachCommands(CommandBase):
           Special presets:
             webgpu              WebGPU CTS (linux, production)
             webdriver/wd        WebDriver classic tests (linux)
-            vello               Vello canvas WPT subsuite (linux)
 
           Meta keywords:
             full                Run all jobs (default)

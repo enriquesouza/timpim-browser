@@ -186,6 +186,35 @@ class TestDebuggerTab:
             assert preview["size"] == 2
             assert preview["entries"] == [["a", 1], ["b", True]]
 
+    def test_eval_reuses_object_actor(self, run_servoshell, web_server_urls):
+        run_servoshell(url=f"{web_server_urls[0]}/debugger/frame_scoped.html")
+        with Devtools.connect() as devtools:
+            console = WebConsoleActor(devtools.client, devtools.targets[0]["consoleActor"])
+            evaluation_result = Future()
+
+            def on_evaluation_result(data):
+                if not evaluation_result.done():
+                    evaluation_result.set_result(data)
+
+            devtools.client.add_event_listener(
+                console.actor_id, Events.WebConsole.EVALUATION_RESULT, on_evaluation_result
+            )
+
+            # Evaluating the same live object twice should reuse the same object actor.
+            first_result = Future()
+            evaluation_result = first_result
+            console.evaluate_js_async("testFunc")
+            first = first_result.result(2)["result"]
+
+            second_result = Future()
+            evaluation_result = second_result
+            console.evaluate_js_async("testFunc")
+            second = second_result.result(2)["result"]
+
+            assert first["type"] == "object"
+            assert first["class"] == "Function"
+            assert first["actor"] == second["actor"]
+
     def test_manual_pause(self, run_servoshell, web_server_urls):
         run_servoshell(url=f"{web_server_urls[0]}/debugger/loop.html")
         with Devtools.connect() as devtools:
@@ -605,14 +634,15 @@ class TestDebuggerTab:
         run_servoshell(url='data:text/html,<a href="javascript:1"></a>')
         assert_sources_list(Counter([frozen_multiset([])]))
 
-    @pytest.mark.xfail(strict=False)
     def test_sources_list_with_event_handler_and_display_url(self, run_servoshell):
-        run_servoshell(url='data:text/html,<a onclick="//%23 sourceURL=http://test"></a>')
+        url = 'data:text/html,<a onclick="//%23 sourceURL=http://test"></a><script>document.querySelector("a").onclick</script>'
+        run_servoshell(url=url)
         assert_sources_list(
             Counter(
                 [
                     frozen_multiset(
                         [
+                            Source("inlineScript", url),
                             Source("eventHandler", "http://test/"),
                         ]
                     )
@@ -624,14 +654,15 @@ class TestDebuggerTab:
         run_servoshell(url='data:text/html,<a onclick="1"></a>')
         assert_sources_list(Counter([frozen_multiset([])]))
 
-    @pytest.mark.xfail(strict=False)
     def test_sources_list_with_dom_timer_and_display_url(self, run_servoshell):
-        run_servoshell(url='data:text/html,<script>setTimeout("//%23 sourceURL=http://test",0)</script>')
+        url = 'data:text/html,<script>setTimeout("//%23 sourceURL=http://test",0)</script>'
+        run_servoshell(url=url)
         assert_sources_list(
             Counter(
                 [
                     frozen_multiset(
                         [
+                            Source("inlineScript", url),
                             Source("domTimer", "http://test/"),
                         ]
                     )
@@ -639,10 +670,20 @@ class TestDebuggerTab:
             )
         )
 
-    @pytest.mark.xfail(strict=False)
     def test_sources_list_with_dom_timer_but_no_display_url(self, run_servoshell):
-        run_servoshell(url='data:text/html,<script>setTimeout("1",0)</script>')
-        assert_sources_list(Counter([frozen_multiset([])]))
+        url = 'data:text/html,<script>setTimeout("1",0)</script>'
+        run_servoshell(url=url)
+        assert_sources_list(
+            Counter(
+                [
+                    frozen_multiset(
+                        [
+                            Source("inlineScript", url),
+                        ]
+                    )
+                ]
+            )
+        )
 
     # Sources list for scripts with `displayURL` (`//# sourceURL`), despite not being required by `introductionType`
 

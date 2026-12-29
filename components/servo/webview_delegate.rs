@@ -8,15 +8,15 @@ use std::rc::Rc;
 use embedder_traits::{
     AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
-    ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlResponse, FilePickerRequest,
-    FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
+    ContextMenuItem, EmbedderControlId, EmbedderControlResponse, FilePickerRequest, FilterPattern,
+    InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
     NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
     SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
     WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
 };
 use paint_api::rendering_context::RenderingContext;
 use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
-use servo_base::id::PipelineId;
+use servo_base::id::{CursorId, PipelineId};
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use tokio::sync::mpsc::UnboundedSender as TokioSender;
 use tokio::sync::oneshot::Sender;
@@ -24,7 +24,8 @@ use url::Url;
 use webrender_api::units::{DeviceIntPoint, DeviceIntRect, DeviceIntSize};
 
 use crate::proxies::ConstellationProxy;
-use crate::responders::{IpcResponder, OneshotSender, ServoErrorSender};
+use crate::responders::{AutomaticResponder, OneshotSender, ServoErrorSender};
+use crate::webview::Cursor;
 use crate::{RegisterOrUnregister, Servo, WebView, WebViewBuilder};
 
 /// A request to navigate a [`WebView`] or one of its inner frames. This can be handled
@@ -99,7 +100,7 @@ impl PermissionRequest {
 /// to Servo. This is used as a part of requests from Servo to the embedder
 /// to perform certain actions and the request can either be allowed or denied
 /// by the embedder.
-pub struct AllowOrDenyRequest(IpcResponder<AllowOrDeny>, ServoErrorSender);
+pub struct AllowOrDenyRequest(AutomaticResponder<AllowOrDeny>, ServoErrorSender);
 
 impl AllowOrDenyRequest {
     pub(crate) fn new(
@@ -108,7 +109,7 @@ impl AllowOrDenyRequest {
         error_sender: ServoErrorSender,
     ) -> Self {
         Self(
-            IpcResponder::new(response_sender, default_response),
+            AutomaticResponder::new(response_sender, default_response),
             error_sender,
         )
     }
@@ -119,7 +120,7 @@ impl AllowOrDenyRequest {
         error_sender: ServoErrorSender,
     ) -> Self {
         Self(
-            IpcResponder::new_same_process(Box::new(callback), default_response),
+            AutomaticResponder::new_same_process(Box::new(callback), default_response),
             error_sender,
         )
     }
@@ -157,7 +158,7 @@ pub struct ProtocolHandlerRegistration {
 /// A request to let the user chose a Bluetooth device.
 pub struct BluetoothDeviceSelectionRequest {
     devices: Vec<BluetoothDeviceDescription>,
-    responder: IpcResponder<Option<String>>,
+    responder: AutomaticResponder<Option<String>>,
 }
 
 impl BluetoothDeviceSelectionRequest {
@@ -167,7 +168,7 @@ impl BluetoothDeviceSelectionRequest {
     ) -> Self {
         Self {
             devices,
-            responder: IpcResponder::new(responder, None),
+            responder: AutomaticResponder::new(responder, None),
         }
     }
 
@@ -193,7 +194,7 @@ impl BluetoothDeviceSelectionRequest {
 pub struct AuthenticationRequest {
     pub(crate) url: Url,
     pub(crate) for_proxy: bool,
-    pub(crate) responder: IpcResponder<Option<AuthenticationResponse>>,
+    pub(crate) responder: AutomaticResponder<Option<AuthenticationResponse>>,
     pub(crate) error_sender: ServoErrorSender,
 }
 
@@ -207,7 +208,7 @@ impl AuthenticationRequest {
         Self {
             url,
             for_proxy,
-            responder: IpcResponder::new_same_process(
+            responder: AutomaticResponder::new_same_process(
                 Box::new(OneshotSender::from(response_sender)),
                 None,
             ),
@@ -239,7 +240,7 @@ impl AuthenticationRequest {
 /// by calling [`WebResourceLoad::intercept`].
 pub struct WebResourceLoad {
     pub request: WebResourceRequest,
-    pub(crate) responder: IpcResponder<WebResourceResponseMsg>,
+    pub(crate) responder: AutomaticResponder<WebResourceResponseMsg>,
     pub(crate) error_sender: ServoErrorSender,
 }
 
@@ -251,7 +252,7 @@ impl WebResourceLoad {
     ) -> Self {
         Self {
             request: web_resource_request,
-            responder: IpcResponder::new_same_process(
+            responder: AutomaticResponder::new_same_process(
                 Box::new(response_sender),
                 WebResourceResponseMsg::DoNotIntercept,
             ),
@@ -286,7 +287,7 @@ impl WebResourceLoad {
 /// this interception will automatically be finished when dropped.
 pub struct InterceptedWebResourceLoad {
     pub request: WebResourceRequest,
-    pub(crate) response_sender: IpcResponder<WebResourceResponseMsg>,
+    pub(crate) response_sender: AutomaticResponder<WebResourceResponseMsg>,
     pub(crate) finished: bool,
     pub(crate) error_sender: ServoErrorSender,
 }
@@ -356,6 +357,8 @@ pub enum EmbedderControl {
     /// The menu that is actually shown the user may be customized, but custom menu entries
     /// must be handled by the embedder.
     ContextMenu(ContextMenu),
+    /// HTML elements' attributes that are represented as tooltips.
+    Tooltip(TooltipControl),
 }
 
 impl EmbedderControl {
@@ -368,8 +371,14 @@ impl EmbedderControl {
             EmbedderControl::InputMethod(input_method) => input_method.id,
             EmbedderControl::SimpleDialog(simple_dialog) => simple_dialog.id(),
             EmbedderControl::ContextMenu(context_menu) => context_menu.id,
+            EmbedderControl::Tooltip(tooltip) => tooltip.id,
         }
     }
+}
+
+pub struct TooltipControl {
+    pub id: EmbedderControlId,
+    pub text: String,
 }
 
 /// Represents a context menu opened on web content.
@@ -590,6 +599,11 @@ impl FilePicker {
     /// Whether or not this file picker allows selecting multiple files at once.
     pub fn allow_select_multiple(&self) -> bool {
         self.file_picker_request.allow_select_multiple
+    }
+
+    /// Whether or not this file picker selects directories instead of files.
+    pub fn select_directory(&self) -> bool {
+        self.file_picker_request.select_directory
     }
 
     /// Get the currently selected files in this [`FilePicker`]. This is initially the files that
@@ -901,7 +915,7 @@ impl PromptDialog {
 /// Refer to the documentation of [`WebViewDelegate::request_create_new`] for more information.
 pub struct CreateNewWebViewRequest {
     pub(crate) servo: Servo,
-    pub(crate) responder: IpcResponder<Option<NewWebViewDetails>>,
+    pub(crate) responder: AutomaticResponder<Option<NewWebViewDetails>>,
 }
 
 impl CreateNewWebViewRequest {
@@ -911,6 +925,10 @@ impl CreateNewWebViewRequest {
     }
 }
 
+/// A trait that the embedder can implement to customize the behaviour of a [`WebView`] or to
+/// listen to events from a [`WebView`]. Multiple [`WebView`]s can share the same delegate
+/// instance. A [`WebView`]'s delegate needs to be set at the time of creation using
+/// [`WebViewBuilder::delegate`].
 pub trait WebViewDelegate {
     /// Get the [`ScreenGeometry`] for this [`WebView`]. If this is unimplemented or returns `None`
     /// the screen will have the size of the [`WebView`]'s `RenderingContext` and `WebView` will be
@@ -927,9 +945,6 @@ pub trait WebViewDelegate {
     /// The status text of the currently loaded page in this [`WebView`] has changed. The new
     /// status text can accessed via [`WebView::status_text`].
     fn notify_status_text_changed(&self, _webview: WebView, _status: Option<String>) {}
-    /// This [`WebView`] has either become focused or lost focus. Whether or not the
-    /// [`WebView`] is focused can be accessed via [`WebView::focused`].
-    fn notify_focus_changed(&self, _webview: WebView, _focused: bool) {}
     /// This [`WebView`] has either started to animate or stopped animating. When a
     /// [`WebView`] is animating, it is up to the embedding application ensure that
     /// `Servo::spin_event_loop` is called at regular intervals in order to update the
@@ -939,8 +954,11 @@ pub trait WebViewDelegate {
     /// status can accessed via [`WebView::load_status`].
     fn notify_load_status_changed(&self, _webview: WebView, _status: LoadStatus) {}
     /// The [`Cursor`] of the currently loaded page in this [`WebView`] has changed. The new
-    /// cursor can accessed via [`WebView::cursor`].
+    /// cursor can be accessed via [`WebView::cursor`].
     fn notify_cursor_changed(&self, _webview: WebView, _cursor: Cursor) {}
+    /// The given cached custom cursors in this [`WebView`] have been removed from the stored registry.
+    /// The client should do any necessary cleanup to remove references to these cursors.
+    fn notify_custom_cursors_removed(&self, _webview: WebView, _cursors: &[CursorId]) {}
     /// The favicon of the currently loaded page in this [`WebView`] has changed. The new
     /// favicon [`Image`](embedder_traits::Image) can accessed via [`WebView::favicon`].
     fn notify_favicon_changed(&self, _webview: WebView) {}
@@ -1215,7 +1233,9 @@ mod test {
         let web_resource_request = || WebResourceRequest {
             method: Method::GET,
             headers: HeaderMap::default(),
-            url: Url::parse("https://example.com").expect("Guaranteed by argument"),
+            url: Url::parse("https://example.com")
+                .expect("Guaranteed by argument")
+                .into(),
             destination: content_security_policy::Destination::Document,
             referrer_url: None,
             is_for_main_frame: false,

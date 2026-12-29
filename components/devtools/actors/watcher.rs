@@ -13,19 +13,22 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use atomic_refcell::AtomicRefCell;
 use devtools_traits::get_time_stamp;
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use servo_base::id::BrowsingContextId;
+use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_url::ServoUrl;
 
 use self::network_parent::NetworkParentActor;
 use super::breakpoint::BreakpointListActor;
 use super::thread::ThreadActor;
 use super::worker::WorkerTargetActorMsg;
-use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry, new_actor_name};
+use crate::actor::{
+    Actor, ActorEncode, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name,
+};
 use crate::actors::blackboxing::BlackboxingActor;
 use crate::actors::browsing_context::{BrowsingContextActor, BrowsingContextActorMsg};
 use crate::actors::console::ConsoleActor;
@@ -192,6 +195,7 @@ pub(crate) struct WatcherActorMsg {
 #[derive(MallocSizeOf)]
 pub(crate) struct WatcherActor {
     name: String,
+    scope: ActorScope,
     browsing_context_name: String,
     network_parent_name: String,
     target_configuration_name: String,
@@ -199,6 +203,14 @@ pub(crate) struct WatcherActor {
     breakpoint_list_name: String,
     blackboxing_name: String,
     session_context: SessionContext,
+    /// Inner windows (pipelines) that have been reported as available targets, keyed by the
+    /// devtools browsing context id they belong to (`DevtoolsBrowsingContextId::value()`, the
+    /// only form of the id available on both emit paths). Servo creates a new pipeline per
+    /// document, including documents loaded inside iframes, so the latest entry for a browsing
+    /// context is its current inner window. It is used to fill the `innerWindowId` field of the
+    /// `will-navigate` document event, which Firefox DevTools correlates with the inspected
+    /// target.
+    known_targets: AtomicRefCell<HashMap<u32, PipelineId>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -217,6 +229,14 @@ pub(crate) struct WillNavigateMessage {
 impl Actor for WatcherActor {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Target
     }
 
     /// The watcher actor can handle the following messages:
@@ -261,6 +281,13 @@ impl Actor for WatcherActor {
                     .unwrap_or("frame"); // default to "frame"
 
                 if target_type == "frame" {
+                    // Register the currently active pipeline (inner window) as a known target so
+                    // that document events can report it even when no navigation has happened
+                    // since the browsing context was created.
+                    self.known_targets.borrow_mut().insert(
+                        browsing_context_actor.browsing_context_id.value(),
+                        browsing_context_actor.pipeline_id(),
+                    );
                     let msg = WatchTargetsReply {
                         from: self.name().into(),
                         type_: "target-available-form".into(),
@@ -395,7 +422,7 @@ impl Actor for WatcherActor {
                                 &browsing_context_actor.style_sheets_name,
                             );
                             browsing_context_actor.resources_array(
-                                style_sheets_actor.get_stylesheets_data(&browsing_context_actor),
+                                style_sheets_actor.get_stylesheets_data(&browsing_context_actor)?,
                                 resource.into(),
                                 ResourceArrayType::Available,
                                 &mut request,
@@ -474,19 +501,22 @@ impl ResourceAvailable for WatcherActor {
 impl WatcherActor {
     pub fn register(
         registry: &ActorRegistry,
+        scope: ActorScope,
         browsing_context_name: String,
         session_context: SessionContext,
     ) -> Arc<Self> {
-        let network_parent_actor = NetworkParentActor::register(registry);
-        let target_configuration_actor = TargetConfigurationActor::register(registry);
-        let thread_configuration_actor = ThreadConfigurationActor::register(registry);
+        let network_parent_actor = NetworkParentActor::register(registry, scope);
+        let target_configuration_actor = TargetConfigurationActor::register(registry, scope);
+        let thread_configuration_actor = ThreadConfigurationActor::register(registry, scope);
         let breakpoint_list_actor =
-            BreakpointListActor::register(registry, browsing_context_name.clone());
-        let blackboxing_actor = BlackboxingActor::register(registry, browsing_context_name.clone());
+            BreakpointListActor::register(registry, scope, browsing_context_name.clone());
+        let blackboxing_actor =
+            BlackboxingActor::register(registry, scope, browsing_context_name.clone());
 
         let name = new_actor_name::<Self>();
         let actor = Self {
             name,
+            scope,
             browsing_context_name,
             network_parent_name: network_parent_actor.name().into(),
             target_configuration_name: target_configuration_actor.name().into(),
@@ -494,6 +524,7 @@ impl WatcherActor {
             breakpoint_list_name: breakpoint_list_actor.name().into(),
             blackboxing_name: blackboxing_actor.name().into(),
             session_context,
+            known_targets: AtomicRefCell::default(),
         };
 
         registry.register::<Self>(actor)
@@ -506,12 +537,44 @@ impl WatcherActor {
         connections: impl Iterator<Item = &'a mut DevtoolsConnection>,
         id_map: &mut IdMap,
     ) {
+        let devtools_browsing_context_id = id_map.browsing_context_id(browsing_context_id);
+        // Firefox reports the inner window that is current when the navigation starts, which in
+        // Servo is the last pipeline registered as an available target for this browsing context.
+        // It is only known after a `target-available-form` was emitted for it, so the very first
+        // navigation of a browsing context still reports an id of 0.
+        let inner_window_id = self
+            .known_targets
+            .borrow()
+            .get(&devtools_browsing_context_id.value())
+            .map_or(0, |pipeline_id| {
+                id_map.outer_window_id(*pipeline_id).value()
+            });
         let msg = WillNavigateMessage {
-            browsing_context_id: id_map.browsing_context_id(browsing_context_id).value(),
-            inner_window_id: 0, // TODO: set this to the correct value
+            browsing_context_id: devtools_browsing_context_id.value(),
+            inner_window_id,
             name: "will-navigate".to_string(),
             time: get_time_stamp(),
-            is_frame_switching: false, // TODO: Implement frame switching
+            // TODO: Implement frame switching. Selecting an iframe in the Firefox DevTools frame
+            //       picker makes the client send a `switchToFrame` request
+            //       (`{ windowId: <outerWindowID> }`) to the target actor (BrowsingContextActor),
+            //       which never reaches this watcher. Full support needs cross-actor changes:
+            //       - `BrowsingContextActor::handle_message` (browsing_context.rs) to handle
+            //         `switchToFrame`: resolve `windowId` (a devtools outer window id) back to
+            //         its `PipelineId` - this requires a reverse lookup like
+            //         `IdMap::pipeline_id(outer_window_id)` in components/devtools/id.rs, which
+            //         only maps `PipelineId` -> id today - then call `update_pipeline` with the
+            //         new pipeline's `DevtoolsPageInfo`, reply `{}`, and emit a `frameUpdate`
+            //         event of the `{ selected: <outerWindowID> }` form (see `frame_update`).
+            //       - Emitting the `will-navigate` and `navigate` document events with
+            //         `isFrameSwitching: true` from the target side (in Firefox the window-global
+            //         target actor emits them on `switchToFrame`), which needs `emit_will_navigate`
+            //         to take an explicit pipeline id and switching flag instead of being driven
+            //         only by `NavigationState::Start` from lib.rs.
+            //       - Re-attaching the thread/console/inspector actors to the new pipeline's
+            //         script channel (`BrowsingContextActor::script_chans` is already keyed by
+            //         `PipelineId`, so `script_chan()` follows `update_pipeline`) and resending
+            //         `WantsLiveNotifications` for the new pipeline.
+            is_frame_switching: false,
             new_uri: url,
         };
 
@@ -532,6 +595,16 @@ impl WatcherActor {
         connections: impl Iterator<Item = &'a mut DevtoolsConnection>,
         available: bool,
     ) {
+        // A target becoming available means a new pipeline (inner window) was created for this
+        // browsing context; register it so document events can report its devtools id. On the
+        // destroyed pass the browsing context actor still holds the outgoing pipeline, which is
+        // why the registration only happens here.
+        if available {
+            self.known_targets.borrow_mut().insert(
+                browsing_context_actor.browsing_context_id.value(),
+                browsing_context_actor.pipeline_id(),
+            );
+        }
         let msg = WatchTargetsReply {
             from: self.name().into(),
             type_: (if available {

@@ -8,17 +8,19 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::gc::MutableHandleValue;
-use js::jsval::NullValue;
+use js::jsapi::Heap;
+use js::jsval::{JSVal, NullValue};
 use js::rust::HandleValue;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::IDBObjectStoreBinding::IDBIndexParameters;
 use script_bindings::codegen::GenericUnionTypes::StringOrStringSequence;
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::error::ErrorResult;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::generic_channel::{GenericSend, GenericSender};
 use storage_traits::indexeddb::{
-    self, AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, IndexedDBKeyType,
-    IndexedDBThreadMsg, SyncOperation,
+    self, AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
+    IndexedDBKeyType, IndexedDBThreadMsg,
 };
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
@@ -42,7 +44,7 @@ use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbindex::IDBIndex;
 use crate::dom::indexeddb::idbrequest::IDBRequest;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
-use crate::indexeddb::{
+use crate::dom::indexeddb::key::{
     ExtractionResult, can_inject_key_into_value, convert_value_to_key, convert_value_to_key_range,
     extract_key, inject_key_into_value, is_valid_key_path,
 };
@@ -96,9 +98,11 @@ struct IDBObjectStoreRollbackState {
 #[dom_struct]
 pub struct IDBObjectStore {
     reflector_: Reflector,
-    name: DomRefCell<DOMString>,
+    name: DomRefCell<TracedDOMString>,
     key_path: Option<KeyPath>,
-    index_set: DomRefCell<HashMap<DOMString, Dom<IDBIndex>>>,
+    #[ignore_malloc_size_of = "mozjs"]
+    cached_key_path: Heap<JSVal>,
+    index_set: DomRefCell<HashMap<TracedDOMString, Dom<IDBIndex>>>,
     abort_state_on_abort: DomRefCell<Option<IDBObjectStoreRollbackState>>,
     transaction: Dom<IDBTransaction>,
     has_key_generator: bool,
@@ -106,7 +110,7 @@ pub struct IDBObjectStore {
 
     // We store the db name in the object store to address backend operations
     // that are keyed by (origin, database name, object store name).
-    db_name: DOMString,
+    db_name: TracedDOMString,
 }
 
 pub(crate) struct IDBObjectStoreAbortState {
@@ -146,8 +150,9 @@ impl IDBObjectStore {
 
         IDBObjectStore {
             reflector_: Reflector::new(),
-            name: DomRefCell::new(name),
+            name: DomRefCell::new(name.traced()),
             key_path,
+            cached_key_path: Heap::default(),
             index_set: DomRefCell::new(HashMap::new()),
             abort_state_on_abort: DomRefCell::new(Some(IDBObjectStoreRollbackState {
                 newly_created_during_transaction,
@@ -158,7 +163,7 @@ impl IDBObjectStore {
             transaction: Dom::from_ref(transaction),
             has_key_generator,
             key_generator_current_number: Cell::new(key_generator_current_number),
-            db_name,
+            db_name: db_name.traced(),
         }
     }
 
@@ -171,7 +176,8 @@ impl IDBObjectStore {
         abort_state: IDBObjectStoreAbortState,
         transaction: &IDBTransaction,
     ) -> DomRoot<IDBObjectStore> {
-        reflect_dom_object_with_cx(
+        reflect_dom_object(
+            cx,
             Box::new(IDBObjectStore::new_inherited(
                 db_name,
                 name,
@@ -180,12 +186,11 @@ impl IDBObjectStore {
                 transaction,
             )),
             global,
-            cx,
         )
     }
 
     pub fn get_name(&self) -> DOMString {
-        self.name.borrow().clone()
+        self.name.borrow().clone().root()
     }
 
     /// <https://w3c.github.io/IndexedDB/#abort-an-upgrade-transaction>
@@ -199,12 +204,12 @@ impl IDBObjectStore {
         if !abort_state.newly_created_during_transaction &&
             let Some(name) = abort_state.rollback_name
         {
-            *self.name.borrow_mut() = name;
+            *self.name.safe_borrow_mut(cx.no_gc()) = name.traced();
         }
 
         // Step 5.2. Set handle’s index set to the set of indexes that reference
         // its object store.
-        self.index_set.borrow_mut().clear();
+        self.index_set.safe_borrow_mut(cx.no_gc()).clear();
         for index in abort_state.rollback_indexes {
             self.add_index(
                 cx,
@@ -233,7 +238,7 @@ impl IDBObjectStore {
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#clone>
-    fn clone_value_in_target_realm(
+    pub(crate) fn clone_value_in_target_realm(
         &self,
         cx: &mut JSContext,
         value: HandleValue,
@@ -318,11 +323,15 @@ impl IDBObjectStore {
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#object-store-in-line-keys>
-    fn uses_inline_keys(&self) -> bool {
+    pub(crate) fn uses_inline_keys(&self) -> bool {
         self.key_path.is_some()
     }
 
-    fn verify_not_deleted(&self) -> ErrorResult {
+    pub(crate) fn key_path(&self) -> Option<&KeyPath> {
+        self.key_path.as_ref()
+    }
+
+    pub(crate) fn verify_not_deleted(&self) -> ErrorResult {
         let db = self.transaction.Db();
         if !db.object_store_exists(&self.name.borrow()) {
             return Err(Error::InvalidState(None));
@@ -584,16 +593,54 @@ impl IDBObjectStore {
         let index = IDBIndex::new(
             cx,
             &self.global(),
-            DomRoot::from_ref(self),
+            self,
             name.clone(),
             options.multiEntry,
             options.unique,
             key_path,
         );
         self.index_set
-            .borrow_mut()
-            .insert(name, Dom::from_ref(&index));
+            .safe_borrow_mut(cx.no_gc())
+            .insert(name.traced(), Dom::from_ref(&index));
         index
+    }
+
+    pub(crate) fn has_index(&self, name: &TracedDOMString) -> bool {
+        self.index_set.borrow().contains_key(name)
+    }
+
+    /// The caller must ensure that the original index exists.
+    pub(crate) fn rename_index(&self, name: &TracedDOMString, new_name: &DOMString) {
+        let operation = AsyncSchemaOperation::RenameIndex {
+            callback: self.transaction.create_abort_callback(),
+            index_name: name.to_string(),
+            new_name: new_name.to_string(),
+        };
+
+        if self
+            .get_idb_thread()
+            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin: self.global().origin().immutable().clone(),
+                database_name: self.db_name.to_string(),
+                store_name: self.name.borrow().clone().into(),
+                operation,
+                transaction_serial_number: self.transaction.get_serial_number(),
+            })
+            .is_err()
+        {
+            warn!("Could not send AsyncSchemaOperation");
+        }
+
+        // We also need to update the key in the index set
+        let index = self
+            .index_set
+            .borrow_mut()
+            .remove(name)
+            .expect("Earlier steps of the algorithm checked that the index exists")
+            .as_rooted();
+        self.index_set
+            .borrow_mut()
+            .insert(new_name.clone().traced(), Dom::from_ref(&index));
     }
 }
 
@@ -867,7 +914,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-name>
     fn Name(&self) -> DOMString {
-        self.name.borrow().clone()
+        self.name.borrow().clone().root()
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-name>
@@ -890,7 +937,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         self.check_transaction_active()?;
 
         // Step 7. If store’s name is equal to name, terminate these steps.
-        if *self.name.borrow() == name {
+        if *self.name.borrow() == *name {
             return Ok(());
         }
 
@@ -900,7 +947,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
             return Err(Error::Constraint(None));
         }
 
-        let old_name = self.name.borrow().clone();
+        let old_name = self.name.borrow().clone().root();
         if let Some(abort_state) = self.abort_state_on_abort.borrow_mut().as_mut() &&
             abort_state.rollback_name.is_none()
         {
@@ -908,21 +955,43 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         }
 
         // Step 9. Set store’s name to name.
+        let operation = AsyncSchemaOperation::RenameObjectStore {
+            callback: transaction.create_abort_callback(),
+            new_name: name.to_string(),
+        };
+        if self
+            .get_idb_thread()
+            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin: self.global().origin().immutable().clone(),
+                database_name: self.db_name.to_string(),
+                store_name: old_name.to_string(),
+                operation,
+                transaction_serial_number: transaction.get_serial_number(),
+            })
+            .is_err()
+        {
+            warn!("Could not send AsyncSchemaOperation");
+        }
         transaction
             .Db()
             .rename_object_store_name(&old_name, name.clone());
         // Step 10. Set this’s name to name.
-        *self.name.borrow_mut() = name.clone();
+        *self.name.borrow_mut() = name.clone().traced();
         transaction.rename_object_store_handle_cache(&old_name, &name, self);
         Ok(())
     }
 
     /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbobjectstore-keypath>
     fn KeyPath(&self, cx: &mut JSContext, mut ret_val: MutableHandleValue) {
-        match &self.key_path {
-            Some(KeyPath::String(path)) => path.safe_to_jsval(cx, ret_val),
-            Some(KeyPath::StringSequence(paths)) => paths.safe_to_jsval(cx, ret_val),
-            None => ret_val.set(NullValue()),
+        if self.cached_key_path.get().is_undefined() {
+            match &self.key_path {
+                Some(KeyPath::String(path)) => path.to_jsval(cx, ret_val.reborrow()),
+                Some(KeyPath::StringSequence(paths)) => paths.to_jsval(cx, ret_val.reborrow()),
+                None => ret_val.set(NullValue()),
+            }
+            self.cached_key_path.set(ret_val.get());
+        } else {
+            ret_val.set(self.cached_key_path.get());
         }
     }
 
@@ -961,7 +1030,7 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         self.check_transaction_active()?;
 
         // Step 6. If an index named name already exists in store, throw a "ConstraintError" DOMException.
-        if self.index_set.borrow().contains_key(&name) {
+        if self.has_index(&name) {
             return Err(Error::Constraint(None));
         }
 
@@ -984,18 +1053,23 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
         // Step 11. Let index be a new index in store.
         // Set index’s name to name and key path to keyPath. If unique is set, set index’s unique flag.
         // If multiEntry is set, set index’s multiEntry flag.
-        let create_index_operation = SyncOperation::CreateIndex(
-            self.global().origin().immutable().clone(),
-            self.db_name.to_string(),
-            self.name.borrow().to_string(),
-            name.to_string(),
-            key_path.clone().into(),
-            options.unique,
-            options.multiEntry,
-        );
+        let operation = AsyncSchemaOperation::CreateIndex {
+            callback: self.transaction.create_abort_callback(),
+            index_name: name.to_string(),
+            key_path: key_path.clone().into(),
+            unique: options.unique,
+            multi_entry: options.multiEntry,
+        };
+
         if self
             .get_idb_thread()
-            .send(IndexedDBThreadMsg::Sync(create_index_operation))
+            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin: self.global().origin().immutable().clone(),
+                database_name: self.db_name.to_string(),
+                store_name: self.name.borrow().clone().into(),
+                operation,
+                transaction_serial_number: self.transaction.get_serial_number(),
+            })
             .is_err()
         {
             return Err(Error::Operation(None));
@@ -1024,17 +1098,25 @@ impl IDBObjectStoreMethods<crate::DomTypeHolder> for IDBObjectStore {
             return Err(Error::NotFound(None));
         }
         // Step 7. Remove index from this object store handle's index set.
-        self.index_set.borrow_mut().retain(|n, _| n != &name);
+        self.index_set.borrow_mut().retain(|n, _| n != &*name);
         // Step 8. Destroy index.
-        let delete_index_operation = SyncOperation::DeleteIndex(
-            self.global().origin().immutable().clone(),
-            self.db_name.to_string(),
-            self.name.borrow().to_string(),
-            String::from(name),
-        );
-        self.get_idb_thread()
-            .send(IndexedDBThreadMsg::Sync(delete_index_operation))
-            .unwrap();
+        let operation = AsyncSchemaOperation::DeleteIndex {
+            callback: self.transaction.create_abort_callback(),
+            index_name: name.to_string(),
+        };
+        if self
+            .get_idb_thread()
+            .send(IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin: self.global().origin().immutable().clone(),
+                database_name: self.db_name.to_string(),
+                store_name: self.name.borrow().clone().into(),
+                operation,
+                transaction_serial_number: self.transaction.get_serial_number(),
+            })
+            .is_err()
+        {
+            return Err(Error::Operation(None));
+        }
         Ok(())
     }
 

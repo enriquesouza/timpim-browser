@@ -15,7 +15,6 @@ import threading
 import time
 import traceback
 import uuid
-from collections import OrderedDict
 from queue import Empty, Queue
 from typing import Dict
 
@@ -189,7 +188,7 @@ class WebTestServer(http.server.ThreadingHTTPServer):
         self.router = router
         self.rewriter = rewriter
 
-        self.scheme = "http2" if http2 else "https" if use_ssl else "http"
+        self.scheme = "http2" if http2 else "https" if use_ssl and not encrypt_after_connect else "http"
         self.logger = get_logger()
 
         self.latency = latency
@@ -322,32 +321,16 @@ class WebTestServer(http.server.ThreadingHTTPServer):
             self.logger.info(msg)
 
 
-class BaseWebTestRequestHandler(http.server.BaseHTTPRequestHandler):
+class BaseWebTestRequestHandler(socketserver.StreamRequestHandler):
     """RequestHandler for WebTestHttpd"""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, request, client_address, server):
         self.logger = get_logger()
-        super().__init__(*args, **kwargs)
-
-    def finish_handling_h1(self, request_line_is_valid):
-
-        self.server.rewriter.rewrite(self)
-
-        with Request(self) as request:
-            response = Response(self, request)
-
-            if request.method == "CONNECT":
-                self.handle_connect(response)
-                return
-
-            if not request_line_is_valid:
-                response.set_error(414)
-                response.write()
-                return
-
-            self.logger.debug(f"{request.method} {request.request_path}")
-            handler = self.server.router.get_handler(request)
-            self.finish_handling(request, response, handler)
+        # The scheme of requests on this connection. This starts out as the
+        # server's scheme, and changes to https once a CONNECT request has
+        # switched the connection to TLS.
+        self.scheme = server.scheme
+        super().__init__(request, client_address, server)
 
     def finish_handling(self, request, response, handler):
         # If the handler we used for the request had a non-default base path
@@ -401,52 +384,9 @@ class BaseWebTestRequestHandler(http.server.BaseHTTPRequestHandler):
             # Ensure that the whole request has been read from the socket
             request.raw_input.read()
 
-    def handle_connect(self, response):
-        self.logger.debug("Got CONNECT")
-        response.status = 200
-        response.write()
-        if self.server.encrypt_after_connect:
-            self.logger.debug("Enabling SSL for connection")
-            ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ssl_context.load_cert_chain(keyfile=self.server.key_file, certfile=self.server.certificate)
-            self.request = ssl_context.wrap_socket(self.connection,
-                                                   server_side=True)
-            self.setup()
-        return
-
-    def log_request(self, code="-", size="-"):
-        if isinstance(code, http.HTTPStatus):
-            code = code.value
-
-        self.logger.debug(
-            "{} - - [{}] {!r} {!s} {!s}".format(
-                self.address_string(),
-                self.log_date_time_string(),
-                self.requestline,
-                code,
-                size,
-            )
-        )
-
-    def log_error(self, format, *args):
-        self.logger.error(
-            "{} - - [{}] {}".format(
-                self.address_string(), self.log_date_time_string(), format % args
-            )
-        )
-
-    def log_message(self, format, *args):
-        self.logger.info(
-            "{} - - [{}] {}".format(
-                self.address_string(), self.log_date_time_string(), format % args
-            )
-        )
-
 
 class Http2WebTestRequestHandler(BaseWebTestRequestHandler):
-    protocol_version = "HTTP/2.0"
-
-    def handle_one_request(self):
+    def handle(self):
         """
         This is the main HTTP/2 Handler.
 
@@ -788,7 +728,7 @@ class H2ConnectionGuard:
 
 class H2Headers(Dict[bytes, bytes]):
     def __init__(self, headers):
-        self.raw_headers = OrderedDict()
+        self.raw_headers = {}
         for key, val in headers:
             key = isomorphic_decode(key)
             val = isomorphic_decode(val)
@@ -813,14 +753,16 @@ class H2HandlerCopy:
         self.path = self.headers['path']
         self.h2_stream_id = req_frame.stream_id
         self.server = handler.server
-        self.protocol_version = handler.protocol_version
+        self.scheme = handler.scheme
+        self.protocol_version = "HTTP/2.0"
         self.client_address = handler.client_address
         self.raw_requestline = ''
         self.rfile = rfile
         self.request = handler.request
         self.conn = handler.conn
 
-class Http1WebTestRequestHandler(BaseWebTestRequestHandler):
+
+class Http1WebTestRequestHandler(BaseWebTestRequestHandler, http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def handle_one_request(self):
@@ -865,6 +807,90 @@ class Http1WebTestRequestHandler(BaseWebTestRequestHandler):
         if not self.raw_requestline:
             self.close_connection = True
         return True
+
+    def finish_handling_h1(self, request_line_is_valid):
+
+        self.server.rewriter.rewrite(self)
+
+        with Request(self) as request:
+            response = Response(self, request)
+
+            if request.method == "CONNECT":
+                self.handle_connect(response)
+                return
+
+            if not request_line_is_valid:
+                response.set_error(414)
+                response.write()
+                return
+
+            self.logger.debug(f"{request.method} {request.request_path}")
+            handler = self.server.router.get_handler(request)
+            self.finish_handling(request, response, handler)
+
+    def handle_connect(self, response):
+        self.logger.debug("Got CONNECT")
+        response.status = 200
+        response.write()
+        if self.server.encrypt_after_connect:
+            self.logger.debug("Enabling SSL for connection")
+            ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ssl_context.load_cert_chain(keyfile=self.server.key_file, certfile=self.server.certificate)
+            self.request = ssl_context.wrap_socket(self.connection,
+                                                   server_side=True)
+            self.setup()
+            self.scheme = "https"
+            # parse_request() decided whether to keep the connection open
+            # based on the CONNECT request itself, e.g. an HTTP/1.0 CONNECT
+            # closes it by default. The tunnel needs to stay open for the
+            # requests that follow over TLS, so override that decision.
+            self.close_connection = False
+        return
+
+    def finish(self):
+        super().finish()
+        # socketserver only shuts down and closes the socket it accepted,
+        # which wrap_socket() in handle_connect() has detached, so close the
+        # TLS socket here. Without this, the client never sees the end of a
+        # response that is delimited by closing the connection. Send a TLS
+        # close_notify first so that the client sees a clean close, but don't
+        # wait long for the client's reply.
+        if isinstance(self.request, ssl.SSLSocket) and self.server.encrypt_after_connect:
+            try:
+                self.request.settimeout(1)
+                self.request.unwrap()
+            except (OSError, ValueError):
+                pass
+            self.request.close()
+
+    def log_request(self, code="-", size="-"):
+        if isinstance(code, http.HTTPStatus):
+            code = code.value
+
+        self.logger.debug(
+            "{} - - [{}] {!r} {!s} {!s}".format(
+                self.address_string(),
+                self.log_date_time_string(),
+                self.requestline,
+                code,
+                size,
+            )
+        )
+
+    def log_error(self, format, *args):
+        self.logger.error(
+            "{} - - [{}] {}".format(
+                self.address_string(), self.log_date_time_string(), format % args
+            )
+        )
+
+    def log_message(self, format, *args):
+        self.logger.info(
+            "{} - - [{}] {}".format(
+                self.address_string(), self.log_date_time_string(), format % args
+            )
+        )
+
 
 class WebTestHttpd:
     """

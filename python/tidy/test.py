@@ -9,11 +9,10 @@
 
 import logging
 import os
-from collections.abc import Iterable
 import unittest
+from collections.abc import Iterable
 
 from . import tidy
-
 
 BASE_PATH = "python/tidy/tests/"
 
@@ -165,6 +164,42 @@ class CheckTidiness(unittest.TestCase):
     def test_toml_path_dependencies_self_reference(self):
         errors = tidy.collect_errors_for_files(
             iterFile("path_dependency/self-reference.Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_specify_lint_workspace(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("lints-configuration/correct/Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_specify_lint_workspace_but_commented_out(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("lints-configuration/commented-out/Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertEqual(".toml file should turn on lints from workspace.", next(errors)[2])
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_specify_lint_workspace_but_not_from_workspace(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("lints-configuration/no-workspace/Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertEqual(".toml file should turn on lints from workspace.", next(errors)[2])
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_specify_lint_workspace_but_no_next_line(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("lints-configuration/no-newline-after-lints/Cargo.toml"), [], [tidy.check_toml], print_text=False
+        )
+        self.assertEqual(".toml file should turn on lints from workspace.", next(errors)[2])
+        self.assertNoMoreErrors(errors)
+
+    def test_toml_specify_lint_workspace_but_no_newline(self):
+        errors = tidy.collect_errors_for_files(
+            iterFile("lints-configuration/no-newline-after-workspace/Cargo.toml"),
+            [],
+            [tidy.check_toml],
+            print_text=False,
         )
         self.assertNoMoreErrors(errors)
 

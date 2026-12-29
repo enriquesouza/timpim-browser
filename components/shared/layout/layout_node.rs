@@ -5,13 +5,15 @@
 #![expect(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::borrow::Cow;
 use std::fmt::Debug;
 
+use atomic_refcell::AtomicRef;
 use net_traits::image_cache::Image;
 use pixels::ImageMetadata;
 use servo_arc::Arc;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{BrowsingContextId, PipelineId};
+use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_url::ServoUrl;
 use style::context::SharedStyleContext;
 use style::dom::{NodeInfo, OpaqueNode, TNode};
@@ -22,7 +24,7 @@ use crate::layout_dom::{DangerousStyleNodeOf, LayoutElementOf, LayoutNodeOf};
 use crate::pseudo_element_chain::PseudoElementChain;
 use crate::{
     GenericLayoutData, HTMLCanvasData, HTMLMediaData, LayoutDataTrait, LayoutDomTypeBundle,
-    LayoutNodeType, SVGElementData, SharedSelection,
+    LayoutNodeType, SVGElementData, TextAreaSize,
 };
 
 /// A trait that exposes a DOM nodes to layout. Implementors of this trait must abide by certain
@@ -78,8 +80,7 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     unsafe fn dangerous_dom_parent(self) -> Option<Self>;
 
     /// Returns access to the flat tree parent node of this node. This takes
-    /// into account shadow tree children and slottables. For that use
-    /// [`Self::dangerous_flat_tree_parent`].
+    /// into account shadow tree children and slottables.
     ///
     /// # Safety
     ///
@@ -87,6 +88,17 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// okay to explicitly access the parent node while any layout worker threads
     /// are running.
     unsafe fn dangerous_flat_tree_parent(self) -> Option<Self>;
+
+    /// Returns access to the flat tree parent node of this node considering pseudo
+    /// elements. The parent of a pseudo-element is found by removing the innermost
+    /// pseudo-element from its pseudo-element chain.
+    ///
+    /// # Safety
+    ///
+    /// This should only ever be called from the main script thread. It is never
+    /// okay to explicitly access the parent node while any layout worker threads
+    /// are running.
+    unsafe fn dangerous_flat_tree_parent_considering_pseudos(self) -> Option<Self>;
 
     /// Get the layout data of this node, attempting to downcast it to the desired type.
     /// Returns None if there is no layout data or it isn't of the desired type.
@@ -104,6 +116,9 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
 
     /// Initialize this node with empty opaque layout data.
     fn initialize_layout_data<RequestedLayoutDataType: LayoutDataTrait>(&self);
+
+    /// Whether this node is the `Document` node of the DOM tree.
+    fn is_document(&self) -> bool;
 
     /// Returns an iterator over this node's children in the [flat tree]. This
     /// takes into account shadow tree children and slottables.
@@ -133,8 +148,14 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// - Calling this method will panic if it is a non-element node without a parent element.
     fn style(&self, context: &SharedStyleContext) -> Arc<ComputedValues>;
 
-    /// Returns the style for a text node. This is computed on the fly from the
-    /// parent style to avoid traversing text nodes in the style system.
+    /// For a pseudo-element, returns the style of the originating element (which might be
+    /// another pseudo-element). <https://www.w3.org/TR/selectors-4/#originating-element>
+    ///
+    /// Otherwise, returns the style of the parent element, or None if there is no parent
+    /// element.
+    ///
+    /// This is useful for text nodes: we can avoid traversing them in the style system
+    /// by simply using the parent style instead.
     ///
     /// # Safety
     ///
@@ -146,14 +167,30 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     ///
     /// # Panics
     ///
-    /// - Calling this method will panic if the parent element has no style data, whether
-    ///   because styling has not run yet or was not run for this element.
-    /// - Calling this method will panic if it is a non-element node without a parent element.
-    fn parent_style(&self, context: &SharedStyleContext) -> Arc<ComputedValues>;
+    /// Calling this method will panic if the parent element has no style data, whether
+    /// because styling has not run yet or was not run for this element.
+    fn parent_style(&self, context: &SharedStyleContext) -> Option<Arc<ComputedValues>>;
+
+    /// For a pseudo-element, returns the style of parent element of the ultimate
+    /// originating element, or None if the ultimate originating element has no parent.
+    /// <https://www.w3.org/TR/selectors-4/#ultimate-originating-element>
+    ///
+    /// Otherwise, returns the style of the parent element, or None if there is no parent
+    /// element.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`Self::parent_style()`].
+    ///
+    /// # Panics
+    ///
+    /// Calling this method will panic if the parent element has no style data, whether
+    /// because styling has not run yet or was not run for this element.
+    fn parent_element_style(&self, context: &SharedStyleContext) -> Option<Arc<ComputedValues>>;
 
     /// Returns the computed `:selected` style for the given node, properly handling
     /// pseudo-elements. For elements this returns their style and for other nodes, this
-    /// returns the style of the parent element, if one exists.
+    /// returns the selected style of the parent element, if one exists.
     ///
     /// # Panics
     ///
@@ -167,19 +204,38 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// # Panics
     ///
     /// This method will panic if called on a node that is not a DOM text node.
-    fn text_content(self) -> Cow<'dom, str>;
+    fn text_content(self) -> AtomicRef<'dom, str>;
 
-    /// If this node manages a selection, this returns the shared selection for the node.
-    fn selection(&self) -> Option<SharedSelection>;
+    /// For a text node, returns which range of this text is part of the document selection
+    ///
+    /// Returned offsets are counted in `char`s in the `self.text_content()` string.
+    fn text_node_selection(&self) -> Option<RangeAny<Utf32CodeUnits>>;
+
+    /// For a text node, whether a caret should be painted when the selection is an empty range
+    /// (start == end)
+    fn text_node_paints_caret(&self) -> bool;
+
+    /// For a text node, whether a caret placeholder should be inserted in the box tree.
+    /// Caret placeholders are used as a place to draw text carets in otherwise empty
+    /// elements (such as `<input>` fields). In addition, this forces the creation of an
+    /// inline formatting context for empty text nodes and the allocation of the line
+    /// strut height during layout to ensure that empty `<input>` fields render properly.
+    fn text_node_needs_caret_placeholder(&self) -> bool;
 
     /// If this is an image element, returns its URL. If this is not an image element, fails.
     fn image_url(&self) -> Option<ServoUrl>;
+
+    /// If this is an image element, returns the time when image request finished loading.
+    fn load_time(&self) -> Option<CrossProcessInstant>;
 
     /// If this is an image element, returns its current-pixel-density. If this is not an image element, fails.
     fn image_density(&self) -> Option<f64>;
 
     /// If this is an image element, returns its image data. Otherwise, returns `None`.
     fn image_data(&self) -> Option<(Option<Image>, Option<ImageMetadata>)>;
+
+    /// Whether or not this node is selected when it is interpreted as a replaced element.
+    fn replaced_is_selected(&self) -> bool;
 
     /// Whether or not this is an image element that is showing a broken image icon.
     fn showing_broken_image_icon(&self) -> bool;
@@ -209,6 +265,17 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
 
     /// Return the table rowspan property if it is an element that supports it.
     fn table_rowspan(&self) -> Option<u32>;
+
+    /// Return the textarea rows and cols properties if it is an element that supports it.
+    fn textarea_size(&self) -> Option<TextAreaSize>;
+
+    /// For an `<input>` element with a `type` that supports the `size` attribute, returns
+    /// the parsed value of that attribute, falling back to the default amount if needed.
+    /// Otherwise, returns None.
+    fn input_size(&self) -> Option<u32>;
+
+    /// Whether this node is an `<input>` element with a textual or password type.
+    fn is_textual_or_password_input(&self) -> bool;
 
     /// Whether this is a container for the text within a single-line text input. This
     /// is used to solve the special case of line height for a text entry widget.

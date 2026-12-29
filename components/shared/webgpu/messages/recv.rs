@@ -5,8 +5,7 @@
 //! IPC messages that are received in the WebGPU thread
 //! (usually from the ScriptThread, and more specifically from DOM objects)
 
-use arrayvec::ArrayVec;
-use pixels::SharedSnapshot;
+use pixels::{SharedSnapshot, SnapshotPixelFormat};
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
 use servo_base::generic_channel::{
@@ -16,51 +15,24 @@ use servo_base::id::PipelineId;
 use webrender_api::ImageKey;
 use webrender_api::euclid::default::Size2D;
 use webrender_api::units::DeviceIntSize;
-use wgpu_core::Label;
-use wgpu_core::binding_model::{
-    BindGroupDescriptor, BindGroupLayoutDescriptor, PipelineLayoutDescriptor,
-};
-use wgpu_core::command::{
-    PassTimestampWrites, RenderBundleDescriptor, RenderBundleEncoder, RenderPassColorAttachment,
-    RenderPassDepthStencilAttachment, TexelCopyBufferInfo, TexelCopyTextureInfo,
-};
-use wgpu_core::device::HostMap;
-pub use wgpu_core::id::markers::{
-    ComputePassEncoder as ComputePass, RenderPassEncoder as RenderPass,
-};
-use wgpu_core::id::{
-    AdapterId, BindGroupId, BindGroupLayoutId, BufferId, CommandBufferId, CommandEncoderId,
-    ComputePassEncoderId, ComputePipelineId, DeviceId, PipelineLayoutId, QuerySetId, QueueId,
-    RenderBundleId, RenderPassEncoderId, RenderPipelineId, SamplerId, ShaderModuleId, TextureId,
-    TextureViewId,
-};
-pub use wgpu_core::id::{
-    ComputePassEncoderId as ComputePassId, RenderPassEncoderId as RenderPassId,
-};
-use wgpu_core::instance::RequestAdapterOptions;
-use wgpu_core::pipeline::{ComputePipelineDescriptor, RenderPipelineDescriptor};
-use wgpu_core::resource::{
-    BufferAccessError, BufferDescriptor, QuerySetDescriptor, SamplerDescriptor, TextureDescriptor,
-    TextureViewDescriptor,
-};
-use wgpu_types::{
-    BufferAddress, CommandBufferDescriptor, CommandEncoderDescriptor, DeviceDescriptor, Extent3d,
-    TexelCopyBufferLayout,
-};
 
+use crate::id::*;
 use crate::{
-    ContextConfiguration, Error, ErrorFilter, Mapping, PRESENTATION_BUFFER_COUNT, RenderCommand,
-    ShaderCompilationInfo, WebGPUAdapter, WebGPUAdapterResponse, WebGPUComputePipelineResponse,
-    WebGPUContextId, WebGPUDeviceResponse, WebGPUPoppedErrorScopeResponse,
-    WebGPURenderPipelineResponse,
+    BindGroupDescriptor, BindGroupLayoutDescriptor, BufferDescriptor, BufferMapError, BufferUpdate,
+    CommandEncoderCommand, CommandEncoderDescriptor, CompilationInfo, ComputePassEncoderCommand,
+    ComputePipelineDescriptor, ContextConfiguration, DeviceDescriptor, Error, ErrorFilter,
+    Extent3d, Label, MapMode, Mapping, PipelineLayoutDescriptor, QuerySetDescriptor,
+    RenderBundleEncoderCommand, RenderBundleEncoderDescriptor, RenderPassEncoderCommand,
+    RenderPipelineDescriptor, RequestAdapterOptions, SamplerDescriptor, ShaderModuleDescriptor,
+    TexelCopyBufferLayout, TexelCopyTextureInfo, TextureDescriptor, TextureViewDescriptor,
+    WebGPUAdapter, WebGPUAdapterResponse, WebGPUComputePipelineResponse, WebGPUContextId,
+    WebGPUDeviceResponse, WebGPUPoppedErrorScopeResponse, WebGPURenderPipelineResponse,
 };
 
 #[derive(Debug, Deserialize, Serialize)]
-pub struct PendingTexture {
-    pub texture_id: TextureId,
-    pub encoder_id: CommandEncoderId,
-    pub command_buffer_id: CommandBufferId,
-    pub configuration: ContextConfiguration,
+pub struct PendingTexture<T = TextureId, C = ContextConfiguration> {
+    pub texture: T,
+    pub configuration: C,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -70,48 +42,18 @@ pub enum WebGPURequest {
         image_key: ImageKey,
     },
     BufferMapAsync {
-        callback: GenericCallback<Result<Mapping, BufferAccessError>>,
+        callback: GenericCallback<Result<Mapping, BufferMapError>>,
         buffer_id: BufferId,
         device_id: DeviceId,
-        host_map: HostMap,
+        mode: MapMode,
         offset: u64,
         size: Option<u64>,
+        buffer_size: u64,
     },
-    CommandEncoderFinish {
+    CommandEncoderCommand {
         command_encoder_id: CommandEncoderId,
+        command: CommandEncoderCommand<'static>,
         device_id: DeviceId,
-        desc: CommandBufferDescriptor<Label<'static>>,
-        command_buffer_id: CommandBufferId,
-    },
-    CopyBufferToBuffer {
-        device_id: DeviceId,
-        command_encoder_id: CommandEncoderId,
-        source_id: BufferId,
-        source_offset: BufferAddress,
-        destination_id: BufferId,
-        destination_offset: BufferAddress,
-        size: BufferAddress,
-    },
-    CopyBufferToTexture {
-        device_id: DeviceId,
-        command_encoder_id: CommandEncoderId,
-        source: TexelCopyBufferInfo,
-        destination: TexelCopyTextureInfo,
-        copy_size: Extent3d,
-    },
-    CopyTextureToBuffer {
-        device_id: DeviceId,
-        command_encoder_id: CommandEncoderId,
-        source: TexelCopyTextureInfo,
-        destination: TexelCopyBufferInfo,
-        copy_size: Extent3d,
-    },
-    CopyTextureToTexture {
-        device_id: DeviceId,
-        command_encoder_id: CommandEncoderId,
-        source: TexelCopyTextureInfo,
-        destination: TexelCopyTextureInfo,
-        copy_size: Extent3d,
     },
     CopyExternalImageToTexture {
         device_id: DeviceId,
@@ -121,20 +63,6 @@ pub enum WebGPURequest {
         dest_tex_descriptor: TextureDescriptor<'static>,
         copy_size: Extent3d,
     },
-    CommandEncoderPushDebugGroup {
-        device_id: DeviceId,
-        command_encoder_id: CommandEncoderId,
-        label: String,
-    },
-    CommandEncoderPopDebugGroup {
-        device_id: DeviceId,
-        command_encoder_id: CommandEncoderId,
-    },
-    CommandEncoderInsertDebugMarker {
-        device_id: DeviceId,
-        command_encoder_id: CommandEncoderId,
-        label: String,
-    },
     CreateBindGroup {
         device_id: DeviceId,
         bind_group_id: BindGroupId,
@@ -143,7 +71,7 @@ pub enum WebGPURequest {
     CreateBindGroupLayout {
         device_id: DeviceId,
         bind_group_layout_id: BindGroupLayoutId,
-        descriptor: Option<BindGroupLayoutDescriptor<'static>>,
+        descriptor: BindGroupLayoutDescriptor<'static>,
     },
     CreateBuffer {
         device_id: DeviceId,
@@ -182,13 +110,11 @@ pub enum WebGPURequest {
     CreateShaderModule {
         device_id: DeviceId,
         program_id: ShaderModuleId,
-        program: String,
-        label: Option<String>,
-        callback: GenericCallback<Option<ShaderCompilationInfo>>,
+        descriptor: ShaderModuleDescriptor<'static>,
+        callback: GenericCallback<CompilationInfo>,
     },
     /// Creates context
     CreateContext {
-        buffer_ids: ArrayVec<BufferId, PRESENTATION_BUFFER_COUNT>,
         size: DeviceIntSize,
         sender: GenericSender<WebGPUContextId>,
     },
@@ -208,7 +134,6 @@ pub enum WebGPURequest {
     },
     ValidateTextureDescriptor {
         device_id: DeviceId,
-        texture_id: TextureId,
         descriptor: TextureDescriptor<'static>,
     },
     DestroyContext {
@@ -223,7 +148,7 @@ pub enum WebGPURequest {
         texture_id: TextureId,
         texture_view_id: TextureViewId,
         device_id: DeviceId,
-        descriptor: Option<TextureViewDescriptor<'static>>,
+        descriptor: TextureViewDescriptor<'static>,
     },
     DestroyBuffer(BufferId),
     DestroyDevice(DeviceId),
@@ -247,12 +172,6 @@ pub enum WebGPURequest {
     DropComputePass(ComputePassEncoderId),
     DropRenderPass(RenderPassEncoderId),
     Exit(GenericOneshotSender<()>),
-    RenderBundleEncoderFinish {
-        render_bundle_encoder: RenderBundleEncoder,
-        descriptor: RenderBundleDescriptor<'static>,
-        render_bundle_id: RenderBundleId,
-        device_id: DeviceId,
-    },
     RequestAdapter {
         sender: GenericCallback<WebGPUAdapterResponse>,
         options: RequestAdapterOptions,
@@ -261,79 +180,19 @@ pub enum WebGPURequest {
     RequestDevice {
         sender: GenericCallback<WebGPUDeviceResponse>,
         adapter_id: WebGPUAdapter,
-        descriptor: DeviceDescriptor<Option<String>>,
+        descriptor: DeviceDescriptor<'static>,
         device_id: DeviceId,
         queue_id: QueueId,
         pipeline_id: PipelineId,
     },
-    // Compute Pass
-    BeginComputePass {
-        command_encoder_id: CommandEncoderId,
-        compute_pass_id: ComputePassId,
-        label: Label<'static>,
-        timestamp_writes: Option<PassTimestampWrites>,
-        device_id: DeviceId,
-    },
-    ComputePassSetPipeline {
-        compute_pass_id: ComputePassId,
-        pipeline_id: ComputePipelineId,
-        device_id: DeviceId,
-    },
-    ComputePassSetBindGroup {
-        compute_pass_id: ComputePassId,
-        index: u32,
-        bind_group_id: BindGroupId,
-        offsets: Vec<u32>,
-        device_id: DeviceId,
-    },
-    ComputePassDispatchWorkgroups {
-        compute_pass_id: ComputePassId,
-        x: u32,
-        y: u32,
-        z: u32,
-        device_id: DeviceId,
-    },
-    ComputePassDispatchWorkgroupsIndirect {
-        compute_pass_id: ComputePassId,
-        buffer_id: BufferId,
-        offset: u64,
-        device_id: DeviceId,
-    },
-    ComputePassPushDebugGroup {
-        compute_pass_id: ComputePassId,
-        label: String,
-        device_id: DeviceId,
-    },
-    ComputePassPopDebugGroup {
-        compute_pass_id: ComputePassId,
-        device_id: DeviceId,
-    },
-    ComputePassInsertDebugMarker {
-        compute_pass_id: ComputePassId,
-        label: String,
-        device_id: DeviceId,
-    },
-    EndComputePass {
-        compute_pass_id: ComputePassId,
-        device_id: DeviceId,
-    },
-    // Render Pass
-    BeginRenderPass {
-        command_encoder_id: CommandEncoderId,
-        render_pass_id: RenderPassId,
-        label: Label<'static>,
-        color_attachments: Vec<Option<RenderPassColorAttachment>>,
-        depth_stencil_attachment: Option<RenderPassDepthStencilAttachment<TextureViewId>>,
-        timestamp_writes: Option<PassTimestampWrites>,
+    ComputePassCommand {
+        compute_pass_id: ComputePassEncoderId,
+        compute_command: ComputePassEncoderCommand,
         device_id: DeviceId,
     },
     RenderPassCommand {
-        render_pass_id: RenderPassId,
-        render_command: RenderCommand,
-        device_id: DeviceId,
-    },
-    EndRenderPass {
-        render_pass_id: RenderPassId,
+        render_pass_id: RenderPassEncoderId,
+        render_command: RenderPassEncoderCommand,
         device_id: DeviceId,
     },
     Submit {
@@ -343,8 +202,7 @@ pub enum WebGPURequest {
     },
     UnmapBuffer {
         buffer_id: BufferId,
-        /// Return back mapping for writeback
-        mapping: Option<Mapping>,
+        buffer_update: BufferUpdate,
     },
     WriteBuffer {
         device_id: DeviceId,
@@ -394,13 +252,42 @@ pub enum WebGPURequest {
         query_set_id: QuerySetId,
         descriptor: QuerySetDescriptor<'static>,
     },
-    ResolveQuerySet {
+    /// Create planar texture and view to be imported as external texture
+    CreatePlanarTexture {
         device_id: DeviceId,
-        command_encoder_id: CommandEncoderId,
-        query_set_id: QuerySetId,
-        start_query: u32,
-        query_count: u32,
-        destination: BufferId,
-        destination_offset: u64,
+        size: Size2D<u32>,
+        format: SnapshotPixelFormat,
+        texture_id: TextureId,
+        /// aka plane
+        texture_view_id: TextureViewId,
     },
+    UpdatePlanarTexture {
+        device_id: DeviceId,
+        queue_id: QueueId,
+        texture_id: TextureId,
+        snapshot: SharedSnapshot,
+    },
+    DropPlanarTexture(TextureId, TextureViewId),
+    /// Import plane as external texture, if plane not provided it creates invalid external texture
+    ImportExternalTexture {
+        device_id: DeviceId,
+        external_texture_id: ExternalTextureId,
+        label: String,
+        size: Size2D<u32>,
+        plane0: Option<TextureViewId>,
+    },
+    DestroyExternalTexture(ExternalTextureId),
+    DropExternalTexture(ExternalTextureId),
+    DestroyQuerySet(QuerySetId),
+    CreateRenderBundleEncoder {
+        device_id: DeviceId,
+        render_bundle_encoder_id: RenderBundleEncoderId,
+        desc: RenderBundleEncoderDescriptor<'static>,
+    },
+    RenderBundleEncoderCommand {
+        render_bundle_encoder_id: RenderBundleEncoderId,
+        render_command: RenderBundleEncoderCommand<'static>,
+        device_id: DeviceId,
+    },
+    DropRenderBundleEncoder(RenderBundleEncoderId),
 }

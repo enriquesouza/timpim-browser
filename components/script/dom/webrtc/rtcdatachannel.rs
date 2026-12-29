@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::ptr;
 
+use bytes::Bytes;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
@@ -12,8 +13,9 @@ use js::jsapi::JSObject;
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
 use js::rust::CustomAutoRooterGuard;
-use js::typedarray::{ArrayBuffer, ArrayBufferView, CreateWith};
+use js::typedarray::{ArrayBuffer, ArrayBufferU8, ArrayBufferView};
 use script_bindings::cell::DomRefCell;
+use script_bindings::domstring::TracedDOMString;
 use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::reflect_dom_object;
 use script_bindings::weakref::WeakRef;
@@ -23,6 +25,7 @@ use servo_media::webrtc::{
 };
 
 use crate::conversions::Convert;
+use crate::dom::bindings::buffer_source::create_buffer_source;
 use crate::dom::bindings::codegen::Bindings::RTCDataChannelBinding::{
     RTCDataChannelInit, RTCDataChannelMethods, RTCDataChannelState,
 };
@@ -40,11 +43,9 @@ use crate::dom::messageevent::MessageEvent;
 use crate::dom::rtcerror::RTCError;
 use crate::dom::rtcerrorevent::RTCErrorEvent;
 use crate::dom::rtcpeerconnection::RTCPeerConnection;
-use crate::script_runtime::CanGc;
 
 #[derive(JSTraceable, MallocSizeOf)]
 struct DroppableRTCDataChannel {
-    #[ignore_malloc_size_of = "defined in servo-media"]
     servo_media_id: DataChannelId,
     peer_connection: WeakRef<RTCPeerConnection>,
 }
@@ -81,7 +82,7 @@ pub(crate) struct RTCDataChannel {
     negotiated: bool,
     id: Option<u16>,
     ready_state: Cell<RTCDataChannelState>,
-    binary_type: DomRefCell<DOMString>,
+    binary_type: DomRefCell<TracedDOMString>,
     peer_connection: Dom<RTCPeerConnection>,
     droppable: DroppableRTCDataChannel,
 }
@@ -115,21 +116,22 @@ impl RTCDataChannel {
             negotiated: options.negotiated,
             id: options.id,
             ready_state: Cell::new(RTCDataChannelState::Connecting),
-            binary_type: DomRefCell::new(DOMString::from("blob")),
+            binary_type: DomRefCell::new(DOMString::from_static("blob").traced()),
             peer_connection: Dom::from_ref(peer_connection),
             droppable: DroppableRTCDataChannel::new(WeakRef::new(peer_connection), servo_media_id),
         }
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         peer_connection: &RTCPeerConnection,
         label: USVString,
         options: &RTCDataChannelInit,
         servo_media_id: Option<DataChannelId>,
-        can_gc: CanGc,
     ) -> DomRoot<RTCDataChannel> {
         let rtc_data_channel = reflect_dom_object(
+            cx,
             Box::new(RTCDataChannel::new_inherited(
                 peer_connection,
                 label,
@@ -137,7 +139,6 @@ impl RTCDataChannel {
                 servo_media_id,
             )),
             global,
-            can_gc,
         );
 
         peer_connection
@@ -180,7 +181,6 @@ impl RTCDataChannel {
         let window = global.as_window();
         let init = RTCErrorInit {
             errorDetail: RTCErrorDetailType::Data_channel_failure,
-            httpRequestStatusCode: None,
             receivedAlert: None,
             sctpCauseCode: None,
             sdpLineNumber: None,
@@ -189,26 +189,18 @@ impl RTCDataChannel {
         let message = match error {
             WebRtcError::Backend(message) => DOMString::from(message),
         };
-        let error = RTCError::new(window, &init, message, CanGc::from_cx(cx));
-        let event = RTCErrorEvent::new(
-            window,
-            atom!("error"),
-            false,
-            false,
-            &error,
-            CanGc::from_cx(cx),
-        );
+        let error = RTCError::new(cx, window, &init, message);
+        let event = RTCErrorEvent::new(cx, window, atom!("error"), false, false, &error);
         event.upcast::<Event>().fire(cx, self.upcast());
     }
 
-    #[expect(unsafe_code)]
     pub(crate) fn on_message(&self, cx: &mut CurrentRealm, channel_message: DataChannelMessage) {
         let global = self.global();
         rooted!(&in(cx) let mut message = UndefinedValue());
 
         match channel_message {
             DataChannelMessage::Text(text) => {
-                text.safe_to_jsval(cx, message.handle_mut());
+                text.to_jsval(cx, message.handle_mut());
             },
             DataChannelMessage::Binary(data) => {
                 let binary_type = self.binary_type.borrow();
@@ -217,23 +209,21 @@ impl RTCDataChannel {
                         let blob = Blob::new(
                             cx,
                             &global,
-                            BlobImpl::new_from_bytes(data, "".to_owned()),
+                            BlobImpl::new_from_bytes(Bytes::from_owner(data), String::new()),
                         );
-                        blob.safe_to_jsval(cx, message.handle_mut());
+                        blob.to_jsval(cx, message.handle_mut());
                     },
                     "arraybuffer" => {
                         rooted!(&in(cx) let mut array_buffer = ptr::null_mut::<JSObject>());
-                        unsafe {
-                            assert!(
-                                ArrayBuffer::create(
-                                    cx.raw_cx(),
-                                    CreateWith::Slice(&data),
-                                    array_buffer.handle_mut()
-                                )
-                                .is_ok()
+                        assert!(
+                            create_buffer_source::<ArrayBufferU8>(
+                                cx,
+                                &data,
+                                array_buffer.handle_mut()
                             )
-                        };
-                        (*array_buffer).safe_to_jsval(cx, message.handle_mut());
+                            .is_ok()
+                        );
+                        (*array_buffer).to_jsval(cx, message.handle_mut());
                     },
                     _ => unreachable!(),
                 )
@@ -245,7 +235,7 @@ impl RTCDataChannel {
             self.upcast(),
             &global,
             message.handle(),
-            Some(&global.origin().immutable().ascii_serialization()),
+            Some(global.origin().immutable().ascii_serialization()),
             None,
             vec![],
         );
@@ -273,10 +263,14 @@ impl RTCDataChannel {
         let message = match source {
             SendSource::String(string) => DataChannelMessage::Text(string.0.clone()),
             SendSource::Blob(blob) => {
-                DataChannelMessage::Binary(blob.get_bytes().unwrap_or(vec![]))
+                DataChannelMessage::Binary(blob.get_bytes().unwrap_or_default().to_vec())
             },
-            SendSource::ArrayBuffer(array) => DataChannelMessage::Binary(array.to_vec()),
-            SendSource::ArrayBufferView(array) => DataChannelMessage::Binary(array.to_vec()),
+            SendSource::ArrayBuffer(array) => {
+                DataChannelMessage::Binary(array.to_vec().unwrap_or_default())
+            },
+            SendSource::ArrayBufferView(array) => {
+                DataChannelMessage::Binary(array.to_vec().unwrap_or_default())
+            },
         };
 
         let controller = self.peer_connection.get_webrtc_controller().borrow();
@@ -371,7 +365,7 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-binarytype>
     fn BinaryType(&self) -> DOMString {
-        self.binary_type.borrow().clone()
+        self.binary_type.borrow().clone().root()
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-binarytype>
@@ -379,7 +373,7 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
         if value != "blob" || value != "arraybuffer" {
             return Err(Error::Syntax(None));
         }
-        *self.binary_type.borrow_mut() = value;
+        *self.binary_type.borrow_mut() = value.traced();
         Ok(())
     }
 

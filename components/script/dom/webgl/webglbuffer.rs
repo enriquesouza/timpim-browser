@@ -4,10 +4,11 @@
 
 // https://www.khronos.org/registry/webgl/specs/latest/1.0/webgl.idl
 use std::cell::Cell;
+use std::rc::Rc;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use script_bindings::reflector::{DomObject, reflect_dom_object_with_cx};
+use script_bindings::reflector::{DomObject, reflect_weak_referenceable_dom_object};
 use script_bindings::weakref::WeakRef;
 use servo_base::generic_channel;
 use servo_canvas_traits::webgl::{
@@ -16,11 +17,11 @@ use servo_canvas_traits::webgl::{
 
 use crate::dom::bindings::codegen::Bindings::WebGL2RenderingContextBinding::WebGL2RenderingContextConstants;
 use crate::dom::bindings::codegen::Bindings::WebGLRenderingContextBinding::WebGLRenderingContextConstants;
-use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::webgl::webglobject::WebGLObject;
 use crate::dom::webgl::webglrenderingcontext::{Operation, WebGLRenderingContext};
+use crate::script_bindings::inheritance::Castable;
 
 fn target_is_copy_buffer(target: u32) -> bool {
     target == WebGL2RenderingContextConstants::COPY_READ_BUFFER ||
@@ -109,7 +110,7 @@ impl Drop for DroppableWebGLBuffer {
     }
 }
 
-#[dom_struct(associated_memory)]
+#[dom_struct]
 pub(crate) struct WebGLBuffer {
     webgl_object: WebGLObject,
     /// The target to which this buffer was bound the first time
@@ -153,10 +154,10 @@ impl WebGLBuffer {
         context: &WebGLRenderingContext,
         id: WebGLBufferId,
     ) -> DomRoot<Self> {
-        reflect_dom_object_with_cx(
-            Box::new(WebGLBuffer::new_inherited(context, id)),
-            &*context.global(),
+        reflect_weak_referenceable_dom_object(
             cx,
+            Rc::new(WebGLBuffer::new_inherited(context, id)),
+            &*context.global(),
         )
     }
 }
@@ -167,6 +168,32 @@ impl WebGLBuffer {
     }
 
     pub(crate) fn buffer_data(&self, target: u32, data: &[u8], usage: u32) -> WebGLResult<()> {
+        self.buffer_data_with(
+            target,
+            generic_channel::GenericSharedMemory::from_bytes(data),
+            usage,
+        )
+    }
+
+    pub(crate) fn buffer_data_zeroed(
+        &self,
+        target: u32,
+        size: usize,
+        usage: u32,
+    ) -> WebGLResult<()> {
+        self.buffer_data_with(
+            target,
+            generic_channel::GenericSharedMemory::from_byte(0, size),
+            usage,
+        )
+    }
+
+    fn buffer_data_with(
+        &self,
+        target: u32,
+        buffer: generic_channel::GenericSharedMemory,
+        usage: u32,
+    ) -> WebGLResult<()> {
         match usage {
             WebGLRenderingContextConstants::STREAM_DRAW |
             WebGLRenderingContextConstants::STATIC_DRAW |
@@ -180,14 +207,13 @@ impl WebGLBuffer {
             _ => return Err(WebGLError::InvalidEnum),
         }
 
-        self.capacity.set(data.len());
+        self.capacity.set(buffer.len());
         self.reflector()
             .update_memory_size(self, self.capacity.get());
         self.usage.set(usage);
         let (sender, receiver) = generic_channel::channel().unwrap();
         self.upcast()
             .send_command(WebGLCommand::BufferData(target, receiver, usage));
-        let buffer = generic_channel::GenericSharedMemory::from_bytes(data);
         sender.send(buffer).unwrap();
         Ok(())
     }

@@ -3,49 +3,61 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::array::from_ref;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::f64::consts::PI;
 use std::mem;
-use std::rc::Rc;
-use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use embedder_traits::{
-    Cursor, EditingActionEvent, EmbedderMsg, ImeEvent, InputEvent, InputEventId, InputEventOutcome,
-    InputEventResult, KeyboardEvent as EmbedderKeyboardEvent, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, TouchEvent as EmbedderTouchEvent, TouchEventType,
-    TouchId, TouchPointerType, UntrustedNodeAddress, WheelEvent as EmbedderWheelEvent,
+    Cursor, CursorMetadata, EditingAction, EmbedderMsg, ImeEvent, InputEvent, InputEventId,
+    InputEventOutcome, InputEventResult, KeyboardEvent as EmbedderKeyboardEvent, MouseButton,
+    MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent,
+    TouchEvent as EmbedderTouchEvent, TouchEventType, TouchId, TouchPointerType,
+    UntrustedNodeAddress, WheelEvent as EmbedderWheelEvent,
 };
 #[cfg(feature = "gamepad")]
 use embedder_traits::{
     GamepadEvent as EmbedderGamepadEvent, GamepadSupportedHapticEffects, GamepadUpdateType,
 };
 use euclid::{Point2D, Vector2D};
-use js::context::JSContext;
-use keyboard_types::{Code, Key, KeyState, Modifiers, NamedKey};
-use layout_api::{ScrollContainerQueryFlags, node_id_from_scroll_id};
+use html5ever::local_name;
+use js::context::{JSContext, NoGC};
+use keyboard_types::{
+    Code, Key, KeyState, KeyboardEvent as KeyboardTypesEvent, Modifiers, NamedKey,
+};
+use layout_api::{HitTestFlags, ScrollContainerQueryFlags, node_id_from_scroll_id};
+use log::warn;
+use net_traits::image_cache::{
+    Image, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
+};
+use net_traits::request::InternalRequest;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
 use script_bindings::codegen::GenericBindings::EventBinding::EventMethods;
+#[cfg(feature = "gamepad")]
+use script_bindings::codegen::GenericBindings::GamepadBinding::GamepadMappingType;
 use script_bindings::codegen::GenericBindings::HTMLElementBinding::HTMLElementMethods;
 use script_bindings::codegen::GenericBindings::HTMLLabelElementBinding::HTMLLabelElementMethods;
-use script_bindings::codegen::GenericBindings::KeyboardEventBinding::KeyboardEventMethods;
-use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::codegen::GenericBindings::TouchBinding::TouchMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::{ScrollBehavior, WindowMethods};
 use script_bindings::inheritance::Castable;
-use script_bindings::match_domstring_ascii;
 use script_bindings::num::Finite;
 use script_bindings::root::{Dom, DomRoot, DomSlice};
 use script_bindings::str::DOMString;
-use script_traits::ConstellationInputEvent;
-use servo_base::generic_channel::GenericCallback;
+use script_traits::{ConstellationInputEvent, MouseButtons};
+use servo_base::generic_channel::GenericSharedMemory;
+use servo_base::id::CursorId;
 use servo_config::pref;
-use servo_constellation_traits::{KeyboardScroll, ScriptToConstellationMessage};
+use servo_constellation_traits::{
+    KeyboardScroll, LoadData, NavigationHistoryBehavior, ScriptToConstellationMessage,
+};
+use servo_url::ServoUrl;
 use style::Atom;
+use style::values::computed::Image as StyleImage;
 use style_traits::CSSPixel;
+use url::Url;
 use webrender_api::ExternalScrollId;
 
 #[cfg(feature = "gamepad")]
@@ -54,32 +66,40 @@ use crate::dom::bindings::inheritance::{ElementTypeId, HTMLElementTypeId, NodeTy
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::bindings::trace::NoTrace;
-use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::document::FireMouseEventType;
+use crate::dom::document::editing::editing_action_from_keyboard_event;
 use crate::dom::document::focus::FocusableArea;
+use crate::dom::document::interactive_element_command::InteractiveElementCommand;
 use crate::dom::event::{EventBubbles, EventCancelable, EventComposed, EventFlags};
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepad::{Gamepad, contains_user_gesture};
 #[cfg(feature = "gamepad")]
 use crate::dom::gamepad::gamepadevent::GamepadEventType;
+use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
+use crate::dom::html::htmldialogelement::HTMLDialogElement;
+use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::inputevent::HitTestResult;
-use crate::dom::interactive_element_command::InteractiveElementCommand;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
+use crate::dom::layout_image::fetch_image_for_layout;
+use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElement;
+use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
-use crate::dom::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
 use crate::dom::types::{
-    ClipboardEvent, CompositionEvent, DataTransfer, Element, Event, EventTarget, GlobalScope,
-    HTMLAnchorElement, HTMLElement, HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList,
-    WheelEvent, Window,
+    Element, Event, EventTarget, GlobalScope, HTMLAnchorElement, HTMLImageElement,
+    HTMLLabelElement, MouseEvent, Touch, TouchEvent, TouchList, WheelEvent, Window,
 };
-use crate::drag_data_store::{DragDataStore, Kind, Mode};
+use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement, ScrollingBoxAxis};
+use crate::dom::window::windowproxy::WindowOpenType;
+use crate::drag::drag_gesture::DragGesture;
+use crate::navigation::navigate;
 use crate::realms::enter_auto_realm;
 
-/// A data structure used for tracking the current click count. This can be
-/// reset to 0 if a mouse button event happens at a sufficient distance or time
-/// from the previous one.
+/// A data structure used for tracking the state of a particular mouse button's clicks.
+/// This is used to determine when to fire click events and for click counting. Click
+/// counts can be reset to 0 if a mouse button event happens at a sufficient distance or
+/// time from the previous one.
 ///
 /// From <https://w3c.github.io/uievents/#current-click-count>:
 /// > Implementations MUST maintain the current click count when generating mouse
@@ -87,25 +107,49 @@ use crate::realms::enter_auto_realm;
 /// > clicks of a pointing device button within a specific time. The delay after which
 /// > the count resets is specific to the environment configuration.
 #[derive(Default, JSTraceable, MallocSizeOf)]
-struct ClickCountingInfo {
-    time: Option<Instant>,
+struct ButtonClickState {
     #[no_trace]
-    point: Option<Point2D<f32, CSSPixel>>,
+    down_point: Option<Point2D<f32, CSSPixel>>,
+    last_click_time: Option<Instant>,
     #[no_trace]
-    button: Option<MouseButton>,
-    count: usize,
+    last_click_point: Option<Point2D<f32, CSSPixel>>,
+    click_count: usize,
 }
 
-impl ClickCountingInfo {
-    fn reset_click_count_if_necessary(
-        &mut self,
-        button: MouseButton,
-        point_in_frame: Point2D<f32, CSSPixel>,
-    ) {
-        let (Some(previous_button), Some(previous_point), Some(previous_time)) =
-            (self.button, self.point, self.time)
+impl ButtonClickState {
+    fn reset_click_count(&mut self) {
+        self.click_count = 0;
+        self.last_click_time = None;
+        self.last_click_point = None;
+    }
+
+    fn increment_click_count(&mut self, point: Point2D<f32, CSSPixel>) -> usize {
+        self.last_click_time = Some(Instant::now());
+        self.last_click_point = Some(point);
+        self.click_count += 1;
+        self.click_count
+    }
+}
+
+#[derive(Default, JSTraceable, MallocSizeOf)]
+struct MouseClickTracker {
+    state: FxHashMap<NoTrace<MouseButton>, ButtonClickState>,
+}
+
+impl MouseClickTracker {
+    fn on_mouse_down(&mut self, button: MouseButton, point_in_frame: Point2D<f32, CSSPixel>) {
+        for (state_button, state) in &mut self.state {
+            if state_button.0 != button {
+                state.reset_click_count();
+            }
+        }
+
+        let state = self.state.entry(NoTrace(button)).or_default();
+        state.down_point = Some(point_in_frame);
+
+        let (Some(previous_point), Some(previous_time)) =
+            (state.last_click_point, state.last_click_time)
         else {
-            assert_eq!(self.count, 0);
             return;
         };
 
@@ -116,27 +160,77 @@ impl ClickCountingInfo {
         // Calculate distance between this click and the previous click.
         let line = point_in_frame - previous_point;
         let distance = (line.dot(line) as f64).sqrt();
-        if previous_button != button ||
-            Instant::now().duration_since(previous_time) > double_click_timeout ||
+        if Instant::now().duration_since(previous_time) > double_click_timeout ||
             distance > double_click_distance_threshold as f64
         {
-            self.count = 0;
-            self.time = None;
-            self.point = None;
+            state.reset_click_count();
         }
     }
 
-    fn increment_click_count(
+    fn on_mouse_up(
         &mut self,
         button: MouseButton,
-        point: Point2D<f32, CSSPixel>,
+        point_in_frame: Point2D<f32, CSSPixel>,
     ) -> usize {
-        self.time = Some(Instant::now());
-        self.point = Some(point);
-        self.button = Some(button);
-        self.count += 1;
-        self.count
+        self.state
+            .entry(NoTrace(button))
+            .or_default()
+            .increment_click_count(point_in_frame)
     }
+
+    fn click_count_for(&self, button: MouseButton) -> usize {
+        self.state
+            .get(&NoTrace(button))
+            .map_or(0, |state| state.click_count)
+    }
+
+    fn take_last_mouse_button_down_point(
+        &mut self,
+        mouse_button: MouseButton,
+    ) -> Option<Point2D<f32, CSSPixel>> {
+        self.state
+            .get_mut(&NoTrace(mouse_button))
+            .and_then(|state| state.down_point.take())
+    }
+
+    fn reset_all(&mut self) {
+        for state in self.state.values_mut() {
+            state.reset_click_count();
+        }
+    }
+}
+
+#[derive(Default, JSTraceable, MallocSizeOf)]
+struct PendingInputEvents {
+    /// Pending input events, to be handled at the next rendering opportunity.
+    #[no_trace]
+    pending_input_events: Vec<ConstellationInputEvent>,
+    /// The index of the last mouse move event in the pending input events queue.
+    mouse_move_event_index: Option<usize>,
+    /// The [`InputEventId`]s of mousemove events that have been coalesced.
+    #[no_trace]
+    coalesced_mouse_move_event_ids: Vec<InputEventId>,
+    /// The index of the last wheel event in the pending input events queue.
+    /// This is non-standard behaviour.
+    /// According to <https://www.w3.org/TR/pointerevents/#dfn-coalesced-events>,
+    /// we should only coalesce `pointermove` events.
+    wheel_event_index: Option<usize>,
+    /// The [`InputEventId`]s of wheel events that have been coalesced.
+    #[no_trace]
+    coalesced_wheel_event_ids: Vec<InputEventId>,
+}
+
+#[derive(Clone, Debug, Hash, Eq, PartialEq, MallocSizeOf)]
+struct CustomCursorKey {
+    url: Url,
+    hotspot: Option<(u32, u32)>,
+}
+
+#[derive(MallocSizeOf)]
+enum CustomCursorFetchResult {
+    Fail,
+    Pending,
+    Loaded(CursorId),
 }
 
 /// The [`DocumentEventHandler`] is a structure responsible for handling input events for
@@ -147,33 +241,16 @@ impl ClickCountingInfo {
 pub(crate) struct DocumentEventHandler {
     /// The [`Window`] element for this [`DocumentEventHandler`].
     window: Dom<Window>,
-    /// Pending input events, to be handled at the next rendering opportunity.
-    #[no_trace]
-    #[ignore_malloc_size_of = "InputEvent contains data from outside crates"]
-    pending_input_events: DomRefCell<Vec<ConstellationInputEvent>>,
-    /// The index of the last mouse move event in the pending input events queue.
-    mouse_move_event_index: DomRefCell<Option<usize>>,
-    /// The [`InputEventId`]s of mousemove events that have been coalesced.
-    #[no_trace]
-    #[ignore_malloc_size_of = "InputEventId contains data from outside crates"]
-    coalesced_mouse_move_event_ids: DomRefCell<Vec<InputEventId>>,
-    /// The index of the last wheel event in the pending input events queue.
-    /// This is non-standard behaviour.
-    /// According to <https://www.w3.org/TR/pointerevents/#dfn-coalesced-events>,
-    /// we should only coalesce `pointermove` events.
-    wheel_event_index: DomRefCell<Option<usize>>,
-    /// The [`InputEventId`]s of wheel events that have been coalesced.
-    #[no_trace]
-    #[ignore_malloc_size_of = "InputEventId contains data from outside crates"]
-    coalesced_wheel_event_ids: DomRefCell<Vec<InputEventId>>,
-    /// <https://w3c.github.io/uievents/#event-type-dblclick>
-    click_counting_info: DomRefCell<ClickCountingInfo>,
-    #[no_trace]
-    last_mouse_button_down_point: Cell<Option<Point2D<f32, CSSPixel>>>,
-    /// The number of mouse buttons currently being pressed. This is used to ensure
-    /// that `pointerup` and `pointerdown` events are only sent when transitioning from
+    /// Input events waiting for the next "update the rendering", with the state used to
+    /// coalesce them.
+    pending_input_state: DomRefCell<PendingInputEvents>,
+    /// State that is stored to track and count clicks per-mouse button.
+    button_click_state: DomRefCell<MouseClickTracker>,
+    /// The current button state of the mouse. This is used to ensure that
+    /// `pointerup` and `pointerdown` events are only sent when transitioning from
     /// having no mouse buttons pressed to having any and vice-versa.
-    mouse_buttons_down: Cell<u32>,
+    #[no_trace]
+    mouse_button_state: Cell<MouseButtons>,
     /// The element that is currently hovered by the cursor.
     current_hover_target: MutNullableDom<Element>,
     /// The element that was most recently activated during a mouse button press or touch
@@ -188,8 +265,18 @@ pub(crate) struct DocumentEventHandler {
     /// by the cursor.
     #[no_trace]
     current_cursor: Cell<Option<Cursor>>,
+    /// Registry of decoded cursor images. This is populated on demand when the user hovers over an
+    /// item that uses a custom cursor image. The cursor image data is sent to the embedder for
+    /// storage.
+    #[no_trace]
+    custom_cursor_registry: DomRefCell<FxHashMap<CustomCursorKey, CustomCursorFetchResult>>,
     /// <http://w3c.github.io/touch-events/#dfn-active-touch-point>
     active_touch_points: DomRefCell<Vec<Dom<Touch>>>,
+    /// Whether the current touch sequence may still generate compatibility mouse events.
+    touch_sequence_click_allowed: Cell<bool>,
+    /// Whether the `touchstart` of the current touch sequence was consumed by script,
+    /// which disables the touch slop.
+    touchstart_canceled: Cell<bool>,
     /// The active keyboard modifiers for the WebView. This is updated when receiving any input event.
     #[no_trace]
     active_keyboard_modifiers: Cell<Modifiers>,
@@ -206,67 +293,69 @@ pub(crate) struct DocumentEventHandler {
     /// Map from pointer ID to the actual/current pointer capture target.
     /// Updated during process_pending_pointer_capture when events are dispatched.
     pointer_capture_target: DomRefCell<FxHashMap<i32, Dom<Element>>>,
+    /// The current drag gesture, if one exists. Events that affect this drag
+    /// gesture will be forwarded to it.
+    drag_gesture: DomRefCell<Option<DragGesture>>,
+
+    last_tooltip: DomRefCell<Option<String>>,
 }
 
 impl DocumentEventHandler {
     pub(crate) fn new(window: &Window) -> Self {
         Self {
             window: Dom::from_ref(window),
-            pending_input_events: Default::default(),
-            mouse_move_event_index: Default::default(),
-            coalesced_mouse_move_event_ids: Default::default(),
-            wheel_event_index: Default::default(),
-            coalesced_wheel_event_ids: Default::default(),
-            click_counting_info: Default::default(),
-            last_mouse_button_down_point: Default::default(),
-            mouse_buttons_down: Cell::new(0),
+            pending_input_state: Default::default(),
+            button_click_state: Default::default(),
+            mouse_button_state: Cell::new(MouseButtons::empty()),
             current_hover_target: Default::default(),
             current_active_element: Default::default(),
             most_recently_clicked_element: Default::default(),
             most_recent_mousemove_point: Default::default(),
             current_cursor: Default::default(),
+            custom_cursor_registry: Default::default(),
             active_touch_points: Default::default(),
+            touch_sequence_click_allowed: Cell::new(true),
+            touchstart_canceled: Cell::new(false),
             active_keyboard_modifiers: Default::default(),
             active_pointer_ids: Default::default(),
             next_touch_pointer_id: Cell::new(1),
             access_key_handlers: Default::default(),
             pending_pointer_capture: Default::default(),
             pointer_capture_target: Default::default(),
+            drag_gesture: Default::default(),
+            last_tooltip: Default::default(),
         }
     }
 
     /// Note a pending input event, to be processed at the next `update_the_rendering` task.
     pub(crate) fn note_pending_input_event(&self, event: ConstellationInputEvent) {
-        let mut pending_input_events = self.pending_input_events.borrow_mut();
+        let pending = &mut *self.pending_input_state.borrow_mut();
         if matches!(event.event.event, InputEvent::MouseMove(..)) {
             // First try to replace any existing mouse move event.
-            if let Some(mouse_move_event) = self
-                .mouse_move_event_index
-                .borrow()
-                .and_then(|index| pending_input_events.get_mut(index))
+            if let Some(index) = pending.mouse_move_event_index &&
+                let Some(mouse_move_event) = pending.pending_input_events.get_mut(index)
             {
-                self.coalesced_mouse_move_event_ids
-                    .borrow_mut()
+                pending
+                    .coalesced_mouse_move_event_ids
                     .push(mouse_move_event.event.id);
                 *mouse_move_event = event;
                 return;
             }
 
-            *self.mouse_move_event_index.borrow_mut() = Some(pending_input_events.len());
+            pending.mouse_move_event_index = Some(pending.pending_input_events.len());
         }
 
         if let InputEvent::Wheel(ref new_wheel_event) = event.event.event {
             // Coalesce with any existing pending wheel event by summing deltas.
-            if let Some(existing_constellation_wheel_event) = self
-                .wheel_event_index
-                .borrow()
-                .and_then(|index| pending_input_events.get_mut(index)) &&
+            if let Some(index) = pending.wheel_event_index &&
+                let Some(existing_constellation_wheel_event) =
+                    pending.pending_input_events.get_mut(index) &&
                 let InputEvent::Wheel(ref mut existing_wheel_event) =
                     existing_constellation_wheel_event.event.event &&
                 existing_wheel_event.delta.mode == new_wheel_event.delta.mode
             {
-                self.coalesced_wheel_event_ids
-                    .borrow_mut()
+                pending
+                    .coalesced_wheel_event_ids
                     .push(existing_constellation_wheel_event.event.id);
                 existing_wheel_event.delta.x += new_wheel_event.delta.x;
                 existing_wheel_event.delta.y += new_wheel_event.delta.y;
@@ -276,16 +365,30 @@ impl DocumentEventHandler {
                 return;
             }
 
-            *self.wheel_event_index.borrow_mut() = Some(pending_input_events.len());
+            pending.wheel_event_index = Some(pending.pending_input_events.len());
         }
 
-        pending_input_events.push(event);
+        pending.pending_input_events.push(event);
     }
 
     /// Whether or not this [`Document`] has any pending input events to be processed during
     /// "update the rendering."
     pub(crate) fn has_pending_input_events(&self) -> bool {
-        !self.pending_input_events.borrow().is_empty()
+        !self
+            .pending_input_state
+            .borrow()
+            .pending_input_events
+            .is_empty()
+    }
+
+    fn insert_custom_cursor(
+        &self,
+        key: &CustomCursorKey,
+        cursor_fetch_result: CustomCursorFetchResult,
+    ) -> Option<CustomCursorFetchResult> {
+        self.custom_cursor_registry
+            .borrow_mut()
+            .insert(key.clone(), cursor_fetch_result)
     }
 
     pub(crate) fn alternate_action_keyboard_modifier_active(&self) -> bool {
@@ -303,22 +406,54 @@ impl DocumentEventHandler {
         }
     }
 
+    fn take_pending_input_events(&self, no_gc: &NoGC) -> PendingInputEvents {
+        mem::take(&mut *self.pending_input_state.safe_borrow_mut(no_gc))
+    }
+
+    /// Clear pending input events that will never be dispatched and notify the embedder.
+    pub(crate) fn clear_pending_events_and_notify_embedder(&self, no_gc: &NoGC) {
+        let PendingInputEvents {
+            pending_input_events,
+            coalesced_mouse_move_event_ids,
+            coalesced_wheel_event_ids,
+            ..
+        } = self.take_pending_input_events(no_gc);
+
+        let outcomes: Vec<_> = pending_input_events
+            .into_iter()
+            .map(|event| event.event.id)
+            .chain(coalesced_mouse_move_event_ids)
+            .chain(coalesced_wheel_event_ids)
+            .map(|id| InputEventOutcome {
+                id,
+                result: InputEventResult::DispatchFailed,
+            })
+            .collect();
+
+        if outcomes.is_empty() {
+            return;
+        }
+        self.window
+            .send_to_embedder(EmbedderMsg::InputEventsHandled(
+                self.window.webview_id(),
+                outcomes,
+            ));
+    }
+
     pub(crate) fn handle_pending_input_events(&self, cx: &mut JSContext) {
         debug_assert!(
-            !self.pending_input_events.borrow().is_empty(),
+            self.has_pending_input_events(),
             "handle_pending_input_events called with no events"
         );
         let mut realm = enter_auto_realm(cx, &*self.window);
         let cx = &mut realm.current_realm();
 
-        // Reset the mouse and wheel event indices.
-        *self.mouse_move_event_index.borrow_mut() = None;
-        *self.wheel_event_index.borrow_mut() = None;
-        let pending_input_events = mem::take(&mut *self.pending_input_events.borrow_mut());
-        let mut coalesced_mouse_move_event_ids =
-            mem::take(&mut *self.coalesced_mouse_move_event_ids.borrow_mut());
-        let mut coalesced_wheel_event_ids =
-            mem::take(&mut *self.coalesced_wheel_event_ids.borrow_mut());
+        let PendingInputEvents {
+            pending_input_events,
+            mut coalesced_mouse_move_event_ids,
+            mut coalesced_wheel_event_ids,
+            ..
+        } = self.take_pending_input_events(cx.no_gc());
 
         let mut input_event_outcomes = Vec::with_capacity(
             pending_input_events.len() +
@@ -373,8 +508,14 @@ impl DocumentEventHandler {
                     self.handle_gamepad_event(gamepad_event);
                     InputEventResult::default()
                 },
-                InputEvent::EditingAction(editing_action_event) => {
-                    self.handle_editing_action(cx, None, editing_action_event)
+                InputEvent::EditingAction(clipboard_action) => {
+                    let document = self.window.Document();
+                    let focused_node = document
+                        .focus_handler()
+                        .focused_area()
+                        .dom_anchor(&document);
+                    let editing_context = document.editing_context(cx.no_gc(), &focused_node);
+                    document.handle_clipboard_action(cx, &editing_context, clipboard_action)
                 },
             };
 
@@ -398,7 +539,7 @@ impl DocumentEventHandler {
             .as_global_scope()
             .task_manager()
             .dom_manipulation_task_source()
-            .queue(task!(notify_webdriver_input_event_completed: move || {
+            .queue_unconditionally(task!(notify_webdriver_input_event_completed: move || {
                 let window = trusted_window.root();
                 window.send_to_embedder(
                     EmbedderMsg::InputEventsHandled(window.webview_id(), input_event_outcomes));
@@ -408,7 +549,16 @@ impl DocumentEventHandler {
     /// When an event should be fired on the element that has focus, this returns the target. If
     /// there is no associated element with the focused area (such as when the viewport is focused),
     /// then the body is returned. If no body is returned then the `Window` is returned.
-    fn target_for_events_following_focus(&self) -> DomRoot<EventTarget> {
+    ///
+    /// From <https://w3c.github.io/uievents/#events-keyboard-event-order>:
+    /// > The event target of a key event is the currently focused element which is
+    /// > processing the keyboard activity. This is often an HTML input element or a textual
+    /// > element which is editable, but MAY be an element defined by the host language to
+    /// > accept keyboard input for non-text purposes, such as the activation of an
+    /// > accelerator key or trigger of some other behavior. If no suitable element is in
+    /// > focus, the event target will be the HTML body element if available, otherwise the
+    /// > root element.
+    pub(crate) fn target_for_events_following_focus(&self) -> DomRoot<EventTarget> {
         let document = self.window.Document();
         match &*document.focus_handler().focused_area() {
             FocusableArea::Node { node, .. } => DomRoot::from_ref(node.upcast()),
@@ -418,6 +568,7 @@ impl DocumentEventHandler {
             FocusableArea::Viewport => document
                 .GetBody()
                 .map(DomRoot::upcast)
+                .or_else(|| document.GetDocumentElement().map(DomRoot::upcast))
                 .unwrap_or_else(|| DomRoot::from_ref(self.window.upcast())),
         }
     }
@@ -433,6 +584,205 @@ impl DocumentEventHandler {
         ));
     }
 
+    /// Clear any loaded cursors from the cursor registry and instructs the embedder to
+    /// clear any references to those cursors.
+    pub(crate) fn clear_custom_cursors(&self) {
+        let cursors = self
+            .custom_cursor_registry
+            .borrow_mut()
+            .drain()
+            .filter_map(|(_, cursor_fetch_status)| {
+                if let CustomCursorFetchResult::Loaded(cursor_id) = cursor_fetch_status {
+                    Some(cursor_id)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+
+        if cursors.is_empty() {
+            return;
+        }
+
+        self.window
+            .send_to_embedder(EmbedderMsg::ClearCursors(self.window.webview_id(), cursors));
+    }
+
+    fn process_hit_test_cursor(&self, hit_test_result: &HitTestResult) -> Cursor {
+        // Process cursor images, looking for the first one that is in the registry, fallback to
+        // querying from the image cache
+        hit_test_result
+            .custom_cursors
+            .iter()
+            .find_map(|cursor_image| {
+                let StyleImage::Url(url) = &cursor_image.image else {
+                    return None;
+                };
+                let url = url.url()?;
+
+                let hotspot = if cursor_image.has_hotspot {
+                    Some((cursor_image.hotspot_x as u32, cursor_image.hotspot_y as u32))
+                } else {
+                    None
+                };
+
+                let key = CustomCursorKey {
+                    url: (**url).clone(),
+                    hotspot,
+                };
+
+                if let Some(cursor_fetch_result) =
+                    self.custom_cursor_registry.borrow_mut().get(&key)
+                {
+                    match cursor_fetch_result {
+                        CustomCursorFetchResult::Fail | CustomCursorFetchResult::Pending => None,
+                        CustomCursorFetchResult::Loaded(cursor_id) => {
+                            Some(Cursor::Image(*cursor_id))
+                        },
+                    }
+                } else {
+                    self.handle_cursor_url(&hit_test_result.node, key)
+                }
+            })
+            .unwrap_or(Cursor::Named(hit_test_result.named_cursor))
+    }
+
+    fn handle_cursor_url(&self, node: &Node, key: CustomCursorKey) -> Option<Cursor> {
+        let cache_result = self.window.image_cache().get_cached_image_status(
+            ServoUrl::from_url(key.url.clone()),
+            self.window.origin().immutable(),
+            None,
+        );
+        match cache_result {
+            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
+                image, ..
+            }) => self.process_cursor_image_response(image, key),
+            ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id)) |
+            ImageCacheResult::Pending(id) => {
+                // If there are no cursor image callbacks associated with this pending image id,
+                // register a callback and add a listener for the image load response.
+                self.register_cursor_image_cache_callback(id, key);
+                None
+            },
+            ImageCacheResult::ReadyForRequest(id) => {
+                // If the result is ReadyForRequest, then there are no pending loads for this image
+                // id. Register a callback and add a listener, then trigger the fetch job.
+                let url = key.url.clone().into();
+                self.register_cursor_image_cache_callback(id, key);
+                fetch_image_for_layout(
+                    url,
+                    node,
+                    id,
+                    InternalRequest::No,
+                    self.window.image_cache().clone(),
+                );
+                None
+            },
+            ImageCacheResult::FailedToLoadOrDecode => {
+                self.insert_custom_cursor(&key, CustomCursorFetchResult::Fail);
+                None
+            },
+        }
+    }
+
+    fn register_cursor_image_cache_callback(&self, id: PendingImageId, key: CustomCursorKey) {
+        self.insert_custom_cursor(&key, CustomCursorFetchResult::Pending);
+
+        let document = self.window.Document();
+        self.window
+            .register_image_cache_listener(id, move |response, cx| {
+                // If the Document is no longer tracking the load of this cursor then exit early.
+                let event_handler = document.event_handler();
+                if !matches!(
+                    event_handler.custom_cursor_registry.borrow().get(&key),
+                    Some(CustomCursorFetchResult::Pending)
+                ) {
+                    return;
+                }
+
+                let image = match response.response {
+                    ImageResponse::Loaded(image, ..) => image,
+                    ImageResponse::MetadataLoaded(..) => {
+                        return;
+                    },
+                    ImageResponse::FailedToLoadOrDecode => {
+                        event_handler.insert_custom_cursor(&key, CustomCursorFetchResult::Fail);
+                        return;
+                    },
+                };
+
+                event_handler.process_cursor_image_response(image, key.clone());
+
+                // Trigger a new hit test to update the cursor, if necessary
+                event_handler.handle_refresh_cursor(cx);
+            })
+    }
+
+    /// Rasterizes a loaded cursor file if necessary and notifies the embedder about it.
+    fn process_cursor_image_response(&self, image: Image, key: CustomCursorKey) -> Option<Cursor> {
+        let send_rasterized_cursor_image_to_embedder =
+            |raster_image: &pixels::RasterImage| -> Cursor {
+                let frame = raster_image.first_frame();
+                let format = raster_image.format;
+
+                let embedder_image = embedder_traits::Image::new(
+                    frame.width,
+                    frame.height,
+                    std::sync::Arc::new(GenericSharedMemory::from_arc_vec(
+                        raster_image.bytes.clone(),
+                    )),
+                    raster_image.frames[0].byte_range.clone(),
+                    format,
+                );
+                let cursor_id = CursorId::new();
+                let _ = self.insert_custom_cursor(&key, CustomCursorFetchResult::Loaded(cursor_id));
+
+                // From <https://drafts.csswg.org/css-ui-3/#cursor>:
+                // > If the values are omitted, then the natural hotspot defined inside the
+                // > image resource itself is used. If it has no natural hotspot, the top left
+                // > corner of the image is used, as if 0 0 were provided.
+                //
+                // > If the X or Y coordinates of the hotspot (whether specified explicitly or taken
+                // > from the image) fall outside of the cursor image, they must be clamped
+                // > (independently) to fit.
+                let hotspot = key
+                    .hotspot
+                    .map(|(x, y)| {
+                        (
+                            x.min(embedder_image.width.saturating_sub(1)),
+                            y.min(embedder_image.height.saturating_sub(1)),
+                        )
+                    })
+                    .or(raster_image
+                        .cursor_hotspot
+                        .map(|(x, y)| (x.into(), y.into())))
+                    .unwrap_or_default();
+
+                // Register the cursor in the embedder
+                self.window.send_to_embedder(EmbedderMsg::RegisterCursor(
+                    self.window.webview_id(),
+                    cursor_id,
+                    embedder_image,
+                    CursorMetadata {
+                        url: key.url,
+                        hotspot,
+                    },
+                ));
+                Cursor::Image(cursor_id)
+            };
+
+        match image {
+            Image::Raster(raster_image) => {
+                Some(send_rasterized_cursor_image_to_embedder(&raster_image))
+            },
+            Image::Vector(_) => {
+                // TODO: Handle vector images
+                error!("Custom cursor icons currently do not support vector images!");
+                None
+            },
+        }
+    }
+
     fn handle_mouse_left_viewport_event(
         &self,
         cx: &mut JSContext,
@@ -440,18 +790,13 @@ impl DocumentEventHandler {
         mouse_leave_event: &MouseLeftViewportEvent,
     ) {
         if let Some(current_hover_target) = self.current_hover_target.get() {
-            let current_hover_target = current_hover_target.upcast::<Node>();
-            for element in current_hover_target
-                .inclusive_ancestors(ShadowIncluding::Yes)
-                .filter_map(DomRoot::downcast::<Element>)
-            {
-                element.set_hover_state(false);
-            }
+            current_hover_target.set_hover_state_on_inclusive_ancestors(cx.no_gc(), false);
 
-            if let Some(hit_test_result) = self
-                .most_recent_mousemove_point
-                .get()
-                .and_then(|point| self.window.hit_test_from_point_in_viewport(point))
+            if let Some(hit_test_result) =
+                self.most_recent_mousemove_point.get().and_then(|point| {
+                    self.window
+                        .hit_test_from_point_in_viewport(cx, HitTestFlags::empty(), point)
+                })
             {
                 let mouse_out_event = MouseEvent::new_for_platform_motion_event(
                     cx,
@@ -473,7 +818,7 @@ impl DocumentEventHandler {
 
                 self.handle_mouse_enter_leave_event(
                     cx,
-                    DomRoot::from_ref(current_hover_target),
+                    current_hover_target.upcast(),
                     None,
                     FireMouseEventType::Leave,
                     &hit_test_result,
@@ -492,10 +837,13 @@ impl DocumentEventHandler {
             // then clear it.
             self.window
                 .send_to_embedder(EmbedderMsg::Status(self.window.webview_id(), None));
+
             self.set_cursor(None);
         } else {
             self.current_cursor.set(None);
         }
+
+        self.hide_alt_image_tooltip();
 
         self.current_hover_target.set(None);
         self.most_recent_mousemove_point.set(None);
@@ -504,8 +852,8 @@ impl DocumentEventHandler {
     fn handle_mouse_enter_leave_event(
         &self,
         cx: &mut JSContext,
-        event_target: DomRoot<Node>,
-        related_target: Option<DomRoot<Node>>,
+        event_target: &Node,
+        related_target: Option<&Node>,
         event_type: FireMouseEventType,
         hit_test_result: &HitTestResult,
         input_event: &ConstellationInputEvent,
@@ -515,29 +863,27 @@ impl DocumentEventHandler {
             FireMouseEventType::Enter | FireMouseEventType::Leave
         ));
 
+        let is_compatibility_event_for_touch = input_event.is_compatibility_event_for_touch();
+
         let common_ancestor = match related_target.as_ref() {
             Some(related_target) => event_target
-                .common_ancestor_in_flat_tree(related_target)
-                .unwrap_or_else(|| DomRoot::from_ref(&*event_target)),
-            None => DomRoot::from_ref(&*event_target),
+                .common_ancestor_in_flat_tree(cx.no_gc(), related_target)
+                .unwrap_or_else(|| DomRoot::from_ref(event_target)),
+            None => DomRoot::from_ref(event_target),
         };
 
         // We need to create a target chain in case the event target shares
         // its boundaries with its ancestors.
-        let mut targets = vec![];
-        let mut current = Some(event_target);
-        while let Some(node) = current {
-            if node == common_ancestor {
-                break;
-            }
-            current = node.parent_in_flat_tree();
-            targets.push(node);
-        }
+        let mut targets: Vec<_> = event_target
+            .inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
+            .take_while(|node| *node != *common_ancestor)
+            .map(|node| node.as_rooted())
+            .collect();
 
         // The order for dispatching mouseenter/pointerenter events starts from the topmost
         // common ancestor of the event target and the related target.
         if event_type == FireMouseEventType::Enter {
-            targets = targets.into_iter().rev().collect();
+            targets.reverse();
         }
 
         let pointer_event_name = match event_type {
@@ -559,10 +905,12 @@ impl DocumentEventHandler {
                 .set_related_target(related_target.as_ref().map(|target| target.upcast()));
 
             // Fire pointer event before mouse event
-            mouse_event
-                .to_pointer_hover_event(cx, pointer_event_name)
-                .upcast::<Event>()
-                .fire(cx, target.upcast());
+            if !is_compatibility_event_for_touch {
+                mouse_event
+                    .to_pointer_hover_event(cx, pointer_event_name)
+                    .upcast::<Event>()
+                    .fire(cx, target.upcast());
+            }
 
             // Fire mouse event
             mouse_event.upcast::<Event>().fire(cx, target.upcast());
@@ -575,29 +923,58 @@ impl DocumentEventHandler {
         cx: &mut JSContext,
         input_event: &ConstellationInputEvent,
     ) {
+        let is_compatibility_event_for_touch = input_event.is_compatibility_event_for_touch();
+
         // First check if the capture target is disconnected and release it if so.
         // This must happen before any pointer event fires.
         let pointer_id = PointerId::Mouse as i32;
-        let released_disconnected =
+        let released_disconnected = !is_compatibility_event_for_touch &&
             self.release_disconnected_pointer_capture(cx, pointer_id, "mouse", true);
+
+        let hit_test_flags = if self
+            .drag_gesture
+            .borrow()
+            .as_ref()
+            .is_some_and(DragGesture::need_dom_position_from_hit_test)
+        {
+            HitTestFlags::IncludeDomPosition
+        } else {
+            HitTestFlags::empty()
+        };
 
         // Always do full hit test so we can keep `current_hover_target` in sync
         // with the actual element under the pointer. Boundary events for hover
         // transitions are suppressed while pointer capture is active: per spec,
         // pointer events are retargeted to the capture element.
-        let Some(hit_test_result) = self.window.hit_test_from_input_event(input_event) else {
+        let Some(hit_test_result) =
+            self.window
+                .hit_test_from_input_event(cx, hit_test_flags, input_event)
+        else {
             return;
         };
+
+        {
+            let mut maybe_drag_gesture = self.drag_gesture.borrow_mut();
+            if maybe_drag_gesture.as_mut().is_some_and(|drag_gesture| {
+                !drag_gesture.handle_mouse_move_event(cx, input_event, &hit_test_result)
+            }) {
+                *maybe_drag_gesture = None;
+            }
+        }
 
         let old_mouse_move_point = self
             .most_recent_mousemove_point
             .replace(Some(hit_test_result.point_in_frame));
-        if old_mouse_move_point == Some(hit_test_result.point_in_frame) {
+        // Always dispatch compatibility `mousemove` events, even at the same
+        // point as the previous one.
+        if !is_compatibility_event_for_touch &&
+            old_mouse_move_point == Some(hit_test_result.point_in_frame)
+        {
             return;
         }
 
         // Update the cursor when the mouse moves, if it has changed.
-        self.set_cursor(Some(hit_test_result.cursor));
+        self.set_cursor(Some(self.process_hit_test_cursor(&hit_test_result)));
 
         let Some(new_target) = hit_test_result
             .node
@@ -607,7 +984,8 @@ impl DocumentEventHandler {
             return;
         };
 
-        let capture_is_active = self.get_pointer_capture_target(pointer_id).is_some();
+        let capture_is_active = !is_compatibility_event_for_touch &&
+            self.get_pointer_capture_target(pointer_id).is_some();
         let old_hover_target = self.current_hover_target.get();
         let target_has_changed = old_hover_target
             .as_ref()
@@ -620,18 +998,12 @@ impl DocumentEventHandler {
             if let Some(old_target) = self.current_hover_target.get() {
                 let old_target_is_ancestor_of_new_target = old_target
                     .upcast::<Node>()
-                    .is_ancestor_of(new_target.upcast::<Node>());
+                    .is_ancestor_of(cx.no_gc(), new_target.upcast::<Node>());
 
                 // If the old target is an ancestor of the new target, this can be skipped
                 // completely, since the node's hover state will be reset below.
                 if !old_target_is_ancestor_of_new_target {
-                    for element in old_target
-                        .upcast::<Node>()
-                        .inclusive_ancestors(ShadowIncluding::Yes)
-                        .filter_map(DomRoot::downcast::<Element>)
-                    {
-                        element.set_hover_state(false);
-                    }
+                    old_target.set_hover_state_on_inclusive_ancestors(cx.no_gc(), false);
                 }
 
                 if !capture_is_active {
@@ -647,18 +1019,20 @@ impl DocumentEventHandler {
                         .set_related_target(Some(new_target.upcast()));
 
                     // Fire pointerout before mouseout
-                    mouse_out_event
-                        .to_pointer_hover_event(cx, "pointerout")
-                        .upcast::<Event>()
-                        .fire(cx, old_target.upcast());
+                    if !is_compatibility_event_for_touch {
+                        mouse_out_event
+                            .to_pointer_hover_event(cx, "pointerout")
+                            .upcast::<Event>()
+                            .fire(cx, old_target.upcast());
+                    }
 
                     mouse_out_event
                         .upcast::<Event>()
                         .fire(cx, old_target.upcast());
 
                     if !old_target_is_ancestor_of_new_target {
-                        let event_target = DomRoot::from_ref(old_target.upcast::<Node>());
-                        let moving_into = Some(DomRoot::from_ref(new_target.upcast::<Node>()));
+                        let event_target = old_target.upcast::<Node>();
+                        let moving_into = Some(new_target.upcast::<Node>());
                         self.handle_mouse_enter_leave_event(
                             cx,
                             event_target,
@@ -671,15 +1045,9 @@ impl DocumentEventHandler {
                 }
             }
 
-            // Dispatch pointerover/mouseover and pointerenter/mouseenter to new target.
-            for element in new_target
-                .upcast::<Node>()
-                .inclusive_ancestors(ShadowIncluding::Yes)
-                .filter_map(DomRoot::downcast::<Element>)
-            {
-                element.set_hover_state(true);
-            }
+            new_target.set_hover_state_on_inclusive_ancestors(cx.no_gc(), true);
 
+            // Dispatch pointerover/mouseover and pointerenter/mouseenter to new target.
             if !capture_is_active {
                 let mouse_over_event = MouseEvent::new_for_platform_motion_event(
                     cx,
@@ -693,18 +1061,21 @@ impl DocumentEventHandler {
                     .set_related_target(old_hover_target.as_ref().map(|target| target.upcast()));
 
                 // Fire pointerover before mouseover
-                mouse_over_event
-                    .to_pointer_hover_event(cx, "pointerover")
-                    .upcast::<Event>()
-                    .dispatch(cx, new_target.upcast(), false);
+                if !is_compatibility_event_for_touch {
+                    mouse_over_event
+                        .to_pointer_hover_event(cx, "pointerover")
+                        .upcast::<Event>()
+                        .dispatch(cx, new_target.upcast(), false);
+                }
 
                 mouse_over_event
                     .upcast::<Event>()
                     .dispatch(cx, new_target.upcast(), false);
 
                 let moving_from = old_hover_target
-                    .map(|old_target| DomRoot::from_ref(old_target.upcast::<Node>()));
-                let event_target = DomRoot::from_ref(new_target.upcast::<Node>());
+                    .as_ref()
+                    .map(|old_target| old_target.upcast::<Node>());
+                let event_target = new_target.upcast::<Node>();
                 self.handle_mouse_enter_leave_event(
                     cx,
                     event_target,
@@ -729,30 +1100,40 @@ impl DocumentEventHandler {
         // Send pointermove event before mousemove.
         // If pointer capture is active, retarget the pointer/mouse events to
         // the capture element. Boundary events (pointerover/out/enter/leave)
-        // already fired above use the actual hit-test target.
-        let pointer_target = self
-            .get_pointer_capture_target(pointer_id)
-            .map(DomRoot::upcast::<EventTarget>)
-            .unwrap_or_else(|| DomRoot::from_ref(new_target.upcast::<EventTarget>()));
+        // already fired above use the actual hit-test target. Compatibility
+        // events for touch ignore any capture set by the real mouse.
+        let pointer_target = if is_compatibility_event_for_touch {
+            None
+        } else {
+            self.get_pointer_capture_target(pointer_id)
+        }
+        .map(DomRoot::upcast::<EventTarget>)
+        .unwrap_or_else(|| DomRoot::from_ref(new_target.upcast::<EventTarget>()));
 
-        let pointer_event = mouse_event.to_pointer_event(cx, Atom::from("pointermove"));
-        pointer_event.upcast::<Event>().set_composed(true);
-        pointer_event.upcast::<Event>().fire(cx, &pointer_target);
+        if !is_compatibility_event_for_touch {
+            let pointer_event = mouse_event.to_pointer_event(cx, Atom::from("pointermove"));
+            pointer_event.upcast::<Event>().set_composed(true);
+            pointer_event.upcast::<Event>().fire(cx, &pointer_target);
 
-        // Process pending pointer capture after firing event, but skip if we just
-        // released a disconnected capture to avoid immediately re-capturing.
-        // https://w3c.github.io/pointerevents/#process-pending-pointer-capture
-        if !released_disconnected {
-            self.process_pending_pointer_capture(cx, pointer_id, "mouse", true);
+            // Process pending pointer capture after firing event, but skip if we just
+            // released a disconnected capture to avoid immediately re-capturing.
+            // https://w3c.github.io/pointerevents/#process-pending-pointer-capture
+            if !released_disconnected {
+                self.process_pending_pointer_capture(cx, pointer_id, "mouse", true);
+            }
         }
 
         // Send mousemove event. Routed to the capture target when capture is active.
         mouse_event.upcast::<Event>().fire(cx, &pointer_target);
 
-        self.update_current_hover_target_and_status(Some(new_target));
+        self.update_current_hover_target_and_status(cx, Some(new_target));
     }
 
-    fn update_current_hover_target_and_status(&self, new_hover_target: Option<DomRoot<Element>>) {
+    fn update_current_hover_target_and_status(
+        &self,
+        cx: &mut JSContext,
+        new_hover_target: Option<DomRoot<Element>>,
+    ) {
         let current_hover_target = self.current_hover_target.get();
         if current_hover_target == new_hover_target {
             return;
@@ -760,6 +1141,8 @@ impl DocumentEventHandler {
 
         let previous_hover_target = self.current_hover_target.get();
         self.current_hover_target.set(new_hover_target.as_deref());
+
+        self.update_image_alt_text(cx, new_hover_target.as_deref());
 
         // If the new hover target is an anchor with a status value, inform the embedder
         // of the new value.
@@ -792,38 +1175,76 @@ impl DocumentEventHandler {
         }
     }
 
-    pub(crate) fn handle_refresh_cursor(&self) {
+    /// Notify the embedder about the current image alt text, if found.
+    fn update_image_alt_text(&self, cx: &mut JSContext, current: Option<&Element>) {
+        let alt_text_of = |element: Option<&Element>| {
+            element
+                .filter(|element| element.is::<HTMLImageElement>())
+                .and_then(|image| image.get_attribute_string_ref(&local_name!("alt")))
+                .filter(|alt| !alt.is_empty())
+                .map(|alt| alt.value().to_string())
+        };
+
+        let new_alt_text = alt_text_of(current);
+        let mut last_tooltip = self.last_tooltip.borrow_mut();
+        if last_tooltip.as_deref() == new_alt_text.as_deref() {
+            return;
+        }
+
+        let document = self.window.Document();
+        let embedder_controls = document.embedder_controls();
+
+        let (Some(alt_text), Some(image_element), Some(point)) = (
+            new_alt_text,
+            current.and_then(|element| element.downcast::<HTMLImageElement>()),
+            self.most_recent_mousemove_point.get(),
+        ) else {
+            *last_tooltip = None;
+            embedder_controls.hide_tooltip();
+            return;
+        };
+
+        *last_tooltip = Some(alt_text.clone());
+        embedder_controls.show_tooltip(
+            cx,
+            alt_text,
+            image_element.upcast::<HTMLElement>(),
+            point.cast_unit(),
+        );
+    }
+
+    fn hide_alt_image_tooltip(&self) {
+        *self.last_tooltip.borrow_mut() = None;
+        self.window.Document().embedder_controls().hide_tooltip();
+    }
+
+    pub(crate) fn handle_refresh_cursor(&self, cx: &mut JSContext) {
         let Some(most_recent_mousemove_point) = self.most_recent_mousemove_point.get() else {
             return;
         };
 
-        let Some(hit_test_result) = self
-            .window
-            .hit_test_from_point_in_viewport(most_recent_mousemove_point)
-        else {
+        let Some(hit_test_result) = self.window.hit_test_from_point_in_viewport(
+            cx,
+            HitTestFlags::empty(),
+            most_recent_mousemove_point,
+        ) else {
             return;
         };
 
-        self.set_cursor(Some(hit_test_result.cursor));
+        self.set_cursor(Some(self.process_hit_test_cursor(&hit_test_result)));
     }
 
-    fn set_active_element(&self, original_target: &Element) {
+    fn set_active_element(&self, no_gc: &NoGC, original_target: &Element) {
         let find_element_for_activation = |element: &Element| {
-            let node: &Node = element.upcast();
-            if node.is_in_ua_widget() &&
-                let Some(containing_shadow_root) = node.containing_shadow_root()
-            {
-                return containing_shadow_root.Host();
-            }
-
             // If the element is a label, the activable element is the control element.
+            let node: &Node = element.upcast();
             if node.type_id() ==
                 NodeTypeId::Element(ElementTypeId::HTMLElement(
                     HTMLElementTypeId::HTMLLabelElement,
                 ))
             {
                 let label = element.downcast::<HTMLLabelElement>().unwrap();
-                if let Some(control) = label.GetControl() {
+                if let Some(control) = label.GetControl(no_gc) {
                     return DomRoot::from_ref(control.upcast::<Element>());
                 }
             }
@@ -838,17 +1259,17 @@ impl DocumentEventHandler {
             if currently_active_element == element_for_activation {
                 return;
             }
-            self.unset_active_element();
+            self.unset_active_element(no_gc);
         }
 
-        element_for_activation.set_active_state(true);
+        element_for_activation.set_active_state_on_inclusive_ancestors(no_gc, true);
         self.current_active_element
             .set(Some(&*element_for_activation));
     }
 
-    fn unset_active_element(&self) {
+    fn unset_active_element(&self, no_gc: &NoGC) {
         if let Some(active_element) = self.current_active_element.take() {
-            active_element.set_active_state(false);
+            active_element.set_active_state_on_inclusive_ancestors(no_gc, false);
         }
     }
 
@@ -857,23 +1278,45 @@ impl DocumentEventHandler {
     fn handle_native_mouse_button_event(
         &self,
         cx: &mut JSContext,
-        event: MouseButtonEvent,
+        mouse_button_event: MouseButtonEvent,
         input_event: &ConstellationInputEvent,
     ) {
+        let is_compatibility_event_for_touch = input_event.is_compatibility_event_for_touch();
+
+        {
+            let mut maybe_drag_gesture = self.drag_gesture.borrow_mut();
+            if maybe_drag_gesture
+                .as_mut()
+                .is_some_and(|drag_gesture| !drag_gesture.handle_mouse_button_event(input_event))
+            {
+                *maybe_drag_gesture = None;
+            }
+        }
+
+        let flags = if input_event.primary_button_is_pressed() ||
+            input_event.auxiliary_button_is_pressed()
+        {
+            HitTestFlags::IncludeDomPosition
+        } else {
+            HitTestFlags::empty()
+        };
         // Ignore all incoming events without a hit test.
-        let Some(hit_test_result) = self.window.hit_test_from_input_event(input_event) else {
+        let Some(hit_test_result) = self
+            .window
+            .hit_test_from_input_event(cx, flags, input_event)
+        else {
             return;
         };
 
         debug!(
             "{:?}: at {:?}",
-            event.action, hit_test_result.point_in_frame
+            mouse_button_event.action, hit_test_result.point_in_frame
         );
 
         // Set the sequential focus navigation starting point for any mouse button down event, no
         // matter if the target is not a node.
         let document = self.window.Document();
-        if event.action == MouseButtonAction::Down {
+        if mouse_button_event.action == MouseButtonAction::Down {
             document
                 .focus_handler()
                 .set_sequential_focus_navigation_starting_point(&hit_test_result.node);
@@ -888,108 +1331,137 @@ impl DocumentEventHandler {
         };
 
         let node = element.upcast::<Node>();
-        debug!("{:?} on {:?}", event.action, node.debug_str());
+        debug!("{:?} on {:?}", mouse_button_event.action, node.debug_str());
 
         // <https://html.spec.whatwg.org/multipage/#selector-active>
         // > If the element is being actively pointed at the element is being activated.
         // Disabled elements can also be activated, so this must happen before the
         // early return below.
-        if event.button == MouseButton::Left {
-            if event.action == MouseButtonAction::Down {
-                self.set_active_element(&element);
+        if mouse_button_event.button == MouseButton::Primary {
+            if mouse_button_event.action == MouseButtonAction::Down {
+                self.set_active_element(cx.no_gc(), &element);
             }
-            if event.action == MouseButtonAction::Up {
-                self.unset_active_element();
+            if mouse_button_event.action == MouseButtonAction::Up {
+                self.unset_active_element(cx.no_gc());
             }
         }
 
         // https://w3c.github.io/uievents/#hit-test
-        // Prevent mouse event if element is disabled.
-        // TODO: also inert.
-        if element.is_actually_disabled() {
+        // <https://html.spec.whatwg.org/multipage/#enabling-and-disabling-form-controls:-the-disabled-attribute>
+        // > A form control that is disabled must prevent any click events that are queued on the
+        // > user interaction task source from being dispatched on the element.
+        if element
+            .downcast::<HTMLElement>()
+            .is_some_and(|html_element| html_element.is_form_element_disabled(cx.no_gc()))
+        {
             return;
         }
 
-        let mouse_event_type = match event.action {
+        let mouse_event_type = match mouse_button_event.action {
             embedder_traits::MouseButtonAction::Up => atom!("mouseup"),
             embedder_traits::MouseButtonAction::Down => atom!("mousedown"),
         };
 
+        let mouse_button = mouse_button_event.button;
+        if mouse_button_event.action == MouseButtonAction::Down {
+            self.hide_alt_image_tooltip();
+            self.button_click_state
+                .safe_borrow_mut(cx.no_gc())
+                .on_mouse_down(mouse_button, hit_test_result.point_in_frame);
+        }
+
         // From <https://w3c.github.io/pointerevents/#dfn-mousedown>
         // and <https://w3c.github.io/pointerevents/#mouseup>:
         //
-        // UIEvent.detail: indicates the current click count incremented by one. For
-        // example, if no click happened before the mousedown, detail will contain
-        // the value 1
-        if event.action == MouseButtonAction::Down {
-            self.click_counting_info
-                .borrow_mut()
-                .reset_click_count_if_necessary(event.button, hit_test_result.point_in_frame);
-        }
+        // > UIEvent.detail: indicates the current click count incremented by one. For
+        // > example, if no click happened before the mousedown, detail will contain
+        // > the value 1.
+        let click_count = self
+            .button_click_state
+            .borrow()
+            .click_count_for(mouse_button) +
+            1;
 
         let mouse_event = MouseEvent::for_platform_button_event(
             cx,
             mouse_event_type,
-            event,
+            mouse_button_event,
             input_event.pressed_mouse_buttons,
             &self.window,
             &hit_test_result,
             input_event.active_keyboard_modifiers,
-            self.click_counting_info.borrow().count + 1,
+            click_count,
         );
 
-        match event.action {
+        match mouse_button_event.action {
             MouseButtonAction::Down => {
-                self.last_mouse_button_down_point
-                    .set(Some(hit_test_result.point_in_frame));
-
                 // Step 6. Dispatch pointerdown event.
-                let mouse_buttons_down = self.mouse_buttons_down.get();
-                let pointer_event_name = if mouse_buttons_down == 0 {
-                    // From <https://w3c.github.io/pointerevents/#dfn-pointerdown>
-                    // > The user agent MUST fire a pointer event named pointerdown when a pointer enters
-                    // > the active buttons state. For mouse, this is when the device transitions from no
-                    // > buttons depressed to at least one button depressed.
-                    "pointerdown".into()
+                let pointer_event_result = if is_compatibility_event_for_touch {
+                    true
                 } else {
-                    // From <https://w3c.github.io/pointerevents/#dfn-pointermove>:
-                    // > The user agent MUST fire a pointer event named pointermove when a pointer
-                    // > changes any properties that don't fire pointerdown or pointerup events. This
-                    // > includes any changes to coordinates, pressure, tangential pressure, tilt, twist,
-                    // > contact geometry (width and height) or chorded buttons.
-                    "pointermove".into()
+                    let pointer_event_name = if self.mouse_button_state.get().is_empty() {
+                        // From <https://w3c.github.io/pointerevents/#dfn-pointerdown>
+                        // > The user agent MUST fire a pointer event named pointerdown when a pointer enters
+                        // > the active buttons state. For mouse, this is when the device transitions from no
+                        // > buttons depressed to at least one button depressed.
+                        "pointerdown".into()
+                    } else {
+                        // From <https://w3c.github.io/pointerevents/#dfn-pointermove>:
+                        // > The user agent MUST fire a pointer event named pointermove when a pointer
+                        // > changes any properties that don't fire pointerdown or pointerup events. This
+                        // > includes any changes to coordinates, pressure, tangential pressure, tilt, twist,
+                        // > contact geometry (width and height) or chorded buttons.
+                        "pointermove".into()
+                    };
+                    let pointer_event = mouse_event.to_pointer_event(cx, pointer_event_name);
+
+                    // Check for pointer capture target for mouse events
+                    let pointer_id = PointerId::Mouse as i32;
+
+                    // Release any disconnected capture target before firing pointer events
+                    let released_disconnected =
+                        self.release_disconnected_pointer_capture(cx, pointer_id, "mouse", true);
+
+                    // Get the current capture target (before processing pending changes)
+                    let pointer_target = self
+                        .get_pointer_capture_target(pointer_id)
+                        .map(DomRoot::upcast::<EventTarget>)
+                        .unwrap_or_else(|| DomRoot::from_ref(node.upcast::<EventTarget>()));
+
+                    // Update button state before firing so setPointerCapture works in handler.
+                    self.mouse_button_state
+                        .set(input_event.pressed_mouse_buttons);
+
+                    let pointer_event_result =
+                        self.fire_pointer_event(cx, &pointer_event, &pointer_target);
+
+                    // Process pending pointer capture after firing event, but skip if we just
+                    // released a disconnected capture to avoid immediately re-capturing.
+                    // https://w3c.github.io/pointerevents/#process-pending-pointer-capture
+                    if !released_disconnected {
+                        self.process_pending_pointer_capture(cx, pointer_id, "mouse", true);
+                    }
+                    pointer_event_result
                 };
-                let pointer_event = mouse_event.to_pointer_event(cx, pointer_event_name);
-
-                // Check for pointer capture target for mouse events
-                let pointer_id = PointerId::Mouse as i32;
-
-                // Release any disconnected capture target before firing pointer events
-                let released_disconnected =
-                    self.release_disconnected_pointer_capture(cx, pointer_id, "mouse", true);
-
-                // Get the current capture target (before processing pending changes)
-                let pointer_target = self
-                    .get_pointer_capture_target(pointer_id)
-                    .map(DomRoot::upcast::<EventTarget>)
-                    .unwrap_or_else(|| DomRoot::from_ref(node.upcast::<EventTarget>()));
-
-                // Increment button count before firing so setPointerCapture works in handler.
-                self.mouse_buttons_down.set(mouse_buttons_down + 1);
-
-                pointer_event.upcast::<Event>().fire(cx, &pointer_target);
-
-                // Process pending pointer capture after firing event, but skip if we just
-                // released a disconnected capture to avoid immediately re-capturing.
-                // https://w3c.github.io/pointerevents/#process-pending-pointer-capture
-                if !released_disconnected {
-                    self.process_pending_pointer_capture(cx, pointer_id, "mouse", true);
-                }
 
                 // Step 7. Let result = dispatch event at target
                 let result = mouse_event
                     .upcast::<Event>()
                     .dispatch(cx, node.upcast(), false);
+
+                // If neither the `mousedown` nor the `pointerdown` event had `preventDefault()`
+                // called on them, call the default mousdown handler on retargeted node
+                // (`mouse_event.target` is mutated by `dispatch` above).
+                if result &&
+                    pointer_event_result &&
+                    let Some(node) = mouse_event
+                        .upcast::<Event>()
+                        .GetTarget()
+                        .and_then(DomRoot::downcast::<Node>)
+                {
+                    let editing_context = document.editing_context(cx, &node);
+                    editing_context.handle_mousedown_event(cx, &mouse_event, &hit_test_result);
+                }
 
                 // Step 8. If result is true and target is a focusable area
                 // that is click focusable, then Run the focusing steps at target.
@@ -997,67 +1469,73 @@ impl DocumentEventHandler {
                     // Note that this differs from the specification, because we are going to look
                     // for the first inclusive ancestor that is click focusable and then focus it.
                     // See documentation for [`Node::find_click_focusable_area`].
-                    document
-                        .focus_handler()
-                        .focus(cx, node.find_click_focusable_area());
+                    rooted!(&in(cx) let node_click_focusable_area = node.find_click_focusable_area(cx));
+                    document.focus_handler().focus(
+                        cx,
+                        &node_click_focusable_area,
+                        FocusTrigger::Click,
+                    );
                 }
 
                 // Step 9. If mbutton is the secondary mouse button, then
                 // Maybe show context menu with native, target.
-                if let MouseButton::Right = event.button {
+                if let MouseButton::Secondary = mouse_button_event.button {
                     self.maybe_show_context_menu(cx, node.upcast(), &hit_test_result, input_event);
                 }
             },
             // https://w3c.github.io/pointerevents/#dfn-handle-native-mouse-up
             MouseButtonAction::Up => {
-                // Step 6. Dispatch pointerup event.
-                let mouse_buttons_down = self.mouse_buttons_down.get();
-                let pointer_event_name = if mouse_buttons_down == 1 {
-                    // From <https://w3c.github.io/pointerevents/#dfn-pointerup>:
-                    // > The user agent MUST fire a pointer event named pointerup when a pointer leaves
-                    // > the active buttons state. For mouse, this is when the device transitions from at
-                    // > least one button depressed to no buttons depressed.
-                    "pointerup".into()
-                } else {
-                    // From <https://w3c.github.io/pointerevents/#dfn-pointermove>:
-                    // > The user agent MUST fire a pointer event named pointermove when a pointer
-                    // > changes any properties that don't fire pointerdown or pointerup events. This
-                    // > includes any changes to coordinates, pressure, tangential pressure, tilt, twist,
-                    // > contact geometry (width and height) or chorded buttons.
-                    "pointermove".into()
-                };
-                let pointer_event = mouse_event.to_pointer_event(cx, pointer_event_name);
+                if !is_compatibility_event_for_touch {
+                    // Step 6. Dispatch pointerup event.
+                    let mouse_button_state = self.mouse_button_state.get();
+                    let exactly_one_button = mouse_button_state.exactly_one_button_pressed();
+                    let pointer_event_name = if exactly_one_button {
+                        // From <https://w3c.github.io/pointerevents/#dfn-pointerup>:
+                        // > The user agent MUST fire a pointer event named pointerup when a pointer leaves
+                        // > the active buttons state. For mouse, this is when the device transitions from at
+                        // > least one button depressed to no buttons depressed.
+                        "pointerup".into()
+                    } else {
+                        // From <https://w3c.github.io/pointerevents/#dfn-pointermove>:
+                        // > The user agent MUST fire a pointer event named pointermove when a pointer
+                        // > changes any properties that don't fire pointerdown or pointerup events. This
+                        // > includes any changes to coordinates, pressure, tangential pressure, tilt, twist,
+                        // > contact geometry (width and height) or chorded buttons.
+                        "pointermove".into()
+                    };
+                    let pointer_event = mouse_event.to_pointer_event(cx, pointer_event_name);
 
-                // Check for pointer capture target for mouse events
-                let pointer_id = PointerId::Mouse as i32;
+                    // Check for pointer capture target for mouse events
+                    let pointer_id = PointerId::Mouse as i32;
 
-                // Release any disconnected capture target before firing pointer events
-                let released_disconnected =
-                    self.release_disconnected_pointer_capture(cx, pointer_id, "mouse", true);
+                    // Release any disconnected capture target before firing pointer events
+                    let released_disconnected =
+                        self.release_disconnected_pointer_capture(cx, pointer_id, "mouse", true);
 
-                // Get the current capture target (before any state changes)
-                let pointer_target = self
-                    .get_pointer_capture_target(pointer_id)
-                    .map(DomRoot::upcast::<EventTarget>)
-                    .unwrap_or_else(|| DomRoot::from_ref(node.upcast::<EventTarget>()));
+                    // Get the current capture target (before any state changes)
+                    let pointer_target = self
+                        .get_pointer_capture_target(pointer_id)
+                        .map(DomRoot::upcast::<EventTarget>)
+                        .unwrap_or_else(|| DomRoot::from_ref(node.upcast::<EventTarget>()));
 
-                pointer_event.upcast::<Event>().fire(cx, &pointer_target);
+                    self.fire_pointer_event(cx, &pointer_event, &pointer_target);
 
-                // Decrement button count after firing event, so setPointerCapture/releasePointerCapture
-                // work during the pointerup handler (pointer is still "active").
-                self.mouse_buttons_down
-                    .set(mouse_buttons_down.saturating_sub(1));
+                    // Update button state after firing event, so setPointerCapture/releasePointerCapture
+                    // work during the pointerup handler (pointer is still "active").
+                    self.mouse_button_state
+                        .set(input_event.pressed_mouse_buttons);
 
-                // Process pending pointer capture after decrementing button count, but skip
-                // if we just released a disconnected capture to avoid immediately re-capturing.
-                // https://w3c.github.io/pointerevents/#process-pending-pointer-capture
-                if !released_disconnected {
-                    self.process_pending_pointer_capture(cx, pointer_id, "mouse", true);
-                }
+                    // Process pending pointer capture after decrementing button count, but skip
+                    // if we just released a disconnected capture to avoid immediately re-capturing.
+                    // https://w3c.github.io/pointerevents/#process-pending-pointer-capture
+                    if !released_disconnected {
+                        self.process_pending_pointer_capture(cx, pointer_id, "mouse", true);
+                    }
 
-                // Implicitly release pointer capture when last button was released
-                if mouse_buttons_down == 1 {
-                    self.implicit_release_pointer_capture(cx, pointer_id, "mouse", true);
+                    // Implicitly release pointer capture when last button was released
+                    if exactly_one_button {
+                        self.implicit_release_pointer_capture(cx, pointer_id, "mouse", true);
+                    }
                 }
 
                 // Step 7. dispatch event at target.
@@ -1068,13 +1546,13 @@ impl DocumentEventHandler {
                 // Click counts should still work for other buttons even though they
                 // do not trigger "click" and "dblclick" events, so we increment
                 // even when those events are not fired.
-                self.click_counting_info
-                    .borrow_mut()
-                    .increment_click_count(event.button, hit_test_result.point_in_frame);
+                self.button_click_state
+                    .safe_borrow_mut(cx.no_gc())
+                    .on_mouse_up(mouse_button_event.button, hit_test_result.point_in_frame);
 
                 self.maybe_trigger_click_for_mouse_button_down_event(
                     cx,
-                    event,
+                    mouse_button_event,
                     input_event,
                     &hit_test_result,
                     &element,
@@ -1093,11 +1571,11 @@ impl DocumentEventHandler {
         hit_test_result: &HitTestResult,
         element: &Element,
     ) {
-        if event.button != MouseButton::Left {
-            return;
-        }
-
-        let Some(last_mouse_button_down_point) = self.last_mouse_button_down_point.take() else {
+        let Some(last_mouse_button_down_point) = self
+            .button_click_state
+            .safe_borrow_mut(cx.no_gc())
+            .take_last_mouse_button_down_point(event.button)
+        else {
             return;
         };
 
@@ -1107,56 +1585,76 @@ impl DocumentEventHandler {
             return;
         }
 
-        // From <https://w3c.github.io/pointerevents/#click>
-        // > The click event type MUST be dispatched on the topmost event target indicated by the
-        // > pointer, when the user presses down and releases the primary pointer button.
-        let element = &element.inclusive_ancestor_element_in_non_ua_shadow_root();
-        self.most_recently_clicked_element.set(Some(element));
-
-        let click_count = self.click_counting_info.borrow().count;
-        element.set_click_in_progress(true);
-        MouseEvent::for_platform_button_event(
-            cx,
-            atom!("click"),
-            event,
-            input_event.pressed_mouse_buttons,
-            &self.window,
-            hit_test_result,
-            input_event.active_keyboard_modifiers,
-            click_count,
-        )
-        .upcast::<Event>()
-        .dispatch(cx, element.upcast(), false);
-        element.set_click_in_progress(false);
-
-        // The firing of "dbclick" events is dependent on the platform, so we have
-        // some flexibility here. Some browsers on some platforms only fire a
-        // "dbclick" when the click count is 2 and others essentially fire one for
-        // every 2 clicks in a sequence. In all cases, browsers set the click count
-        // `detail` property to 2.
-        //
-        // We follow the latter approach here, considering that every sequence of
-        // even numbered clicks is a series of double clicks.
-        if click_count.is_multiple_of(2) {
-            MouseEvent::for_platform_button_event(
+        let mut dispatch_button_event = |event_name: Atom, click_count: usize| {
+            let mouse_event = MouseEvent::for_platform_button_event(
                 cx,
-                Atom::from("dblclick"),
+                event_name,
                 event,
                 input_event.pressed_mouse_buttons,
                 &self.window,
                 hit_test_result,
                 input_event.active_keyboard_modifiers,
-                2,
-            )
-            .upcast::<Event>()
-            .dispatch(cx, element.upcast(), false);
+                click_count,
+            );
+            let event = mouse_event.upcast::<Event>();
+            event.dispatch(cx, element.upcast(), false);
+            event.flags()
+        };
+
+        let click_count = self
+            .button_click_state
+            .borrow()
+            .click_count_for(event.button);
+        match event.button {
+            MouseButton::Primary => {
+                // From <https://w3c.github.io/pointerevents/#click>
+                // > The click event type MUST be dispatched on the topmost event target indicated by the
+                // > pointer, when the user presses down and releases the primary pointer button.
+                self.most_recently_clicked_element.set(Some(element));
+
+                element.set_click_in_progress(true);
+                dispatch_button_event(atom!("click"), click_count);
+                element.set_click_in_progress(false);
+
+                // The firing of "dblclick" events is dependent on the platform, so we have
+                // some flexibility here. Some browsers on some platforms only fire a
+                // "dblclick" when the click count is 2 and others essentially fire one for
+                // every 2 clicks in a sequence. In all cases, browsers set the click count
+                // `detail` property to 2.
+                //
+                // We follow the latter approach here, considering that every sequence of
+                // even numbered clicks is a series of double clicks.
+                if click_count.is_multiple_of(2) {
+                    dispatch_button_event(Atom::from("dblclick"), 2);
+                }
+            },
+            // From <https://w3c.github.io/pointerevents/#dfn-auxclick>:
+            // > The auxclick event type MUST be dispatched on the topmost event target
+            // > indicated by the pointer, when the user presses down and releases the
+            // > non-primary pointer button, or otherwise activates the pointer in a manner
+            // > that simulates such an action. The actuation method of the mouse button
+            // > depends upon the pointer device and the environment configuration, e.g., it
+            // > MAY depend on the screen location or the delay between the press and
+            // > release of the pointing device button.
+            MouseButton::Auxiliary |
+            MouseButton::Back |
+            MouseButton::Forward |
+            MouseButton::Other(..) => {
+                let event_flags = dispatch_button_event(Atom::from("auxclick"), click_count);
+                if !event_flags.intersects(EventFlags::Canceled | EventFlags::Handled) &&
+                    event.button == MouseButton::Auxiliary
+                {
+                    self.maybe_activate_link_due_to_auxiliary_click(cx, element.upcast());
+                }
+            },
+            _ => {},
         }
     }
 
     /// <https://www.w3.org/TR/pointerevents4/#maybe-show-context-menu>
     fn maybe_show_context_menu(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         target: &EventTarget,
         hit_test_result: &HitTestResult,
         input_event: &ConstellationInputEvent,
@@ -1176,24 +1674,24 @@ impl DocumentEventHandler {
                 .point_relative_to_initial_containing_block
                 .to_i32(),
             input_event.active_keyboard_modifiers,
-            2i16, // button, right mouse button
+            MouseButton::Secondary,
             input_event.pressed_mouse_buttons,
-            None,                     // related_target
-            None,                     // point_in_target
-            PointerId::Mouse as i32,  // pointer_id
-            1,                        // width
-            1,                        // height
-            0.5,                      // pressure
-            0.0,                      // tangential_pressure
-            0,                        // tilt_x
-            0,                        // tilt_y
-            0,                        // twist
-            PI / 2.0,                 // altitude_angle
-            0.0,                      // azimuth_angle
-            DOMString::from("mouse"), // pointer_type
-            true,                     // is_primary
-            vec![],                   // coalesced_events
-            vec![],                   // predicted_events
+            None,                            // related_target
+            None,                            // point_in_target
+            PointerId::Mouse as i32,         // pointer_id
+            1,                               // width
+            1,                               // height
+            0.5,                             // pressure
+            0.0,                             // tangential_pressure
+            0,                               // tilt_x
+            0,                               // tilt_y
+            0,                               // twist
+            PI / 2.0,                        // altitude_angle
+            0.0,                             // azimuth_angle
+            DOMString::from_static("mouse"), // pointer_type
+            true,                            // is_primary
+            &[],                             // coalesced_events
+            &[],                             // predicted_events
         );
         menu_event.upcast::<Event>().set_composed(true);
 
@@ -1205,7 +1703,7 @@ impl DocumentEventHandler {
             self.window
                 .Document()
                 .embedder_controls()
-                .show_context_menu(hit_test_result);
+                .show_context_menu(cx, hit_test_result);
         };
     }
 
@@ -1215,8 +1713,12 @@ impl DocumentEventHandler {
         event: EmbedderTouchEvent,
         input_event: &ConstellationInputEvent,
     ) -> InputEventResult {
+        let flags = HitTestFlags::empty();
         // Ignore all incoming events without a hit test.
-        let Some(hit_test_result) = self.window.hit_test_from_input_event(input_event) else {
+        let Some(hit_test_result) = self
+            .window
+            .hit_test_from_input_event(cx, flags, input_event)
+        else {
             self.update_active_touch_points_when_early_return(event);
             return Default::default();
         };
@@ -1238,9 +1740,9 @@ impl DocumentEventHandler {
         let client_x = Finite::wrap(hit_test_result.point_in_frame.x as f64);
         let client_y = Finite::wrap(hit_test_result.point_in_frame.y as f64);
         let page_x =
-            Finite::wrap(hit_test_result.point_in_frame.x as f64 + window.PageXOffset() as f64);
+            Finite::wrap(hit_test_result.point_in_frame.x as f64 + window.PageXOffset(cx) as f64);
         let page_y =
-            Finite::wrap(hit_test_result.point_in_frame.y as f64 + window.PageYOffset() as f64);
+            Finite::wrap(hit_test_result.point_in_frame.y as f64 + window.PageYOffset(cx) as f64);
 
         // This is used to construct pointerevent and touchdown event.
         let pointer_touch = Touch::new(
@@ -1331,7 +1833,7 @@ impl DocumentEventHandler {
             event.is_cancelable(),
             Some(hit_test_result.point_in_node),
         );
-        pointer_event.upcast::<Event>().fire(cx, &pointer_target);
+        self.fire_pointer_event(cx, &pointer_event, &pointer_target);
 
         // Process pending pointer capture after firing event, but skip if we just
         // released a disconnected capture (to avoid immediately re-capturing).
@@ -1387,11 +1889,13 @@ impl DocumentEventHandler {
 
         let (touch_dispatch_target, changed_touch) = match event.event_type {
             TouchEventType::Down => {
+                self.touch_sequence_click_allowed.set(true);
+                self.touchstart_canceled.set(false);
                 // Add a new touch point
                 self.active_touch_points
-                    .borrow_mut()
+                    .safe_borrow_mut(cx.no_gc())
                     .push(Dom::from_ref(&*pointer_touch));
-                self.set_active_element(&element);
+                self.set_active_element(cx.no_gc(), &element);
                 (current_target, pointer_touch)
             },
             _ => {
@@ -1400,7 +1904,7 @@ impl DocumentEventHandler {
                 // > The target of this event must be the same Element on which the touch
                 // > point started when it was first placed on the surface, even if the touch point
                 // > has since moved outside the interactive area of the target element.
-                let mut active_touch_points = self.active_touch_points.borrow_mut();
+                let active_touch_points = self.active_touch_points.borrow();
                 let Some(index) = active_touch_points
                     .iter()
                     .position(|point| point.Identifier() == identifier)
@@ -1410,6 +1914,7 @@ impl DocumentEventHandler {
                 };
                 // This is the original target that was selected during `touchstart` event handling.
                 let original_target = active_touch_points[index].Target();
+                drop(active_touch_points);
 
                 let touch_with_touchstart_target = Touch::new(
                     cx,
@@ -1424,6 +1929,7 @@ impl DocumentEventHandler {
                     page_y,
                 );
 
+                let mut active_touch_points = self.active_touch_points.safe_borrow_mut(cx.no_gc());
                 // Update or remove the stored touch
                 match event.event_type {
                     TouchEventType::Move => {
@@ -1432,13 +1938,20 @@ impl DocumentEventHandler {
                     TouchEventType::Up | TouchEventType::Cancel => {
                         active_touch_points.swap_remove(index);
                         self.remove_pointer_id_for_touch(identifier);
-                        self.unset_active_element();
+                        self.unset_active_element(cx.no_gc());
                     },
                     TouchEventType::Down => unreachable!("Should have been handled above"),
                 }
                 (original_target, touch_with_touchstart_target)
             },
         };
+
+        // The slop withholds only the `touchmove`; `pointermove` was already dispatched
+        // above. The touch point was refreshed by the match above as well.
+        // A `touchstart` consumed by script disables the slop.
+        if event.suppress_touchmove && !self.touchstart_canceled.get() {
+            return Default::default();
+        }
 
         rooted_vec!(let mut target_touches);
         target_touches.extend(
@@ -1456,9 +1969,9 @@ impl DocumentEventHandler {
             TouchEventType::Cancel => "touchcancel",
         };
 
-        let touches = TouchList::new(cx, window, self.active_touch_points.borrow().r());
+        let touches = TouchList::new(cx, window, self.active_touch_points.borrow().as_ref_slice());
         let changed_touches = TouchList::new(cx, window, from_ref(&&*changed_touch));
-        let target_touches = TouchList::new(cx, window, target_touches.r());
+        let target_touches = TouchList::new(cx, window, target_touches.as_ref_slice());
 
         let touch_event = TouchEvent::new(
             cx,
@@ -1478,9 +1991,87 @@ impl DocumentEventHandler {
             false,
             false,
         );
-        let event = touch_event.upcast::<Event>();
-        event.fire(cx, &touch_dispatch_target);
-        event.flags().into()
+        let dom_event = touch_event.upcast::<Event>();
+        dom_event.fire(cx, &touch_dispatch_target);
+        let flags = dom_event.flags();
+
+        if flags.contains(EventFlags::Canceled) {
+            // `preventDefault()` on `touchstart` or `touchend` suppresses compat mouse
+            // events. On `touchstart` it also disables the touch slop.
+            match event.event_type {
+                TouchEventType::Down => {
+                    self.touch_sequence_click_allowed.set(false);
+                    self.touchstart_canceled.set(true);
+                },
+                TouchEventType::Up => self.touch_sequence_click_allowed.set(false),
+                TouchEventType::Move | TouchEventType::Cancel => {},
+            }
+        }
+
+        // Generate the compatibility mouse events synchronously as part of
+        // `touchend`, before the embedder is told the touch event was handled.
+        let synthesizes_mouse_events = matches!(event.event_type, TouchEventType::Up) &&
+            event.can_synthesize_mouse_events &&
+            self.touch_sequence_click_allowed.get() &&
+            !flags.contains(EventFlags::Canceled) &&
+            self.active_touch_points.borrow().is_empty();
+
+        if synthesizes_mouse_events {
+            self.synthesize_compatibility_mouse_events(cx, &event, input_event);
+        } else if matches!(
+            event.event_type,
+            TouchEventType::Up | TouchEventType::Cancel
+        ) {
+            // A touchend that doesn't synthesize compatibility mouse events ends the
+            // click sequence.
+            // See https://github.com/servo/servo/issues/46497#issuecomment-6030515485>
+            self.button_click_state
+                .safe_borrow_mut(cx.no_gc())
+                .reset_all();
+        }
+
+        flags.into()
+    }
+
+    /// Generate the compatibility mouse events for a tap while handling `touchend`.
+    ///
+    /// <http://w3c.github.io/touch-events/#mouse-events>
+    fn synthesize_compatibility_mouse_events(
+        &self,
+        cx: &mut JSContext,
+        event: &EmbedderTouchEvent,
+        input_event: &ConstellationInputEvent,
+    ) {
+        // Reuse the touch event's hit test result and keyboard modifiers.
+        let make_input_event =
+            |input_event_to_send: InputEvent, pressed_mouse_buttons: MouseButtons| {
+                ConstellationInputEvent {
+                    hit_test_result: input_event.hit_test_result.clone(),
+                    pressed_mouse_buttons,
+                    active_keyboard_modifiers: input_event.active_keyboard_modifiers,
+                    event: input_event_to_send.into(),
+                }
+            };
+
+        let point = event.point;
+        let mouse_move_input_event = make_input_event(
+            InputEvent::MouseMove(MouseMoveEvent::new_compatibility_for_touch(point)),
+            MouseButtons::empty(),
+        );
+        self.handle_native_mouse_move_event(cx, &mouse_move_input_event);
+
+        for (action, pressed_mouse_buttons) in [
+            (MouseButtonAction::Down, MouseButtons::Primary),
+            (MouseButtonAction::Up, MouseButtons::empty()),
+        ] {
+            let button_event =
+                MouseButtonEvent::new_compatibility_for_touch(action, MouseButton::Primary, point);
+            self.handle_native_mouse_button_event(
+                cx,
+                button_event,
+                &make_input_event(InputEvent::MouseButton(button_event), pressed_mouse_buttons),
+            );
+        }
     }
 
     /// Updates the active touch points when a hit test fails early.
@@ -1518,39 +2109,58 @@ impl DocumentEventHandler {
         cx: &mut JSContext,
         keyboard_event: EmbedderKeyboardEvent,
     ) -> InputEventResult {
+        let event_type = keyboard_event.event.state.event_type().into();
+        // We should update the state of the focus handler even if the default action
+        // of the keyboard event will be prevented. That could be the case where in
+        // the callback of a keydown event we cancel the event, but also pass on focus
+        // to another element. In that case, the newly script focused element should
+        // still match `:focus-visible`.
+        if event_type == atom!("keydown") {
+            self.window
+                .Document()
+                .focus_handler()
+                .set_last_user_interaction_was_keyboard(true);
+        }
+
         let target = &self.target_for_events_following_focus();
         let keyevent = KeyboardEvent::new_with_platform_keyboard_event(
             cx,
             &self.window,
-            keyboard_event.event.state.event_type().into(),
+            event_type,
             &keyboard_event.event,
         );
 
         let event = keyevent.upcast::<Event>();
-
         event.set_composed(true);
+        // <https://html.spec.whatwg.org/multipage/#close-requests>
+        // > Some example close requests are:
+        // > - The Esc key on desktop platforms.
+        // > On platforms where pressing the Esc key is interpreted as a close request, the user agent
+        // > must interpret the key being pressed down as the close request, instead of the key being
+        // > released. Thus, in the above algorithm, the "relevant events" that are fired must be the
+        // > single keydown event.
+        if keyboard_event.event.state == KeyState::Down &&
+            keyboard_event.event.key == Key::Named(NamedKey::Escape)
+        {
+            self.close_request_steps(cx, Some((event, target)));
+        } else {
+            event.fire(cx, target);
+        }
 
-        event.fire(cx, target);
-
+        // From https://w3c.github.io/uievents/#keys-cancelable-keys:
+        // > Canceling the default action of a keydown event MUST NOT affect its
+        // > respective keyup event, but it MUST prevent the respective beforeinput and
+        // > input (and keypress if supported) events from being generated.
         let mut flags = event.flags();
-        if flags.contains(EventFlags::Canceled) {
+        if keyboard_event.event.state != KeyState::Down || flags.contains(EventFlags::Canceled) {
             return flags.into();
         }
 
-        // https://w3c.github.io/uievents/#keys-cancelable-keys
-        // it MUST prevent the respective beforeinput and input
-        // (and keypress if supported) events from being generated
-        // TODO: keypress should be deprecated and superceded by beforeinput
-
-        let is_character_value_key = matches!(
-            keyboard_event.event.key,
-            Key::Character(_) | Key::Named(NamedKey::Enter)
-        );
-        if keyboard_event.event.state == KeyState::Down &&
-            is_character_value_key &&
-            !keyboard_event.event.is_composing
-        {
-            // https://w3c.github.io/uievents/#keypress-event-order
+        // From <https://w3c.github.io/uievents/#keypress-event-order>:
+        // > The keypress event type MUST be dispatched after the keydown event and before
+        // > the keyup event associated with the same key.
+        let fires_keypress_event = keyboard_event_fires_keypress_event(&keyboard_event);
+        if fires_keypress_event {
             let keypress_event = KeyboardEvent::new_with_platform_keyboard_event(
                 cx,
                 &self.window,
@@ -1560,47 +2170,148 @@ impl DocumentEventHandler {
             keypress_event.upcast::<Event>().set_composed(true);
             let event = keypress_event.upcast::<Event>();
             event.fire(cx, target);
-            flags = event.flags();
+            flags |= event.flags();
         }
 
-        flags.into()
+        // If the event was canceled or consumed during event propagation do not run the
+        // default keydown event handler.
+        if flags.intersects(EventFlags::Handled | EventFlags::Canceled) {
+            return flags.into();
+        }
+
+        self.run_default_keydown_handler(cx, target, &keyboard_event, flags.into())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#close-request-steps>
+    ///
+    /// `event` is the event to fire for this close request, along with its target, if any.
+    pub(crate) fn close_request_steps(
+        &self,
+        cx: &mut JSContext,
+        event: Option<(&Event, &EventTarget)>,
+    ) {
+        // Step 1. If document's fullscreen element is not null:
+        let document = self.window.Document();
+        if document.overlay_handler().fullscreen_element().is_some() {
+            // Step 1.1. Fully exit fullscreen given document's node navigable's top-level traversable's active document.
+            // TODO: node navigable's top-level traversable's active document
+            document.overlay_handler().fully_exit_fullscreen(cx);
+
+            // Step 1.2. Return.
+            return;
+        }
+
+        // Step 2. Optionally, skip to the step labeled alternative processing.
+
+        // Step 3. Fire any relevant events, per UI Events or other relevant specifications. [UIEVENTS]
+        if let Some((event, target)) = event {
+            event.fire(cx, target);
+        }
+
+        // Step 4. Let event be null if no such events are fired, or the Event object representing one of
+        // the fired events otherwise. If multiple events are fired, which one is chosen is
+        // implementation-defined.
+        let event = event.map(|(event, _)| event);
+
+        // Step 5. If event is not null, and its canceled flag is set, then return.
+        if event.is_some_and(|event| event.flags().contains(EventFlags::Canceled)) {
+            return;
+        }
+
+        // Step 6. If document is not fully active, then return.
+        if !document.is_fully_active() {
+            return;
+        }
+
+        // Step 7. Let closedSomething be the result of processing close watchers on document's
+        // relevant global object.
+        self.window.process_close_watchers(cx);
+
+        // Step 8. If closedSomething is true, then return.
+        // Step 9. Alternative processing: Otherwise, there was nothing watching for a close request.
+        // The user agent may instead interpret this interaction as some other action, instead of
+        // interpreting it as a close request.
     }
 
     fn handle_ime_event(&self, cx: &mut JSContext, event: ImeEvent) -> InputEventResult {
         let document = self.window.Document();
-        let composition_event = match event {
-            ImeEvent::Dismissed => {
-                document.focus_handler().focus(cx, FocusableArea::Viewport);
-                return Default::default();
-            },
-            ImeEvent::Composition(composition_event) => composition_event,
-        };
-
         // spec: https://w3c.github.io/uievents/#compositionstart
         // spec: https://w3c.github.io/uievents/#compositionupdate
         // spec: https://w3c.github.io/uievents/#compositionend
         // > Event.target : focused element processing the composition
-        let focused_area = document.focus_handler().focused_area();
-        let Some(focused_element) = focused_area.element() else {
-            // Event is only dispatched if there is a focused element.
-            return Default::default();
+        let focused_element = {
+            let focused_area = document.focus_handler().focused_area();
+            let Some(element) = focused_area.element() else {
+                // Event is only dispatched if there is a focused element.
+                return Default::default();
+            };
+            // Root the focused element. This is to prevent a double borrow if the focused
+            // area is changed during a composition event.
+            DomRoot::from_ref(element)
         };
+        let editing_host = document.editing_context(cx.no_gc(), focused_element.upcast());
+        let mut result = InputEventResult::empty();
+        match &event {
+            // Special case: committing text without a prior composition. We should turn this
+            // into an InsertText.
+            ImeEvent::Commit(string) if !editing_host.has_active_composition() => {
+                if editing_host
+                    .perform_editing_action(cx, EditingAction::InsertText(string.clone()))
+                {
+                    result |= InputEventResult::Consumed;
+                }
+            },
+            // Filter out empty update events when there is no ongoing composition, which some
+            // embedders send.
+            ImeEvent::Update(string, _)
+                if string.is_empty() && !editing_host.has_active_composition() => {},
+            ImeEvent::Update(string, _) | ImeEvent::Commit(string) => {
+                if !editing_host.has_active_composition() &&
+                    editing_host.perform_editing_action(cx, EditingAction::StartComposition)
+                {
+                    result |= InputEventResult::Consumed;
+                }
+                if editing_host.perform_editing_action(
+                    cx,
+                    EditingAction::InsertCompositionText(string.clone()),
+                ) {
+                    result |= InputEventResult::Consumed;
+                }
+                // Perform EndComposition if the event marks the end of a composition sequence
+                if event.is_terminating() &&
+                    editing_host.perform_editing_action(cx, EditingAction::EndComposition)
+                {
+                    result |= InputEventResult::Consumed;
+                }
 
-        let cancelable = composition_event.state == keyboard_types::CompositionState::Start;
-        let event = CompositionEvent::new(
-            cx,
-            &self.window,
-            composition_event.state.event_type().into(),
-            true,
-            cancelable,
-            Some(&self.window),
-            0,
-            DOMString::from(composition_event.data),
-        );
-
-        let event = event.upcast::<Event>();
-        event.fire(cx, focused_element.upcast());
-        event.flags().into()
+                if let ImeEvent::Update(_, cursor) = &event {
+                    // Set composition cursor if possible.
+                    editing_host
+                        .perform_editing_action(cx, EditingAction::SetCompositionCursor(*cursor));
+                }
+            },
+            ImeEvent::DeleteSurrounding { before, after } => {
+                let deleted_after = *after > 0 &&
+                    editing_host.perform_editing_action(
+                        cx,
+                        EditingAction::DeleteSurroundingAfter(*after),
+                    );
+                let deleted_before = *before > 0 &&
+                    editing_host.perform_editing_action(
+                        cx,
+                        EditingAction::DeleteSurroundingBefore(*before),
+                    );
+                if deleted_before || deleted_after {
+                    result |= InputEventResult::Consumed;
+                }
+            },
+            ImeEvent::Dismissed => {
+                document
+                    .focus_handler()
+                    .focus(cx, &FocusableArea::Viewport, FocusTrigger::Script);
+            },
+        }
+        result
     }
 
     fn handle_wheel_event(
@@ -1610,7 +2321,11 @@ impl DocumentEventHandler {
         input_event: &ConstellationInputEvent,
     ) -> InputEventResult {
         // Ignore all incoming events without a hit test.
-        let Some(hit_test_result) = self.window.hit_test_from_input_event(input_event) else {
+        let flags = HitTestFlags::empty();
+        let Some(hit_test_result) = self
+            .window
+            .hit_test_from_input_event(cx, flags, input_event)
+        else {
             return Default::default();
         };
 
@@ -1657,7 +2372,7 @@ impl DocumentEventHandler {
                 .point_relative_to_initial_containing_block
                 .to_i32(),
             input_event.active_keyboard_modifiers,
-            0i16,
+            MouseButton::Primary,
             input_event.pressed_mouse_buttons,
             None,
             None,
@@ -1735,14 +2450,14 @@ impl DocumentEventHandler {
 
                 // Step 3.1. Let gamepad be a new Gamepad representing the gamepad.
                 // Step 3.2. Let navigator be gamepad's relevant global object's Navigator object.
-                let navigator = window.Navigator();
+                let navigator = window.Navigator(cx);
                 let selected_index = navigator.select_gamepad_index();
                 let gamepad = Gamepad::new(
                     cx,
                     &window,
                     selected_index,
                     name,
-                    "standard".into(),
+                    GamepadMappingType::Standard,
                     axis_bounds,
                     button_bounds,
                     supported_haptic_effects,
@@ -1780,7 +2495,7 @@ impl DocumentEventHandler {
             .gamepad_task_source()
             .queue(task!(gamepad_disconnected: move |cx| {
                 let window = trusted_window.root();
-                let navigator = window.Navigator();
+                let navigator = window.Navigator(cx);
 
                 if let Some(gamepad) = navigator.get_gamepad(index) {
                     // Step 2.1. Set gamepad.[[connected]] to false.
@@ -1820,24 +2535,29 @@ impl DocumentEventHandler {
             .upcast::<GlobalScope>()
             .task_manager()
             .gamepad_task_source()
-            .queue(task!(update_gamepad_state: move || {
+            .queue(task!(update_gamepad_state: move |cx| {
                 let window = trusted_window.root();
                 let document = window.Document();
-                document.event_handler().update_gamepad_state(index, update_type);
+                document.event_handler().update_gamepad_state(cx, index, update_type);
             }));
     }
 
     /// <https://w3c.github.io/gamepad/#dfn-update-gamepad-state>
     #[cfg(feature = "gamepad")]
-    fn update_gamepad_state(&self, gamepad_index: usize, update_type: GamepadUpdateType) {
+    fn update_gamepad_state(
+        &self,
+        cx: &mut JSContext,
+        gamepad_index: usize,
+        update_type: GamepadUpdateType,
+    ) {
         use script_bindings::codegen::GenericBindings::PerformanceBinding::PerformanceMethods;
         // Step 1. Let now be the current high resolution time given
         //         gamepad's relevant global object.
-        let now = *self.window.Performance().Now();
+        let now = *self.window.Performance(cx).Now();
 
         // Step 6. Let navigator be gamepad's relevant global object's
         //         Navigator object.
-        let navigator = self.window.Navigator();
+        let navigator = self.window.Navigator(cx);
 
         if let Some(gamepad) = navigator.get_gamepad(gamepad_index) {
             // Step 2. Set gamepad.[[timestamp]] to now.
@@ -1890,214 +2610,6 @@ impl DocumentEventHandler {
         }
     }
 
-    /// <https://www.w3.org/TR/clipboard-apis/#clipboard-actions>
-    pub(crate) fn handle_editing_action(
-        &self,
-        cx: &mut JSContext,
-        element: Option<DomRoot<Element>>,
-        action: EditingActionEvent,
-    ) -> InputEventResult {
-        let clipboard_event_type = match action {
-            EditingActionEvent::Copy => ClipboardEventType::Copy,
-            EditingActionEvent::Cut => ClipboardEventType::Cut,
-            EditingActionEvent::Paste => ClipboardEventType::Paste,
-        };
-
-        // The script_triggered flag is set if the action runs because of a script, e.g. document.execCommand()
-        let script_triggered = false;
-
-        // The script_may_access_clipboard flag is set
-        // if action is paste and the script thread is allowed to read from clipboard or
-        // if action is copy or cut and the script thread is allowed to modify the clipboard
-        let script_may_access_clipboard = false;
-
-        // Step 1 If the script-triggered flag is set and the script-may-access-clipboard flag is unset
-        if script_triggered && !script_may_access_clipboard {
-            return InputEventResult::empty();
-        }
-
-        // Step 2 Fire a clipboard event
-        let clipboard_event = self.fire_clipboard_event(cx, element.clone(), clipboard_event_type);
-
-        // Step 3 If a script doesn't call preventDefault()
-        // the event will be handled inside target's VirtualMethods::handle_event
-        let event = clipboard_event.upcast::<Event>();
-        if !event.IsTrusted() {
-            return event.flags().into();
-        }
-
-        // Step 4 If the event was canceled, then
-        if event.DefaultPrevented() {
-            let event_type = event.Type();
-            match_domstring_ascii!(event_type,
-
-                "copy" => {
-                    // Step 4.1 Call the write content to the clipboard algorithm,
-                    // passing on the DataTransferItemList items, a clear-was-called flag and a types-to-clear list.
-                    if let Some(clipboard_data) = clipboard_event.get_clipboard_data() {
-                        let drag_data_store =
-                            clipboard_data.data_store().expect("This shouldn't fail");
-                        self.write_content_to_the_clipboard(&drag_data_store);
-                    }
-                },
-                "cut" => {
-                    // Step 4.1 Call the write content to the clipboard algorithm,
-                    // passing on the DataTransferItemList items, a clear-was-called flag and a types-to-clear list.
-                    if let Some(clipboard_data) = clipboard_event.get_clipboard_data() {
-                        let drag_data_store =
-                            clipboard_data.data_store().expect("This shouldn't fail");
-                        self.write_content_to_the_clipboard(&drag_data_store);
-                    }
-
-                    // Step 4.2 Fire a clipboard event named clipboardchange
-                    self.fire_clipboard_event(cx, element, ClipboardEventType::Change);
-                },
-                // Step 4.1 Return false.
-                // Note: This function deviates from the specification a bit by returning
-                // the `InputEventResult` below.
-                "paste" => (),
-                _ => (),
-            )
-        }
-
-        // Step 5: Return true from the action.
-        // In this case we are returning the `InputEventResult` instead of true or false.
-        event.flags().into()
-    }
-
-    /// <https://www.w3.org/TR/clipboard-apis/#fire-a-clipboard-event>
-    pub(crate) fn fire_clipboard_event(
-        &self,
-        cx: &mut JSContext,
-        target: Option<DomRoot<Element>>,
-        clipboard_event_type: ClipboardEventType,
-    ) -> DomRoot<ClipboardEvent> {
-        let clipboard_event = ClipboardEvent::new(
-            cx,
-            &self.window,
-            None,
-            clipboard_event_type.as_str().into(),
-            EventBubbles::Bubbles,
-            EventCancelable::Cancelable,
-            None,
-        );
-
-        // Step 1 Let clear_was_called be false
-        // Step 2 Let types_to_clear an empty list
-        let mut drag_data_store = DragDataStore::new();
-
-        // Step 4 let clipboard-entry be the sequence number of clipboard content, null if the OS doesn't support it.
-
-        // Step 5 let trusted be true if the event is generated by the user agent, false otherwise
-        let trusted = true;
-
-        // Step 6 if the context is editable:
-        let target = target
-            .map(DomRoot::upcast)
-            .unwrap_or_else(|| self.target_for_events_following_focus());
-
-        // Step 6.2 else TODO require Selection see https://github.com/w3c/clipboard-apis/issues/70
-        // Step 7
-        match clipboard_event_type {
-            ClipboardEventType::Copy | ClipboardEventType::Cut => {
-                // Step 7.2.1
-                drag_data_store.set_mode(Mode::ReadWrite);
-            },
-            ClipboardEventType::Paste => {
-                let (callback, receiver) =
-                    GenericCallback::new_blocking().expect("Could not create callback");
-                self.window.send_to_embedder(EmbedderMsg::GetClipboardText(
-                    self.window.webview_id(),
-                    callback,
-                ));
-                let text_contents = receiver
-                    .recv()
-                    .map(Result::unwrap_or_default)
-                    .unwrap_or_default();
-
-                // Step 7.1.1
-                drag_data_store.set_mode(Mode::ReadOnly);
-                // Step 7.1.2 If trusted or the implementation gives script-generated events access to the clipboard
-                if trusted {
-                    // Step 7.1.2.1 For each clipboard-part on the OS clipboard:
-
-                    // Step 7.1.2.1.1 If clipboard-part contains plain text, then
-                    let data = DOMString::from(text_contents);
-                    let type_ = DOMString::from("text/plain");
-                    let _ = drag_data_store.add(Kind::Text { data, type_ });
-
-                    // Step 7.1.2.1.2 TODO If clipboard-part represents file references, then for each file reference
-                    // Step 7.1.2.1.3 TODO If clipboard-part contains HTML- or XHTML-formatted text then
-
-                    // Step 7.1.3 Update clipboard-event-data’s files to match clipboard-event-data’s items
-                    // Step 7.1.4 Update clipboard-event-data’s types to match clipboard-event-data’s items
-                }
-            },
-            ClipboardEventType::Change => (),
-        }
-
-        // Step 3
-        let clipboard_event_data = DataTransfer::new(
-            cx,
-            &self.window,
-            Rc::new(RefCell::new(Some(drag_data_store))),
-        );
-
-        // Step 8
-        clipboard_event.set_clipboard_data(Some(&clipboard_event_data));
-
-        // Step 9
-        let event = clipboard_event.upcast::<Event>();
-        event.set_trusted(trusted);
-
-        // Step 10 Set event’s composed to true.
-        event.set_composed(true);
-
-        // Step 11
-        event.dispatch(cx, &target, false);
-
-        DomRoot::from(clipboard_event)
-    }
-
-    /// <https://www.w3.org/TR/clipboard-apis/#write-content-to-the-clipboard>
-    fn write_content_to_the_clipboard(&self, drag_data_store: &DragDataStore) {
-        // Step 1
-        if drag_data_store.list_len() > 0 {
-            // Step 1.1 Clear the clipboard.
-            self.window
-                .send_to_embedder(EmbedderMsg::ClearClipboard(self.window.webview_id()));
-            // Step 1.2
-            for item in drag_data_store.iter_item_list() {
-                match item {
-                    Kind::Text { data, .. } => {
-                        // Step 1.2.1.1 Ensure encoding is correct per OS and locale conventions
-                        // Step 1.2.1.2 Normalize line endings according to platform conventions
-                        // Step 1.2.1.3
-                        self.window.send_to_embedder(EmbedderMsg::SetClipboardText(
-                            self.window.webview_id(),
-                            data.to_string(),
-                        ));
-                    },
-                    Kind::File { .. } => {
-                        // Step 1.2.2 If data is of a type listed in the mandatory data types list, then
-                        // Step 1.2.2.1 Place part on clipboard with the appropriate OS clipboard format description
-                        // Step 1.2.3 Else this is left to the implementation
-                    },
-                }
-            }
-        } else {
-            // Step 2.1
-            if drag_data_store.clear_was_called {
-                // Step 2.1.1 If types-to-clear list is empty, clear the clipboard
-                self.window
-                    .send_to_embedder(EmbedderMsg::ClearClipboard(self.window.webview_id()));
-                // Step 2.1.2 Else remove the types in the list from the clipboard
-                // As of now this can't be done with Arboard, and it's possible that will be removed from the spec
-            }
-        }
-    }
-
-    /// Handle a scroll event triggered by user interactions from the embedder.
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
     #[expect(unsafe_code)]
     pub(crate) fn handle_embedder_scroll_event(&self, scrolled_node: ExternalScrollId) {
@@ -2134,47 +2646,59 @@ impl DocumentEventHandler {
         cx: &mut JSContext,
         node: &Node,
         event: &KeyboardEvent,
-    ) -> bool {
+    ) {
         if event.key() != Key::Named(NamedKey::Enter) && event.original_code() != Some(Code::Space)
         {
-            return false;
+            return;
         }
 
         // Check whether this node is a state-changing element. Note that the specification doesn't
         // seem to have a good definition of what "state-changing" means, so we merely check to
         // see if the element is activatable here.
+        //
+        // However, an input that is text or password is activatable (to be able to click on it),
+        // but hitting enter should be processed as a character rather than trigger a click. Hence
+        // we ignore those
         if node
             .downcast::<Element>()
             .and_then(Element::as_maybe_activatable)
-            .is_none()
+            .is_none() ||
+            node.downcast::<HTMLInputElement>()
+                .is_some_and(|input| input.is_textual_or_password())
         {
-            return false;
+            return;
         }
 
         node.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
-        true
+        event.upcast::<Event>().mark_as_handled();
     }
 
-    pub(crate) fn run_default_keyboard_event_handler(
+    pub(crate) fn run_default_keydown_handler(
         &self,
-        cx: &mut js::context::JSContext,
-        node: &Node,
-        event: &KeyboardEvent,
-    ) {
-        if event.upcast::<Event>().type_() != atom!("keydown") {
-            return;
-        }
+        cx: &mut JSContext,
+        event_target: &EventTarget,
+        event: &EmbedderKeyboardEvent,
+        input_event_result: InputEventResult,
+    ) -> InputEventResult {
+        let document = self.window.Document();
+        let node = event_target
+            .downcast::<Node>()
+            .unwrap_or_else(|| document.upcast());
 
-        if self.maybe_dispatch_simulated_click(cx, node, event) {
-            return;
+        let event = &event.event;
+        if let Some(editing_action) = editing_action_from_keyboard_event(event) {
+            let editing_host = document.editing_context(cx.no_gc(), node);
+            if editing_host.perform_editing_action(cx, editing_action) {
+                return input_event_result | InputEventResult::Consumed;
+            }
         }
 
         if self.maybe_handle_accesskey(cx, event) {
-            return;
+            return input_event_result | InputEventResult::Consumed;
         }
 
         let mut is_space = false;
-        let scroll = match event.key() {
+        let scroll = match &event.key {
             Key::Named(NamedKey::ArrowDown) => KeyboardScroll::Down,
             Key::Named(NamedKey::ArrowLeft) => KeyboardScroll::Left,
             Key::Named(NamedKey::ArrowRight) => KeyboardScroll::Right,
@@ -2183,9 +2707,9 @@ impl DocumentEventHandler {
             Key::Named(NamedKey::Home) => KeyboardScroll::Home,
             Key::Named(NamedKey::PageDown) => KeyboardScroll::PageDown,
             Key::Named(NamedKey::PageUp) => KeyboardScroll::PageUp,
-            Key::Character(string) if &string == " " => {
+            Key::Character(string) if string == " " => {
                 is_space = true;
-                if event.modifiers().contains(Modifiers::SHIFT) {
+                if event.modifiers.contains(Modifiers::SHIFT) {
                     KeyboardScroll::PageUp
                 } else {
                     KeyboardScroll::PageDown
@@ -2201,16 +2725,17 @@ impl DocumentEventHandler {
                     .Document()
                     .focus_handler()
                     .sequential_focus_navigation_via_keyboard_event(cx, event);
-                return;
+                return input_event_result | InputEventResult::Consumed;
             },
-            _ => return,
+            _ => return input_event_result,
         };
 
-        if !event.modifiers().is_empty() && !is_space {
-            return;
+        if !event.modifiers.is_empty() && !is_space {
+            return input_event_result;
         }
 
         self.do_keyboard_scroll(cx, scroll);
+        input_event_result | InputEventResult::Consumed
     }
 
     pub(crate) fn do_keyboard_scroll(&self, cx: &mut JSContext, scroll: KeyboardScroll) {
@@ -2225,41 +2750,41 @@ impl DocumentEventHandler {
             .focused_area()
             .element()
             .or(self.most_recently_clicked_element.get().as_deref())
-            .and_then(|element| element.scrolling_box(ScrollContainerQueryFlags::Inclusive))
+            .and_then(|element| element.scrolling_box(cx, ScrollContainerQueryFlags::Inclusive))
             .unwrap_or_else(|| {
-                document.viewport_scrolling_box(ScrollContainerQueryFlags::Inclusive)
+                document.viewport_scrolling_box(cx, ScrollContainerQueryFlags::Inclusive)
             });
 
-        while !scrolling_box.can_keyboard_scroll_in_axis(scroll_axis) {
+        while !scrolling_box.can_keyboard_scroll_in_axis(cx, scroll_axis) {
             // Always fall back to trying to scroll the entire document.
             if scrolling_box.is_viewport() {
                 break;
             }
-            let parent = scrolling_box.parent().unwrap_or_else(|| {
-                document.viewport_scrolling_box(ScrollContainerQueryFlags::Inclusive)
+            let parent = scrolling_box.parent(cx).unwrap_or_else(|| {
+                document.viewport_scrolling_box(cx, ScrollContainerQueryFlags::Inclusive)
             });
             scrolling_box = parent;
         }
 
-        let calculate_current_scroll_offset_and_delta = || {
+        let calculate_current_scroll_offset_and_delta = |cx: &mut JSContext| {
             const LINE_HEIGHT: f32 = 76.0;
             const LINE_WIDTH: f32 = 76.0;
 
-            let current_scroll_offset = scrolling_box.scroll_position();
+            let current_scroll_offset = scrolling_box.scroll_position(cx);
             (
                 current_scroll_offset,
                 match scroll {
                     KeyboardScroll::Home => Vector2D::new(0.0, -current_scroll_offset.y),
                     KeyboardScroll::End => Vector2D::new(
                         0.0,
-                        -current_scroll_offset.y + scrolling_box.content_size().height -
-                            scrolling_box.size().height,
+                        -current_scroll_offset.y + scrolling_box.content_size(cx).height -
+                            scrolling_box.size(cx).height,
                     ),
                     KeyboardScroll::PageDown => {
-                        Vector2D::new(0.0, scrolling_box.size().height - 2.0 * LINE_HEIGHT)
+                        Vector2D::new(0.0, scrolling_box.size(cx).height - 2.0 * LINE_HEIGHT)
                     },
                     KeyboardScroll::PageUp => {
-                        Vector2D::new(0.0, 2.0 * LINE_HEIGHT - scrolling_box.size().height)
+                        Vector2D::new(0.0, 2.0 * LINE_HEIGHT - scrolling_box.size(cx).height)
                     },
                     KeyboardScroll::Up => Vector2D::new(0.0, -LINE_HEIGHT),
                     KeyboardScroll::Down => Vector2D::new(0.0, LINE_HEIGHT),
@@ -2274,7 +2799,7 @@ impl DocumentEventHandler {
         // can properly pan any pinch zoom viewport.
         let parent_pipeline = self.window.parent_info();
         if scrolling_box.is_viewport() && parent_pipeline.is_none() {
-            let (_, delta) = calculate_current_scroll_offset_and_delta();
+            let (_, delta) = calculate_current_scroll_offset_and_delta(cx);
             self.window
                 .paint_api()
                 .scroll_viewport_by_delta(self.window.webview_id(), delta);
@@ -2282,7 +2807,7 @@ impl DocumentEventHandler {
 
         // If this is the viewport and we cannot scroll, try to ask a parent viewport to scroll,
         // if we are inside an `<iframe>`.
-        if !scrolling_box.can_keyboard_scroll_in_axis(scroll_axis) {
+        if !scrolling_box.can_keyboard_scroll_in_axis(cx, scroll_axis) {
             assert!(scrolling_box.is_viewport());
 
             let window_proxy = document.window().window_proxy();
@@ -2307,7 +2832,7 @@ impl DocumentEventHandler {
             return;
         }
 
-        let (current_scroll_offset, delta) = calculate_current_scroll_offset_and_delta();
+        let (current_scroll_offset, delta) = calculate_current_scroll_offset_and_delta(cx);
         scrolling_box.scroll_to(cx, delta + current_scroll_offset, ScrollBehavior::Auto);
     }
 
@@ -2346,10 +2871,10 @@ impl DocumentEventHandler {
     /// Fire pointerenter events hierarchically from topmost ancestor to target element.
     /// Fire pointerleave events hierarchically from target element to topmost ancestor.
     /// Used for touch devices that don't support hover.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn fire_pointer_event_for_touch(
         &self,
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         target_element: &Element,
         touch: &Touch,
         pointer_id: i32,
@@ -2359,13 +2884,11 @@ impl DocumentEventHandler {
         input_event: &ConstellationInputEvent,
         hit_test_result: &HitTestResult,
     ) {
-        // Collect ancestors from target to root
-        let mut targets: Vec<DomRoot<Node>> = vec![];
-        let mut current: Option<DomRoot<Node>> = Some(DomRoot::from_ref(target_element.upcast()));
-        while let Some(node) = current {
-            targets.push(DomRoot::from_ref(&*node));
-            current = node.parent_in_flat_tree();
-        }
+        let mut targets: Vec<_> = target_element
+            .upcast::<Node>()
+            .inclusive_ancestors_in_flat_tree_unrooted(cx.no_gc())
+            .map(|node| node.as_rooted())
+            .collect();
 
         // Reverse to dispatch from topmost ancestor to target
         if event_name == "pointerenter" {
@@ -2409,28 +2932,20 @@ impl DocumentEventHandler {
             .or_insert(Dom::from_ref(element));
     }
 
-    fn maybe_handle_accesskey(
-        &self,
-        cx: &mut js::context::JSContext,
-        event: &KeyboardEvent,
-    ) -> bool {
+    fn maybe_handle_accesskey(&self, cx: &mut JSContext, event: &KeyboardTypesEvent) -> bool {
         #[cfg(target_os = "macos")]
         let access_key_modifiers = Modifiers::CONTROL | Modifiers::ALT;
         #[cfg(not(target_os = "macos"))]
         let access_key_modifiers = Modifiers::SHIFT | Modifiers::ALT;
 
-        if event.modifiers() != access_key_modifiers {
+        if event.modifiers != access_key_modifiers {
             return false;
         }
-
-        let Ok(code) = Code::from_str(&event.Code().str()) else {
-            return false;
-        };
 
         let Some(html_element) = self
             .access_key_handlers
             .borrow()
-            .get(&code.into())
+            .get(&event.code.into())
             .map(|html_element| html_element.as_rooted())
         else {
             return false;
@@ -2447,7 +2962,7 @@ impl DocumentEventHandler {
             return false;
         };
 
-        if command.disabled() || command.hidden() {
+        if command.disabled(cx) || command.hidden() {
             return false;
         }
 
@@ -2477,7 +2992,9 @@ impl DocumentEventHandler {
         cx: &mut JSContext,
         element: &Element,
     ) {
-        element.upcast::<Node>().run_the_focusing_steps(cx, None);
+        element
+            .upcast::<Node>()
+            .run_the_focusing_steps(cx, None, FocusTrigger::Keyboard);
         let scroll_axis = ScrollAxisState {
             position: ScrollLogicalPosition::Center,
             requirement: ScrollRequirement::IfNotVisible,
@@ -2497,7 +3014,7 @@ impl DocumentEventHandler {
     pub(crate) fn is_active_pointer(&self, pointer_id: i32) -> bool {
         if pointer_id == PointerId::Mouse as i32 {
             // Mouse is active when buttons are down
-            self.mouse_buttons_down.get() > 0
+            !self.mouse_button_state.get().is_empty()
         } else {
             // Touch pointers are tracked in active_pointer_ids
             self.active_pointer_ids
@@ -2521,14 +3038,6 @@ impl DocumentEventHandler {
         self.pending_pointer_capture
             .borrow_mut()
             .remove(&pointer_id);
-    }
-
-    /// Get the pending pointer capture target override for a pointer.
-    pub(crate) fn get_pending_pointer_capture(&self, pointer_id: i32) -> Option<DomRoot<Element>> {
-        self.pending_pointer_capture
-            .borrow()
-            .get(&pointer_id)
-            .map(|el| DomRoot::from_ref(&**el))
     }
 
     /// Check if an element has pointer capture for a given pointer ID.
@@ -2584,9 +3093,11 @@ impl DocumentEventHandler {
             );
             // Clear both pending and current capture
             self.pending_pointer_capture
-                .borrow_mut()
+                .safe_borrow_mut(cx.no_gc())
                 .remove(&pointer_id);
-            self.pointer_capture_target.borrow_mut().remove(&pointer_id);
+            self.pointer_capture_target
+                .safe_borrow_mut(cx.no_gc())
+                .remove(&pointer_id);
             return true;
         }
         false
@@ -2635,8 +3146,8 @@ impl DocumentEventHandler {
             Point2D::new(0, 0),
             Point2D::new(0, 0),
             Modifiers::empty(),
-            0,
-            0,
+            MouseButton::Primary,
+            MouseButtons::empty(),
             None,
             None,
             pointer_id,
@@ -2651,8 +3162,8 @@ impl DocumentEventHandler {
             0.0,
             DOMString::from(pointer_type),
             is_primary,
-            vec![],
-            vec![],
+            &[],
+            &[],
         );
         pointer_event.upcast::<Event>().set_composed(true);
         pointer_event.upcast::<Event>().fire(cx, target);
@@ -2685,8 +3196,8 @@ impl DocumentEventHandler {
             Point2D::new(0, 0),
             Point2D::new(0, 0),
             Modifiers::empty(),
-            -1, // button: -1 for boundary events
-            self.mouse_buttons_down.get() as u16,
+            MouseButton::None,
+            self.mouse_button_state.get(),
             related_target.map(|el| el.upcast::<EventTarget>()),
             None,
             pointer_id,
@@ -2701,8 +3212,8 @@ impl DocumentEventHandler {
             0.0,
             DOMString::from(pointer_type),
             is_primary,
-            vec![],
-            vec![],
+            &[],
+            &[],
         );
         pointer_event.upcast::<Event>().set_composed(true);
         pointer_event.upcast::<Event>().fire(cx, target.upcast());
@@ -2818,9 +3329,11 @@ impl DocumentEventHandler {
             }
         }
         self.pending_pointer_capture
-            .borrow_mut()
+            .safe_borrow_mut(cx.no_gc())
             .remove(&pointer_id);
-        self.pointer_capture_target.borrow_mut().remove(&pointer_id);
+        self.pointer_capture_target
+            .safe_borrow_mut(cx.no_gc())
+            .remove(&pointer_id);
     }
 
     /// Process pending pointer capture before dispatching a pointer event.
@@ -2878,11 +3391,11 @@ impl DocumentEventHandler {
                         pending_el,
                     );
                     self.pointer_capture_target
-                        .borrow_mut()
+                        .safe_borrow_mut(cx.no_gc())
                         .insert(pointer_id, Dom::from_ref(pending_el));
                 } else {
                     self.pending_pointer_capture
-                        .borrow_mut()
+                        .safe_borrow_mut(cx.no_gc())
                         .remove(&pointer_id);
                 }
             },
@@ -2915,13 +3428,15 @@ impl DocumentEventHandler {
                         pending_el,
                     );
                     self.pointer_capture_target
-                        .borrow_mut()
+                        .safe_borrow_mut(cx.no_gc())
                         .insert(pointer_id, Dom::from_ref(pending_el));
                 } else {
                     self.pending_pointer_capture
-                        .borrow_mut()
+                        .safe_borrow_mut(cx.no_gc())
                         .remove(&pointer_id);
-                    self.pointer_capture_target.borrow_mut().remove(&pointer_id);
+                    self.pointer_capture_target
+                        .safe_borrow_mut(cx.no_gc())
+                        .remove(&pointer_id);
                 }
             },
             (None, Some(current_el)) | (Some(_), Some(current_el)) if !pending_connected => {
@@ -2945,16 +3460,115 @@ impl DocumentEventHandler {
                         &hover_target,
                     );
                 }
-                self.pointer_capture_target.borrow_mut().remove(&pointer_id);
+                self.pointer_capture_target
+                    .safe_borrow_mut(cx.no_gc())
+                    .remove(&pointer_id);
                 if !pending_connected {
                     self.pending_pointer_capture
-                        .borrow_mut()
+                        .safe_borrow_mut(cx.no_gc())
                         .remove(&pointer_id);
                 }
             },
             _ => {},
         }
     }
+
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub(crate) fn install_drag_gesture(&self, drag_gesture: DragGesture) {
+        *self.drag_gesture.borrow_mut() = Some(drag_gesture);
+    }
+
+    /// Maybe activate a link in this node or one of its ancestors when it is the target
+    /// of an auxiliary click.
+    fn maybe_activate_link_due_to_auxiliary_click(&self, cx: &mut JSContext, node: &Node) {
+        let no_gc = cx.no_gc();
+        let Some(url) = node
+            .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::Yes)
+            .find_map(|node| {
+                node.downcast::<Element>()
+                    .and_then(|element| element.as_maybe_hyperlink())
+                    .and_then(|hyperlink| hyperlink.full_href_url_for_user_interface())
+            })
+        else {
+            return;
+        };
+        self.open_url_in_new_webview(cx, url);
+    }
+
+    /// Open the URL in a new WebView, if possible.
+    ///
+    /// TODO: This should be sending a referrer and not setting `noopener`.
+    pub(crate) fn open_url_in_new_webview(&self, cx: &mut JSContext, url: ServoUrl) {
+        let Some(browsing_context) = self.window.document_unrooted(cx.no_gc()).browsing_context()
+        else {
+            return;
+        };
+        let (browsing_context, window_open_type) = browsing_context.choose_a_navigable(
+            cx,
+            &browsing_context,
+            &DOMString::from_static("_blank"),
+            true, /* noopener */
+        );
+        let Some(browsing_context) = browsing_context else {
+            return;
+        };
+        assert!(window_open_type != WindowOpenType::ExistingOrNone);
+        let Some(target_document) = browsing_context.document() else {
+            return;
+        };
+
+        let target_window = target_document.window();
+        let target = Trusted::new(target_window);
+        let load_data = LoadData::new_for_new_unrelated_webview(url);
+        let task = task!(open_link_in_new_webview: move |cx| {
+            let window = target.root();
+            let _ = navigate(cx, &window, Some(&*window.Document()), NavigationHistoryBehavior::Replace, false, load_data);
+        });
+        target_document
+            .owner_global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task);
+    }
+
+    fn fire_pointer_event(
+        &self,
+        cx: &mut JSContext,
+        pointer_event: &PointerEvent,
+        target: &EventTarget,
+    ) -> bool {
+        let result = pointer_event.upcast::<Event>().fire(cx, target);
+        Self::light_dismiss_activities(cx, pointer_event, target);
+        result
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#run-light-dismiss-activities>
+    ///
+    /// target is passed explicitly, because it might not be set on event
+    fn light_dismiss_activities(cx: &mut JSContext, event: &PointerEvent, target: &EventTarget) {
+        // Step 1. Run light dismiss open popovers with event.
+        target.light_dismiss_open_popovers(cx, event);
+
+        // Step 2. Run light dismiss open dialogs with event.
+        HTMLDialogElement::light_dismiss_open_dialogs(cx, event, target);
+    }
+}
+
+/// Whether a given [`EmbedderKeyboardEvent`] should trigger a `keypress` event.
+///
+/// From <https://w3c.github.io/uievents/#keypress>:
+/// > If supported by a user agent, this event MUST be dispatched when a key is pressed
+/// > down, if and only if that key normally produces a character value. The keypress event
+/// > type is device dependent and relies on the capabilities of the input devices and how
+/// > they are mapped in the operating system.
+fn keyboard_event_fires_keypress_event(keyboard_event: &EmbedderKeyboardEvent) -> bool {
+    let is_character_value_key = matches!(
+        keyboard_event.event.key,
+        Key::Character(_) | Key::Named(NamedKey::Enter)
+    );
+    keyboard_event.event.state == KeyState::Down &&
+        is_character_value_key &&
+        !keyboard_event.event.is_composing
 }
 
 pub(crate) fn character_to_code(character: char) -> Option<Code> {
@@ -3009,19 +3623,4 @@ pub(crate) fn character_to_code(character: char) -> Option<Code> {
         ' ' => Code::Space,
         _ => return None,
     })
-}
-
-impl Element {
-    /// Find the first inclusive ancestor of this [`Element`] that is not in a UA shadow root.
-    fn inclusive_ancestor_element_in_non_ua_shadow_root(&self) -> DomRoot<Element> {
-        if !self.upcast::<Node>().is_in_ua_widget() {
-            return DomRoot::from_ref(self);
-        }
-        let Some(shadow_root) = self.containing_shadow_root() else {
-            return DomRoot::from_ref(self);
-        };
-        shadow_root
-            .Host()
-            .inclusive_ancestor_element_in_non_ua_shadow_root()
-    }
 }

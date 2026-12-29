@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::StreamId;
-use crate::actor::{Actor, ActorError, ActorRegistry, new_actor_name};
+use crate::actor::{Actor, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name};
 use crate::protocol::{ActorDescription, ClientRequest, Method};
 
 #[derive(Serialize)]
@@ -46,6 +46,14 @@ impl Actor for DeviceActor {
     fn name(&self) -> &str {
         &self.name
     }
+
+    fn scope(&self) -> ActorScope {
+        ActorScope::Server
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Server
+    }
     fn handle_message(
         &self,
         request: ClientRequest,
@@ -62,7 +70,7 @@ impl Actor for DeviceActor {
                         apptype: "servo".to_string(),
                         version: env!("CARGO_PKG_VERSION").to_string(),
                         appbuildid: BUILD_ID.to_string(),
-                        platformversion: "146.0".to_string(),
+                        platformversion: "157.0".to_string(),
                         brand_name: "Servo".to_string(),
                     },
                 };

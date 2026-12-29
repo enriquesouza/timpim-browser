@@ -74,7 +74,9 @@ impl<'a> BackgroundPainter<'a> {
         match get_cyclic(&background.background_clip.0, layer_index) {
             Clip::ContentBox => *fragment_builder.content_rect(),
             Clip::PaddingBox => *fragment_builder.padding_rect(),
-            Clip::BorderBox => fragment_builder.border_rect,
+            Clip::BorderBox | Clip::BorderArea | Clip::Text | Clip::BorderAreaText => {
+                fragment_builder.border_rect
+            },
         }
     }
 
@@ -106,6 +108,9 @@ impl<'a> BackgroundPainter<'a> {
             },
             Clip::BorderBox => {
                 fragment_builder.border_edge_clip(builder, state, force_clip_creation)
+            },
+            Clip::BorderArea | Clip::Text | Clip::BorderAreaText => {
+                unreachable!("Should be disabled behind a pref")
             },
         }
     }
@@ -166,7 +171,7 @@ impl<'a> BackgroundPainter<'a> {
 }
 
 pub(super) fn layout_layer(
-    fragment_builder: &mut super::BuilderForBoxFragment,
+    fragment_builder: &super::BuilderForBoxFragment,
     painter: &BackgroundPainter,
     builder: &mut DisplayListBuilder,
     state: &TraversalState,

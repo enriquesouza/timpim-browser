@@ -2,21 +2,22 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::rc::Rc;
 use std::sync::Arc;
 
 use app_units::Au;
+use paint_api::display_list::TouchAction;
 use servo_base::id::ScrollTreeNodeId;
-use style::values::computed::TextDecorationLine;
 
 use crate::display_list::{
-    ClipId, FragmentTextDecoration, StackingContext, StackingContextFragments,
+    ClipId, ContainerTimingRootChain, ContainerTimingRoots, FragmentTextDecorations,
+    StackingContext, StackingContextFragments,
 };
 use crate::fragment_tree::{
     BoxFragment, BoxFragmentWithStyle, Fragment, FragmentFlags, IFrameFragment, ImageFragment,
-    PositioningFragment, TextFragment,
+    PositioningFragment, Tag, TextFragment,
 };
 use crate::geom::{PhysicalPoint, PhysicalRect};
+use crate::style_ext::ComputedValuesExt;
 
 pub(crate) struct PaintTraversal<'a, Handler: PaintTraversalHandler> {
     handler: &'a mut Handler,
@@ -150,7 +151,19 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             // >  ↪ If root is an inline-level box
             // >     For each line box root is in, paint a box in a line box given root, the
             // >     line box, and canvas.
-            self.traverse_box_in_a_line_box(state, root, true /* at_stacking_context_root */);
+
+            // TODO(mrobinson): This is not actually the real line box, but the content rectangle
+            // of the inline box. The real line box is hard to access when an inline box starts
+            // a stacking container, so we fall back gracefully to this (perhaps smaller) rectangle.
+            // To fix this, we'd need to put the containing line box rectangle on the `StackingContext`
+            // data structure or onto the `TextFragment` itself somehow.
+            let line_box_rect = PhysicalRect::new(inner_state.origin, root.content_rect().size);
+            self.traverse_box_in_a_line_box(
+                state,
+                root,
+                line_box_rect,
+                true, /* at_stacking_context_root */
+            );
         } else if saw_inline_level_or_replaced {
             // >  ↪ Otherwise
             // >    First for root, then for all its in-flow, non-positioned, block-level
@@ -214,6 +227,17 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             },
             Fragment::Box(box_fragment) => {
                 let box_fragment = &box_fragment.with_style();
+
+                // The stacking context tree traversal doesn't descend into collapsed block-level
+                // fragments, so it is important not to do this here either.
+                if box_fragment
+                    .base
+                    .flags
+                    .contains(FragmentFlags::IS_COLLAPSED)
+                {
+                    return false;
+                }
+
                 // If this box establishes a stacking context or stacking container, do not paint
                 // it during this phase. Instead it is painted when the stacking context or container
                 // is processed.
@@ -325,6 +349,16 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                 at_root_of_stacking_context,
             ),
             Fragment::Box(box_fragment) => {
+                // The stacking context tree traversal doesn't descend into collapsed block-level
+                // fragments, so it is important not to do this here either.
+                if box_fragment
+                    .base
+                    .flags
+                    .contains(FragmentFlags::IS_COLLAPSED)
+                {
+                    return;
+                }
+
                 // If this box establishes a stacking context or stacking container, do not paint
                 // it during this phase. Instead it is painted when the stacking context or container
                 // is processed.
@@ -339,8 +373,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
             },
             Fragment::Positioning(positioning_fragment) if positioning_fragment.is_line_box() => {
                 let state = state.push_positioning_fragment(positioning_fragment);
+                let line_box_rect =
+                    PhysicalRect::new(state.origin, positioning_fragment.base.rect().size);
                 for child in &positioning_fragment.children {
-                    self.traverse_fragment_in_a_line_box(&state, child);
+                    self.traverse_fragment_in_a_line_box(&state, child, line_box_rect);
                 }
             },
             Fragment::Positioning(positioning_fragment) => {
@@ -361,23 +397,26 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         }
     }
 
-    fn traverse_fragment_in_a_line_box(&mut self, state: &TraversalState, fragment: &Fragment) {
+    fn traverse_fragment_in_a_line_box(
+        &mut self,
+        state: &TraversalState,
+        fragment: &Fragment,
+        line_box_rect: PhysicalRect<Au>,
+    ) {
         match fragment {
-            Fragment::LayoutRoot(layout_root_fragment) => {
-                self.traverse_fragment_in_a_line_box(state, &layout_root_fragment.inner())
-            },
+            Fragment::LayoutRoot(layout_root_fragment) => self.traverse_fragment_in_a_line_box(
+                state,
+                &layout_root_fragment.inner(),
+                line_box_rect,
+            ),
             Fragment::Box(box_fragment) => self.traverse_box_in_a_line_box(
                 state,
                 &box_fragment.with_style(),
+                line_box_rect,
                 false, /* at_stacking_context_root */
             ),
             Fragment::Text(text_fragment) => {
-                // This containing block is wrong and should use the size from the parent
-                // positioning context.
-                let containing_block =
-                    PhysicalRect::new(state.origin, text_fragment.base.rect().size);
-                self.handler
-                    .visit_text(state, containing_block, text_fragment);
+                self.handler.visit_text(state, line_box_rect, text_fragment);
             },
             Fragment::AbsoluteOrFixedPositionedPlaceholder(..) | Fragment::Float(..) => {},
             Fragment::Positioning(..) => {
@@ -394,6 +433,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         &mut self,
         state: &TraversalState,
         box_fragment: &BoxFragmentWithStyle<'_>,
+        line_box_rect: PhysicalRect<Au>,
         at_stacking_context_root: bool,
     ) {
         // If this box establishes a stacking context or stacking container, do not paint
@@ -439,7 +479,7 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         } else {
             let state = state.push_box_fragment(box_fragment);
             for child in &box_fragment.children {
-                self.traverse_fragment_in_a_line_box(&state, child);
+                self.traverse_fragment_in_a_line_box(&state, child, line_box_rect);
             }
         }
     }
@@ -513,7 +553,7 @@ pub(crate) trait PaintTraversalHandler {
     fn visit_text(
         &mut self,
         state: &TraversalState,
-        containing_block: PhysicalRect<Au>,
+        line_box_rect: PhysicalRect<Au>,
         fragment: &Arc<TextFragment>,
     );
     fn visit_positioning(&mut self, _state: &TraversalState, _fragment: &Arc<PositioningFragment>) {
@@ -529,64 +569,89 @@ pub(crate) trait PaintTraversalHandler {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct TraversalState {
     pub spatial_id: ScrollTreeNodeId,
     pub clip_id: ClipId,
     pub origin: PhysicalPoint<Au>,
-    pub text_decorations: Rc<Vec<FragmentTextDecoration>>,
+    pub text_decorations: FragmentTextDecorations,
+    /// The product of the used opacity of the fragments visited.
+    pub accumulated_opacity: f32,
+    /// <https://www.w3.org/TR/paint-timing/#sec-modifications-dom>:
+    ///
+    /// The tag of the nearest ancestor box that determines the containing block of
+    /// text, used to group text fragments for LCP.
+    pub containing_element_tag: Option<Tag>,
+    /// The Container Timing roots enclosing this point in the traversal, nearest first.
+    /// Note that this does not include the box currently being visited, see
+    /// [`Self::container_timing_roots_including`].
+    pub container_timing_roots: ContainerTimingRoots,
+    /// The `touch-action` restriction that applies to this fragment's children:
+    /// the intersection of the values of the boxes above it, restarting at the
+    /// nearest box that can be panned by touch.
+    pub touch_action: TouchAction,
+}
+
+impl Default for TraversalState {
+    fn default() -> Self {
+        Self {
+            spatial_id: Default::default(),
+            clip_id: Default::default(),
+            origin: Default::default(),
+            text_decorations: Default::default(),
+            accumulated_opacity: 1.0,
+            containing_element_tag: Default::default(),
+            container_timing_roots: Default::default(),
+            touch_action: TouchAction::Auto,
+        }
+    }
 }
 
 impl TraversalState {
     pub(crate) fn push_box_fragment(&self, box_fragment: &BoxFragmentWithStyle<'_>) -> Self {
         let style = box_fragment.style();
-
-        // Text decorations are not propagated to atomic inline-level descendants.
-        // From https://drafts.csswg.org/css2/#lining-striking-props:
-        //
-        // > Note that text decorations are not propagated to floating and absolutely
-        // > positioned descendants, nor to the contents of atomic inline-level descendants
-        // > such as inline blocks and inline tables.
-        //
-        // Also do not propagate text decorations to floats or replaced content.
-        let mut propagated_text_decorations = self.text_decorations.clone();
-        if box_fragment.is_atomic_inline_level() ||
-            box_fragment.base.flags.contains(
-                FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER | FragmentFlags::IS_REPLACED,
-            )
-        {
-            propagated_text_decorations = Default::default();
-        }
-
-        let text_decorations = match &style.get_text().text_decoration_line {
-            &TextDecorationLine::NONE => propagated_text_decorations,
-            line => {
-                let mut new_vector = (*propagated_text_decorations).clone();
-                let color = &style.get_inherited_text().color;
-                new_vector.push(FragmentTextDecoration {
-                    line: *line,
-                    color: style
-                        .clone_text_decoration_color()
-                        .resolve_to_absolute(color),
-                    style: style.clone_text_decoration_style(),
-                });
-                Rc::new(new_vector)
-            },
-        };
-
         Self {
             origin: self.origin + box_fragment.content_rect().origin.to_vector(),
             spatial_id: box_fragment
                 .generated_scroll_tree_node_id()
                 .unwrap_or(self.spatial_id),
             clip_id: box_fragment.generated_clip_id().unwrap_or(self.clip_id),
-            text_decorations,
+            text_decorations: self.text_decorations.for_child(box_fragment),
+            accumulated_opacity: self.accumulated_opacity * style.slow_clone_opacity(),
+            container_timing_roots: self.container_timing_roots_including(box_fragment),
+            touch_action: style.effective_touch_action(box_fragment.base.flags, self.touch_action),
+            // From <https://www.w3.org/TR/paint-timing/#sec-modifications-dom>:
+            // > Let element be the Element which determines the containing block of text.
+            // > Append text to element’s set of owned text nodes.
+            //
+            // In the following cases this box establishes its own containing block,
+            // so use its tag:
+            // - Non-inline box
+            // - Style establishes a containing block
+            containing_element_tag: if !box_fragment.is_inline_box() ||
+                style.establishes_containing_block_for_absolute_descendants(
+                    box_fragment.base.flags,
+                ) {
+                box_fragment.base.tag.or(self.containing_element_tag)
+            } else {
+                self.containing_element_tag
+            },
         }
+    }
+
+    /// The Container Timing roots that apply to the given box fragment, which is visited
+    /// with this state, including the fragment itself if it is a root.
+    pub(crate) fn container_timing_roots_including(
+        &self,
+        box_fragment: &BoxFragment,
+    ) -> ContainerTimingRoots {
+        ContainerTimingRootChain::for_contents_of(&self.container_timing_roots, &box_fragment.base)
     }
 
     pub(crate) fn without_text_decorations(&self) -> Self {
         Self {
             text_decorations: Default::default(),
+            container_timing_roots: self.container_timing_roots.clone(),
             ..*self
         }
     }
@@ -600,6 +665,11 @@ impl TraversalState {
             spatial_id: self.spatial_id,
             clip_id: self.clip_id,
             text_decorations: self.text_decorations.clone(),
+            accumulated_opacity: self.accumulated_opacity *
+                positioning_fragment.style.borrow().slow_clone_opacity(),
+            containing_element_tag: self.containing_element_tag,
+            container_timing_roots: self.container_timing_roots.clone(),
+            touch_action: self.touch_action,
         }
     }
 
@@ -609,6 +679,15 @@ impl TraversalState {
             spatial_id: stacking_context.scroll_tree_node_id,
             clip_id: stacking_context.clip_id,
             text_decorations: stacking_context.text_decorations.clone(),
+            accumulated_opacity: self.accumulated_opacity *
+                stacking_context
+                    .fragment()
+                    .map_or(1.0, |fragment| fragment.style().slow_clone_opacity()),
+            containing_element_tag: self.containing_element_tag,
+            container_timing_roots: stacking_context.container_timing_roots.clone(),
+            // Paint order differs from tree order, so this value was captured while
+            // building the stacking context tree, which walks the box tree.
+            touch_action: stacking_context.touch_action,
         }
     }
 }

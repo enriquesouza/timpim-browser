@@ -19,6 +19,7 @@ gamepad = []
 [dependencies]
 accesskit = { workspace = true }
 bitflags = { workspace = true }
+bytes = { workspace = true }
 content-security-policy = { workspace = true }
 cookie = { workspace = true }
 crossbeam-channel = { workspace = true }
@@ -44,3 +45,6 @@ url = { workspace = true }
 uuid = { workspace = true }
 webdriver = { workspace = true }
 webrender_api = { workspace = true }
+
+[lints]
+workspace = true

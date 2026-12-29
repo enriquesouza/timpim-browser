@@ -7,7 +7,7 @@ use euclid::default::{Size2D, Transform2D};
 use js::context::JSContext;
 use pixels::{SharedSnapshot, Snapshot};
 use script_bindings::cell::DomRefCell;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_canvas_traits::canvas::{FillOrStrokeStyle, RepetitionStyle, SurfaceStyle};
 
 use crate::dom::bindings::codegen::Bindings::CanvasRenderingContext2DBinding::CanvasPatternMethods;
@@ -49,7 +49,7 @@ impl CanvasPattern {
 
         CanvasPattern {
             reflector_: Reflector::new(),
-            surface_data: surface_data.to_shared(),
+            surface_data: surface_data.into_shared(),
             surface_size,
             repeat_x: x,
             repeat_y: y,
@@ -58,14 +58,15 @@ impl CanvasPattern {
         }
     }
     pub(crate) fn new(
-        global: &GlobalScope,
         cx: &mut JSContext,
+        global: &GlobalScope,
         surface_data: Snapshot,
         surface_size: Size2D<u32>,
         repeat: RepetitionStyle,
         origin_clean: bool,
     ) -> DomRoot<CanvasPattern> {
-        reflect_dom_object_with_cx(
+        reflect_dom_object(
+            cx,
             Box::new(CanvasPattern::new_inherited(
                 surface_data,
                 surface_size,
@@ -73,7 +74,6 @@ impl CanvasPattern {
                 origin_clean,
             )),
             global,
-            cx,
         )
     }
     pub(crate) fn origin_is_clean(&self) -> bool {

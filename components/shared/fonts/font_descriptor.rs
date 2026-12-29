@@ -7,14 +7,16 @@ use std::ops::{Deref, RangeInclusive};
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 use style::computed_values::font_optical_sizing::T as FontOpticalSizing;
-use style::computed_values::font_variant_caps;
+use style::computed_values::font_variant_caps::T as FontVariantCaps;
 use style::font_face::{
-    ComputedFontStretchRange, ComputedFontStyleDescriptor, ComputedFontWeightRange, Descriptors,
-    FontStretchRange, FontStyle as FontFaceStyle, FontWeightRange,
+    ComputedFontStyleRange, ComputedFontWeightRange, ComputedFontWidthRange, Descriptors,
+    FontStyleRange, FontWeightRange, FontWidthRange,
 };
 use style::properties::style_structs::Font as FontStyleStruct;
 use style::stylesheets::FontFaceRule;
-use style::values::computed::{Au, FontStretch, FontStyle, FontSynthesis, FontWeight};
+use style::values::computed::{
+    Au, FontStyle, FontSynthesis, FontSynthesisStyle, FontWeight, FontWidth,
+};
 use webrender_api::FontVariation;
 
 /// `FontDescriptor` describes the parameters of a `Font`. It represents rendering a given font
@@ -24,12 +26,17 @@ use webrender_api::FontVariation;
 #[derive(Clone, Debug, Deserialize, Hash, MallocSizeOf, PartialEq, Serialize)]
 pub struct FontDescriptor {
     pub weight: FontWeight,
-    pub stretch: FontStretch,
+    pub width: FontWidth,
     pub style: FontStyle,
-    pub variant: font_variant_caps::T,
+    pub variant: FontVariantCaps,
     pub pt_size: Au,
+    /// The value of the `@font-variation-settings` property.
+    ///
+    /// This does not include synthesized variations from `font-style`, `font-stretch` etc.
     pub variation_settings: Vec<FontVariation>,
     pub synthesis_weight: FontSynthesis,
+    pub synthesis_style: FontSynthesisStyle,
+    pub synthesis_small_caps: FontSynthesis,
     pub optical_sizing: FontOpticalSizing,
 }
 
@@ -37,9 +44,8 @@ impl Eq for FontDescriptor {}
 
 impl<'a> From<&'a FontStyleStruct> for FontDescriptor {
     fn from(style: &'a FontStyleStruct) -> Self {
-        let variation_settings = style
-            .clone_font_variation_settings()
-            .0
+        let variation_settings = &style.font_variation_settings.0;
+        let variation_settings = variation_settings
             .into_iter()
             .map(|setting| FontVariation {
                 tag: setting.tag.0,
@@ -48,22 +54,15 @@ impl<'a> From<&'a FontStyleStruct> for FontDescriptor {
             .collect();
         FontDescriptor {
             weight: style.font_weight,
-            stretch: style.font_stretch,
+            width: style.font_width,
             style: style.font_style,
             variant: style.font_variant_caps,
             pt_size: Au::from_f32_px(style.font_size.computed_size().px()),
             variation_settings,
-            synthesis_weight: style.clone_font_synthesis_weight(),
-            optical_sizing: style.clone_font_optical_sizing(),
-        }
-    }
-}
-
-impl FontDescriptor {
-    pub fn with_variation_settings(&self, variation_settings: Vec<FontVariation>) -> Self {
-        FontDescriptor {
-            variation_settings,
-            ..*self
+            synthesis_weight: style.font_synthesis_weight,
+            synthesis_style: style.font_synthesis_style,
+            synthesis_small_caps: style.font_synthesis_small_caps,
+            optical_sizing: style.font_optical_sizing,
         }
     }
 }
@@ -73,12 +72,12 @@ impl FontDescriptor {
 /// from the given font data used as the source of the `@font-face` rule. If values
 /// like weight, stretch, and style are not specified they are initialized based
 /// on the contents of the font itself.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
 pub struct CSSFontFaceDescriptors {
     pub family_name: LowercaseFontFamilyName,
     pub weight: Option<ComputedFontWeightRange>,
-    pub stretch: Option<ComputedFontStretchRange>,
-    pub style: Option<ComputedFontStyleDescriptor>,
+    pub width: Option<ComputedFontWidthRange>,
+    pub style: Option<ComputedFontStyleRange>,
     pub unicode_range: Option<Vec<RangeInclusive<u32>>>,
 }
 
@@ -103,14 +102,14 @@ impl From<&Descriptors> for CSSFontFaceDescriptors {
             .font_weight
             .as_ref()
             .and_then(FontWeightRange::compute);
-        let stretch = descriptors
-            .font_stretch
+        let width = descriptors
+            .font_width
             .as_ref()
-            .and_then(FontStretchRange::compute);
+            .and_then(FontWidthRange::compute);
         let style = descriptors
             .font_style
             .as_ref()
-            .and_then(FontFaceStyle::compute);
+            .and_then(FontStyleRange::compute);
         let unicode_range = descriptors
             .unicode_range
             .as_ref()
@@ -119,7 +118,7 @@ impl From<&Descriptors> for CSSFontFaceDescriptors {
         CSSFontFaceDescriptors {
             family_name: family_name.into(),
             weight,
-            stretch,
+            width,
             style,
             unicode_range,
         }

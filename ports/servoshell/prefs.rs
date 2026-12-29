@@ -33,6 +33,7 @@ use crate::VERSION;
 /// [experimental features documentation](https://book.servo.org/design-documentation/experimental-features.html).
 pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "dom_async_clipboard_enabled",
+    "dom_entries_api_enabled",
     "dom_exec_command_enabled",
     "dom_fontface_enabled",
     "dom_indexeddb_enabled",
@@ -45,11 +46,14 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "dom_storage_manager_api_enabled",
     "dom_webgl2_enabled",
     "dom_webgpu_enabled",
-    "layout_css_attr_enabled",
-    "layout_columns_enabled",
-    "layout_container_queries_enabled",
-    "layout_grid_enabled",
-    "layout_variable_fonts_enabled",
+    "layout_css_aspect_ratio_enabled",
+    "layout_css_backdrop_filter_enabled",
+    "layout_css_columns_enabled",
+    "layout_css_container_queries_enabled",
+    "layout_css_ellipse_corners_enabled",
+    "layout_css_font_variations_enabled",
+    "layout_css_writing_mode_enabled",
+    "largest_contentful_paint_enabled",
 ];
 
 #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
@@ -105,6 +109,12 @@ pub(crate) struct ServoShellPreferences {
     /// Log also to a file
     #[cfg(target_env = "ohos")]
     pub log_to_file: bool,
+    /// Enable memory output if tracing is enabled.
+    #[allow(unused)]
+    pub memory_output: bool,
+    /// Whether to check the SQL implementation used for storage at startup.
+    #[cfg(feature = "storage-sql-conformance")]
+    pub check_storage_sql_conformance: bool,
 }
 
 impl Default for ServoShellPreferences {
@@ -131,46 +141,43 @@ impl Default for ServoShellPreferences {
             #[cfg(target_env = "ohos")]
             log_to_file: false,
             experimental_preferences_enabled: false,
+            memory_output: false,
+            #[cfg(feature = "storage-sql-conformance")]
+            check_storage_sql_conformance: false,
         }
     }
 }
 
-#[cfg(all(
-    unix,
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "android"),
-    not(target_env = "ohos")
-))]
-pub fn default_config_dir() -> Option<PathBuf> {
-    let mut config_dir = ::dirs::config_dir().unwrap();
-    config_dir.push("servo");
-    config_dir.push("default");
-    Some(config_dir)
+#[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
+pub fn default_config_directory() -> Option<PathBuf> {
+    Some(::dirs::config_dir()?.join("servoshell"))
 }
 
-/// Overrides the default preference dir
+#[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
+pub fn default_storage_directory() -> Option<PathBuf> {
+    Some(::dirs::data_local_dir()?.join("servoshell"))
+}
+
+#[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
+pub fn default_cache_directory() -> Option<PathBuf> {
+    Some(::dirs::cache_dir()?.join("servoshell"))
+}
+
+/// The default application files directory for Android and OHOS, which use the same directory for
+/// configuration, cache, and storage.
 #[cfg(any(target_os = "android", target_env = "ohos"))]
-pub(crate) static DEFAULT_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
+pub(crate) static APPLICATION_FILES_DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
 #[cfg(any(target_os = "android", target_env = "ohos"))]
-pub fn default_config_dir() -> Option<PathBuf> {
-    DEFAULT_CONFIG_DIR.get().cloned()
+pub fn default_config_directory() -> Option<PathBuf> {
+    APPLICATION_FILES_DIRECTORY.get().cloned()
 }
-
-#[cfg(target_os = "macos")]
-pub fn default_config_dir() -> Option<PathBuf> {
-    // FIXME: use `config_dir()` ($HOME/Library/Preferences)
-    // instead of `data_dir()` ($HOME/Library/Application Support) ?
-    let mut config_dir = ::dirs::data_dir().unwrap();
-    config_dir.push("Servo");
-    Some(config_dir)
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub fn default_storage_directory() -> Option<PathBuf> {
+    APPLICATION_FILES_DIRECTORY.get().cloned()
 }
-
-#[cfg(target_os = "windows")]
-pub fn default_config_dir() -> Option<PathBuf> {
-    let mut config_dir = ::dirs::config_dir().unwrap();
-    config_dir.push("Servo");
-    Some(config_dir)
+#[cfg(any(target_os = "android", target_env = "ohos"))]
+pub fn default_cache_directory() -> Option<PathBuf> {
+    APPLICATION_FILES_DIRECTORY.get().cloned()
 }
 
 /// Get a Servo [`Preferences`] to use when initializing Servo by first reading the user
@@ -201,6 +208,8 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
     for pref_file_path in prefs_files.iter() {
         apply_preferences(&mut preferences, read_prefs_file(pref_file_path))
     }
+
+    preferences.embedder_name = "servoshell".into();
 
     preferences
 }
@@ -372,6 +381,10 @@ fn map_debug_options(arg: String) -> Vec<String> {
     arg.split(',').map(|s| s.to_owned()).collect()
 }
 
+fn unminification_output_directory() -> Option<PathBuf> {
+    Some(std::env::current_dir().ok()?.join("unminified"))
+}
+
 #[derive(Bpaf, Clone, Debug)]
 #[bpaf(options, version(VERSION), usage("servoshell [OPTIONS] URL"))]
 // Newlines in comments are intentional to have the right formatting for the help message.
@@ -394,10 +407,6 @@ struct CmdArgs {
     #[bpaf(argument("~/.config/servo"))]
     config_dir: Option<PathBuf>,
 
-    /// Use temporary storage (data on disk will not persist across restarts).
-    #[bpaf(long)]
-    temporary_storage: bool,
-
     ///
     ///  Run as a content process and connect to the given pipe.
     #[bpaf(argument("servo-ipc-channel.abcdefg"))]
@@ -407,7 +416,7 @@ struct CmdArgs {
     ///  A comma-separated string of debug options. Pass help to show available options.
     #[bpaf(
         short('Z'),
-        argument("layout_grid_enabled=true,dom_async_clipboard_enabled"),
+        argument("style-tree,flow-tree"),
         long,
         map(map_debug_options),
         fallback(vec![])
@@ -427,6 +436,10 @@ struct CmdArgs {
     ///  Whether or not to enable experimental web platform features.
     #[bpaf(long)]
     enable_experimental_web_platform_features: bool,
+
+    /// Check the storage SQL provider conformance at startup.
+    #[bpaf(long)]
+    check_storage_sql_conformance: bool,
 
     // Exit after Servo has loaded the page and detected a stable output image.
     #[bpaf(short('x'), long)]
@@ -457,7 +470,7 @@ struct CmdArgs {
 
     /// Number of threads to use for layout.
     #[bpaf(short('y'), long, argument("1"))]
-    layout_threads: Option<i64>,
+    layout_threads: Option<u64>,
 
     ///
     ///  Directory root with unminified scripts.
@@ -473,6 +486,10 @@ struct CmdArgs {
     /// Also log to a file (/data/app/el2/100/base/org.servo.servo/cache/servo.log).
     #[bpaf(long)]
     log_to_file: bool,
+
+    /// Should we output memory stats after a page load. Only useful if tracing is enabled
+    #[bpaf(long)]
+    memory_output: bool,
 
     /// Run in multiprocess mode.
     #[bpaf(short('M'), long)]
@@ -533,6 +550,9 @@ struct CmdArgs {
     #[bpaf(long("simulate-touch-events"))]
     simulate_touch_events: bool,
 
+    /// Use temporary storage (data on disk will not persist across restarts).
+    #[bpaf(long)]
+    temporary_storage: bool,
     /// Define a custom filter for traces. Overrides `SERVO_TRACING` if set.
     #[bpaf(long("tracing-filter"), argument("FILTER"))]
     tracing_filter: Option<String>,
@@ -584,6 +604,7 @@ fn update_preferences_from_command_line_arguments(
     preferences: &mut Preferences,
     cmd_args: &CmdArgs,
 ) {
+    #[cfg(feature = "devtools")]
     if let Some(listen_address) = &cmd_args.devtools {
         preferences.devtools_server_enabled = true;
         preferences.devtools_server_listen_address = listen_address.clone();
@@ -670,23 +691,29 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         return ArgumentParsingResult::ContentProcess(content_process);
     }
 
-    let config_dir = cmd_args
+    let config_directory = cmd_args
         .config_dir
         .clone()
-        .or_else(default_config_dir)
+        .or_else(default_config_directory)
         .inspect(|config_dir| {
             if !config_dir.exists() {
                 fs::create_dir_all(config_dir).expect("Could not create config_dir");
             }
         });
+    let mut preferences = get_preferences(&cmd_args.prefs_file, &config_directory);
+
     let temporary_storage = cmd_args.temporary_storage;
+    let (storage_directory, cache_directory) = if !temporary_storage {
+        (default_storage_directory(), default_cache_directory())
+    } else {
+        (None, None)
+    };
+
     if let Some(ref time_profiler_trace_path) = cmd_args.profiler_trace_path {
         let mut path = PathBuf::from(time_profiler_trace_path);
         path.pop();
         fs::create_dir_all(&path).expect("Error in creating profiler trace path");
     }
-
-    let mut preferences = get_preferences(&cmd_args.prefs_file, &config_dir);
 
     update_preferences_from_command_line_arguments(&mut preferences, &cmd_args);
 
@@ -704,6 +731,17 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         .map_or(default_window_size, |screen_size_override| {
             default_window_size.min(screen_size_override)
         });
+
+    #[cfg(not(all(feature = "tracing", feature = "tracing-hitrace")))]
+    if cmd_args.memory_output {
+        log::error!("Memory reporting only works with tracing and tracing-hitrace enabled.");
+    }
+
+    if cmd_args.check_storage_sql_conformance && !cfg!(feature = "storage-sql-conformance") {
+        log::error!("--check-storage-sql-conformance needs the `storage-sql-conformance` feature");
+        eprintln!("--check-storage-sql-conformance needs the `storage-sql-conformance` feature");
+        return ArgumentParsingResult::ErrorParsing;
+    }
 
     let servoshell_preferences = ServoShellPreferences {
         url: Some(cmd_args.url),
@@ -727,12 +765,20 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         }),
         #[cfg(target_env = "ohos")]
         log_to_file: cmd_args.log_to_file,
+        memory_output: cmd_args.memory_output,
+        #[cfg(feature = "storage-sql-conformance")]
+        check_storage_sql_conformance: cmd_args.check_storage_sql_conformance,
         ..Default::default()
     };
 
     let Ok(debug_options) = parse_diagnostics_logging(cmd_args.debug) else {
         return ArgumentParsingResult::ErrorParsing;
     };
+
+    #[cfg(not(feature = "multiprocess"))]
+    if cmd_args.multiprocess || cmd_args.force_ipc {
+        log::error!("IPC was disabled at compile time. IPC and multiprocess modes are disabled");
+    }
 
     let opts = Opts {
         debug: debug_options,
@@ -746,8 +792,8 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         sandbox: cmd_args.sandbox,
         random_pipeline_closure_probability: cmd_args.random_pipeline_closure_probability,
         random_pipeline_closure_seed: cmd_args.random_pipeline_closure_seed,
-        config_dir,
-        temporary_storage,
+        storage_directory,
+        cache_directory,
         shaders_path: cmd_args.shaders,
         certificate_path: cmd_args
             .certificate_path
@@ -755,10 +801,11 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         host_file: cmd_args.host_file,
         ignore_certificate_errors: cmd_args.ignore_certificate_errors,
         unminify_js: cmd_args.unminify_js,
-        local_script_source: cmd_args
+        unminify_css: cmd_args.unminify_css,
+        unminification_output_directory: unminification_output_directory(),
+        local_script_source_override: cmd_args
             .local_script_source
             .map(|p| p.to_string_lossy().into_owned()),
-        unminify_css: cmd_args.unminify_css,
         force_ipc: cmd_args.force_ipc,
     };
 
@@ -855,7 +902,7 @@ fn test_invalid_prefs_from_command_line_panics() {
 #[test]
 fn test_create_prefs_map() {
     let json_str = "{
-        \"layout.writing-mode.enabled\": true,
+        \"layout.css.writing-mode.enabled\": true,
         \"network.mime.sniff\": false,
         \"shell.homepage\": \"https://servo.org\"
     }";
@@ -900,6 +947,27 @@ fn test_profiling_args() {
         test_parse("-p foo.txt").0.time_profiling.unwrap(),
         OutputOptions::FileName(String::from("foo.txt"))
     );
+}
+
+#[cfg(feature = "storage-sql-conformance")]
+#[test]
+fn test_check_storage_sql_conformance_flag() {
+    assert!(!test_parse("").2.check_storage_sql_conformance);
+    assert!(
+        test_parse("--check-storage-sql-conformance")
+            .2
+            .check_storage_sql_conformance
+    );
+}
+
+#[cfg(not(feature = "storage-sql-conformance"))]
+#[test]
+fn test_check_storage_sql_conformance_flag_needs_the_feature() {
+    let args = ["--check-storage-sql-conformance"];
+    assert!(matches!(
+        parse_command_line_arguments(args.as_slice()),
+        ArgumentParsingResult::ErrorParsing
+    ));
 }
 
 #[test]

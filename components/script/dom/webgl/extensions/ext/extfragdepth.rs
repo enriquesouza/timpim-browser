@@ -4,10 +4,10 @@
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
+use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_canvas_traits::webgl::{WebGLSLVersion, WebGLVersion};
 
-use super::{WebGLExtension, WebGLExtensionSpec, WebGLExtensions};
+use super::{WebGLExtension, WebGLExtensionAvailability, WebGLExtensions};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::webgl::webglrenderingcontext::WebGLRenderingContext;
@@ -29,11 +29,11 @@ impl WebGLExtension for EXTFragDepth {
     type Extension = Self;
 
     fn new(cx: &mut JSContext, ctx: &WebGLRenderingContext) -> DomRoot<Self> {
-        reflect_dom_object_with_cx(Box::new(Self::new_inherited()), &*ctx.global(), cx)
+        reflect_dom_object(cx, Box::new(Self::new_inherited()), &*ctx.global())
     }
 
-    fn spec() -> WebGLExtensionSpec {
-        WebGLExtensionSpec::Specific(WebGLVersion::WebGL1)
+    fn availability() -> WebGLExtensionAvailability {
+        WebGLExtensionAvailability::Specific(WebGLVersion::WebGL1)
     }
 
     fn is_supported(ext: &WebGLExtensions) -> bool {

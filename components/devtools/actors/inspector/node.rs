@@ -18,7 +18,8 @@ use serde_json::{self, Map, Value};
 use servo_base::generic_channel;
 
 use crate::actor::{
-    Actor, ActorEncode, ActorError, ActorRegistry, DowncastableActorArc, new_actor_name,
+    Actor, ActorEncode, ActorError, ActorRegistry, ActorScope, DowncastableActorArc,
+    MemoryCategory, new_actor_name,
 };
 use crate::actors::inspector::walker::WalkerActor;
 use crate::protocol::ClientRequest;
@@ -64,6 +65,12 @@ struct GetUniqueSelectorReply {
 struct GetXPathReply {
     from: String,
     value: String,
+}
+
+#[derive(Serialize)]
+struct GetBackgroundColorReply {
+    from: String,
+    value: Vec<f32>,
 }
 
 #[derive(Clone, Serialize)]
@@ -132,6 +139,7 @@ pub(crate) struct NodeActorMsg {
 #[derive(MallocSizeOf)]
 pub(crate) struct NodeActor {
     name: String,
+    scope: ActorScope,
     pub walker_name: String,
     pub style_rules: AtomicRefCell<HashMap<MatchedRule, String>>,
     node_info: AtomicRefCell<NodeInfo>,
@@ -142,12 +150,24 @@ impl Actor for NodeActor {
         &self.name
     }
 
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Inspector
+    }
+
+    fn is_client_session_actor(&self) -> bool {
+        true
+    }
+
     /// The node actor can handle the following messages:
     ///
     /// - `modifyAttributes`: Asks the script to change a value in the attribute of the
     ///   corresponding node
     ///
-    /// - `getUniqueSelector`: Returns the display name of this node
+    /// - `getUniqueSelector`: Returns a unique css selector for the node
     fn handle_message(
         &self,
         request: ClientRequest,
@@ -215,17 +235,18 @@ impl Actor for NodeActor {
             "getUniqueSelector" => {
                 let (tx, rx) = generic_channel::channel().unwrap();
                 script_chan
-                    .send(DevtoolScriptControlMsg::GetDocumentElement(pipeline_id, tx))
-                    .unwrap();
-                let node_info = rx
-                    .recv()
-                    .map_err(|_| ActorError::Internal)?
-                    .ok_or(ActorError::Internal)?;
+                    .send(DevtoolScriptControlMsg::GetUniqueSelector(
+                        pipeline_id,
+                        registry.actor_to_script(self.name().into()),
+                        tx,
+                    ))
+                    .map_err(|_| ActorError::Internal)?;
 
-                self.update(node_info);
+                let selector = rx.recv().map_err(|_| ActorError::Internal)?;
+
                 let msg = GetUniqueSelectorReply {
                     from: self.name().into(),
-                    value: self.node_info.borrow().node_name.to_lowercase(),
+                    value: selector,
                 };
                 request.reply_final(&msg)?
             },
@@ -252,6 +273,29 @@ impl Actor for NodeActor {
                 };
                 request.reply_final(&msg)?
             },
+            "getBackgroundColor" => {
+                let target = msg
+                    .get("to")
+                    .ok_or(ActorError::MissingParameter)?
+                    .as_str()
+                    .ok_or(ActorError::BadParameterType)?;
+
+                let (tx, rx) = generic_channel::channel().unwrap();
+                script_chan
+                    .send(DevtoolScriptControlMsg::GetBackgroundColor(
+                        pipeline_id,
+                        registry.actor_to_script(target.to_owned()),
+                        tx,
+                    ))
+                    .map_err(|_| ActorError::Internal)?;
+
+                let background_color = rx.recv().map_err(|_| ActorError::Internal)?;
+                let msg = GetBackgroundColorReply {
+                    from: self.name().into(),
+                    value: background_color,
+                };
+                request.reply_final(&msg)?
+            },
 
             _ => return Err(ActorError::UnrecognizedPacketType),
         };
@@ -262,6 +306,7 @@ impl Actor for NodeActor {
 impl NodeActor {
     pub fn register_or_update(
         registry: &ActorRegistry,
+        scope: ActorScope,
         walker_name: &str,
         node_info: NodeInfo,
     ) -> DowncastableActorArc<Self> {
@@ -273,6 +318,7 @@ impl NodeActor {
 
             let actor = Self {
                 name,
+                scope,
                 walker_name: walker_name.into(),
                 style_rules: AtomicRefCell::new(HashMap::new()),
                 node_info: AtomicRefCell::new(node_info),
@@ -331,7 +377,8 @@ impl ActorEncode<NodeActorMsg> for NodeActor {
             let mut children = rx.recv().ok()??;
 
             let child = children.pop()?;
-            let node_actor = NodeActor::register_or_update(registry, &self.walker_name, child);
+            let node_actor =
+                NodeActor::register_or_update(registry, self.scope, &self.walker_name, child);
             let msg = node_actor.encode(registry);
 
             // If the node child is not a text node, do not represent it inline.
@@ -392,7 +439,7 @@ impl From<EventListenerInfo> for DevtoolsEventListenerInfo {
             handler: "todo".to_owned(),
             capturing: event_listener_info.capturing,
             origin: "todo".to_owned(),
-            tags: "".to_owned(),
+            tags: String::new(),
             hide: Value::Object(Default::default()),
             native: false,
             source_actor: "todo".to_owned(),

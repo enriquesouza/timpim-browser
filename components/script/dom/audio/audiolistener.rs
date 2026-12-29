@@ -2,12 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::f32;
-
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_cx};
-use servo_media::audio::node::AudioNodeType;
+use script_bindings::reflector::{Reflector, reflect_dom_object};
+use servo_media::audio::audio_node::AudioNodeType;
 use servo_media::audio::param::{ParamDir, ParamType};
 
 use crate::dom::audio::audioparam::AudioParam;
@@ -43,6 +41,7 @@ impl AudioListener {
     ) -> AudioListener {
         let node = context.listener();
 
+        // <https://webaudio.github.io/web-audio-api/#dom-audiolistener-positionx>
         let position_x = AudioParam::new(
             cx,
             window,
@@ -55,6 +54,7 @@ impl AudioListener {
             f32::MIN, // min value
             f32::MAX, // max value
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-audiolistener-positiony>
         let position_y = AudioParam::new(
             cx,
             window,
@@ -67,6 +67,7 @@ impl AudioListener {
             f32::MIN, // min value
             f32::MAX, // max value
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-audiolistener-positionz>
         let position_z = AudioParam::new(
             cx,
             window,
@@ -79,6 +80,7 @@ impl AudioListener {
             f32::MIN, // min value
             f32::MAX, // max value
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-audiolistener-forwardx>
         let forward_x = AudioParam::new(
             cx,
             window,
@@ -91,6 +93,7 @@ impl AudioListener {
             f32::MIN, // min value
             f32::MAX, // max value
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-audiolistener-forwardy>
         let forward_y = AudioParam::new(
             cx,
             window,
@@ -103,6 +106,7 @@ impl AudioListener {
             f32::MIN, // min value
             f32::MAX, // max value
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-audiolistener-forwardz>
         let forward_z = AudioParam::new(
             cx,
             window,
@@ -115,6 +119,7 @@ impl AudioListener {
             f32::MIN, // min value
             f32::MAX, // max value
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-audiolistener-upx>
         let up_x = AudioParam::new(
             cx,
             window,
@@ -127,6 +132,7 @@ impl AudioListener {
             f32::MIN, // min value
             f32::MAX, // max value
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-audiolistener-upy>
         let up_y = AudioParam::new(
             cx,
             window,
@@ -139,6 +145,7 @@ impl AudioListener {
             f32::MIN, // min value
             f32::MAX, // max value
         );
+        // <https://webaudio.github.io/web-audio-api/#dom-audiolistener-upz>
         let up_z = AudioParam::new(
             cx,
             window,
@@ -173,7 +180,7 @@ impl AudioListener {
         context: &BaseAudioContext,
     ) -> DomRoot<AudioListener> {
         let node = AudioListener::new_inherited(cx, window, context);
-        reflect_dom_object_with_cx(Box::new(node), window, cx)
+        reflect_dom_object(cx, Box::new(node), window)
     }
 }
 
@@ -228,12 +235,12 @@ impl AudioListenerMethods<crate::DomTypeHolder> for AudioListener {
         yUp: Finite<f32>,
         zUp: Finite<f32>,
     ) -> Fallible<DomRoot<AudioListener>> {
-        self.forward_x.SetValue(x);
-        self.forward_y.SetValue(y);
-        self.forward_z.SetValue(z);
-        self.up_x.SetValue(xUp);
-        self.up_y.SetValue(yUp);
-        self.up_z.SetValue(zUp);
+        let _ = self.forward_x.SetValue(x);
+        let _ = self.forward_y.SetValue(y);
+        let _ = self.forward_z.SetValue(z);
+        let _ = self.up_x.SetValue(xUp);
+        let _ = self.up_y.SetValue(yUp);
+        let _ = self.up_z.SetValue(zUp);
         Ok(DomRoot::from_ref(self))
     }
 
@@ -244,9 +251,9 @@ impl AudioListenerMethods<crate::DomTypeHolder> for AudioListener {
         y: Finite<f32>,
         z: Finite<f32>,
     ) -> Fallible<DomRoot<AudioListener>> {
-        self.position_x.SetValue(x);
-        self.position_y.SetValue(y);
-        self.position_z.SetValue(z);
+        let _ = self.position_x.SetValue(x);
+        let _ = self.position_y.SetValue(y);
+        let _ = self.position_z.SetValue(z);
         Ok(DomRoot::from_ref(self))
     }
 }

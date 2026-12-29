@@ -79,6 +79,9 @@ class VariantData(TypedDict, total=False):
     longhand: Set[str]
 
 
+# Warning: changes to this table that cause changes in the tests that end up in the manifest,
+# without changes to the corresponding `.any.js` source files. In this case, an RFC and a bump of
+# the manifest version are required.
 _any_variants: Dict[Text, VariantData] = {
     "window": {"suffix": ".any.html"},
     "window-module": {},
@@ -896,6 +899,13 @@ class SourceFile:
     def spec_links(self) -> Set[Text]:
         """Set of spec links specified in the file"""
         rv: Set[Text] = set()
+
+        if self.script_metadata is not None:
+            for (meta, content) in self.script_metadata:
+                if meta == "spec":
+                    rv.add(content)
+            return rv
+
         for item in self.spec_link_nodes:
             if "href" in item.attrib:
                 rv.add(item.attrib["href"].strip(space_chars))

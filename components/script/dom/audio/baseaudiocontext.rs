@@ -5,16 +5,34 @@
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
 use js::rust::CustomAutoRooterGuard;
-use js::typedarray::ArrayBuffer;
+use js::typedarray::{ArrayBuffer, ArrayBufferU8};
 use script_bindings::cell::DomRefCell;
 use script_bindings::cformat;
+use script_bindings::codegen::GenericBindings::AnalyserNodeBinding::AnalyserNodeMethods;
+use script_bindings::codegen::GenericBindings::AudioBufferSourceNodeBinding::AudioBufferSourceNodeMethods;
+use script_bindings::codegen::GenericBindings::BiquadFilterNodeBinding::BiquadFilterNodeMethods;
+use script_bindings::codegen::GenericBindings::ChannelMergerNodeBinding::ChannelMergerNodeMethods;
+use script_bindings::codegen::GenericBindings::ChannelSplitterNodeBinding::ChannelSplitterNodeMethods;
+use script_bindings::codegen::GenericBindings::ConstantSourceNodeBinding::ConstantSourceNodeMethods;
+use script_bindings::codegen::GenericBindings::ConvolverNodeBinding::{
+    ConvolverNodeMethods, ConvolverOptions,
+};
+use script_bindings::codegen::GenericBindings::DelayNodeBinding::{DelayNodeMethods, DelayOptions};
+use script_bindings::codegen::GenericBindings::DynamicsCompressorNodeBinding::{
+    DynamicsCompressorNodeMethods, DynamicsCompressorOptions,
+};
+use script_bindings::codegen::GenericBindings::GainNodeBinding::GainNodeMethods;
+use script_bindings::codegen::GenericBindings::IIRFilterNodeBinding::IIRFilterNodeMethods;
+use script_bindings::codegen::GenericBindings::OscillatorNodeBinding::OscillatorNodeMethods;
+use script_bindings::codegen::GenericBindings::PannerNodeBinding::PannerNodeMethods;
+use script_bindings::codegen::GenericBindings::PeriodicWaveBinding::PeriodicWaveMethods;
+use script_bindings::codegen::GenericBindings::StereoPannerNodeBinding::StereoPannerNodeMethods;
 use servo_base::id::PipelineId;
 use servo_media::audio::context::{
     AudioContext, AudioContextOptions, OfflineAudioContextOptions, ProcessingState,
@@ -36,12 +54,17 @@ use crate::dom::audio::biquadfilternode::BiquadFilterNode;
 use crate::dom::audio::channelmergernode::ChannelMergerNode;
 use crate::dom::audio::channelsplitternode::ChannelSplitterNode;
 use crate::dom::audio::constantsourcenode::ConstantSourceNode;
+use crate::dom::audio::convolvernode::ConvolverNode;
+use crate::dom::audio::delaynode::DelayNode;
+use crate::dom::audio::dynamicscompressornode::DynamicsCompressorNode;
 use crate::dom::audio::gainnode::GainNode;
 use crate::dom::audio::iirfilternode::IIRFilterNode;
 use crate::dom::audio::oscillatornode::OscillatorNode;
 use crate::dom::audio::pannernode::PannerNode;
+use crate::dom::audio::periodicwave::PeriodicWave;
 use crate::dom::audio::stereopannernode::StereoPannerNode;
-use crate::dom::bindings::callback::ExceptionHandling;
+use crate::dom::bindings::buffer_source::HeapBufferSource;
+use crate::dom::bindings::callback::{ExceptionHandling, RootedCallback, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnalyserNodeBinding::AnalyserOptions;
 use crate::dom::bindings::codegen::Bindings::AudioBufferSourceNodeBinding::AudioBufferSourceOptions;
 use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::{
@@ -58,7 +81,11 @@ use crate::dom::bindings::codegen::Bindings::GainNodeBinding::GainOptions;
 use crate::dom::bindings::codegen::Bindings::IIRFilterNodeBinding::IIRFilterOptions;
 use crate::dom::bindings::codegen::Bindings::OscillatorNodeBinding::OscillatorOptions;
 use crate::dom::bindings::codegen::Bindings::PannerNodeBinding::PannerOptions;
+use crate::dom::bindings::codegen::Bindings::PeriodicWaveBinding::{
+    PeriodicWaveConstraints, PeriodicWaveOptions,
+};
 use crate::dom::bindings::codegen::Bindings::StereoPannerNodeBinding::StereoPannerOptions;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::num::Finite;
@@ -67,7 +94,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::domexception::{DOMErrorName, DOMException};
 use crate::dom::eventtarget::EventTarget;
-use crate::dom::promise::Promise;
+use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
 
 pub(crate) enum BaseAudioContextOptions {
     AudioContext(RealTimeAudioContextOptions),
@@ -75,32 +102,30 @@ pub(crate) enum BaseAudioContextOptions {
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct DecodeResolver {
-    #[conditional_malloc_size_of]
-    pub(crate) promise: Rc<Promise>,
-    #[conditional_malloc_size_of]
-    pub(crate) success_callback: Option<Rc<DecodeSuccessCallback>>,
-    #[conditional_malloc_size_of]
-    pub(crate) error_callback: Option<Rc<DecodeErrorCallback>>,
+    pub(crate) promise: TracedPromise,
+    pub(crate) success_callback: Option<TracedCallback<DecodeSuccessCallback>>,
+    pub(crate) error_callback: Option<TracedCallback<DecodeErrorCallback>>,
 }
 
-type BoxedSliceOfPromises = Box<[Rc<Promise>]>;
+impl js::gc::Rootable for DecodeResolver {}
+
+type BoxedSliceOfPromises = Box<[TracedPromise]>;
 
 #[dom_struct]
 pub(crate) struct BaseAudioContext {
     eventtarget: EventTarget,
-    #[ignore_malloc_size_of = "servo_media"]
     #[no_trace]
+    #[conditional_malloc_size_of]
     audio_context_impl: Arc<Mutex<AudioContext>>,
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-destination>
     destination: MutNullableDom<AudioDestinationNode>,
     listener: MutNullableDom<AudioListener>,
     /// Resume promises which are soon to be fulfilled by a queued task.
-    #[conditional_malloc_size_of]
     in_flight_resume_promises_queue: DomRefCell<VecDeque<(BoxedSliceOfPromises, ErrorResult)>>,
     /// <https://webaudio.github.io/web-audio-api/#pendingresumepromises>
-    #[conditional_malloc_size_of]
-    pending_resume_promises: DomRefCell<Vec<Rc<Promise>>>,
+    pending_resume_promises: DomRefCell<Vec<TracedPromise>>,
     decode_resolvers: DomRefCell<HashMap<String, DecodeResolver>>,
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-samplerate>
     sample_rate: f32,
@@ -129,7 +154,7 @@ impl BaseAudioContext {
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
         let audio_context_impl = ServoMedia::get()
             .create_audio_context(&client_context_id, options.convert())
-            .map_err(|_| Error::NotSupported(None))?;
+            .map_err(|_| Error::NotSupported(Some("Failed to create audio context".into())))?;
 
         Ok(BaseAudioContext {
             eventtarget: EventTarget::new_inherited(),
@@ -167,10 +192,10 @@ impl BaseAudioContext {
         self.state.get() == AudioContextState::Suspended
     }
 
-    fn push_pending_resume_promise(&self, promise: &Rc<Promise>) {
+    fn push_pending_resume_promise(&self, no_gc: &NoGC, promise: &RootedPromise) {
         self.pending_resume_promises
-            .borrow_mut()
-            .push(promise.clone());
+            .safe_borrow_mut(no_gc)
+            .push(promise.to_traced());
     }
 
     /// Takes the pending resume promises.
@@ -183,12 +208,13 @@ impl BaseAudioContext {
     /// Each call to this method must be followed by a call to
     /// `fulfill_in_flight_resume_promises`, to actually fulfill the promises
     /// which were taken and moved to the in-flight queue.
-    fn take_pending_resume_promises(&self, result: ErrorResult) {
-        let pending_resume_promises =
-            std::mem::take(&mut *self.pending_resume_promises.borrow_mut());
+    fn take_pending_resume_promises(&self, no_gc: &NoGC, result: ErrorResult) {
         self.in_flight_resume_promises_queue
-            .borrow_mut()
-            .push_back((pending_resume_promises.into(), result));
+            .safe_borrow_mut(no_gc)
+            .push_back((
+                std::mem::take(&mut *self.pending_resume_promises.safe_borrow_mut(no_gc)).into(),
+                result,
+            ));
     }
 
     /// Fulfills the next in-flight resume promises queue after running a closure.
@@ -205,11 +231,16 @@ impl BaseAudioContext {
     {
         let (promises, result) = self
             .in_flight_resume_promises_queue
-            .borrow_mut()
+            .safe_borrow_mut(cx.no_gc())
             .pop_front()
+            .map(|(promises, result)| {
+                let promises: Vec<RootedPromise> =
+                    promises.iter().map(|promise| promise.root(cx)).collect();
+                (promises, result)
+            })
             .expect("there should be at least one list of in flight resume promises");
         f();
-        for promise in &*promises {
+        for promise in &promises {
             match result {
                 Ok(ref value) => promise.resolve_native(cx, value),
                 Err(ref error) => promise.reject_error(cx, error.clone()),
@@ -227,13 +258,62 @@ impl BaseAudioContext {
         self.state.set(state);
     }
 
-    pub(crate) fn resume(&self) {
+    /// <https://webaudio.github.io/web-audio-api/#unloading-a-document>
+    pub(crate) fn close_from_document_unload(&self, cx: &mut JSContext) {
+        if self.state.get() == AudioContextState::Closed {
+            return;
+        }
+
+        // Step 3. Queue a control message to invoke close() on the AudioContext
+        //         or OfflineAudioContext.
+        self.state.set(AudioContextState::Closed);
+        let _ = self.audio_context_impl.lock().unwrap().close();
+
+        // Step 1. Reject all the promises of [[pending promises]] with InvalidStateError,
+        //         for each AudioContext and OfflineAudioContext whose relevant global object
+        //         is the same as the document's associated Window.
+        //
+        // Reject any pending resume() promises.
+        let pending_resume_promises: Vec<RootedPromise> =
+            std::mem::take(&mut *self.pending_resume_promises.safe_borrow_mut(cx.no_gc()))
+                .into_iter()
+                .map(|p| p.root(cx))
+                .collect();
+        for promise in &pending_resume_promises {
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some(
+                    "AudioContext closed because its document was unloaded.".into(),
+                )),
+            );
+        }
+
+        // Step 2. Stop all decoding threads.
+        //
+        // Reject any pending decodeAudioData() promises and clear the decode resolvers.
+        let decode_promises: Vec<RootedPromise> = self
+            .decode_resolvers
+            .safe_borrow_mut(cx.no_gc())
+            .drain()
+            .map(|(_, resolver)| resolver.promise.root(cx))
+            .collect();
+        for promise in &decode_promises {
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some(
+                    "AudioContext closed because its document was unloaded.".into(),
+                )),
+            );
+        }
+    }
+
+    pub(crate) fn resume(&self, no_gc: &NoGC) {
         let this = Trusted::new(self);
         // Set the rendering thread state to 'running' and start
         // rendering the audio graph.
         match self.audio_context_impl.lock().unwrap().resume() {
             Some(()) => {
-                self.take_pending_resume_promises(Ok(()));
+                self.take_pending_resume_promises(no_gc, Ok(()));
                 self.global().task_manager().dom_manipulation_task_source().queue(
                     task!(resume_success: move |cx| {
                         let this = this.root();
@@ -250,9 +330,10 @@ impl BaseAudioContext {
                 );
             },
             None => {
-                self.take_pending_resume_promises(Err(Error::Type(
-                    c"Something went wrong".to_owned(),
-                )));
+                self.take_pending_resume_promises(
+                    no_gc,
+                    Err(Error::Type(c"Something went wrong".to_owned())),
+                );
                 self.global()
                     .task_manager()
                     .dom_manipulation_task_source()
@@ -286,13 +367,16 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-resume>
-    fn Resume(&self, cx: &mut CurrentRealm) -> Rc<Promise> {
+    fn Resume(&self, cx: &mut CurrentRealm) -> RootedPromise {
         // Step 1.
         let promise = Promise::new_in_realm(cx);
 
         // Step 2.
         if self.audio_context_impl.lock().unwrap().state() == ProcessingState::Closed {
-            promise.reject_error(cx, Error::InvalidState(None));
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some("Cannot resume a closed AudioContext".into())),
+            );
             return promise;
         }
 
@@ -302,7 +386,7 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
             return promise;
         }
 
-        self.push_pending_resume_promise(&promise);
+        self.push_pending_resume_promise(cx.no_gc(), &promise);
 
         // Step 4.
         if !self.is_allowed_to_start() {
@@ -310,7 +394,7 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
         }
 
         // Steps 5 and 6.
-        self.resume();
+        self.resume(cx.no_gc());
 
         // Step 7.
         promise
@@ -339,11 +423,23 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
     // https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-onstatechange
     event_handler!(statechange, GetOnstatechange, SetOnstatechange);
 
-    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createoscillator>
-    fn CreateOscillator(&self, cx: &mut JSContext) -> Fallible<DomRoot<OscillatorNode>> {
-        OscillatorNode::new(
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createconvolver>
+    fn CreateConvolver(&self, cx: &mut JSContext) -> Fallible<DomRoot<ConvolverNode>> {
+        ConvolverNode::Constructor(
             cx,
             self.global().as_window(),
+            None,
+            self,
+            &ConvolverOptions::empty(),
+        )
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createoscillator>
+    fn CreateOscillator(&self, cx: &mut JSContext) -> Fallible<DomRoot<OscillatorNode>> {
+        OscillatorNode::Constructor(
+            cx,
+            self.global().as_window(),
+            None,
             self,
             &OscillatorOptions::empty(),
         )
@@ -351,19 +447,79 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-creategain>
     fn CreateGain(&self, cx: &mut JSContext) -> Fallible<DomRoot<GainNode>> {
-        GainNode::new(cx, self.global().as_window(), self, &GainOptions::empty())
+        GainNode::Constructor(
+            cx,
+            self.global().as_window(),
+            None,
+            self,
+            &GainOptions::empty(),
+        )
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createdelay>
+    fn CreateDelay(
+        &self,
+        cx: &mut JSContext,
+        max_delay_time: Finite<f64>,
+    ) -> Fallible<DomRoot<DelayNode>> {
+        let mut options = DelayOptions::empty();
+        options.maxDelayTime = max_delay_time;
+        DelayNode::Constructor(cx, self.global().as_window(), None, self, &options)
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createdynamicscompressor>
+    fn CreateDynamicsCompressor(
+        &self,
+        cx: &mut JSContext,
+    ) -> Fallible<DomRoot<DynamicsCompressorNode>> {
+        DynamicsCompressorNode::Constructor(
+            cx,
+            self.global().as_window(),
+            None,
+            self,
+            &DynamicsCompressorOptions::empty(),
+        )
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createpanner>
     fn CreatePanner(&self, cx: &mut JSContext) -> Fallible<DomRoot<PannerNode>> {
-        PannerNode::new(cx, self.global().as_window(), self, &PannerOptions::empty())
+        PannerNode::Constructor(
+            cx,
+            self.global().as_window(),
+            None,
+            self,
+            &PannerOptions::empty(),
+        )
+    }
+
+    /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createperiodicwave>
+    fn CreatePeriodicWave(
+        &self,
+        cx: &mut JSContext,
+        real: Vec<Finite<f32>>,
+        imag: Vec<Finite<f32>>,
+        constraints: &PeriodicWaveConstraints,
+    ) -> Fallible<DomRoot<PeriodicWave>> {
+        // options is a new object of type PeriodicWaveOptions.
+        let mut options = PeriodicWaveOptions::empty();
+        let mut constraints_copy = PeriodicWaveConstraints::empty();
+        // Set the disableNormalization attribute on options to the value of the
+        // disableNormalization attribute of the constraints attribute passed to the factory method.
+        constraints_copy.disableNormalization = constraints.disableNormalization;
+        // Respectively set the real and imag parameters passed to this factory method to the attributes
+        // of the same name on options.
+        options.real = Some(real);
+        options.imag = Some(imag);
+        options.parent = constraints_copy;
+        PeriodicWave::Constructor(cx, self.global().as_window(), None, self, &options)
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createanalyser>
     fn CreateAnalyser(&self, cx: &mut JSContext) -> Fallible<DomRoot<AnalyserNode>> {
-        AnalyserNode::new(
+        AnalyserNode::Constructor(
             cx,
             self.global().as_window(),
+            None,
             self,
             &AnalyserOptions::empty(),
         )
@@ -371,9 +527,10 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createbiquadfilter>
     fn CreateBiquadFilter(&self, cx: &mut JSContext) -> Fallible<DomRoot<BiquadFilterNode>> {
-        BiquadFilterNode::new(
+        BiquadFilterNode::Constructor(
             cx,
             self.global().as_window(),
+            None,
             self,
             &BiquadFilterOptions::empty(),
         )
@@ -381,9 +538,10 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createstereopanner>
     fn CreateStereoPanner(&self, cx: &mut JSContext) -> Fallible<DomRoot<StereoPannerNode>> {
-        StereoPannerNode::new(
+        StereoPannerNode::Constructor(
             cx,
             self.global().as_window(),
+            None,
             self,
             &StereoPannerOptions::empty(),
         )
@@ -391,9 +549,10 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createconstantsource>
     fn CreateConstantSource(&self, cx: &mut JSContext) -> Fallible<DomRoot<ConstantSourceNode>> {
-        ConstantSourceNode::new(
+        ConstantSourceNode::Constructor(
             cx,
             self.global().as_window(),
+            None,
             self,
             &ConstantSourceOptions::empty(),
         )
@@ -407,7 +566,7 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
     ) -> Fallible<DomRoot<ChannelMergerNode>> {
         let mut opts = ChannelMergerOptions::empty();
         opts.numberOfInputs = count;
-        ChannelMergerNode::new(cx, self.global().as_window(), self, &opts)
+        ChannelMergerNode::Constructor(cx, self.global().as_window(), None, self, &opts)
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createchannelsplitter>
@@ -418,7 +577,7 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
     ) -> Fallible<DomRoot<ChannelSplitterNode>> {
         let mut opts = ChannelSplitterOptions::empty();
         opts.numberOfOutputs = count;
-        ChannelSplitterNode::new(cx, self.global().as_window(), self, &opts)
+        ChannelSplitterNode::Constructor(cx, self.global().as_window(), None, self, &opts)
     }
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createbuffer>
@@ -434,7 +593,9 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
             length == 0 ||
             *sample_rate <= 0.
         {
-            return Err(Error::NotSupported(None));
+            return Err(Error::NotSupported(Some(
+                "Invalid number of channels, length or sample rate".into(),
+            )));
         }
         Ok(AudioBuffer::new(
             cx,
@@ -448,9 +609,10 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
 
     /// <https://webaudio.github.io/web-audio-api/#dom-baseaudiocontext-createbuffersource>
     fn CreateBufferSource(&self, cx: &mut JSContext) -> Fallible<DomRoot<AudioBufferSourceNode>> {
-        AudioBufferSourceNode::new(
+        AudioBufferSourceNode::Constructor(
             cx,
             self.global().as_window(),
+            None,
             self,
             &AudioBufferSourceOptions::empty(),
         )
@@ -461,26 +623,54 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
         &self,
         cx: &mut CurrentRealm,
         audio_data: CustomAutoRooterGuard<ArrayBuffer>,
-        decode_success_callback: Option<Rc<DecodeSuccessCallback>>,
-        decode_error_callback: Option<Rc<DecodeErrorCallback>>,
-    ) -> Rc<Promise> {
-        // Step 1.
+        decode_success_callback: Option<Option<RootedCallback<DecodeSuccessCallback>>>,
+        decode_error_callback: Option<Option<RootedCallback<DecodeErrorCallback>>>,
+    ) -> RootedPromise {
+        // Step 1. If this's relevant global object's associated Document is NOT fully active,
+        // return a promise rejected with "InvalidStateError".
+        if !self.global().as_window().Document().is_fully_active() {
+            let promise = Promise::new_in_realm(cx);
+            promise.reject_error(
+                cx,
+                Error::InvalidState(Some("Audio context's document is not fully active.".into())),
+            );
+            return promise;
+        }
+
+        // Step 2. Let promise be a new promise.
         let promise = Promise::new_in_realm(cx);
 
-        if audio_data.len() > 0 {
-            // Step 2.
-            // XXX detach array buffer.
+        // flatten the optionally nullable callbacks
+        let decode_success_callback = decode_success_callback.flatten();
+        let decode_error_callback = decode_error_callback.flatten();
+
+        let audio_data = HeapBufferSource::<ArrayBufferU8>::from_view(cx, audio_data);
+
+        // Step 3. If audio_data is NOT detached, execute the following steps:
+        // - Append promise to [[pending promises]].
+        // - Detach the audio_data ArrayBuffer. If this operation throws, jump to step 4.1.
+        // - Queue a decoding operation to be performed on another thread.
+        let audio_data = if !audio_data.is_detached_buffer(cx) {
+            audio_data
+                .get_typed_array()
+                .ok()
+                .and_then(|buffer| buffer.to_vec())
+                .filter(|_| audio_data.detach_buffer(cx))
+        } else {
+            None
+        };
+
+        if let Some(audio_data) = audio_data {
             let uuid = Uuid::new_v4().simple().to_string();
             let uuid_ = uuid.clone();
-            self.decode_resolvers.borrow_mut().insert(
+            self.decode_resolvers.safe_borrow_mut(cx.no_gc()).insert(
                 uuid.clone(),
                 DecodeResolver {
-                    promise: promise.clone(),
-                    success_callback: decode_success_callback,
-                    error_callback: decode_error_callback,
+                    promise: promise.to_traced(),
+                    success_callback: decode_success_callback.map(|callback| callback.to_traced()),
+                    error_callback: decode_error_callback.map(|callback| callback.to_traced()),
                 },
             );
-            let audio_data = audio_data.to_vec();
             let decoded_audio = Arc::new(Mutex::new(Vec::new()));
             let decoded_audio_ = decoded_audio.clone();
             let decoded_audio__ = decoded_audio.clone();
@@ -517,46 +707,58 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
                     decoded_audio[channel].extend_from_slice((*buffer).as_ref());
                 })
                 .eos(move || {
+                    let mut decoded_audio = std::mem::take(&mut *decoded_audio__.lock().unwrap());
+                    for channel in &mut decoded_audio {
+                        channel.shrink_to_fit();
+                    }
                     task_source.queue(task!(audio_decode_eos: move |cx| {
                         let this = this.root();
-                        let decoded_audio = decoded_audio__.lock().unwrap();
                         let length = if !decoded_audio.is_empty() {
                             decoded_audio[0].len()
                         } else {
                             0
                         };
-                        let buffer = AudioBuffer::new(
+                        let buffer = AudioBuffer::new_with_channel_data(
                             cx,
                             this.global().as_window(),
-                            decoded_audio.len() as u32 /* number of channels */,
                             length as u32,
                             this.sample_rate,
-                            Some(decoded_audio.as_slice()),
+                            decoded_audio,
                         );
-                        let mut resolvers = this.decode_resolvers.borrow_mut();
-                        assert!(resolvers.contains_key(&uuid_));
-                        let resolver = resolvers.remove(&uuid_).unwrap();
-                        if let Some(callback) = resolver.success_callback {
+                        rooted!(&in(cx) let resolver = this
+                            .decode_resolvers
+                            .safe_borrow_mut(cx.no_gc())
+                            .remove(&uuid_)
+                            .expect("resolver should exist"));
+                        let promise = resolver.promise.root(cx);
+
+                        if let Some(callback) = &resolver.success_callback {
                             let _ = callback.Call__(cx, &buffer, ExceptionHandling::Report);
                         }
-                        resolver.promise.resolve_native(cx, &buffer);
+                        promise.resolve_native(cx, &buffer);
                     }));
                 })
                 .error(move |error| {
                     task_source_clone.queue(task!(audio_decode_eos: move |cx| {
                         let this = this_.root();
-                        let mut resolvers = this.decode_resolvers.borrow_mut();
-                        assert!(resolvers.contains_key(&uuid));
-                        let resolver = resolvers.remove(&uuid).unwrap();
-                        if let Some(callback) = resolver.error_callback {
-                            let exception = DOMException::new(cx,
+                        rooted!(&in(cx) let resolver = this
+                            .decode_resolvers
+                            .safe_borrow_mut(cx.no_gc())
+                            .remove(&uuid)
+                            .expect("resolver should exist"));
+                        let promise = resolver.promise.root(cx);
+
+                        if let Some(callback) = &resolver.error_callback {
+                            let exception = DOMException::new(
+                                cx,
                                 &this.global(),
                                 DOMErrorName::DataCloneError,
                             );
-                            let _ = callback.Call__(cx, &exception, ExceptionHandling::Report);
+                            let _ =
+                                callback.Call__(cx, &exception, ExceptionHandling::Report);
                         }
                         let error = cformat!("Audio decode error {:?}", error);
-                        resolver.promise.reject_error(cx, Error::Type(error));
+                        promise.reject_error(cx, Error::Type(error));
                     }));
                 })
                 .build();
@@ -565,12 +767,55 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
                 .unwrap()
                 .decode_audio_data(audio_data, callbacks);
         } else {
-            // Step 3.
-            promise.reject_error(cx, Error::DataClone(None));
-            return promise;
+            // Step 4.
+            // Else, execute the following error steps:
+            // - Let error be a DataCloneError.
+            // - Reject promise with error, and remove it from [[pending promises]].
+            // - Queue a media element task to invoke errorCallback with error.
+            let exception = DOMException::new(cx, &self.global(), DOMErrorName::DataCloneError);
+            promise.reject_native(cx, &exception);
+
+            if let Some(callback) = decode_error_callback {
+                // Build the Task object using a unique uuid as a key to remove the callback resolver entry.
+                // Stash the callback with clone of uuid in the decode_resolvers map.
+                // Enqueue the task after the callback is stashed.
+                let uuid = Uuid::new_v4().simple().to_string();
+                let uuid_ = uuid.clone();
+                let this = Trusted::new(self);
+                let exception = Trusted::new(&*exception);
+                let task = task!(decode_audio_data_detached_buffer: move |cx| {
+                    let this = this.root();
+                    let exception = exception.root();
+                    rooted!(&in(cx) let resolver = this
+                        .decode_resolvers
+                        .safe_borrow_mut(cx.no_gc())
+                        .remove(&uuid)
+                        .expect("resolver should exist"));
+
+                    if let Some(callback) = &resolver.error_callback {
+                        let _ = callback.Call__(
+                            cx,
+                            &exception,
+                            ExceptionHandling::Report
+                        );
+                    }
+                });
+                self.decode_resolvers.safe_borrow_mut(cx.no_gc()).insert(
+                    uuid_,
+                    DecodeResolver {
+                        promise: promise.to_traced(),
+                        success_callback: None,
+                        error_callback: Some(callback.to_traced()),
+                    },
+                );
+                self.global()
+                    .task_manager()
+                    .media_element_task_source()
+                    .queue(task);
+            }
         }
 
-        // Step 4.
+        // Step 5. Return promise.
         promise
     }
 
@@ -586,7 +831,7 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
             feedback,
             feedforward,
         };
-        IIRFilterNode::new(cx, self.global().as_window(), self, &opts)
+        IIRFilterNode::Constructor(cx, self.global().as_window(), None, self, &opts)
     }
 }
 

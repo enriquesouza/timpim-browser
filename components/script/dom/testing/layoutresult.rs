@@ -4,19 +4,18 @@
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::gc::MutableHandleValue;
-use script_bindings::domstring::DOMString;
+use script_bindings::domstring::{DOMString, TracedDOMString};
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 
 use crate::dom::bindings::codegen::Bindings::ServoTestUtilsBinding::LayoutResultMethods;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::globalscope::GlobalScope;
-use crate::script_runtime::CanGc;
 
 #[dom_struct]
 pub(crate) struct LayoutResult {
     reflector_: Reflector,
-    phases: Vec<DOMString>,
+    phases: Vec<TracedDOMString>,
     rebuilt_fragment_count: u32,
     restyle_fragment_count: u32,
     only_descendants_changed_count: u32,
@@ -31,7 +30,10 @@ impl LayoutResult {
     ) -> Self {
         Self {
             reflector_: Reflector::new(),
-            phases,
+            phases: phases
+                .into_iter()
+                .map(|domstring| domstring.traced())
+                .collect(),
             rebuilt_fragment_count,
             restyle_fragment_count,
             only_descendants_changed_count,
@@ -39,14 +41,15 @@ impl LayoutResult {
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         phases: Vec<DOMString>,
         rebuilt_fragment_count: u32,
         restyle_fragment_count: u32,
         only_descendants_changed_count: u32,
-        can_gc: CanGc,
     ) -> DomRoot<Self> {
         reflect_dom_object(
+            cx,
             Box::new(Self::new_inherited(
                 phases,
                 rebuilt_fragment_count,
@@ -54,7 +57,6 @@ impl LayoutResult {
                 only_descendants_changed_count,
             )),
             global,
-            can_gc,
         )
     }
 }

@@ -8,7 +8,7 @@ interface ServiceWorkerContainer : EventTarget {
   readonly attribute ServiceWorker? controller;
   //readonly attribute Promise<ServiceWorkerRegistration> ready;
 
-  [NewObject] Promise<ServiceWorkerRegistration> register(USVString scriptURL,
+  [NewObject, Throws] Promise<ServiceWorkerRegistration> register((TrustedScriptURL or USVString) scriptURL,
                                                           optional RegistrationOptions options = {});
 
   [NewObject] Promise<(ServiceWorkerRegistration or undefined)> getRegistration(optional USVString clientURL = "");
@@ -19,8 +19,8 @@ interface ServiceWorkerContainer : EventTarget {
   // events
   //attribute EventHandler oncontrollerchange;
   //attribute EventHandler onerror;
-  //attribute EventHandler onmessage; // event.source of message events is ServiceWorker object
-  //attribute EventHandler onmessageerror;
+  attribute EventHandler onmessage;
+  attribute EventHandler onmessageerror;
 };
 
 dictionary RegistrationOptions {

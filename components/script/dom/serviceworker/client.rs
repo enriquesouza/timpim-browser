@@ -4,12 +4,11 @@
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{Heap, JSObject};
-use js::rust::{CustomAutoRooter, CustomAutoRooterGuard, HandleValue};
+use js::jsapi::JSObject;
+use js::rust::{CustomAutoRooterGuard, HandleValue};
 use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
-use script_bindings::script_runtime::CanGc;
 use servo_base::generic_channel::GenericSender;
 use servo_base::id::ServiceWorkerId;
 use servo_constellation_traits::ServiceWorkerMsg;
@@ -21,7 +20,6 @@ use crate::dom::bindings::error::Error;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::structuredclone;
-use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::globalscope::GlobalScope;
 
 #[dom_struct]
@@ -60,14 +58,15 @@ impl Client {
     }
 
     pub(crate) fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         swmanager_sender: GenericSender<ServiceWorkerMsg>,
         url: ServoUrl,
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
-        can_gc: CanGc,
     ) -> DomRoot<Client> {
         reflect_dom_object(
+            cx,
             Box::new(Client::new_inherited(
                 swmanager_sender,
                 url,
@@ -75,7 +74,6 @@ impl Client {
                 worker_id,
             )),
             global,
-            can_gc,
         )
     }
 
@@ -126,17 +124,14 @@ impl ClientMethods<crate::DomTypeHolder> for Client {
         &self,
         cx: &mut JSContext,
         message: HandleValue,
-        options: RootedTraceableBox<StructuredSerializeOptions>,
+        options: &StructuredSerializeOptions,
     ) -> ErrorResult {
-        let mut rooted = CustomAutoRooter::new(
+        auto_root!(&in(cx) let guard =
             options
                 .transfer
                 .iter()
-                .map(|js: &RootedTraceableBox<Heap<*mut JSObject>>| js.get())
-                .collect(),
-        );
-        #[expect(unsafe_code)]
-        let guard = unsafe { CustomAutoRooterGuard::new(cx.raw_cx(), &mut rooted) };
+                .map(|js| js.get())
+                .collect::<Vec<_>>());
         self.post_message_impl(cx, message, guard)
     }
 

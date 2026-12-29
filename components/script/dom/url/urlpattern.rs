@@ -9,7 +9,7 @@ use script_bindings::cformat;
 use script_bindings::codegen::GenericBindings::URLPatternBinding::URLPatternResult;
 use script_bindings::codegen::GenericUnionTypes::USVStringOrURLPatternInit;
 use script_bindings::error::{Error, Fallible};
-use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto_and_cx};
+use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 use script_bindings::root::DomRoot;
 use script_bindings::str::USVString;
 
@@ -49,6 +49,7 @@ impl URLPattern {
         let input = bindings_to_third_party::map_urlpattern_input(input);
         let options = urlpattern::UrlPatternOptions {
             ignore_case: options.ignoreCase,
+            regex_syntax: urlpattern::parser::RegexSyntax::EcmaScript,
         };
 
         // Parse and initialize the URL pattern.
@@ -59,11 +60,11 @@ impl URLPattern {
         let pattern = urlpattern::UrlPattern::parse(pattern_init, options)
             .map_err(|error| Error::Type(cformat!("{error}")))?;
 
-        let url_pattern = reflect_dom_object_with_proto_and_cx(
+        let url_pattern = reflect_dom_object_with_proto(
+            cx,
             Box::new(URLPattern::new_inherited(pattern)),
             global,
             proto,
-            cx,
         );
         Ok(url_pattern)
     }
@@ -218,10 +219,10 @@ mod bindings_to_third_party {
 
     pub(super) fn map_urlpattern_input(
         input: USVStringOrURLPatternInit,
-    ) -> urlpattern::quirks::StringOrInit {
+    ) -> urlpattern::quirks::StringOrInit<'static> {
         match input {
             USVStringOrURLPatternInit::USVString(usv_string) => {
-                urlpattern::quirks::StringOrInit::String(usv_string.0)
+                urlpattern::quirks::StringOrInit::String(usv_string.0.into())
             },
             USVStringOrURLPatternInit::URLPatternInit(pattern_init) => {
                 urlpattern::quirks::StringOrInit::Init(map_urlpatterninit(pattern_init))
@@ -281,7 +282,7 @@ mod third_party_to_bindings {
     ) -> URLPatternResult {
         let string_or_init = match string_or_init {
             urlpattern::quirks::StringOrInit::String(string) => {
-                USVStringOrURLPatternInit::USVString(USVString(string))
+                USVStringOrURLPatternInit::USVString(USVString(string.into()))
             },
             urlpattern::quirks::StringOrInit::Init(pattern_init) => {
                 USVStringOrURLPatternInit::URLPatternInit(map_urlpatterninit(pattern_init))

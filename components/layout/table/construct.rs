@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::borrow::Cow;
 use std::iter::repeat_n;
 
 use atomic_refcell::AtomicRef;
@@ -21,9 +20,11 @@ use super::{
 use crate::cell::ArcRefCell;
 use crate::context::LayoutContext;
 use crate::dom::{BoxSlot, LayoutBox, NodeExt};
-use crate::dom_traversal::{Contents, NodeAndStyleInfo, NonReplacedContents, TraversalHandler};
+use crate::dom_traversal::{
+    BoxTreeString, Contents, NodeAndStyleInfo, NonReplacedContents, TraversalHandler,
+};
 use crate::flow::inline::SharedInlineStyles;
-use crate::flow::{BlockContainerBuilder, BlockFormattingContext};
+use crate::flow::{BlockContainerBuilder, BlockFormattingContext, BlockFormattingContextKind};
 use crate::formatting_contexts::{
     IndependentFormattingContext, IndependentFormattingContextContents,
 };
@@ -49,16 +50,18 @@ impl ResolvedSlotAndLocation<'_> {
     }
 }
 
+pub(crate) struct AnonymousTableContentElement<'dom> {
+    pub(crate) info: NodeAndStyleInfo<'dom>,
+    pub(crate) display: DisplayGeneratingBox,
+    pub(crate) contents: Contents,
+    pub(crate) box_slot: BoxSlot<'dom>,
+}
+
 pub(crate) enum AnonymousTableContent<'dom> {
-    Text(NodeAndStyleInfo<'dom>, Cow<'dom, str>),
+    Text(NodeAndStyleInfo<'dom>, BoxTreeString<'dom>),
     EnterDisplayContents(SharedInlineStyles),
     LeaveDisplayContents,
-    Element {
-        info: NodeAndStyleInfo<'dom>,
-        display: DisplayGeneratingBox,
-        contents: Contents,
-        box_slot: BoxSlot<'dom>,
-    },
+    Element(Box<AnonymousTableContentElement<'dom>>),
 }
 
 impl AnonymousTableContent<'_> {
@@ -122,13 +125,13 @@ impl Table {
 
         for content in contents {
             match content {
-                AnonymousTableContent::Element {
-                    info,
-                    display,
-                    contents,
-                    box_slot,
-                } => {
-                    table_builder.handle_element(&info, display, contents, box_slot);
+                AnonymousTableContent::Element(element) => {
+                    table_builder.handle_element(
+                        &element.info,
+                        element.display,
+                        element.contents,
+                        element.box_slot,
+                    );
                 },
                 AnonymousTableContent::Text(..) => {
                     // This only happens if there was whitespace between our internal table elements.
@@ -295,8 +298,8 @@ impl TableBuilder {
     /// This matches WebKit, and some tests require it, but Gecko and Blink don't do it.
     fn adjust_table_geometry_for_columns_and_colgroups(&mut self) {
         if self.table.rows.is_empty() && self.table.row_groups.is_empty() {
-            self.table.columns.truncate(0);
-            self.table.column_groups.truncate(0);
+            self.table.columns.clear();
+            self.table.column_groups.clear();
         } else {
             self.table.size.width = self.table.size.width.max(self.table.columns.len());
         }
@@ -724,13 +727,13 @@ impl<'style, 'dom> TableBuilderTraversal<'style, 'dom> {
         let mut enter_display_contents = vec![];
         for cell_content in row_content {
             match cell_content {
-                AnonymousTableContent::Element {
-                    info,
-                    display,
-                    contents,
-                    box_slot,
-                } => {
-                    row_builder.handle_element(&info, display, contents, box_slot);
+                AnonymousTableContent::Element(element) => {
+                    row_builder.handle_element(
+                        &element.info,
+                        element.display,
+                        element.contents,
+                        element.box_slot,
+                    );
                 },
                 AnonymousTableContent::Text(info, text) => {
                     row_builder.handle_text(&info, text);
@@ -775,7 +778,7 @@ impl<'style, 'dom> TableBuilderTraversal<'style, 'dom> {
 }
 
 impl<'dom> TraversalHandler<'dom> for TableBuilderTraversal<'_, 'dom> {
-    fn handle_text(&mut self, info: &NodeAndStyleInfo<'dom>, text: Cow<'dom, str>) {
+    fn handle_text(&mut self, info: &NodeAndStyleInfo<'dom>, text: BoxTreeString<'dom>) {
         self.current_anonymous_row_content
             .push(AnonymousTableContent::Text(info.clone(), text));
     }
@@ -929,6 +932,7 @@ impl<'dom> TraversalHandler<'dom> for TableBuilderTraversal<'_, 'dom> {
                                 non_replaced_contents,
                                 self.current_propagated_data,
                                 false, /* is_list_item */
+                                BlockFormattingContextKind::new(info),
                             ),
                         );
                         let base = LayoutBoxBase::new(info.into(), info.style.clone());
@@ -946,22 +950,26 @@ impl<'dom> TraversalHandler<'dom> for TableBuilderTraversal<'_, 'dom> {
                 },
                 DisplayLayoutInternal::TableCell => {
                     self.current_anonymous_row_content
-                        .push(AnonymousTableContent::Element {
-                            info: info.clone(),
-                            display,
-                            contents,
-                            box_slot,
-                        });
+                        .push(AnonymousTableContent::Element(Box::new(
+                            AnonymousTableContentElement {
+                                info: info.clone(),
+                                display,
+                                contents,
+                                box_slot,
+                            },
+                        )));
                 },
             },
             _ => {
                 self.current_anonymous_row_content
-                    .push(AnonymousTableContent::Element {
-                        info: info.clone(),
-                        display,
-                        contents,
-                        box_slot,
-                    });
+                    .push(AnonymousTableContent::Element(Box::new(
+                        AnonymousTableContentElement {
+                            info: info.clone(),
+                            display,
+                            contents,
+                            box_slot,
+                        },
+                    )));
             },
         }
     }
@@ -1019,13 +1027,13 @@ impl<'style, 'builder, 'dom, 'a> TableRowGroupBuilder<'style, 'builder, 'dom, 'a
         let mut enter_display_contents = vec![];
         for cell_content in row_content {
             match cell_content {
-                AnonymousTableContent::Element {
-                    info,
-                    display,
-                    contents,
-                    box_slot,
-                } => {
-                    row_builder.handle_element(&info, display, contents, box_slot);
+                AnonymousTableContent::Element(element) => {
+                    row_builder.handle_element(
+                        &element.info,
+                        element.display,
+                        element.contents,
+                        element.box_slot,
+                    );
                 },
                 AnonymousTableContent::Text(info, text) => {
                     row_builder.handle_text(&info, text);
@@ -1061,7 +1069,7 @@ impl<'style, 'builder, 'dom, 'a> TableRowGroupBuilder<'style, 'builder, 'dom, 'a
 }
 
 impl<'dom> TraversalHandler<'dom> for TableRowGroupBuilder<'_, '_, 'dom, '_> {
-    fn handle_text(&mut self, info: &NodeAndStyleInfo<'dom>, text: Cow<'dom, str>) {
+    fn handle_text(&mut self, info: &NodeAndStyleInfo<'dom>, text: BoxTreeString<'dom>) {
         self.current_anonymous_row_content
             .push(AnonymousTableContent::Text(info.clone(), text));
     }
@@ -1109,12 +1117,14 @@ impl<'dom> TraversalHandler<'dom> for TableRowGroupBuilder<'_, '_, 'dom, '_> {
 
             _ => {
                 self.current_anonymous_row_content
-                    .push(AnonymousTableContent::Element {
-                        info: info.clone(),
-                        display,
-                        contents,
-                        box_slot,
-                    });
+                    .push(AnonymousTableContent::Element(Box::new(
+                        AnonymousTableContentElement {
+                            info: info.clone(),
+                            display,
+                            contents,
+                            box_slot,
+                        },
+                    )));
             },
         }
     }
@@ -1170,13 +1180,13 @@ impl<'style, 'builder, 'dom, 'a> TableRowBuilder<'style, 'builder, 'dom, 'a> {
         let mut enter_display_contents = vec![];
         for cell_content in self.current_anonymous_cell_content.drain(..) {
             match cell_content {
-                AnonymousTableContent::Element {
-                    info,
-                    display,
-                    contents,
-                    box_slot,
-                } => {
-                    builder.handle_element(&info, display, contents, box_slot);
+                AnonymousTableContent::Element(element) => {
+                    builder.handle_element(
+                        &element.info,
+                        element.display,
+                        element.contents,
+                        element.box_slot,
+                    );
                 },
                 AnonymousTableContent::Text(info, text) => {
                     builder.handle_text(&info, text);
@@ -1198,7 +1208,10 @@ impl<'style, 'builder, 'dom, 'a> TableRowBuilder<'style, 'builder, 'dom, 'a> {
             context: IndependentFormattingContext::new(
                 LayoutBoxBase::new(BaseFragmentInfo::anonymous(), anonymous_info.style),
                 IndependentFormattingContextContents::Flow(
-                    BlockFormattingContext::from_block_container(block_container),
+                    BlockFormattingContext::from_block_container(
+                        block_container,
+                        BlockFormattingContextKind::table_cell(),
+                    ),
                 ),
                 propagated_data,
             ),
@@ -1219,7 +1232,7 @@ impl<'style, 'builder, 'dom, 'a> TableRowBuilder<'style, 'builder, 'dom, 'a> {
 }
 
 impl<'dom> TraversalHandler<'dom> for TableRowBuilder<'_, '_, 'dom, '_> {
-    fn handle_text(&mut self, info: &NodeAndStyleInfo<'dom>, text: Cow<'dom, str>) {
+    fn handle_text(&mut self, info: &NodeAndStyleInfo<'dom>, text: BoxTreeString<'dom>) {
         self.current_anonymous_cell_content
             .push(AnonymousTableContent::Text(info.clone(), text));
     }
@@ -1242,7 +1255,6 @@ impl<'dom> TraversalHandler<'dom> for TableRowBuilder<'_, '_, 'dom, '_> {
         contents: Contents,
         box_slot: BoxSlot<'dom>,
     ) {
-        #[allow(clippy::collapsible_match)] //// TODO: Remove once the other cases are handled
         match display {
             DisplayGeneratingBox::LayoutInternal(internal) => match internal {
                 DisplayLayoutInternal::TableCell => {
@@ -1283,6 +1295,7 @@ impl<'dom> TraversalHandler<'dom> for TableRowBuilder<'_, '_, 'dom, '_> {
                             non_replaced_contents,
                             propagated_data,
                             false, /* is_list_item */
+                            BlockFormattingContextKind::table_cell(),
                         );
 
                         ArcRefCell::new(TableSlotCell {
@@ -1302,22 +1315,26 @@ impl<'dom> TraversalHandler<'dom> for TableRowBuilder<'_, '_, 'dom, '_> {
                 _ => {
                     //// TODO: Properly handle other table-like elements in the middle of a row.
                     self.current_anonymous_cell_content
-                        .push(AnonymousTableContent::Element {
-                            info: info.clone(),
-                            display,
-                            contents,
-                            box_slot,
-                        });
+                        .push(AnonymousTableContent::Element(Box::new(
+                            AnonymousTableContentElement {
+                                info: info.clone(),
+                                display,
+                                contents,
+                                box_slot,
+                            },
+                        )));
                 },
             },
             _ => {
                 self.current_anonymous_cell_content
-                    .push(AnonymousTableContent::Element {
-                        info: info.clone(),
-                        display,
-                        contents,
-                        box_slot,
-                    });
+                    .push(AnonymousTableContent::Element(Box::new(
+                        AnonymousTableContentElement {
+                            info: info.clone(),
+                            display,
+                            contents,
+                            box_slot,
+                        },
+                    )));
             },
         }
     }
@@ -1329,7 +1346,7 @@ struct TableColumnGroupBuilder {
 }
 
 impl<'dom> TraversalHandler<'dom> for TableColumnGroupBuilder {
-    fn handle_text(&mut self, _info: &NodeAndStyleInfo<'dom>, _text: Cow<'dom, str>) {}
+    fn handle_text(&mut self, _info: &NodeAndStyleInfo<'dom>, _text: BoxTreeString<'dom>) {}
     fn enter_display_contents(&mut self, _: SharedInlineStyles) {}
     fn leave_display_contents(&mut self) {}
     fn handle_element(
