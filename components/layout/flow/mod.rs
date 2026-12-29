@@ -337,9 +337,13 @@ impl BlockLevelBox {
                 .replace_if_indefinite_with(containing_block.maybe_quirky_block_size());
         }
 
+        // `SameFormattingContextBlock` has no `IndependentFormattingContext`,
+        // so resolve the ratio directly from its style.
+        let preferred_aspect_ratio = style.preferred_aspect_ratio_for_non_replaced(
+            &pbm.padding_border_sums,
+            containing_block.style.writing_mode,
+        );
         let get_inline_content_sizes = || {
-            // TODO: support preferred aspect ratios on non-replaced boxes
-            let preferred_aspect_ratio = None;
             let constraint_space = if has_quirky_block_size {
                 ConstraintSpace::new_quirky(
                     tentative_block_size,
@@ -873,6 +877,7 @@ fn compute_inline_content_sizes_for_block_level_boxes(
                 let contents = &same_formatting_context_block.contents;
                 let is_anonymous_block =
                     matches!(base.style.pseudo(), Some(PseudoElement::ServoAnonymousBox));
+                let container_writing_mode = containing_block.style.writing_mode;
                 let inline_content_sizes_result = sizing::outer_inline(
                     base,
                     &contents.layout_style(base),
@@ -882,7 +887,14 @@ fn compute_inline_content_sizes_for_block_level_boxes(
                     false,               /* is_replaced */
                     !is_anonymous_block, /* establishes_containing_block */
                     skippable_for_block_percentage_quirk(layout_context, base, None),
-                    |_| None, /* TODO: support preferred aspect ratios on non-replaced boxes */
+                    // `SameFormattingContextBlock` has no `IndependentFormattingContext`,
+                    // so resolve the ratio directly from its style.
+                    |padding_border_sums| {
+                        base.style.preferred_aspect_ratio_for_non_replaced(
+                            padding_border_sums,
+                            container_writing_mode,
+                        )
+                    },
                     |constraint_space| {
                         base.inline_content_sizes(layout_context, constraint_space, contents)
                     },
