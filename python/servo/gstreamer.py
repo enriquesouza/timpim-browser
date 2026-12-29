@@ -3,7 +3,6 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import ast
 import os.path
-import subprocess
 import sys
 
 from servo.platform.build_target import BuildTarget  # noqa: E402
