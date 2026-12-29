@@ -75,6 +75,14 @@ pub use resource_fetch_timing::{
 pub const DOCUMENT_ACCEPT_HEADER_VALUE: HeaderValue =
     HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
 
+/// Fork: the `Accept` value Chrome sends for document navigations (adds
+/// `image/avif,image/webp` before the catch-all). Used for navigations when
+/// the `network_send_browser_realistic_headers` pref is enabled, so that the
+/// default header set matches what a real browser sends.
+pub const DOCUMENT_ACCEPT_HEADER_VALUE_CHROME: HeaderValue = HeaderValue::from_static(
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+);
+
 /// A loading context, for context-specific sniffing, as defined in
 /// <https://mimesniff.spec.whatwg.org/#context-specific-sniffing>
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
