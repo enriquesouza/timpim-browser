@@ -5,9 +5,9 @@
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Once};
-use std::time;
+use std::time::{self, Duration};
 
 use byte_slice_cast::AsSliceOf;
 use glib;
@@ -44,6 +44,10 @@ const DEFAULT_VOLUME: f64 = 1.0;
 const DEFAULT_TIME_RANGES: Vec<Range<f64>> = vec![];
 
 const MAX_BUFFER_SIZE: i32 = 500 * 1024 * 1024;
+
+/// How long `setup` waits for the player to become ready (first `need-data`
+/// signal or error) before giving up instead of blocking the caller.
+const PLAYER_SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn metadata_from_media_info(media_info: &gstreamer_play::PlayMediaInfo) -> Result<Metadata, ()> {
     let dur = media_info.duration();
@@ -1026,8 +1030,8 @@ impl GStreamerPlayer {
                             .dynamic_cast::<ServoSrc>()
                             .expect("Source element is expected to be a ServoSrc!");
 
-                        // Append-only feeding style: live appsrc in the time
-                        // format, no size and no byte-level seeking. The
+                        // Append-only feeding style: a non-live byte-stream
+                        // appsrc, no size and no byte-level seeking. The
                         // `servosrc://` URI is the same used for seekable
                         // streams; only the configuration differs.
                         servosrc.configure_media_source();
@@ -1041,11 +1045,6 @@ impl GStreamerPlayer {
                         servosrc.set_callbacks(
                             gstreamer_app::AppSrcCallbacks::builder()
                                 .need_data(move |_, _| {
-                                    // We block the caller of the setup method until we get
-                                    // the first need-data signal, so we ensure that we
-                                    // don't miss any data between the moment the client
-                                    // calls setup and the player is actually ready to
-                                    // get any data.
                                     is_ready.call_once(|| {
                                         let _ = sender_clone.lock().unwrap().send(Ok(()));
                                     });
@@ -1097,7 +1096,23 @@ impl GStreamerPlayer {
             (receiver, error_handler_id)
         };
 
-        let result = receiver.recv().unwrap();
+        // Fork (alugue-main): never park the caller forever. The caller is the
+        // script thread of the page owning the media element, so a pipeline that
+        // never emits the first `need-data` — nor an error — used to freeze the
+        // whole page. A healthy pipeline answers within milliseconds.
+        let result = match receiver.recv_timeout(PLAYER_SETUP_TIMEOUT) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Disconnected) => {
+                log::error!("Player setup failed: the source-setup channel closed");
+                Err(PlayerError::Backend(
+                    "player setup: source-setup channel closed".to_owned(),
+                ))
+            },
+            Err(RecvTimeoutError::Timeout) => {
+                log::error!("Player setup timed out waiting for the first need-data signal");
+                Err(PlayerError::Backend("player setup timed out".to_owned()))
+            },
+        };
         glib::signal::signal_handler_disconnect(
             &inner.lock().unwrap().signal_adapter,
             error_handler_id,

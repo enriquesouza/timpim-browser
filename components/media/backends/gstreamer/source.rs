@@ -13,6 +13,13 @@ use url::Url;
 
 const MAX_SRC_QUEUE_SIZE: u64 = 50 * 1024 * 1024; // 50 MB.
 
+/// How much MediaSource-appended data may sit in the appsrc before `EnoughData`
+/// is signaled to script. The pipeline keeps draining it in the meantime.
+const MEDIA_SOURCE_MAX_QUEUE_SIZE: u64 = 32 * 1024 * 1024; // 32 MB.
+/// Ask script for more MediaSource data (`NeedData`) once the appsrc queue has
+/// drained below this share of [`MEDIA_SOURCE_MAX_QUEUE_SIZE`].
+const MEDIA_SOURCE_MIN_QUEUE_PERCENT: u32 = 50;
+
 // Implementation sub-module of the GObject
 mod imp {
     use std::sync::LazyLock;
@@ -104,25 +111,37 @@ mod imp {
         }
 
         /// Configures the source for the append-only feeding style used by the
-        /// MediaSource API: the appsrc behaves like a live stream whose data is
-        /// pushed by script as media segments are appended, with time format
-        /// (timestamps come from the container itself once the demuxer parses
-        /// it) and no byte-level seeking.
+        /// MediaSource API: a non-live, non-seekable byte stream that script
+        /// pushes as media segments are appended.
+        ///
+        /// Being non-live is essential. A live appsrc only pulls data (and so
+        /// only emits `need-data`) once the pipeline is PLAYING, so a paused
+        /// media element would never preroll, and `GStreamerPlayer::setup`
+        /// would block the page's script thread forever waiting for that first
+        /// signal. As a regular push source the pipeline consumes appended
+        /// data in PAUSED for the preroll, and the demuxer derives timing from
+        /// the container itself.
         pub fn configure_media_source(&self) {
             self.seekable.store(false, Ordering::Relaxed);
-            self.appsrc.set_is_live(true);
-            self.appsrc.set_format(gstreamer::Format::Time);
+            self.appsrc.set_is_live(false);
+            self.appsrc.set_format(gstreamer::Format::Bytes);
             self.appsrc
                 .set_stream_type(gstreamer_app::AppStreamType::Stream);
             self.appsrc.set_do_timestamp(false);
             self.appsrc.set_size(-1);
+            // The appsrc default of 200 kB is far too small for media
+            // segments; let a healthy chunk of the appended data queue up
+            // before telling script to hold back (`EnoughData`).
+            self.appsrc.set_max_bytes(MEDIA_SOURCE_MAX_QUEUE_SIZE);
+            self.appsrc.set_min_percent(MEDIA_SOURCE_MIN_QUEUE_PERCENT);
+            *self.position.lock().unwrap() = Position::default();
         }
 
         /// Pushes one chunk of MediaSource-appended media data (e.g. a WebM
         /// initialization or media segment) into the appsrc as a single
-        /// buffer. Unlike `push_buffer`, no byte offsets are stamped: in the
-        /// append-only time format the offsets are meaningless and the
-        /// demuxer derives timing from the container.
+        /// buffer. Offsets are the running byte count of the appended stream,
+        /// which is all a sequential byte source needs; the demuxer derives
+        /// timing from the container.
         pub fn push_media_data<O: IsA<gstreamer::Object>>(
             &self,
             parent: &O,
@@ -133,7 +152,17 @@ mod imp {
                 return Ok(gstreamer::FlowSuccess::Ok);
             }
 
-            let buffer = gstreamer::Buffer::from_slice(data);
+            let length = u64::try_from(data.len()).unwrap();
+            let mut pos = self.position.lock().unwrap();
+            let buffer_starting_offset = pos.offset;
+            pos.offset += length;
+
+            let mut buffer = gstreamer::Buffer::from_slice(data);
+            {
+                let buffer = buffer.get_mut().unwrap();
+                buffer.set_offset(buffer_starting_offset);
+                buffer.set_offset_end(buffer_starting_offset + length);
+            }
             let ret = self.appsrc.push_buffer(buffer);
             match ret {
                 // The pipeline is gone or is flushing; the append is over,
@@ -461,8 +490,8 @@ impl ServoSrc {
         self.imp().push_buffer(self, data)
     }
 
-    /// Puts the appsrc in the append-only MediaSource mode (live, time
-    /// format, no seeking).
+    /// Puts the appsrc in the append-only MediaSource mode (non-live byte
+    /// stream in push mode, no seeking).
     pub fn configure_media_source(&self) {
         self.imp().configure_media_source();
     }
