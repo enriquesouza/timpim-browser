@@ -2,34 +2,40 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#![cfg_attr(crown, allow(crown::jscontext_first_arg))]
+
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::{Sender, unbounded};
-use devtools_traits::{DevtoolsPageInfo, ScriptToDevtoolsControlMsg, WorkerId};
+#[cfg(feature = "devtools")]
+use devtools_traits::{DevtoolsPageInfo, ScriptToDevtoolsControlMsg};
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsapi::{Heap, JSObject};
+use js::jsapi::JSObject;
 use js::jsval::UndefinedValue;
-use js::rust::{CustomAutoRooter, CustomAutoRooterGuard, HandleObject, HandleValue};
+use js::rust::{CustomAutoRooterGuard, HandleObject, HandleValue};
 use net_traits::request::Referrer;
+use script_bindings::cell::DomRefCell;
+use script_bindings::reflector::reflect_dom_object_with_proto;
+#[cfg(feature = "devtools")]
 use servo_base::generic_channel;
+use servo_base::id::WorkerId;
 use servo_constellation_traits::{StructuredSerializedData, WorkerScriptLoadOrigin};
 use uuid::Uuid;
 
 use crate::dom::abstractworker::{MessageData, SimpleWorkerErrorHandler, WorkerScriptMsg};
-use crate::dom::bindings::cell::DomRefCell;
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
 use crate::dom::bindings::codegen::Bindings::WorkerBinding::{WorkerMethods, WorkerOptions};
 use crate::dom::bindings::codegen::UnionTypes::TrustedScriptURLOrUSVString;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
-use crate::dom::bindings::reflector::{DomGlobal, reflect_dom_object_with_proto};
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::structuredclone;
-use crate::dom::bindings::trace::{CustomTraceable, RootedTraceableBox};
+use crate::dom::bindings::trace::CustomTraceable;
 use crate::dom::dedicatedworkerglobalscope::{
     DedicatedWorkerGlobalScope, DedicatedWorkerScriptMsg,
 };
@@ -37,16 +43,15 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageevent::MessageEvent;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
-use crate::dom::window::Window;
-use crate::dom::workerglobalscope::prepare_workerscope_init;
+use crate::dom::workerglobalscope::{WorkerGlobalScope, prepare_workerscope_init};
 use crate::realms::enter_auto_realm;
-use crate::script_runtime::{CanGc, ThreadSafeJSContext};
-use crate::task::TaskOnce;
+use crate::runtime::script_runtime::ThreadSafeJSContext;
+use crate::tasks::task::TaskOnce;
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 pub(crate) type TrustedWorkerAddress = Trusted<Worker>;
 
-// https://html.spec.whatwg.org/multipage/#worker
+/// <https://html.spec.whatwg.org/multipage/#worker>
 #[dom_struct]
 pub(crate) struct Worker {
     eventtarget: EventTarget,
@@ -73,17 +78,17 @@ impl Worker {
     }
 
     fn new(
+        cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,
         sender: Sender<DedicatedWorkerScriptMsg>,
         closing: Arc<AtomicBool>,
-        can_gc: CanGc,
     ) -> DomRoot<Worker> {
         reflect_dom_object_with_proto(
+            cx,
             Box::new(Worker::new_inherited(sender, closing)),
             global,
             proto,
-            can_gc,
         )
     }
 
@@ -115,27 +120,20 @@ impl Worker {
         let mut realm = enter_auto_realm(cx, target);
         let cx = &mut realm.current_realm();
         rooted!(&in(cx) let mut message = UndefinedValue());
-        if let Ok(ports) =
-            structuredclone::read(&global, data, message.handle_mut(), CanGc::from_cx(cx))
-        {
-            MessageEvent::dispatch_jsval(
-                target,
-                &global,
-                message.handle(),
-                None,
-                None,
-                ports,
-                CanGc::from_cx(cx),
-            );
+        if let Ok(ports) = structuredclone::read(cx, &global, data, message.handle_mut()) {
+            MessageEvent::dispatch_jsval(cx, target, &global, message.handle(), None, None, ports);
         } else {
             // Step 4 of the "port post message steps" of the implicit messageport, fire messageerror.
-            MessageEvent::dispatch_error(target, &global, CanGc::from_cx(cx));
+            MessageEvent::dispatch_error(cx, target, &global);
         }
     }
 
-    pub(crate) fn dispatch_simple_error(address: TrustedWorkerAddress, can_gc: CanGc) {
+    pub(crate) fn dispatch_simple_error(
+        cx: &mut js::context::JSContext,
+        address: TrustedWorkerAddress,
+    ) {
         let worker = address.root();
-        worker.upcast().fire_event(atom!("error"), can_gc);
+        worker.upcast().fire_event(cx, atom!("error"));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-dedicatedworkerglobalscope-postmessage>
@@ -145,7 +143,7 @@ impl Worker {
         message: HandleValue,
         transfer: CustomAutoRooterGuard<Vec<*mut JSObject>>,
     ) -> ErrorResult {
-        let data = structuredclone::write(cx.into(), message, Some(transfer))?;
+        let data = structuredclone::write(cx, message, Some(transfer))?;
         let address = Trusted::new(self);
 
         // NOTE: step 9 of https://html.spec.whatwg.org/multipage/#dom-messageport-postmessage
@@ -154,6 +152,7 @@ impl Worker {
             address,
             WorkerScriptMsg::DOMMessage(MessageData {
                 origin: self.global().origin().immutable().clone(),
+                pipeline_id: self.global().pipeline_id(),
                 data: Box::new(data),
             }),
         ));
@@ -194,13 +193,7 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
 
         let (sender, receiver) = unbounded();
         let closing = Arc::new(AtomicBool::new(false));
-        let worker = Worker::new(
-            global,
-            proto,
-            sender.clone(),
-            closing.clone(),
-            CanGc::from_cx(cx),
-        );
+        let worker = Worker::new(cx, global, proto, sender.clone(), closing.clone());
         let worker_ref = Trusted::new(&*worker);
 
         let worker_load_origin = WorkerScriptLoadOrigin {
@@ -216,36 +209,50 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         let webview_id = global
             .webview_id()
             .expect("Global object must have a WebViewId");
-        let browsing_context = global
-            .downcast::<Window>()
-            .map(|w| w.window_proxy().browsing_context_id())
-            .or_else(|| {
-                global
-                    .downcast::<DedicatedWorkerGlobalScope>()
-                    .and_then(|w| w.browsing_context())
-            });
+        let browsing_context = global.browsing_context_id();
 
+        #[cfg(feature = "devtools")]
         let (devtools_sender, devtools_receiver) = generic_channel::channel().unwrap();
+
         let worker_id = WorkerId(Uuid::new_v4());
-        if let Some(chan) = global.devtools_chan() {
+        // Set the devtools sender to None to disable DebuggerGlobal if not needed.
+        // This allows us to not change the type of devtools_receiver.
+        #[cfg(feature = "devtools")]
+        let devtools_sender = if let Some(chan) = global.devtools_chan() {
             let pipeline_id = global.pipeline_id();
             let title = format!("Worker for {}", worker_url.url());
-            if let Some(browsing_context) = browsing_context {
-                let page_info = DevtoolsPageInfo {
-                    title,
-                    url: worker_url.url(),
-                    is_top_level_global: false,
-                    is_service_worker: false,
-                };
-                let _ = chan.send(ScriptToDevtoolsControlMsg::NewGlobal(
-                    (browsing_context, pipeline_id, Some(worker_id), webview_id),
-                    devtools_sender.clone(),
-                    page_info,
-                ));
-            }
-        }
+            let page_info = DevtoolsPageInfo {
+                title,
+                url: worker_url.url(),
+                is_top_level_global: false,
+                is_service_worker: false,
+            };
+            let _ = chan.send(ScriptToDevtoolsControlMsg::NewGlobal(
+                (browsing_context, pipeline_id, Some(worker_id), webview_id),
+                devtools_sender.clone(),
+                page_info,
+            ));
+            Some(devtools_sender)
+        } else {
+            None
+        };
 
-        let init = prepare_workerscope_init(global, Some(devtools_sender), Some(worker_id));
+        #[cfg(feature = "webgl")]
+        let webgl_chan = global.webgl_chan();
+        let init = prepare_workerscope_init(
+            global,
+            global.is_secure_context(),
+            global.origin().immutable().clone(),
+            #[cfg(feature = "devtools")]
+            devtools_sender,
+            Some(worker_id),
+            #[cfg(feature = "webgl")]
+            webgl_chan,
+        );
+        let animation_frame_provider_supported = global
+            .downcast::<DedicatedWorkerGlobalScope>()
+            .map(|worker| worker.animation_frame_provider_supported_flag())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(init.animation_frame_provider_supported)));
 
         let (control_sender, control_receiver) = unbounded();
         let (context_sender, context_receiver) = unbounded();
@@ -257,6 +264,7 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             init,
             webview_id,
             worker_url,
+            #[cfg(feature = "devtools")]
             devtools_receiver,
             worker_ref,
             event_loop_sender,
@@ -265,6 +273,7 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             worker_load_origin,
             worker_options,
             closing.clone(),
+            animation_frame_provider_supported.clone(),
             global.image_cache(),
             browsing_context,
             #[cfg(feature = "webgpu")]
@@ -273,7 +282,8 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             context_sender,
             global.insecure_requests_policy(),
             global.policy_container(),
-            global.font_context().cloned(),
+            Arc::new(global.font_context().new_for_worker()),
+            global.image_cache().codec(),
         );
 
         let context = context_receiver
@@ -281,7 +291,13 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             .expect("Couldn't receive a context for worker.");
 
         worker.set_context_for_interrupt(context.clone());
-        global.track_worker(closing, join_handle, control_sender, context);
+        global.track_worker(
+            closing,
+            animation_frame_provider_supported,
+            join_handle,
+            control_sender,
+            context,
+        );
 
         Ok(worker)
     }
@@ -301,17 +317,14 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         &self,
         cx: &mut JSContext,
         message: HandleValue,
-        options: RootedTraceableBox<StructuredSerializeOptions>,
+        options: &StructuredSerializeOptions,
     ) -> ErrorResult {
-        let mut rooted = CustomAutoRooter::new(
+        auto_root!(&in(cx) let guard =
             options
                 .transfer
                 .iter()
-                .map(|js: &RootedTraceableBox<Heap<*mut JSObject>>| js.get())
-                .collect(),
-        );
-        #[expect(unsafe_code)]
-        let guard = unsafe { CustomAutoRooterGuard::new(cx.raw_cx(), &mut rooted) };
+                .map(|js| js.get())
+                .collect::<Vec<_>>());
         self.post_message_impl(cx, message, guard)
     }
 
@@ -320,6 +333,13 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
         // Step 1
         if self.closing.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if let Some(control) = self
+            .global()
+            .downcast::<WorkerGlobalScope>()
+            .and_then(WorkerGlobalScope::shared_worker_control)
+        {
+            control.wake_waiters();
         }
 
         // Step 2
@@ -344,6 +364,6 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
 impl TaskOnce for SimpleWorkerErrorHandler<Worker> {
     #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn run_once(self, cx: &mut JSContext) {
-        Worker::dispatch_simple_error(self.addr, CanGc::from_cx(cx));
+        Worker::dispatch_simple_error(cx, self.addr);
     }
 }

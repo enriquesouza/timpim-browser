@@ -13,6 +13,11 @@ description.workspace = true
 path = "lib.rs"
 
 [dependencies]
-log = "0.4"
+log = { workspace = true }
 servo-media-streams = { workspace = true }
-uuid = { version = "1.4", features = ["v4"] }
+malloc_size_of = { workspace = true }
+malloc_size_of_derive = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+
+[lints]
+workspace = true

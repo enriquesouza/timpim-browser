@@ -13,15 +13,17 @@ from .base import (get_free_port,
 from ..executors.executormarionette import (MarionetteTestharnessExecutor,  # noqa: F401
                                             MarionetteRefTestExecutorAndroid,  # noqa: F401
                                             MarionetteCrashtestExecutor,  # noqa: F401
-                                            MarionetteWdspecExecutor)  # noqa: F401
+                                            MarionettePytestExecutor)  # noqa: F401
 from .base import (Browser,
                    ExecutorBrowser)
 from .firefox import (get_timeout_multiplier,  # noqa: F401
+                      get_async_input_prefs,
+                      get_async_input_sources,
                       run_info_browser_version,
                       run_info_extras as fx_run_info_extras,
                       update_properties,  # noqa: F401
                       executor_kwargs as fx_executor_kwargs,  # noqa: F401
-                      FirefoxWdSpecBrowser,
+                      FirefoxPytestBrowser,
                       ProfileCreator as FirefoxProfileCreator)
 
 
@@ -32,7 +34,8 @@ __wptrunner__ = {"product": "firefox_android",
                  "executor": {"testharness": "MarionetteTestharnessExecutor",
                               "reftest": "MarionetteRefTestExecutorAndroid",
                               "crashtest": "MarionetteCrashtestExecutor",
-                              "wdspec": "MarionetteWdspecExecutor"},
+                              "wdspec": "MarionettePytestExecutor",
+                              "test262": "MarionetteTestharnessExecutor"},
                  "browser_kwargs": "browser_kwargs",
                  "executor_kwargs": "executor_kwargs",
                  "env_extras": "env_extras",
@@ -51,7 +54,11 @@ def browser_kwargs(logger, test_type, run_info_data, config, **kwargs):
                       "package_name": kwargs["package_name"],
                       "device_serial": kwargs["device_serial"],
                       "prefs_root": kwargs["prefs_root"],
-                      "extra_prefs": kwargs["extra_prefs"].copy(),
+                      "extra_prefs": get_async_input_prefs(get_async_input_sources(
+                          logger,
+                          kwargs["enable_async_input"],
+                          [test_type],
+                          ProfileCreator.async_input_default)) + kwargs["extra_prefs"],
                       "debug_info": kwargs["debug_info"],
                       "symbols_path": kwargs["symbols_path"],
                       "stackwalk_binary": kwargs["stackwalk_binary"],
@@ -64,6 +71,8 @@ def browser_kwargs(logger, test_type, run_info_data, config, **kwargs):
                       "chaos_mode_flags": kwargs["chaos_mode_flags"],
                       "config": config,
                       "debug_test": kwargs["debug_test"],
+                      # android only
+                      "isolated_process": kwargs["isolated_process"],
                       }
 
     if test_type == "wdspec":
@@ -99,7 +108,10 @@ def env_extras(**kwargs):
 
 
 def run_info_extras(logger, **kwargs):
-    rv = fx_run_info_extras(logger, default_prefs=ProfileCreator.default_prefs(), **kwargs)
+    rv = fx_run_info_extras(logger,
+                            default_prefs=ProfileCreator.default_prefs(),
+                            async_input_default=ProfileCreator.async_input_default,
+                            **kwargs)
     rv.update({"headless": False})
 
     if kwargs["browser_version"] is None:
@@ -140,7 +152,7 @@ def env_options():
             "supports_debugger": True}
 
 
-def get_environ(chaos_mode_flags, env_extras=None):
+def get_environ(chaos_mode_flags, isolated_process=False, env_extras=None):
     env = {}
     if env_extras is not None:
         env.update(env_extras)
@@ -151,10 +163,14 @@ def get_environ(chaos_mode_flags, env_extras=None):
     env["MOZ_DISABLE_NONLOCAL_CONNECTIONS"] = "1"
     if chaos_mode_flags is not None:
         env["MOZ_CHAOSMODE"] = hex(chaos_mode_flags)
+    if isolated_process:
+        env["MOZ_ANDROID_CONTENT_SERVICE_ISOLATED_PROCESS"] = "1"
     return env
 
 
 class ProfileCreator(FirefoxProfileCreator):
+    async_input_default = ("wheel",)
+
     def __init__(self, logger, prefs_root, config, test_type, extra_prefs,
                  disable_fission, debug_test, browser_channel, binary,
                  package_name, certutil_binary, ca_certificate_path,
@@ -176,6 +192,11 @@ class ProfileCreator(FirefoxProfileCreator):
         }
 
     def _get_default_prefs(self):
+        """Preferences that are applied to the profile of a test run.
+
+        See the note on the base class implementation: these are not visible to
+        "run_info_extras", so a run info flag does not reflect them.
+        """
         prefs = self.default_prefs()
         prefs.update(
             {
@@ -184,6 +205,7 @@ class ProfileCreator(FirefoxProfileCreator):
                 "places.history.enabled": False,
             }
         )
+        prefs.update(self._get_address_space_override_prefs())
 
         if self.package_name == "org.mozilla.geckoview.test_runner":
             # Bug 1879324: The TestRunner doesn't support "beforeunload" prompts yet
@@ -213,9 +235,6 @@ class ProfileCreator(FirefoxProfileCreator):
                         "https://web-platform.test:8444/webdriver/tests/support/http_handlers/geolocation_override.py",
                 }
             )
-        else:
-            # Except for wdspec dispatch wheel scroll as widget event by default.
-            prefs["remote.events.async.wheel.enabled"] = True
 
         return prefs
 
@@ -231,7 +250,7 @@ class FirefoxAndroidBrowser(Browser):
                  binary_args=None, timeout_multiplier=None, leak_check=False, asan=False,
                  chaos_mode_flags=None, config=None, browser_channel="nightly",
                  install_fonts=False, tests_root=None, specialpowers_path=None, adb_binary=None,
-                 debug_test=False, disable_fission=False, env_extras=None, **kwargs):
+                 debug_test=False, disable_fission=False, env_extras=None, isolated_process=False, **kwargs):
 
         super().__init__(logger, **kwargs)
         self.prefs_root = prefs_root
@@ -256,6 +275,7 @@ class FirefoxAndroidBrowser(Browser):
         self.specialpowers_path = specialpowers_path
         self.adb_binary = adb_binary
         self.disable_fission = disable_fission
+        self.isolated_process = isolated_process
 
         self.profile_creator = ProfileCreator(logger,
                                               prefs_root,
@@ -306,13 +326,17 @@ class FirefoxAndroidBrowser(Browser):
         self.leak_report_file = None
 
         args = self.binary_args[:] if self.binary_args else []
-        args += [cmd_arg("marionette"),
-                 cmd_arg("remote-allow-system-access"), "about:blank"]
+        args += [cmd_arg("marionette"), "about:blank"]
 
         debug_args, cmd = browser_command(
             self.package_name, args, self.debug_info)
 
-        env = get_environ(self.chaos_mode_flags, self.env_extras)
+        env = get_environ(self.chaos_mode_flags, self.isolated_process, self.env_extras)
+        # Allow Marionette to execute commands in the chrome scope of the
+        # application. Not set in get_environ() because for wdspec tests the
+        # environment is forwarded to geckodriver via capabilities, which
+        # rejects this variable.
+        env["MOZ_REMOTE_ALLOW_SYSTEM_ACCESS"] = "1"
 
         self.runner = FennecEmulatorRunner(app=self.package_name,
                                            profile=self.profile,
@@ -355,7 +379,10 @@ class FirefoxAndroidBrowser(Browser):
                     self.logger.warning("Failed to remove forwarded or reversed ports: %s" % e)
             # We assume that stopping the runner prompts the
             # browser to shut down.
-            self.runner.cleanup()
+            try:
+                self.runner.cleanup()
+            except Exception as e:
+                self.logger.warning(f"Failed to cleanup runner: {e}")
         self.logger.debug("stopped")
 
     @property
@@ -375,6 +402,7 @@ class FirefoxAndroidBrowser(Browser):
 
     def cleanup(self, force=False):
         self.stop(force)
+        self.runner.device.device.pull_ccov()
 
     def executor_browser(self):
         return ExecutorBrowser, {"marionette_port": self.marionette_port,
@@ -397,7 +425,7 @@ class FirefoxAndroidBrowser(Browser):
             return False
 
 
-class FirefoxAndroidWdSpecBrowser(FirefoxWdSpecBrowser):
+class FirefoxAndroidWdSpecBrowser(FirefoxPytestBrowser):
     def __init__(self, logger, config=None, device_serial=None, adb_binary=None, **kwargs):
 
         if "profile_creator_cls" not in kwargs:
@@ -409,7 +437,8 @@ class FirefoxAndroidWdSpecBrowser(FirefoxWdSpecBrowser):
         self.device_serial = device_serial[self.manager_number]
         # This is just to support the same adb lookup as for other test types
         context = get_app_context("fennec")(adb_path=adb_binary, device_serial=self.device_serial)
-        self.device = context.get_device(context.adb, self.device_serial)
+        self.adb_binary = context.adb
+        self.device = context.get_device(self.adb_binary, self.device_serial)
 
     def start(self, group_metadata, **kwargs):
         for ports in self.config.ports.values():
@@ -426,8 +455,8 @@ class FirefoxAndroidWdSpecBrowser(FirefoxWdSpecBrowser):
             self.logger.warning("Failed to remove forwarded or reversed ports: %s" % e)
         super().stop(force=force)
 
-    def get_env(self, binary, debug_info, headless, gmp_path, chaos_mode_flags, e10s):
-        env = get_environ(chaos_mode_flags)
+    def get_env(self, binary, debug_info, headless, gmp_path, chaos_mode_flags, e10s, isolated_process):
+        env = get_environ(chaos_mode_flags, isolated_process)
         env["RUST_BACKTRACE"] = "1"
         return env
 
@@ -435,6 +464,7 @@ class FirefoxAndroidWdSpecBrowser(FirefoxWdSpecBrowser):
         cls, args = super().executor_browser()
         args["androidPackage"] = self.package_name
         args["androidDeviceSerial"] = self.device_serial
+        args["adb_binary"] = self.adb_binary
         args["env"] = self.env
         args["supports_devtools"] = False
         return cls, args

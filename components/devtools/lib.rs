@@ -28,10 +28,12 @@ use devtools_traits::{
 };
 use embedder_traits::{AllowOrDeny, EmbedderMsg, EmbedderProxy};
 use log::{trace, warn};
-use malloc_size_of::MallocSizeOf;
+use malloc_size_of::{
+    MallocConditionalShallowSizeOf, MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps,
+};
 use malloc_size_of_derive::MallocSizeOf;
 use profile_traits::path;
-use rand::{RngCore, rng};
+use rand::{Rng, rng};
 use resource::{ResourceArrayType, ResourceAvailable};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
@@ -39,17 +41,19 @@ use serde_json::{Map, Number, Value};
 use servo_base::generic_channel::{self, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_config::pref;
+use servo_url::ServoUrl;
+use uuid::Uuid;
 
-use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry};
+use crate::actor::{Actor, ActorEncode, ActorRegistry, ActorScope, MemoryCategory, new_actor_name};
 use crate::actors::browsing_context::BrowsingContextActor;
-use crate::actors::console::{ConsoleActor, ConsoleResource, DevtoolsConsoleMessage, Root};
+use crate::actors::console::{CachedConsoleResource, ConsoleActor, Root};
 use crate::actors::environment::EnvironmentActor;
 use crate::actors::frame::FrameActor;
 use crate::actors::framerate::FramerateActor;
 use crate::actors::inspector::InspectorActor;
 use crate::actors::inspector::walker::WalkerActor;
 use crate::actors::network_event::NetworkEventActor;
-use crate::actors::object::ObjectActor;
+use crate::actors::object::{ObjectActor, ObjectPropertyDescriptor};
 use crate::actors::pause::PauseActor;
 use crate::actors::root::RootActor;
 use crate::actors::source::SourceActor;
@@ -85,6 +89,7 @@ mod actors {
     pub mod root;
     pub mod source;
     pub mod stylesheets;
+    pub mod symbol_iterator;
     pub mod tab;
     pub mod thread;
     pub mod timeline;
@@ -151,11 +156,8 @@ pub fn start_server(
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, MallocSizeOf)]
 pub(crate) struct StreamId(u32);
 
-#[derive(MallocSizeOf)]
 struct DevtoolsInstance {
-    #[conditional_malloc_size_of]
     registry: Arc<ActorRegistry>,
-    #[conditional_malloc_size_of]
     id_map: Arc<Mutex<IdMap>>,
     browsing_contexts: FxHashMap<BrowsingContextId, String>,
     /// This is handed to clients so they can notify the devtools instance when
@@ -163,12 +165,13 @@ struct DevtoolsInstance {
     sender: Sender<DevtoolsControlMsg>,
     receiver: Receiver<DevtoolsControlMsg>,
     pipelines: FxHashMap<PipelineId, BrowsingContextId>,
+    pipeline_urls: FxHashMap<PipelineId, ServoUrl>,
+    worker_urls: FxHashMap<WorkerId, ServoUrl>,
     actor_workers: FxHashMap<WorkerId, String>,
-    actor_requests: HashMap<String, String>,
+    actor_requests: HashMap<Uuid, String>,
     /// A map of active TCP connections to devtools clients.
     ///
     /// Client threads remove their connection from here once they exit.
-    #[conditional_malloc_size_of]
     connections: Arc<Mutex<FxHashMap<StreamId, DevtoolsConnection>>>,
     next_resource_id: u64,
 }
@@ -222,6 +225,8 @@ impl DevtoolsInstance {
             id_map: Arc::new(Mutex::new(IdMap::default())),
             browsing_contexts: FxHashMap::default(),
             pipelines: FxHashMap::default(),
+            pipeline_urls: FxHashMap::default(),
+            worker_urls: FxHashMap::default(),
             sender: sender.clone(),
             receiver,
             actor_requests: HashMap::new(),
@@ -308,12 +313,10 @@ impl DevtoolsInstance {
                     console_message,
                     worker_id,
                 )) => {
-                    let console_message =
-                        DevtoolsConsoleMessage::new(console_message, &self.registry);
                     self.handle_console_resource(
                         pipeline_id,
                         worker_id,
-                        ConsoleResource::ConsoleMessage(console_message),
+                        CachedConsoleResource::ConsoleMessage(console_message),
                     );
                 },
                 DevtoolsControlMsg::FromScript(ScriptToDevtoolsControlMsg::ClearConsole(
@@ -334,7 +337,7 @@ impl DevtoolsInstance {
                 )) => self.handle_console_resource(
                     pipeline_id,
                     None,
-                    ConsoleResource::PageError(page_error.into()),
+                    CachedConsoleResource::PageError(page_error.into()),
                 ),
                 DevtoolsControlMsg::FromScript(ScriptToDevtoolsControlMsg::ReportCSSError(
                     pipeline_id,
@@ -351,20 +354,18 @@ impl DevtoolsInstance {
                         arguments: vec![DebuggerValue::StringValue(css_error.msg)],
                         stacktrace: None,
                     };
-                    let console_message =
-                        DevtoolsConsoleMessage::new(console_message, &self.registry);
 
                     self.handle_console_resource(
                         pipeline_id,
                         None,
-                        ConsoleResource::ConsoleMessage(console_message),
+                        CachedConsoleResource::ConsoleMessage(console_message),
                     )
                 },
                 DevtoolsControlMsg::FromScript(ScriptToDevtoolsControlMsg::DomMutation(
                     pipeline_id,
                     dom_mutation,
                 )) => {
-                    self.handle_dom_mutation(pipeline_id, dom_mutation).unwrap();
+                    self.handle_dom_mutation(pipeline_id, dom_mutation);
                 },
                 DevtoolsControlMsg::FromScript(ScriptToDevtoolsControlMsg::DebuggerPause(
                     pipeline_id,
@@ -376,13 +377,29 @@ impl DevtoolsInstance {
                     pipeline_id,
                     frame_info,
                 )) => self.handle_create_frame_actor(result_sender, pipeline_id, frame_info),
+                DevtoolsControlMsg::FromScript(ScriptToDevtoolsControlMsg::CreateObjectActor(
+                    result_sender,
+                    pipeline_id,
+                    worker_id,
+                    value,
+                )) => self.handle_create_object_actor(result_sender, pipeline_id, worker_id, value),
                 DevtoolsControlMsg::FromScript(
                     ScriptToDevtoolsControlMsg::CreateEnvironmentActor(
                         result_sender,
+                        pipeline_id,
+                        worker_id,
                         environment,
                         parent,
+                        actor,
                     ),
-                ) => self.handle_create_environment_actor(result_sender, environment, parent),
+                ) => self.handle_create_environment_actor(
+                    result_sender,
+                    pipeline_id,
+                    worker_id,
+                    environment,
+                    parent,
+                    actor,
+                ),
                 DevtoolsControlMsg::FromChrome(ChromeToDevtoolsControlMsg::NetworkEvent(
                     request_id,
                     network_event,
@@ -391,35 +408,25 @@ impl DevtoolsInstance {
                     // FIXME: Why do we need to do this? Cloning the connections here is
                     // almost certainly wrong and means that they might shut down without
                     // us noticing.
-                    let mut connections = Vec::<DevtoolsConnection>::new();
-                    for connection in self.connections.lock().unwrap().values() {
-                        connections.push(connection.clone());
+                    let connections: Vec<DevtoolsConnection> =
+                        self.connections.lock().unwrap().values().cloned().collect();
+                    if !connections.is_empty() {
+                        self.handle_network_event(connections, request_id, network_event);
                     }
-                    self.handle_network_event(connections, request_id, network_event);
                 },
                 DevtoolsControlMsg::FromChrome(ChromeToDevtoolsControlMsg::ServerExitMsg) => break,
                 DevtoolsControlMsg::FromChrome(
                     ChromeToDevtoolsControlMsg::CollectMemoryReport(chan),
                 ) => {
                     perform_memory_report(|ops| {
-                        let reports = vec![Report {
-                            path: path!["devtools"],
-                            kind: ReportKind::ExplicitSystemHeapSize,
-                            size: self.size_of(ops),
-                        }];
+                        let reports = self.collect_memory_reports(ops);
                         chan.send(ProcessReports::new(reports));
                     });
                 },
                 DevtoolsControlMsg::ClientExited => {
                     if self.connections.lock().unwrap().is_empty() {
-                        // Tell every browsing context to stop sending us updates, because we have nowhere to
-                        // send them to.
-                        for browsing_context_name in self.browsing_contexts.values() {
-                            let browsing_context_actor = self
-                                .registry
-                                .find::<BrowsingContextActor>(browsing_context_name);
-                            browsing_context_actor.instruct_script_to_send_live_updates(false);
-                        }
+                        self.actor_requests.clear();
+                        self.registry.purge_client_session_actors();
                     }
                 },
             }
@@ -438,26 +445,55 @@ impl DevtoolsInstance {
         framerate_actor.add_tick(tick);
     }
 
-    fn handle_navigate(&self, browsing_context_id: BrowsingContextId, state: NavigationState) {
-        let browsing_context_name = self.browsing_contexts.get(&browsing_context_id).unwrap();
+    fn handle_navigate(&mut self, browsing_context_id: BrowsingContextId, state: NavigationState) {
+        let Some(browsing_context_name) = self.browsing_contexts.get(&browsing_context_id) else {
+            return;
+        };
         let browsing_context_actor = self
             .registry
             .find::<BrowsingContextActor>(browsing_context_name);
+        let watcher_actor = self
+            .registry
+            .find::<WatcherActor>(&browsing_context_actor.watcher_name);
         let mut id_map = self.id_map.lock().unwrap();
         let mut connections = self.connections.lock().unwrap();
-        if let NavigationState::Start(url) = &state {
-            let watcher_actor = self
-                .registry
-                .find::<WatcherActor>(&browsing_context_actor.watcher_name);
-            watcher_actor.emit_will_navigate(
-                browsing_context_id,
-                url.clone(),
-                &mut connections.values_mut(),
-                &mut id_map,
-            );
-        }
 
-        browsing_context_actor.handle_navigate(state, &mut id_map, connections.values_mut());
+        match &state {
+            NavigationState::Start(url) => {
+                watcher_actor.emit_will_navigate(
+                    browsing_context_id,
+                    url.clone(),
+                    &mut connections.values_mut(),
+                    &mut id_map,
+                );
+            },
+            NavigationState::Stop(pipeline_id, page_info) => {
+                self.pipeline_urls
+                    .insert(*pipeline_id, page_info.url.clone());
+                watcher_actor.emit_target_available_or_destroyed(
+                    &browsing_context_actor,
+                    &self.registry,
+                    connections.values_mut(),
+                    false,
+                );
+
+                let outer_window_id = id_map.outer_window_id(*pipeline_id);
+                browsing_context_actor.update_pipeline(
+                    *pipeline_id,
+                    outer_window_id,
+                    page_info.clone(),
+                );
+
+                watcher_actor.emit_target_available_or_destroyed(
+                    &browsing_context_actor,
+                    &self.registry,
+                    connections.values_mut(),
+                    true,
+                );
+
+                // TODO: Correctly destroy targets, we probably need to create new browsing context actors too.
+            },
+        }
     }
 
     // We need separate actor representations for each script global that exists;
@@ -475,20 +511,23 @@ impl DevtoolsInstance {
         let devtools_browsing_context_id = id_map.browsing_context_id(browsing_context_id);
         let devtools_outer_window_id = id_map.outer_window_id(pipeline_id);
 
-        let console_name = self.registry.new_name::<ConsoleActor>();
+        let console_name = new_actor_name::<ConsoleActor>();
 
-        let parent_actor = if let Some(id) = worker_id {
-            let thread_name = ThreadActor::register(&self.registry, script_sender.clone(), None);
+        let (parent_actor, console_scope) = if let Some(id) = worker_id {
+            self.worker_urls.insert(id, page_info.url.clone());
+            let scope = ActorScope::Worker(id);
+            let thread_actor =
+                ThreadActor::register(&self.registry, scope, script_sender.clone(), None);
 
             let worker_type = if page_info.is_service_worker {
                 WorkerType::Service
             } else {
                 WorkerType::Dedicated
             };
-            let worker_name = WorkerTargetActor::register(
+            let worker_actor = WorkerTargetActor::register(
                 &self.registry,
                 console_name.clone(),
-                thread_name,
+                thread_actor.name().into(),
                 id,
                 page_info.url,
                 worker_type,
@@ -499,22 +538,29 @@ impl DevtoolsInstance {
                 root_actor
                     .service_workers
                     .borrow_mut()
-                    .push(worker_name.clone());
+                    .push(worker_actor.name().into());
             } else {
-                root_actor.workers.borrow_mut().push(worker_name.clone());
+                root_actor
+                    .workers
+                    .borrow_mut()
+                    .push(worker_actor.name().into());
             }
 
-            self.actor_workers.insert(id, worker_name.clone());
+            self.actor_workers.insert(id, worker_actor.name().into());
 
-            Root::DedicatedWorker(worker_name)
+            (Root::DedicatedWorker(worker_actor.name().into()), scope)
         } else {
+            self.pipeline_urls
+                .insert(pipeline_id, page_info.url.clone());
             self.pipelines.insert(pipeline_id, browsing_context_id);
+            let bc_scope = ActorScope::BrowsingContext(browsing_context_id);
             let browsing_context_name = self
                 .browsing_contexts
                 .entry(browsing_context_id)
                 .or_insert_with(|| {
                     BrowsingContextActor::register(
                         &self.registry,
+                        bc_scope,
                         console_name.clone(),
                         devtools_browser_id,
                         devtools_browsing_context_id,
@@ -523,15 +569,23 @@ impl DevtoolsInstance {
                         devtools_outer_window_id,
                         script_sender.clone(),
                     )
+                    .name()
+                    .into()
                 });
             let browsing_context_actor = self
                 .registry
                 .find::<BrowsingContextActor>(browsing_context_name);
             browsing_context_actor.handle_new_global(pipeline_id, script_sender);
-            Root::BrowsingContext(browsing_context_name.clone())
+            if !self.connections.lock().unwrap().is_empty() {
+                browsing_context_actor.instruct_pipeline_to_send_live_updates(pipeline_id, true);
+            }
+            (
+                Root::BrowsingContext(browsing_context_name.clone()),
+                bc_scope,
+            )
         };
 
-        ConsoleActor::register(&self.registry, console_name, parent_actor);
+        ConsoleActor::register(&self.registry, console_scope, console_name, parent_actor);
     }
 
     fn handle_title_changed(&self, pipeline_id: PipelineId, title: String) {
@@ -553,7 +607,7 @@ impl DevtoolsInstance {
         &mut self,
         pipeline_id: PipelineId,
         worker_id: Option<WorkerId>,
-        resource: ConsoleResource,
+        resource: CachedConsoleResource,
     ) {
         let console_actor_name = match self.find_console_actor(pipeline_id, worker_id) {
             Some(name) => name,
@@ -562,27 +616,22 @@ impl DevtoolsInstance {
         let console_actor = self.registry.find::<ConsoleActor>(&console_actor_name);
         let id = worker_id.map_or(UniqueId::Pipeline(pipeline_id), UniqueId::Worker);
 
-        for connection in self.connections.lock().unwrap().values_mut() {
-            console_actor.handle_console_resource(
-                resource.clone(),
-                id.clone(),
-                &self.registry,
-                connection,
-            );
-        }
+        let mut connections = self.connections.lock().unwrap();
+        console_actor.handle_console_resource(
+            resource,
+            id,
+            &self.registry,
+            connections.values_mut(),
+        );
     }
 
-    fn handle_dom_mutation(
-        &mut self,
-        pipeline_id: PipelineId,
-        dom_mutation: DomMutation,
-    ) -> Result<(), ActorError> {
+    fn handle_dom_mutation(&mut self, pipeline_id: PipelineId, dom_mutation: DomMutation) {
         let Some(browsing_context_id) = self.pipelines.get(&pipeline_id) else {
             log::warn!("Devtools received notification for unknown pipeline {pipeline_id}");
-            return Err(ActorError::Internal);
+            return;
         };
         let Some(browsing_context_name) = self.browsing_contexts.get(browsing_context_id) else {
-            return Err(ActorError::Internal);
+            return;
         };
         let browsing_context_actor = self
             .registry
@@ -595,10 +644,8 @@ impl DevtoolsInstance {
             .find::<WalkerActor>(&inspector_actor.walker_name);
 
         for connection in self.connections.lock().unwrap().values_mut() {
-            walker_actor.handle_dom_mutation(dom_mutation.clone(), connection)?;
+            let _ = walker_actor.handle_dom_mutation(dom_mutation.clone(), connection);
         }
-
-        Ok(())
     }
 
     fn handle_clear_console(&mut self, pipeline_id: PipelineId, worker_id: Option<WorkerId>) {
@@ -642,28 +689,33 @@ impl DevtoolsInstance {
     fn handle_network_event(
         &mut self,
         connections: Vec<DevtoolsConnection>,
-        request_id: String,
+        request_id: Uuid,
         network_event: NetworkEvent,
     ) {
-        let browsing_context_id = match &network_event {
-            NetworkEvent::HttpRequest(req) => req.browsing_context_id,
-            NetworkEvent::HttpRequestUpdate(req) => req.browsing_context_id,
-            NetworkEvent::HttpResponse(resp) => resp.browsing_context_id,
-            NetworkEvent::SecurityInfo(update) => update.browsing_context_id,
+        let (browsing_context_id, event_pipeline_id) = match &network_event {
+            NetworkEvent::HttpRequest(req) => (req.browsing_context_id, Some(req.pipeline_id)),
+            NetworkEvent::HttpRequestUpdate(req) => {
+                (req.browsing_context_id, Some(req.pipeline_id))
+            },
+            NetworkEvent::HttpResponse(resp) => (resp.browsing_context_id, Some(resp.pipeline_id)),
+            NetworkEvent::SecurityInfo(update) => (update.browsing_context_id, None),
         };
 
-        let Some(browsing_context_name) = self.browsing_contexts.get(&browsing_context_id) else {
+        let Some(browsing_context_name) = self.browsing_contexts.get(&browsing_context_id).cloned()
+        else {
             return;
         };
-        let watcher_name = self
-            .registry
-            .find::<BrowsingContextActor>(browsing_context_name)
-            .watcher_name
-            .clone();
+
+        let pipeline_id = event_pipeline_id.unwrap_or_else(|| {
+            self.registry
+                .find::<BrowsingContextActor>(&browsing_context_name)
+                .pipeline_id()
+        });
+        let scope = ActorScope::Pipeline(pipeline_id);
 
         let network_event_name = match self.actor_requests.get(&request_id) {
             Some(name) => name.clone(),
-            None => self.create_network_event_actor(request_id, watcher_name),
+            None => self.create_network_event_actor(scope, request_id, browsing_context_name),
         };
 
         handle_network_event(
@@ -674,18 +726,23 @@ impl DevtoolsInstance {
         )
     }
 
-    /// Create a new NetworkEventActor for a given request ID and watcher name.
-    fn create_network_event_actor(&mut self, request_id: String, watcher_name: String) -> String {
+    /// Create a new NetworkEventActor for a given request ID and browsing context name.
+    fn create_network_event_actor(
+        &mut self,
+        scope: ActorScope,
+        request_id: Uuid,
+        browsing_context_name: String,
+    ) -> String {
         let resource_id = self.next_resource_id;
         self.next_resource_id += 1;
 
-        let network_event_name =
-            NetworkEventActor::register(&self.registry, resource_id, watcher_name);
+        let network_event_actor =
+            NetworkEventActor::register(&self.registry, scope, resource_id, browsing_context_name);
 
         self.actor_requests
-            .insert(request_id, network_event_name.clone());
+            .insert(request_id, network_event_actor.name().into());
 
-        network_event_name
+        network_event_actor.name().into()
     }
 
     fn handle_create_source_actor(
@@ -694,11 +751,15 @@ impl DevtoolsInstance {
         pipeline_id: PipelineId,
         source_info: SourceInfo,
     ) {
+        let scope = source_info
+            .worker_id
+            .map_or(ActorScope::Pipeline(pipeline_id), ActorScope::Worker);
         let source_content = source_info
             .content
             .or_else(|| self.registry.inline_source_content(pipeline_id));
         let source_actor = SourceActor::register(
             &self.registry,
+            scope,
             pipeline_id,
             source_info.url,
             source_content,
@@ -709,7 +770,7 @@ impl DevtoolsInstance {
         );
         let source_form = self
             .registry
-            .find::<SourceActor>(&source_actor)
+            .find::<SourceActor>(source_actor.name())
             .source_form();
 
         if let Some(worker_id) = source_info.worker_id {
@@ -724,7 +785,7 @@ impl DevtoolsInstance {
                 .clone();
             let thread_actor = self.registry.find::<ThreadActor>(&thread_actor_name);
 
-            thread_actor.source_manager.add_source(&source_actor);
+            thread_actor.source_manager.add_source(source_actor.name());
 
             let worker_actor = self.registry.find::<WorkerTargetActor>(worker_name);
 
@@ -745,20 +806,15 @@ impl DevtoolsInstance {
                 return;
             };
 
-            let thread_actor_name = {
-                let browsing_context_actor = self
-                    .registry
-                    .find::<BrowsingContextActor>(browsing_context_name);
-                browsing_context_actor.thread_name.clone()
-            };
-
-            let thread_actor = self.registry.find::<ThreadActor>(&thread_actor_name);
-            thread_actor.source_manager.add_source(&source_actor);
-
             // Notify browsing context about the new source
             let browsing_context_actor = self
                 .registry
                 .find::<BrowsingContextActor>(browsing_context_name);
+
+            let thread_actor = self
+                .registry
+                .find::<ThreadActor>(&browsing_context_actor.thread_name);
+            thread_actor.source_manager.add_source(source_actor.name());
 
             for stream in self.connections.lock().unwrap().values_mut() {
                 browsing_context_actor.resource_array(
@@ -807,16 +863,18 @@ impl DevtoolsInstance {
             .registry
             .find::<ThreadActor>(&browsing_context_actor.thread_name);
 
-        let pause_name = PauseActor::register(&self.registry);
-
+        let pause_name = PauseActor::register(&self.registry, ActorScope::Pipeline(pipeline_id))
+            .name()
+            .into();
         let frame_actor = self.registry.find::<FrameActor>(&frame_offset.actor);
         frame_actor.set_offset(frame_offset.column, frame_offset.line);
+        let frame = frame_actor.encode(&self.registry);
 
         let msg = ThreadInterruptedReply {
-            from: thread_actor.name(),
+            from: thread_actor.name().into(),
             type_: "paused".to_owned(),
             actor: pause_name,
-            frame: frame_actor.encode(&self.registry),
+            frame,
             why: pause_reason,
         };
 
@@ -831,14 +889,12 @@ impl DevtoolsInstance {
         pipeline_id: PipelineId,
         frame: FrameInfo,
     ) {
-        let Some(browsing_context_name) = self
-            .pipelines
-            .get(&pipeline_id)
-            .and_then(|id| self.browsing_contexts.get(id))
-        else {
+        let Some(browsing_context_id) = self.pipelines.get(&pipeline_id) else {
             return;
         };
-
+        let Some(browsing_context_name) = self.browsing_contexts.get(browsing_context_id) else {
+            return;
+        };
         let browsing_context_actor = self
             .registry
             .find::<BrowsingContextActor>(browsing_context_name);
@@ -850,25 +906,145 @@ impl DevtoolsInstance {
             .source_manager
             .find_source(&self.registry, &frame.url)
         {
-            Some(source_actor) => source_actor.name(),
+            Some(source_actor) => source_actor.name().into(),
             None => {
                 warn!("No source actor found for URL: {}", frame.url);
                 return;
             },
         };
 
-        let frame_name = FrameActor::register(&self.registry, source_name, frame);
+        let frame_actor = FrameActor::register(
+            &self.registry,
+            ActorScope::Pipeline(pipeline_id),
+            source_name,
+            frame,
+        );
 
-        let _ = result_sender.send(frame_name);
+        let _ = result_sender.send(frame_actor.name().into());
+    }
+
+    fn collect_memory_reports(&self, ops: &mut MallocSizeOfOps) -> Vec<Report> {
+        let mut buckets: FxHashMap<(ActorScope, MemoryCategory), usize> = FxHashMap::default();
+        let registry_bytes = self.registry.conditional_shallow_size_of(ops) +
+            self.registry
+                .collect_memory_reports(ops, &mut |scope, category, size| {
+                    if size > 0 {
+                        *buckets.entry((scope, category)).or_default() += size;
+                    }
+                }) +
+            self.id_map.conditional_size_of(ops) +
+            self.browsing_contexts.size_of(ops) +
+            self.sender.size_of(ops) +
+            self.receiver.size_of(ops) +
+            self.pipelines.size_of(ops) +
+            self.pipeline_urls.size_of(ops) +
+            self.worker_urls.size_of(ops) +
+            self.actor_workers.size_of(ops) +
+            self.actor_requests.size_of(ops) +
+            self.connections.conditional_size_of(ops) +
+            self.next_resource_id.size_of(ops);
+
+        let mut server_bytes = 0;
+        let mut reports = vec![Report {
+            path: path!["devtools", "registry"],
+            kind: ReportKind::ExplicitJemallocHeapSize,
+            size: registry_bytes,
+        }];
+
+        let mut id_map = self.id_map.lock().unwrap();
+        for ((scope, category), size) in buckets {
+            if size == 0 {
+                continue;
+            }
+            let scope_segment = match scope {
+                ActorScope::Server => {
+                    server_bytes += size;
+                    continue;
+                },
+                ActorScope::BrowsingContext(browsing_context_id) => {
+                    let id = id_map.browsing_context_id(browsing_context_id).value();
+                    format!("browsing-context({id})")
+                },
+                ActorScope::Pipeline(pipeline_id) => {
+                    let url = self
+                        .pipeline_urls
+                        .get(&pipeline_id)
+                        .map_or_else(|| "unknown".to_owned(), ToString::to_string);
+                    format!("global({url}, pipeline={pipeline_id})")
+                },
+                ActorScope::Worker(worker_id) => {
+                    let url = self
+                        .worker_urls
+                        .get(&worker_id)
+                        .map_or_else(|| "unknown".to_owned(), ToString::to_string);
+                    format!("global({url}, worker={worker_id})")
+                },
+            };
+            reports.push(Report {
+                path: path!["devtools", scope_segment, category.as_str()],
+                kind: ReportKind::ExplicitJemallocHeapSize,
+                size,
+            });
+        }
+        drop(id_map);
+
+        reports.push(Report {
+            path: path!["devtools", "server"],
+            kind: ReportKind::ExplicitJemallocHeapSize,
+            size: server_bytes,
+        });
+        reports.sort_by(|a, b| a.path.cmp(&b.path));
+        reports
+    }
+
+    fn handle_create_object_actor(
+        &mut self,
+        result_sender: GenericSender<String>,
+        pipeline_id: PipelineId,
+        worker_id: Option<WorkerId>,
+        value: DebuggerValue,
+    ) {
+        let DebuggerValue::ObjectValue {
+            actor,
+            class,
+            own_property_length,
+            preview,
+            prototype,
+        } = value
+        else {
+            return;
+        };
+
+        let scope = worker_id.map_or(ActorScope::Pipeline(pipeline_id), ActorScope::Worker);
+        let object_actor = ObjectActor::register(
+            &self.registry,
+            scope,
+            actor,
+            class,
+            own_property_length,
+            preview.map(|preview| *preview),
+            prototype.map(|prototype| *prototype),
+        );
+        let _ = result_sender.send(object_actor);
     }
 
     fn handle_create_environment_actor(
         &mut self,
         result_sender: GenericSender<String>,
+        pipeline_id: PipelineId,
+        worker_id: Option<WorkerId>,
         environment_info: EnvironmentInfo,
         parent: Option<String>,
+        actor: Option<String>,
     ) {
-        let environment_name = EnvironmentActor::register(&self.registry, environment_info, parent);
+        let scope = worker_id.map_or(ActorScope::Pipeline(pipeline_id), ActorScope::Worker);
+        let environment_name = EnvironmentActor::register_or_update(
+            &self.registry,
+            scope,
+            environment_info,
+            parent,
+            actor,
+        );
         let _ = result_sender.send(environment_name);
     }
 }
@@ -882,16 +1058,14 @@ fn allow_devtools_client(stream: &mut TcpStream, embedder: &EmbedderProxy, token
     stream.set_read_timeout(Some(timeout)).unwrap();
     let peek = stream.peek(&mut buf);
     stream.set_read_timeout(None).unwrap();
-    if let Ok(len) = peek {
-        if len == buf.len() {
-            if let Ok(s) = std::str::from_utf8(&buf) {
-                if s == token {
-                    // Consume the message as it was relevant to us.
-                    let _ = stream.read_exact(&mut buf);
-                    return true;
-                }
-            }
-        }
+    if let Ok(len) = peek &&
+        len == buf.len() &&
+        let Ok(s) = std::str::from_utf8(&buf) &&
+        s == token
+    {
+        // Consume the message as it was relevant to us.
+        let _ = stream.read_exact(&mut buf);
+        return true;
     };
 
     // No token found. Prompt user
@@ -909,17 +1083,22 @@ fn handle_client(
     connections: Arc<Mutex<FxHashMap<StreamId, DevtoolsConnection>>>,
     sender: Sender<DevtoolsControlMsg>,
 ) {
+    let Ok(peer) = stream.peer_addr() else {
+        let _ = sender.send(DevtoolsControlMsg::ClientExited);
+        return;
+    };
+    log::info!("Connection established to {peer}");
+    let msg = registry.encode::<RootActor, _>("root");
+    if let Err(error) = stream.write_json_packet(&msg) {
+        warn!("Failed to send initial packet from root actor: {error:?}");
+        let _ = sender.send(DevtoolsControlMsg::ClientExited);
+        return;
+    }
+
     connections
         .lock()
         .unwrap()
         .insert(stream_id, stream.clone());
-
-    log::info!("Connection established to {}", stream.peer_addr().unwrap());
-    let msg = registry.encode::<RootActor, _>("root");
-    if let Err(error) = stream.write_json_packet(&msg) {
-        warn!("Failed to send initial packet from root actor: {error:?}");
-        return;
-    }
 
     loop {
         match stream.read_json_packet() {
@@ -946,21 +1125,27 @@ fn handle_client(
     }
 
     connections.lock().unwrap().remove(&stream_id);
-    let _ = sender.send(DevtoolsControlMsg::ClientExited);
-
     registry.cleanup(stream_id);
+    let _ = sender.send(DevtoolsControlMsg::ClientExited);
 }
 
 /// <https://searchfox.org/mozilla-central/source/devtools/server/actors/object/utils.js#148>
-pub(crate) fn debugger_value_to_json(registry: &ActorRegistry, value: DebuggerValue) -> Value {
+pub(crate) fn debugger_value_to_json(
+    registry: &ActorRegistry,
+    scope: ActorScope,
+    value: DebuggerValue,
+) -> Value {
     let mut v = Map::new();
     match value {
         DebuggerValue::VoidValue => {
             v.insert("type".to_owned(), Value::String("undefined".to_owned()));
             Value::Object(v)
         },
-        DebuggerValue::NullValue => {
+        DebuggerValue::NullValue(uninitialized) => {
             v.insert("type".to_owned(), Value::String("null".to_owned()));
+            if uninitialized {
+                v.insert("uninitialized".to_owned(), Value::Bool(true));
+            }
             Value::Object(v)
         },
         DebuggerValue::BooleanValue(boolean) => Value::Bool(boolean),
@@ -984,15 +1169,127 @@ pub(crate) fn debugger_value_to_json(registry: &ActorRegistry, value: DebuggerVa
         },
         DebuggerValue::StringValue(str) => Value::String(str),
         DebuggerValue::ObjectValue {
-            uuid,
+            actor,
             class,
+            own_property_length,
             preview,
-            ..
+            prototype,
         } => {
-            let object_name = ObjectActor::register(registry, Some(uuid), class, preview);
+            let object_name = ObjectActor::register(
+                registry,
+                scope,
+                actor,
+                class,
+                own_property_length,
+                preview.map(|preview| *preview),
+                prototype.map(|prototype| *prototype),
+            );
             let object_msg = registry.encode::<ObjectActor, _>(&object_name);
             let value = serde_json::to_value(object_msg).unwrap_or_default();
             Value::Object(value.as_object().cloned().unwrap_or_default())
         },
     }
+}
+
+/// Port of Firefox's `getConsoleTableMessageItems`.
+fn console_table_items(
+    registry: &ActorRegistry,
+    scope: ActorScope,
+    value: &DebuggerValue,
+    load_sub_properties: bool,
+) -> Option<Map<String, Value>> {
+    let DebuggerValue::ObjectValue {
+        preview: Some(preview),
+        ..
+    } = value
+    else {
+        return None;
+    };
+
+    let mut items = Map::new();
+    if let Some(array_items) = &preview.items {
+        // isArray(grip) -> ignoreNonIndexedProperties: only indices, no `length`.
+        for (index, item) in array_items.iter().enumerate() {
+            items.insert(
+                index.to_string(),
+                table_descriptor(registry, scope, item, load_sub_properties, true, true, true),
+            );
+        }
+    } else if let Some(entries) = &preview.entries {
+        // Map -> enumEntries()
+        for (index, (key, value)) in entries.iter().enumerate() {
+            let mut entry_preview = Map::new();
+            entry_preview.insert(
+                "key".to_owned(),
+                debugger_value_to_json(registry, scope, key.clone()),
+            );
+            entry_preview.insert(
+                "value".to_owned(),
+                debugger_value_to_json(registry, scope, value.clone()),
+            );
+
+            let mut entry = Map::new();
+            entry.insert("type".to_owned(), Value::String("mapEntry".to_owned()));
+            entry.insert("preview".to_owned(), Value::Object(entry_preview));
+
+            items.insert(
+                index.to_string(),
+                serde_json::to_value(ObjectPropertyDescriptor {
+                    value: Value::Object(entry),
+                    configurable: Some(false),
+                    enumerable: true,
+                    writable: Some(false),
+                    is_accessor: None,
+                })
+                .unwrap(),
+            );
+        }
+    } else if let Some(properties) = &preview.own_properties {
+        for property in properties {
+            items.insert(
+                property.name.clone(),
+                table_descriptor(
+                    registry,
+                    scope,
+                    &property.value,
+                    load_sub_properties,
+                    property.configurable,
+                    property.enumerable,
+                    property.writable,
+                ),
+            );
+        }
+    }
+
+    Some(items)
+}
+
+fn table_descriptor(
+    registry: &ActorRegistry,
+    scope: ActorScope,
+    value: &DebuggerValue,
+    load_sub_properties: bool,
+    configurable: bool,
+    enumerable: bool,
+    writable: bool,
+) -> Value {
+    let mut grip = debugger_value_to_json(registry, scope, value.clone());
+
+    // "We need to load sub-properties as well to render the table in a nice way."
+    // Firefox only goes one level deep.
+    if load_sub_properties &&
+        let Some(sub_properties) = console_table_items(registry, scope, value, false) &&
+        let Some(grip_object) = grip.as_object_mut()
+    {
+        grip_object.insert("ownProperties".to_owned(), Value::Object(sub_properties));
+    }
+
+    serde_json::to_value(ObjectPropertyDescriptor {
+        value: grip,
+        configurable: Some(configurable),
+        enumerable,
+        writable: Some(writable),
+        is_accessor: None,
+    })
+    .unwrap()
 }

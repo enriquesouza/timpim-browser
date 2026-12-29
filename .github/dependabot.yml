@@ -6,11 +6,15 @@ updates:
     - "tests/blink_perf/**"
     - "tests/wpt/**"
   schedule:
-    interval: daily
+    interval: "cron"
+    cronjob: "0 01 * * WED,SUN"  # wednesday and sunday at 1am
     # default timezone is UTC
     # CI is usually busiest during european daytime.
-    time: "00:00"
-  open-pull-requests-limit: 7
+    timezone: "Europe/Berlin"
+  cooldown:
+    default-days: 7
+    include: ["*"]
+  open-pull-requests-limit: 10
   allow:
   - dependency-type: direct
   - dependency-type: indirect
@@ -18,11 +22,14 @@ updates:
     accesskit-related:
       patterns:
         - "accesskit*"
+    compression-related:
+      patterns:
+        - "async-compression"
+        - "compression-codecs"
     egui-related:
       patterns:
         - "ecolor"
         - "egui"
-        - "egui-file-dialog"
         - "egui-winit"
         - "egui_glow"
         - "emath"
@@ -52,17 +59,15 @@ updates:
     objc2-related:
       patterns:
         - "objc2*"
-    sea-query-related:
+    rustls-webpki-related:
       patterns:
-        - "sea-query"
-        - "sea-query-rusqlite"
+        - "rustls-webpki"
+        - "webpki-root-certs"
+        - "webpki-roots"
     serde-related:
       patterns:
         - "serde"
         - "serde_core"
-    servo-media-related:
-      patterns:
-        - "servo-media*"
     strum-related:
       patterns:
         - "strum"
@@ -80,6 +85,10 @@ updates:
     wayland-related:
       patterns:
         - "wayland-*"
+    wgpu-related:
+      patterns:
+        - "naga*"
+        - "wgpu*"
     zbus-related:
       # From zbus repository
       patterns:
@@ -87,7 +96,6 @@ updates:
         - "zbus_macros"
         - "zbus_names"
         - "zbus_xml"
-        - "zbus_xmlgen"
         - "zvariant"
         - "zvariant_derive"
         - "zvariant_utils"
@@ -109,3 +117,15 @@ updates:
   - dependency-name: stylo_traits
   - dependency-name: to_shmem
   - dependency-name: to_shmem_derive
+  # We only allow automatic patch updates of wgpu crates
+  # all others require at least expectation update
+  - dependency-name: "wgpu*"
+    update-types: ["version-update:semver-minor", "version-update:semver-major"]
+- package-ecosystem: gradle
+  directory: "/support/android/apk"
+  schedule:
+    interval: "cron"
+    cronjob: "0 01 * * SAT"  # saturday at 1am
+    # default timezone is UTC
+    # CI is usually busiest during european daytime.
+    timezone: "Europe/Berlin"

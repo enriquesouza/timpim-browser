@@ -3,9 +3,12 @@
 import builtins
 import io
 import logging
+import multiprocessing
+import multiprocessing.managers
 import os
 import pickle
 import platform
+import socket
 from unittest.mock import MagicMock, patch
 from typing import Generator, Tuple
 
@@ -26,6 +29,59 @@ from .serve import (
 
 
 logger = logging.getLogger()
+
+
+def test_stash_port_race(monkeypatch):
+    builder = ConfigBuilder(logger, browser_host="localhost", check_subdomains=False)
+    builder.inject_script = None
+    monkeypatch.setattr(serve, "build_config", lambda *args, **kwargs: builder)
+    monkeypatch.delenv("WPT_STASH_CONFIG", raising=False)
+
+    def start(*args, **kwargs):
+        address, authkey = serve.stash.load_env_config()
+        assert address[1] != 0
+        manager = serve.stash.StashManager(address, authkey)
+        manager.connect()
+        data = manager.get_dict()
+        data["test"] = "connected"
+        assert data.pop("test") == "connected"
+        return {}
+
+    monkeypatch.setattr(serve, "start", start)
+    with socket.socket() as competitor:
+        competitor.bind(("127.0.0.1", 0))
+        competitor.listen()
+        # Simulate another listener claiming the port after `get_port()` returns.
+        monkeypatch.setattr(serve, "get_port", lambda host: competitor.getsockname()[1])
+        assert serve.run(exit_after_start=True) == 0
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(),
+                    reason="Requires a fork-based default context")
+def test_stash_does_not_inherit_parent_sockets(monkeypatch):
+    builder = ConfigBuilder(logger, browser_host="localhost", check_subdomains=False)
+    builder.inject_script = None
+    monkeypatch.setattr(serve, "build_config", lambda *args, **kwargs: builder)
+    monkeypatch.delenv("WPT_STASH_CONFIG", raising=False)
+    # Reproduce the default on Linux before Python 3.14, regardless of the
+    # platform's current default. `run()` explicitly requests spawn instead.
+    monkeypatch.setattr(multiprocessing.managers, "get_context",
+                        lambda: multiprocessing.get_context("fork"))
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        address = listener.getsockname()
+
+        def start(*args, **kwargs):
+            listener.close()
+            with socket.socket() as replacement:
+                replacement.bind(address)
+            return {}
+
+        monkeypatch.setattr(serve, "start", start)
+        assert serve.run(mp_context=multiprocessing.get_context("spawn"), exit_after_start=True) == 0
+
 
 @pytest.mark.skipif(platform.uname()[0] == "Windows",
                     reason="Expected contents are platform-dependent")
@@ -100,6 +156,108 @@ def test_set_ws_doc_root():
         assert c.doc_root == localpaths.repo_root  # check this hasn't changed
         assert c.ws_doc_root == "/"
         assert c.paths["ws_doc_root"] == c.ws_doc_root
+
+
+def test_websocket_h3_config_and_cli():
+    with ConfigBuilder(logger) as c:
+        assert "websocket-h3" in c.ports
+        assert len(c.ports["websocket-h3"]) == 1
+        assert c.ports["websocket-h3-https"] == c.ports["websocket-h3"]
+    with ConfigBuilder(logger, ssl={"type": "none"}) as c:
+        assert "websocket-h3" not in c.ports
+        assert "websocket-h3-https" not in c.ports
+    assert serve.get_parser().parse_args([]).websocket_h3 is False
+    assert serve.get_parser().parse_args(["--websocket-h3"]).websocket_h3 is True
+    assert serve.get_parser().parse_args(["--no-websocket-h3"]).websocket_h3 is False
+
+
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_websocket_h3_server_dispatch(enabled):
+    with ConfigBuilder(logger, ports={"websocket-h3": [11001]}) as c:
+        with patch.object(serve, "ServerProc") as server_proc:
+            servers = serve.start_servers(
+                logger, c.server_host, c.ports, c.paths, [], c.bind_address,
+                c, None, [], **({} if enabled is None else {"websocket_h3": enabled}))
+
+        if enabled is True:
+            assert len(servers["websocket-h3"]) == 1
+            assert servers["websocket-h3"][0][0] == 11001
+            assert servers["websocket-h3-https"][0][0] == 11001
+            assert [call.args[0] for call in server_proc.return_value.start.call_args_list] == [
+                serve.start_websocket_h3_server,
+                serve.start_websocket_h3_https_server,
+            ]
+        else:
+            assert not servers["websocket-h3"]
+            assert not servers["websocket-h3-https"]
+            server_proc.assert_not_called()
+
+
+def test_websocket_h3_https_alt_svc():
+    handler = object.__new__(serve.WebSocketH3HttpsHandler)
+    handler.server = MagicMock(server_port=11001)
+    request = MagicMock()
+    request.url_parts.query = "wpt_flags=websocket-h3"
+    request.url_parts.path = "/websockets/binary/001.html"
+    response = MagicMock()
+
+    with patch.object(serve.wptserve.Http1WebTestRequestHandler, "finish_handling") as normal:
+        handler.finish_handling(request, response, None)
+        normal.assert_called_once_with(request, response, None)
+    response.headers.set.assert_called_once_with("Alt-Svc", 'h3=":11001"; ma=60')
+    response.write.assert_not_called()
+
+    request.url_parts.query = "wpt_flags=h2"
+    response.headers.set.reset_mock()
+    with patch.object(serve.wptserve.Http1WebTestRequestHandler, "finish_handling") as normal:
+        handler.finish_handling(request, response, None)
+        normal.assert_called_once_with(request, response, None)
+    response.headers.set.assert_not_called()
+
+
+def test_start_websocket_h3_server():
+    pytest.importorskip("aioquic")
+    from websocket.h3 import websocket_h3_server  # type: ignore[import-not-found]
+
+    with ConfigBuilder(logger, ports={"websocket-h3": [11001]},
+                       ws_extra=["/extra-handlers"]) as c:
+        routes = [("GET", "/example", object())]
+        with patch.object(websocket_h3_server, "WebSocketH3Server") as server:
+            instance = serve.start_websocket_h3_server(
+                logger, c.server_host, 11001, c.paths, routes,
+                c.bind_address, c)
+
+        assert instance is server.return_value
+        server.assert_called_once_with(
+            host=c.server_host,
+            port=11001,
+            ws_doc_root=c.paths["ws_doc_root"],
+            cert_path=c.ssl_config["cert_path"],
+            key_path=c.ssl_config["key_path"],
+            doc_root=c.paths["doc_root"],
+            routes=routes,
+            rewrites=serve.rewrites,
+            config=c,
+            extra_handler_paths=["/extra-handlers"],
+            logger=logger)
+
+
+def test_websocket_h3_server_listens():
+    pytest.importorskip("aioquic")
+    from websocket.h3.websocket_h3_server import server_is_running  # type: ignore[import-not-found]
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    with ConfigBuilder(logger, ports={"websocket-h3": [port]}) as c:
+        server = serve.start_websocket_h3_server(
+            logger, "127.0.0.1", port, c.paths, [], True, c)
+        try:
+            server.start()
+            assert server_is_running("127.0.0.1", port, timeout=5)
+        finally:
+            server.stop()
 
 
 def test_pickle():
@@ -193,6 +351,12 @@ flags: [module]
 ---*/
 import {} from 'some-module';
 """,
+        os.path.normpath(os.path.join(tests_root, "test262", "async.js")): """/*---
+description: An async test
+flags: [async]
+---*/
+print('Test262:AsyncTestComplete');
+""",
         os.path.normpath(os.path.join(tests_root, "test262", "teststrict.js")): """/*---\ndescription: A strict mode test
 flags: [onlyStrict]
 includes: [propertyHelper.js]
@@ -261,32 +425,48 @@ def test_path_replace(handler_setup, handler_cls, expected):
     assert handler.path_replace == expected
 
 
-@pytest.mark.parametrize("handler_cls, request_path, expected_metadata", [
+@pytest.mark.parametrize("handler_cls, request_path, expected_tags", [
     (
         Test262WindowTestHandler,
         "/test262/basic.test262-test.html",
-        [('script', '/third_party/test262/harness/assert.js'), ('script', '/third_party/test262/harness/sta.js')]
+        [
+            '<script src="/third_party/test262/harness/assert.js"></script>',
+            '<script src="/third_party/test262/harness/sta.js"></script>',
+        ]
     ),
     (
         Test262WindowTestHandler,
         "/test262/negative.test262-test.html",
-        [('negative', 'TypeError')]
+        [
+            "<script>test262Negative('TypeError', 'runtime')</script>",
+        ]
+    ),
+    (
+        Test262WindowTestHandler,
+        "/test262/async.test262-test.html",
+        [
+            "<script>test262IsAsync(true)</script>",
+            '<script src="/third_party/test262/harness/doneprintHandle.js"></script>',
+        ]
     ),
     (
         Test262StrictWindowTestHandler,
         "/test262/teststrict.test262-test.strict.html",
-        [('script', '/third_party/test262/harness/propertyHelper.js')]
+        [
+            '<script src="/third_party/test262/harness/propertyHelper.js"></script>',
+        ]
     ),
 ])
-def test_get_metadata(handler_setup, handler_cls, request_path, expected_metadata):
-    """Verifies metadata extraction logic for any handler."""
+def test_get_meta_and_script(handler_setup, handler_cls, request_path, expected_tags):
+    """Verifies script and meta injection logic for Test262 handlers."""
     root, url_base = handler_setup
     handler = handler_cls(root, url_base)
     mock_request = _create_mock_request(request_path)
-    metadata = list(handler._get_metadata(mock_request))
-    for item in expected_metadata:
-        assert item in metadata
-    assert len(expected_metadata) == len(metadata)
+    # Combine output of _get_meta and _get_script
+    output = list(handler._get_meta(mock_request)) + list(handler._get_script(mock_request))
+    for item in expected_tags:
+        assert item in output
+    assert len(expected_tags) == len(output)
 
 
 @pytest.mark.parametrize("handler_cls, request_path, expected_substrings", [
@@ -294,25 +474,49 @@ def test_get_metadata(handler_setup, handler_cls, request_path, expected_metadat
     (
         Test262WindowHandler,
         "/test262/basic.test262.html",
-        ['<iframe id="test262-iframe" src="/test262/basic.test262-test.html"></iframe>']
+        [
+            '<script src="/resources/testharness.js"></script>',
+            '<script src="/resources/testharnessreport.js"></script>',
+            'window.test262HarnessDone = t.step_func_done(function(status, message)',
+            '<iframe id="test262-iframe" src="/test262/basic.test262-test.html"></iframe>'
+        ]
     ),
     # Test262WindowTestHandler: Should contain script tags
     (
         Test262WindowTestHandler,
         "/test262/basic.test262-test.html",
-        ['<script src="/test262/basic.js"></script>', '<script>test262Setup()</script>', '<script>test262Done()</script>']
+        [
+            '<script src="/test262/basic.js" onerror="test262ScriptError()"></script>',
+            '<script>test262Setup()</script>',
+        ]
     ),
-    # Test262WindowModuleTestHandler: Should contain module import
+    # Test262WindowModuleTestHandler: Should contain module import and new catch logic
     (
         Test262WindowModuleTestHandler,
         "/test262/module.test262-module-test.html",
-        ['<script type="module">', 'test262Setup();', 'import("/test262/module.js")', 'test262Done()']
+        [
+            '<script type="module">',
+            'test262Setup();',
+            'import("/test262/module.js")',
+            'setTimeout(() => { throw error; });',
+        ]
     ),
     # Verification of the 'negative' replacement in the HTML
     (
         Test262WindowTestHandler,
         "/test262/negative.test262-test.html",
-        ["<script>test262Negative('TypeError')</script>"]
+        [
+            "<script>test262Negative('TypeError', 'runtime')</script>",
+        ]
+    ),
+    # Verification of the 'async' replacement in the HTML
+    (
+        Test262WindowTestHandler,
+        "/test262/async.test262-test.html",
+        [
+            "<script>test262IsAsync(true)</script>",
+            '<script src="/third_party/test262/harness/doneprintHandle.js">'
+        ]
     ),
     # Strict HTML Case: points to the .strict.js variant
     (

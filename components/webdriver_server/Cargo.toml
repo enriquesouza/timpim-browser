@@ -19,7 +19,7 @@ cookie = { workspace = true }
 crossbeam-channel = { workspace = true }
 embedder_traits = { workspace = true }
 euclid = { workspace = true }
-http = "0.2"
+http = { workspace = true }
 image = { workspace = true }
 keyboard-types = { workspace = true }
 log = { workspace = true }
@@ -34,3 +34,6 @@ stylo_traits = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
 webdriver = { workspace = true }
+
+[lints]
+workspace = true

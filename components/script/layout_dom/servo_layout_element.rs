@@ -24,14 +24,15 @@ use crate::dom::bindings::root::LayoutDom;
 use crate::dom::element::Element;
 use crate::dom::node::{Node, NodeFlags};
 use crate::layout_dom::{
-    ServoDangerousStyleElement, ServoDangerousStyleShadowRoot, ServoLayoutNode,
+    ServoDangerousStyleElement, ServoDangerousStyleShadowRoot, ServoLayoutDomTypeBundle,
+    ServoLayoutNode,
 };
 
 impl fmt::Debug for LayoutDom<'_, Element> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "<{}", self.local_name())?;
-        if let Some(id) = unsafe { (*self.id_attribute()).as_ref() } {
-            write!(f, " id={id}")?;
+        if let Some(id) = self.id_attribute() {
+            write!(f, " id={}", *id)?;
         }
         write!(f, "> ({:#x})", self.upcast::<Node>().opaque().0)
     }
@@ -54,8 +55,10 @@ impl<'dom> ServoLayoutElement<'dom> {
         self.element.is_html_element()
     }
 
-    /// The shadow root this element is a host of.
-    pub fn shadow_root(&self) -> Option<ServoDangerousStyleShadowRoot<'dom>> {
+    /// The shadow root that this [`ServoLayoutElement`] is a host of, if it has one.
+    ///
+    /// Note: This should *not* be exposed to layout as it allows access to an ancestor element.
+    pub(super) fn shadow_root(&self) -> Option<ServoDangerousStyleShadowRoot<'dom>> {
         self.element.get_shadow_root_for_layout().map(Into::into)
     }
 }
@@ -70,8 +73,7 @@ impl<'dom> From<LayoutDom<'dom, Element>> for ServoLayoutElement<'dom> {
 }
 
 impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
-    type ConcreteLayoutNode = ServoLayoutNode<'dom>;
-    type ConcreteStyleElement = ServoDangerousStyleElement<'dom>;
+    type ConcreteTypeBundle = ServoLayoutDomTypeBundle<'dom>;
 
     fn with_pseudo(&self, pseudo_element: PseudoElement) -> Option<Self> {
         if pseudo_element.is_eager() &&
@@ -172,7 +174,7 @@ impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
                     },
                     PseudoElementCascadeType::Precomputed => context
                         .stylist
-                        .precomputed_values_for_pseudo::<Self::ConcreteStyleElement>(
+                        .precomputed_values_for_pseudo::<ServoDangerousStyleElement<'dom>>(
                         &context.guards,
                         &pseudo_element,
                         Some(base_style),
@@ -250,5 +252,9 @@ impl<'dom> LayoutElement<'dom> for ServoLayoutElement<'dom> {
 
     fn is_root(&self) -> bool {
         self.element.is_root()
+    }
+
+    fn ensure_presentational_hints(&self) {
+        self.element.ensure_presentational_hints()
     }
 }

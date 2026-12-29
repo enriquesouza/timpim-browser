@@ -90,14 +90,14 @@ impl MimeClassifier {
         data: &'a [u8],
     ) -> Mime {
         let supplied_type_or_octet_stream = supplied_type
-            .clone()
-            .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+            .as_ref()
+            .unwrap_or(&mime::APPLICATION_OCTET_STREAM);
         // Step 1. If the supplied MIME type is an XML MIME type or HTML MIME type,
         // the computed MIME type is the supplied MIME type.
-        if Self::is_xml(&supplied_type_or_octet_stream) ||
-            Self::is_html(&supplied_type_or_octet_stream)
+        if Self::is_xml(supplied_type_or_octet_stream) ||
+            Self::is_html(supplied_type_or_octet_stream)
         {
-            return supplied_type_or_octet_stream;
+            return supplied_type_or_octet_stream.clone();
         }
         match context {
             LoadContext::Browsing => match *supplied_type {
@@ -147,7 +147,7 @@ impl MimeClassifier {
                     Some(MediaType::Xml) => None,
                     _ => self.image_classifier.classify(data),
                 }
-                .unwrap_or(supplied_type_or_octet_stream)
+                .unwrap_or_else(|| supplied_type_or_octet_stream.clone())
             },
             LoadContext::AudioVideo => {
                 // Section 8.3 Sniffing an image context
@@ -155,7 +155,7 @@ impl MimeClassifier {
                     Some(MediaType::Xml) => None,
                     _ => self.audio_video_classifier.classify(data),
                 }
-                .unwrap_or(supplied_type_or_octet_stream)
+                .unwrap_or_else(|| supplied_type_or_octet_stream.clone())
             },
             LoadContext::Plugin => {
                 // 8.4 Sniffing in a plugin context
@@ -164,7 +164,7 @@ impl MimeClassifier {
                 // of this implementation.
                 match *supplied_type {
                     None => mime::APPLICATION_OCTET_STREAM,
-                    _ => supplied_type_or_octet_stream,
+                    _ => supplied_type_or_octet_stream.clone(),
                 }
             },
             LoadContext::Style => {
@@ -187,7 +187,7 @@ impl MimeClassifier {
                 // of this implementation.
                 match *supplied_type {
                     None => mime::TEXT_JAVASCRIPT,
-                    _ => supplied_type_or_octet_stream,
+                    _ => supplied_type_or_octet_stream.clone(),
                 }
             },
             LoadContext::Font => {
@@ -196,7 +196,7 @@ impl MimeClassifier {
                     Some(MediaType::Xml) => None,
                     _ => self.font_classifier.classify(data),
                 }
-                .unwrap_or(supplied_type_or_octet_stream)
+                .unwrap_or_else(|| supplied_type_or_octet_stream.clone())
             },
             LoadContext::TextTrack => {
                 // 8.8 Sniffing in a text track context
@@ -319,7 +319,7 @@ impl MimeClassifier {
             (mt.type_() == mime::APPLICATION &&
                 ([
                     "font-cff",
-                    "font-off",
+                    "font-otf",
                     "font-sfnt",
                     "font-ttf",
                     "font-woff",
@@ -478,7 +478,7 @@ impl Mp4Matcher {
             ((data[2] as u32) << 8) |
             (data[3] as u32)) as usize;
         // Step 5. If length is less than box-size or if box-size modulo 4 is not equal to 0, return false.
-        if (data.len() < box_size) || (box_size % 4 != 0) {
+        if (data.len() < box_size) || !box_size.is_multiple_of(4) {
             return false;
         }
 
@@ -493,12 +493,15 @@ impl Mp4Matcher {
         data[8..].starts_with(&mp4) ||
         // Step 8. Let bytes-read be 16.
         // Step 9. While bytes-read is less than box-size, continuously loop through these steps:
-            data[16..box_size]
-            // Step 11. Increment bytes-read by 4.
-                .chunks(4)
-                // Step 10. If the three bytes from sequence[bytes-read] to sequence[bytes-read + 2]
-                // are equal to 0x6D 0x70 0x34 ("mp4"), return true.
-                .any(|chunk| chunk.starts_with(&mp4))
+            data.get(16..box_size)
+                // Step 11. Increment bytes-read by 4.
+                .is_some_and(|bytes| {
+                    bytes
+                        .chunks(4)
+                        // Step 10. If the three bytes from sequence[bytes-read] to sequence[bytes-read + 2]
+                        // are equal to 0x6D 0x70 0x34 ("mp4"), return true.
+                        .any(|chunk| chunk.starts_with(&mp4))
+                })
         // Step 12. Return false.
     }
 }
@@ -1105,7 +1108,7 @@ impl ByteMatcher {
     // The string "Rar " followed by SUB BEL NUL, the RAR archive signature.
     fn application_x_rar_compressed() -> ByteMatcher {
         ByteMatcher {
-            pattern: b"Rar \x1A\x07\x00",
+            pattern: b"Rar!\x1A\x07\x00",
             mask: b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
             content_type: "application/x-rar-compressed".parse().unwrap(),
             leading_ignore: &[],

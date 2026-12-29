@@ -53,7 +53,14 @@ async def test_subscribe(bidi_session, subscribe_events, url, new_tab, wait_for_
     await bidi_session.browsing_context.navigate(context=new_tab["context"], url=target_url, wait="complete")
     event = await wait_for_future_safe(on_entry)
 
-    assert_navigation_info(event, {"context": new_tab["context"], "url": target_url})
+    assert_navigation_info(
+        event,
+        {
+            "context": new_tab["context"],
+            "url": target_url,
+            **({"userContext": new_tab["userContext"]} if "userContext" in event else {}),
+        }
+    )
 
 
 async def test_timestamp(bidi_session, current_time, subscribe_events, url, new_tab, wait_for_event, wait_for_future_safe):
@@ -74,33 +81,46 @@ async def test_timestamp(bidi_session, current_time, subscribe_events, url, new_
 
     assert_navigation_info(
         event,
-        {"context": new_tab["context"], "timestamp": int_interval(time_start, time_end)}
+        {
+            "context": new_tab["context"],
+            "timestamp": int_interval(time_start, time_end),
+            **({"userContext": new_tab["userContext"]} if "userContext" in event else {}),
+        }
     )
 
 
+@pytest.mark.parametrize(
+    "hash_before, hash_after",
+    [
+        ("", "#foo"),
+        ("#foo", "#foo"),
+    ]
+)
 async def test_navigation_id(
-    bidi_session, new_tab, url, subscribe_events, wait_for_event, wait_for_future_safe
+    bidi_session, new_tab, url, subscribe_events, wait_for_event, wait_for_future_safe, hash_before, hash_after
 ):
     await bidi_session.browsing_context.navigate(
-        context=new_tab["context"], url=url(EMPTY_PAGE), wait="complete"
+        context=new_tab["context"], url=url(EMPTY_PAGE + hash_before), wait="complete"
     )
 
     await subscribe_events([FRAGMENT_NAVIGATED_EVENT])
 
     on_fragment_navigated = wait_for_event(FRAGMENT_NAVIGATED_EVENT)
 
-    target_url = url(EMPTY_PAGE + '#foo')
+    target_url = url(EMPTY_PAGE + hash_after)
     result = await bidi_session.browsing_context.navigate(
         context=new_tab["context"], url=target_url, wait="complete")
 
+    event = await wait_for_future_safe(on_fragment_navigated)
     recursive_compare(
         {
             'context': new_tab["context"],
             'navigation': result["navigation"],
             'timestamp': any_int,
-            'url': target_url
+            'url': target_url,
+            **({"userContext": new_tab["userContext"]} if "userContext" in event else {}),
         },
-        await wait_for_future_safe(on_fragment_navigated),
+        event,
     )
 
 
@@ -115,12 +135,14 @@ async def test_url_with_base_tag(bidi_session, subscribe_events, inline, new_tab
     target_url = url + '#foo'
     await bidi_session.browsing_context.navigate(context=new_tab["context"], url=target_url, wait="complete")
 
+    event = await wait_for_future_safe(on_fragment_navigated)
     recursive_compare(
         {
             'context': new_tab["context"],
-            'url': target_url
+            'url': target_url,
+            **({"userContext": new_tab["userContext"]} if "userContext" in event else {}),
         },
-        await wait_for_future_safe(on_fragment_navigated),
+        event,
     )
 
 
@@ -158,13 +180,15 @@ async def test_iframe(
     await bidi_session.browsing_context.navigate(
         context=child_info["context"], url=target_url, wait="complete")
 
+    event = await wait_for_future_safe(on_fragment_navigated)
     recursive_compare(
         {
             'context': child_info["context"],
             'timestamp': any_int,
-            'url': target_url
+            'url': target_url,
+            **({"userContext": child_info["userContext"]} if "userContext" in event else {}),
         },
-        await wait_for_future_safe(on_fragment_navigated),
+        event,
     )
 
     # Check that we only received one event for the iframe navigation.
@@ -207,13 +231,62 @@ async def test_document_location(
         target=ContextTarget(target_context),
     )
 
+    event = await wait_for_future_safe(on_fragment_navigated)
     recursive_compare(
         {
             'context': target_context,
             'timestamp': any_int,
-            'url': target_url
+            'url': target_url,
+            **({"userContext": new_tab["userContext"]} if "userContext" in event else {}),
         },
-        await wait_for_future_safe(on_fragment_navigated),
+        event,
+    )
+
+
+@pytest.mark.parametrize(
+    "hash_before, hash_after",
+    [
+        ("", "#foo"),
+        ("#foo", "#bar"),
+        ("#foo", "#foo"),
+    ]
+)
+async def test_document_location_replace(
+    bidi_session, new_tab, url, subscribe_events, wait_for_event, wait_for_future_safe, hash_before, hash_after
+):
+    target_context = new_tab["context"]
+
+    await bidi_session.browsing_context.navigate(
+        context=new_tab["context"], url=url(EMPTY_PAGE + hash_before), wait="complete"
+    )
+
+    await subscribe_events([FRAGMENT_NAVIGATED_EVENT])
+
+    on_fragment_navigated = wait_for_event(FRAGMENT_NAVIGATED_EVENT)
+
+    target_url = url(EMPTY_PAGE + hash_after)
+
+    await bidi_session.script.call_function(
+        raw_result=True,
+        function_declaration="""(url) => {
+            document.location.replace(url);
+        }""",
+        arguments=[
+            {"type": "string", "value": target_url},
+        ],
+        await_promise=False,
+        target=ContextTarget(target_context),
+    )
+
+    event = await wait_for_future_safe(on_fragment_navigated)
+    recursive_compare(
+        {
+            'context': target_context,
+            'timestamp': any_int,
+            'url': target_url,
+            **({"userContext": new_tab["userContext"]} if "userContext" in event else {}),
+        },
+        event,
     )
 
 
@@ -243,13 +316,15 @@ async def test_browsing_context_navigate(
     await bidi_session.browsing_context.navigate(
         context=target_context, url=target_url, wait="complete")
 
+    event = await wait_for_future_safe(on_fragment_navigated)
     recursive_compare(
         {
             'context': target_context,
             'timestamp': any_int,
-            'url': target_url
+            'url': target_url,
+            **({"userContext": new_tab["userContext"]} if "userContext" in event else {}),
         },
-        await wait_for_future_safe(on_fragment_navigated),
+        event,
     )
 
 

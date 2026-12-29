@@ -16,6 +16,35 @@ const TOOL_CALL_TRIGGER = '<GenerateSimpleToolCalls>';
 // Constant for triggering multiple tool call batches in the echo model.
 const MULTIPLE_TOOL_CALL_TRIGGER = '<GenerateMultipleToolCalls>';
 
+const EXAMPLE_TOOL = {
+  name: 'lookup',
+  description: 'Look up structured data. Args: {}',
+  // All properties are optional so the history tests can cover both empty and
+  // structured arguments without requiring schema validation of history.
+  inputSchema: {type: 'object', properties: {}}
+};
+
+// Returns the common capabilities needed for caller-supplied tool history.
+function toolHistoryOptions(overrides = {}) {
+  return {
+    expectedInputs: [{type: 'tool-call'}, {type: 'tool-response'}],
+    expectedOutputs: [{type: 'tool-call'}],
+    tools: [EXAMPLE_TOOL],
+    ...overrides
+  };
+}
+
+// Parses the deterministic representation produced by EchoAILanguageModel.
+function extractEchoedToolCalls(response) {
+  return Array.from(response.matchAll(/<tool-call>(.*?)<\/tool-call>/g),
+                    match => JSON.parse(match[1]));
+}
+
+function extractEchoedToolResponses(response) {
+  return Array.from(response.matchAll(/<tool-response>(.*?)<\/tool-response>/g),
+                    match => JSON.parse(match[1]));
+}
+
 promise_test(async t => {
   await ensureLanguageModel();
 
@@ -238,6 +267,145 @@ promise_test(async t => {
     }]
   }));
 }, 'createLanguageModel should reject when tool has no inputSchema.');
+
+promise_test(async t => {
+  await ensureLanguageModel();
+
+  for (const invalidName of [
+    'invalid name',
+    '1startsWithDigit',
+    'bad:colon',
+    'bad<|turn|>token',
+    'a'.repeat(65),
+  ]) {
+    await promise_rejects_js(t, TypeError, createLanguageModel({
+      expectedOutputs: [{ type: 'tool-call' }],
+      tools: [{
+        name: invalidName,
+        description: 'Valid description.',
+        inputSchema: { type: 'object', properties: {} }
+      }]
+    }), `Tool name '${invalidName}' should be rejected`);
+  }
+}, 'createLanguageModel should reject invalid tool names.');
+
+promise_test(async t => {
+  await ensureLanguageModel();
+
+  await promise_rejects_js(t, TypeError, createLanguageModel({
+    expectedOutputs: [{ type: 'tool-call' }],
+    tools: [{
+      name: 'longDescTool',
+      description: 'd'.repeat(1025),
+      inputSchema: { type: 'object', properties: {} }
+    }]
+  }));
+}, 'createLanguageModel should reject tool description exceeding max length.');
+
+promise_test(async t => {
+  await ensureLanguageModel();
+
+  const tools = Array.from({ length: 129 }, (_, i) => ({
+    name: `tool_${i}`,
+    description: `Tool ${i}.`,
+    inputSchema: { type: 'object', properties: {} }
+  }));
+  await promise_rejects_js(t, TypeError, createLanguageModel({
+    expectedOutputs: [{ type: 'tool-call' }],
+    tools
+  }));
+}, 'createLanguageModel should reject when tool count exceeds maximum.');
+
+promise_test(async t => {
+  await ensureLanguageModel();
+
+  // Invalid property name.
+  await promise_rejects_js(t, TypeError, createLanguageModel({
+    expectedOutputs: [{ type: 'tool-call' }],
+    tools: [{
+      name: 'badPropNameTool',
+      description: 'Tool with invalid property name.',
+      inputSchema: {
+        type: 'object',
+        properties: { 'bad prop': { type: 'string' } }
+      }
+    }]
+  }));
+
+  // Too many properties in a single object (> 100).
+  const properties = {};
+  for (let i = 0; i < 101; ++i) {
+    properties[`p_${i}`] = { type: 'string' };
+  }
+  await promise_rejects_js(t, TypeError, createLanguageModel({
+    expectedOutputs: [{ type: 'tool-call' }],
+    tools: [{
+      name: 'tooManyPropsTool',
+      description: 'Tool with too many properties.',
+      inputSchema: { type: 'object', properties }
+    }]
+  }));
+
+  // Excessive schema nesting depth (> 10).
+  let deep = 1;
+  for (let i = 0; i < 10; ++i) {
+    deep = [deep];
+  }
+  await promise_rejects_js(t, TypeError, createLanguageModel({
+    expectedOutputs: [{ type: 'tool-call' }],
+    tools: [{
+      name: 'deepSchemaTool',
+      description: 'Tool with excessively deep schema.',
+      inputSchema: { type: 'object', examples: deep }
+    }]
+  }));
+
+  // Enum exceeding 1000 values or 256-byte string length.
+  await promise_rejects_js(t, TypeError, createLanguageModel({
+    expectedOutputs: [{ type: 'tool-call' }],
+    tools: [{
+      name: 'tooManyEnumsTool',
+      description: 'Tool with too many enum values.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          choice: {
+            type: 'string',
+            enum: Array.from({ length: 1001 }, (_, i) => `v${i}`)
+          }
+        }
+      }
+    }]
+  }));
+
+  await promise_rejects_js(t, TypeError, createLanguageModel({
+    expectedOutputs: [{ type: 'tool-call' }],
+    tools: [{
+      name: 'longEnumTool',
+      description: 'Tool with oversized enum string.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          choice: { type: 'string', enum: ['e'.repeat(257)] }
+        }
+      }
+    }]
+  }));
+
+  // Non-string or invalid identifier in `required`.
+  await promise_rejects_js(t, TypeError, createLanguageModel({
+    expectedOutputs: [{ type: 'tool-call' }],
+    tools: [{
+      name: 'badRequiredTool',
+      description: 'Tool with invalid required entry.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+        required: ['bad prop']
+      }
+    }]
+  }));
+}, 'createLanguageModel should reject tool schemas exceeding validation limits.');
 
 promise_test(async t => {
   await ensureLanguageModel();
@@ -538,7 +706,8 @@ promise_test(async t => {
   await ensureLanguageModel();
 
   // Test with expectedOutputs includes tool-call but no tools - should succeed.
-  // (Will return text since no tools are available)
+  // (Will return text message in sequence since tool-call is in
+  // expectedOutputs)
   const model = await createLanguageModel({
     expectedOutputs: [
       { type: "tool-call" }
@@ -548,11 +717,181 @@ promise_test(async t => {
 
   assert_true(!!model, 'Model should be created successfully');
 
-  // Should work normally. Since no tools are available, will return text string.
+  // When expectedOutputs includes tool-call, prompt() consistently resolves to
+  // a sequence of LanguageModelMessageContent even when only text is produced.
   const result = await model.prompt('Hello');
-  assert_equals(typeof result, 'string', 'Result should be a string when no tools available');
-  assert_true(result.includes('Hello'), 'Result should echo back the input "Hello"');
+  assert_true(
+      Array.isArray(result),
+      'Result should be an array when expectedOutputs includes tool-call');
+  assert_equals(result.length, 1);
+  assert_equals(result[0].type, 'text');
+  assert_equals(typeof result[0].value, 'string');
+  assert_true(result[0].value.includes('Hello'),
+              'Result should echo back the input "Hello"');
 }, 'createLanguageModel should succeed with tool-call in expectedOutputs but no tools.');
+
+promise_test(async t => {
+  await ensureLanguageModel();
+
+  // Verify that initial history preserves structured arguments and
+  // canonicalizes explicit, undefined, and omitted empty arguments to {}.
+  const nestedCall = new LanguageModelToolCall({
+    callId: 'nested-call',
+    name: 'lookup',
+    arguments:
+        {query: 'weather', filters: {cities: ['Paris', 'Tokyo'], metric: true}}
+  });
+  const emptyCall = new LanguageModelToolCall(
+      {callId: 'empty-call', name: 'lookup', arguments: {}});
+  const undefinedCall = new LanguageModelToolCall(
+      {callId: 'undefined-call', name: 'lookup', arguments: undefined});
+  const omittedCall =
+      new LanguageModelToolCall({callId: 'omitted-call', name: 'lookup'});
+  const model = await createLanguageModel(toolHistoryOptions({
+    initialPrompts: [{
+      role: 'assistant',
+      content: [nestedCall, emptyCall, undefinedCall, omittedCall].map(
+          value => ({type: 'tool-call', value}))
+    }]
+  }));
+
+  const response = await model.prompt('Continue');
+  assert_true(Array.isArray(response));
+  assert_equals(response.length, 1);
+  assert_equals(response[0].type, 'text');
+  assert_equals(typeof response[0].value, 'string');
+  const calls = extractEchoedToolCalls(response[0].value);
+  assert_equals(calls.length, 4);
+  assert_equals(calls[0].callId, 'nested-call');
+  assert_equals(calls[0].name, 'lookup');
+  assert_equals(calls[0].arguments.query, 'weather');
+  assert_array_equals(calls[0].arguments.filters.cities, ['Paris', 'Tokyo']);
+  assert_true(calls[0].arguments.filters.metric);
+  assert_equals(calls[1].callId, 'empty-call');
+  assert_object_equals(calls[1].arguments, {});
+  assert_equals(calls[2].callId, 'undefined-call');
+  assert_object_equals(calls[2].arguments, {});
+  assert_equals(calls[3].callId, 'omitted-call');
+  assert_object_equals(calls[3].arguments, {});
+}, 'Caller-supplied tool calls preserve structured initial history and normalize empty arguments');
+
+promise_test(async t => {
+  await ensureLanguageModel();
+
+  // Verify caller-supplied history can be appended and used to reconstruct an
+  // edited session without depending on generated tool-call state.
+  const call = new LanguageModelToolCall(
+      {callId: 'history-call', name: 'lookup', arguments: {query: 'original'}});
+  const response = new LanguageModelToolSuccess({
+    callId: 'history-call',
+    name: 'lookup',
+    result: [{type: 'text', value: 'original result'}]
+  });
+  const model = await createLanguageModel(toolHistoryOptions());
+  await model.append([
+    {role: 'assistant', content: [{type: 'tool-call', value: call}]},
+    {role: 'user', content: [{type: 'tool-response', value: response}]}
+  ]);
+
+  const appendedResponse = await model.prompt('Continue');
+  assert_true(Array.isArray(appendedResponse));
+  assert_equals(appendedResponse.length, 1);
+  assert_equals(appendedResponse[0].type, 'text');
+  const appendedCalls = extractEchoedToolCalls(appendedResponse[0].value);
+  assert_equals(appendedCalls.length, 1);
+  assert_equals(appendedCalls[0].callId, 'history-call');
+  assert_equals(appendedCalls[0].name, 'lookup');
+  assert_equals(appendedCalls[0].arguments.query, 'original');
+  const appendedResponses =
+      extractEchoedToolResponses(appendedResponse[0].value);
+  assert_equals(appendedResponses.length, 1);
+  assert_equals(appendedResponses[0].callId, 'history-call');
+  assert_equals(appendedResponses[0].name, 'lookup');
+  // Blink transports each result item's converted value without its type.
+  assert_array_equals(appendedResponses[0].result, ['original result']);
+
+  const recreated = await createLanguageModel(toolHistoryOptions({
+    initialPrompts: [{
+      role: 'assistant',
+      content: [{
+        type: 'tool-call',
+        value: new LanguageModelToolCall({
+          callId: 'history-call',
+          name: 'lookup',
+          arguments: {query: 'edited'}
+        })
+      }]
+    }]
+  }));
+  const recreatedResponse = await recreated.prompt('Continue');
+  assert_true(Array.isArray(recreatedResponse));
+  assert_equals(recreatedResponse.length, 1);
+  assert_equals(recreatedResponse[0].type, 'text');
+  assert_equals(
+      extractEchoedToolCalls(recreatedResponse[0].value)[0].arguments.query,
+      'edited');
+}, 'append() and recreated sessions preserve caller-supplied tool-call history');
+
+promise_test(async t => {
+  await ensureLanguageModel();
+
+  // Verify structural, role, and negotiated-capability validation at the web
+  // API boundary.
+  const model = await createLanguageModel(toolHistoryOptions());
+  const promptWithArguments = toolArguments => model.prompt([{
+    role: 'assistant',
+    content: [{
+      type: 'tool-call',
+      value: new LanguageModelToolCall(
+          {callId: 'invalid-call', name: 'lookup', arguments: toolArguments})
+    }]
+  }]);
+
+  await promise_rejects_dom(t, 'DataError', promptWithArguments([]),
+                            'Tool-call arguments must be a dictionary');
+
+  const cyclicArguments = {};
+  cyclicArguments.self = cyclicArguments;
+  await promise_rejects_dom(t, 'DataError',
+                            promptWithArguments(cyclicArguments),
+                            'Circular tool-call arguments must be rejected');
+
+  await promise_rejects_js(t, TypeError, model.prompt([{
+    role: 'user',
+    content: [{
+      type: 'tool-call',
+      value: new LanguageModelToolCall(
+          {callId: 'invalid-role-call', name: 'lookup', arguments: {}})
+    }]
+  }]),
+                           'Tool calls must use the assistant role');
+
+  await promise_rejects_js(t, TypeError, model.prompt([{
+    role: 'assistant',
+    content: [{
+      type: 'tool-response',
+      value: new LanguageModelToolSuccess({
+        callId: 'invalid-role-response',
+        name: 'lookup',
+        result: [{type: 'text', value: 'result'}]
+      })
+    }]
+  }]),
+                           'Tool responses must use the user role');
+
+  const unsupportedModel = await createLanguageModel(
+      {expectedOutputs: [{type: 'tool-call'}], tools: [EXAMPLE_TOOL]});
+  await promise_rejects_dom(
+      t, 'NotSupportedError', unsupportedModel.prompt([{
+        role: 'assistant',
+        content: [{
+          type: 'tool-call',
+          value: new LanguageModelToolCall(
+              {callId: 'unsupported-call', name: 'lookup', arguments: {}})
+        }]
+      }]),
+      'Tool-call input must be requested when creating the session');
+}, 'Caller-supplied tool-call input rejects invalid arguments and unsupported sessions');
 
 // Open-loop tool-calling pattern tests.
 // The EchoAILanguageModel generates tool calls based on argument hints
@@ -597,7 +936,8 @@ promise_test(async t => {
   assert_true(!!toolCallMessage, 'Should have a tool-call message');
 
   const toolCall = toolCallMessage.value;
-  assert_equals(typeof toolCall.callID, 'string', 'Tool call should have callID');
+  assert_equals(typeof toolCall.callId, 'string',
+                'Tool call should have callId');
   assert_equals(toolCall.name, 'get_weather', 'Tool call name should be get_weather');
   assert_equals(typeof toolCall.arguments, 'object', 'Tool call arguments should be an object');
   assert_equals(toolCall.arguments.location, 'Seattle', 'Tool call should have location=Seattle');
@@ -640,29 +980,30 @@ promise_test(async t => {
   assert_equals(toolCall.name, 'calculator', 'Tool call name should match');
   assert_equals(toolCall.arguments.expression, '2 + 2',
     'Tool call arguments should match the echoed hint');
-  const callID = toolCall.callID;
+  const callId = toolCall.callId;
 
   // Execute tool (simulated).
   const toolResult = "4";
 
   // Send tool response back via open-loop pattern.
-  const secondResult = await model.prompt([
-    {
-      role: 'user',
-      content: [{
-        type: 'tool-response',
-        value: new LanguageModelToolSuccess({
-          callID: callID,
-          name: 'calculator',
-          result: [{ type: 'text', value: toolResult }]
-        })
-      }]
-    }
-  ]);
+  const secondResult = await model.prompt([{
+    role: 'user',
+    content: [{
+      type: 'tool-response',
+      value: new LanguageModelToolSuccess({
+        callId: callId,
+        name: 'calculator',
+        result: [{type: 'text', value: toolResult}]
+      })
+    }]
+  }]);
 
   // Model should process the tool response.
-  assert_equals(typeof secondResult, 'string', 'Second result should be a string');
-  assert_true(secondResult.includes('4'), 'Response should include the result "4"');
+  assert_true(Array.isArray(secondResult), 'Second result should be an array');
+  assert_equals(secondResult.length, 1);
+  assert_equals(secondResult[0].type, 'text');
+  assert_true(secondResult[0].value.includes('4'),
+              'Response should include the result "4"');
 }, 'Open-loop pattern - send tool response via follow-up prompt');
 
 promise_test(async t => {
@@ -697,10 +1038,10 @@ promise_test(async t => {
   // Invalid: Passing DOM object (ImageBitmap) with type='object' instead of
   // type='image'.
   const toolSuccess = new LanguageModelToolSuccess({
-    callID: 'test-123',
+    callId: 'test-123',
     name: 'test-tool',
     result: [
-      { type: 'object', value: imageBitmap }  // Wrong type for ImageBitmap!
+      {type: 'object', value: imageBitmap}  // Wrong type for ImageBitmap!
     ]
   });
 
@@ -753,7 +1094,7 @@ promise_test(async t => {
 
   const toolCall = toolCallMessage.value;
   assert_equals(toolCall.name, 'generate_image', 'Tool call name should match');
-  const callID = toolCall.callID;
+  const callId = toolCall.callId;
 
   // Simulate tool execution - create an ImageBitmap.
   const canvas = document.createElement('canvas');
@@ -766,11 +1107,11 @@ promise_test(async t => {
 
   // Send multimodal tool response with image.
   const toolResponse = new LanguageModelToolSuccess({
-    callID: callID,
+    callId: callId,
     name: 'generate_image',
     result: [
-      { type: 'text', value: 'Generated a red image:' },
-      { type: 'image', value: imageBitmap }
+      {type: 'text', value: 'Generated a red image:'},
+      {type: 'image', value: imageBitmap}
     ]
   });
 
@@ -823,7 +1164,7 @@ promise_test(async t => {
 
   const toolCall = toolCallMessage.value;
   assert_equals(toolCall.name, 'generate_audio', 'Tool call name should match');
-  const callID = toolCall.callID;
+  const callId = toolCall.callId;
 
   // Verify the tool call arguments contain the frequency.
   assert_equals(typeof toolCall.arguments, 'object', 'Tool call arguments should be an object');
@@ -848,11 +1189,11 @@ promise_test(async t => {
 
   // Send multimodal tool response with audio.
   const toolResponse = new LanguageModelToolSuccess({
-    callID: callID,
+    callId: callId,
     name: 'generate_audio',
     result: [
-      { type: 'text', value: 'Generated a 440Hz tone:' },
-      { type: 'audio', value: audioBuffer }
+      {type: 'text', value: 'Generated a 440Hz tone:'},
+      {type: 'audio', value: audioBuffer}
     ]
   });
 
@@ -910,7 +1251,8 @@ promise_test(async t => {
   assert_true(toolCallChunks.length > 0, 'Should have received at least one tool-call chunk');
 
   const firstToolCall = toolCallChunks[0];
-  assert_equals(typeof firstToolCall.value.callID, 'string', 'Tool call should have callID');
+  assert_equals(typeof firstToolCall.value.callId, 'string',
+                'Tool call should have callId');
   assert_equals(firstToolCall.value.name, 'get_time', 'Tool call name should be get_time');
 }, 'promptStreaming() should stream tool call messages');
 
@@ -1036,25 +1378,31 @@ promise_test(async t => {
 
   const firstResult = await model.prompt(TOOL_CALL_TRIGGER + 'Use errorTool');
   const toolCallMessage = firstResult.find(msg => msg.type === 'tool-call');
-  const callID = toolCallMessage.value.callID;
+  const callId = toolCallMessage.value.callId;
 
   // Send error response.
-  const secondResult = await model.prompt([
-    {
-      role: 'user',
-      content: [{
-        type: 'tool-response',
-        value: new LanguageModelToolError({
-          callID: callID,
-          name: 'errorTool',
-          errorMessage: 'Tool execution failed'
-        })
-      }]
-    }
-  ]);
+  const secondResult = await model.prompt([{
+    role: 'user',
+    content: [{
+      type: 'tool-response',
+      value: new LanguageModelToolError({
+        callId: callId,
+        name: 'errorTool',
+        errorMessage: 'Tool execution failed'
+      })
+    }]
+  }]);
 
   // Model should handle the error response.
-  assert_equals(typeof secondResult, 'string', 'Should return a string response');
+  assert_true(Array.isArray(secondResult),
+              'Should return a message sequence response');
+  assert_equals(secondResult.length, 1);
+  assert_equals(secondResult[0].type, 'text');
+  const echoedResponses = extractEchoedToolResponses(secondResult[0].value);
+  assert_equals(echoedResponses.length, 1);
+  assert_equals(echoedResponses[0].callId, callId);
+  assert_equals(echoedResponses[0].name, 'errorTool');
+  assert_equals(echoedResponses[0].errorMessage, 'Tool execution failed');
 }, 'Tool response can include error field');
 
 // Tool response serialization error handling tests.
@@ -1081,26 +1429,24 @@ promise_test(async t => {
 
   const result = await model.prompt(TOOL_CALL_TRIGGER + 'Use testTool');
   const toolCallMessage = result.find(msg => msg.type === 'tool-call');
-  const callID = toolCallMessage.value.callID;
+  const callId = toolCallMessage.value.callId;
 
   // Create a circular reference in tool result value.
   const circularObj = {};
   circularObj.self = circularObj;
 
   // Sending tool response with circular reference should reject with DataError.
-  await promise_rejects_dom(t, 'DataError', model.prompt([
-    {
-      role: 'user',
-      content: [{
-        type: 'tool-response',
-        value: new LanguageModelToolSuccess({
-          callID: callID,
-          name: 'testTool',
-          result: [{ type: 'text', value: circularObj }]
-        })
-      }]
-    }
-  ]));
+  await promise_rejects_dom(t, 'DataError', model.prompt([{
+    role: 'user',
+    content: [{
+      type: 'tool-response',
+      value: new LanguageModelToolSuccess({
+        callId: callId,
+        name: 'testTool',
+        result: [{type: 'text', value: circularObj}]
+      })
+    }]
+  }]));
 }, 'Tool response with circular reference should reject with DataError');
 
 promise_test(async t => {
@@ -1125,22 +1471,20 @@ promise_test(async t => {
 
   const result = await model.prompt(TOOL_CALL_TRIGGER + 'Use testTool');
   const toolCallMessage = result.find(msg => msg.type === 'tool-call');
-  const callID = toolCallMessage.value.callID;
+  const callId = toolCallMessage.value.callId;
 
   // Sending tool response with function should reject with DataError.
-  await promise_rejects_dom(t, 'DataError', model.prompt([
-    {
-      role: 'user',
-      content: [{
-        type: 'tool-response',
-        value: new LanguageModelToolSuccess({
-          callID: callID,
-          name: 'testTool',
-          result: [{ type: 'text', value: function() {} }]
-        })
-      }]
-    }
-  ]));
+  await promise_rejects_dom(t, 'DataError', model.prompt([{
+    role: 'user',
+    content: [{
+      type: 'tool-response',
+      value: new LanguageModelToolSuccess({
+        callId: callId,
+        name: 'testTool',
+        result: [{type: 'text', value: function() {}}]
+      })
+    }]
+  }]));
 }, 'Tool response with function value should reject with DataError');
 
 promise_test(async t => {
@@ -1165,22 +1509,20 @@ promise_test(async t => {
 
   const result = await model.prompt(TOOL_CALL_TRIGGER + 'Use testTool');
   const toolCallMessage = result.find(msg => msg.type === 'tool-call');
-  const callID = toolCallMessage.value.callID;
+  const callId = toolCallMessage.value.callId;
 
   // Sending tool response with BigInt should reject with DataError.
-  await promise_rejects_dom(t, 'DataError', model.prompt([
-    {
-      role: 'user',
-      content: [{
-        type: 'tool-response',
-        value: new LanguageModelToolSuccess({
-          callID: callID,
-          name: 'testTool',
-          result: [{ type: 'text', value: 12345678901234567890n }]
-        })
-      }]
-    }
-  ]));
+  await promise_rejects_dom(t, 'DataError', model.prompt([{
+    role: 'user',
+    content: [{
+      type: 'tool-response',
+      value: new LanguageModelToolSuccess({
+        callId: callId,
+        name: 'testTool',
+        result: [{type: 'text', value: 12345678901234567890n}]
+      })
+    }]
+  }]));
 }, 'Tool response with BigInt value should reject with DataError');
 
 promise_test(async t => {
@@ -1205,28 +1547,30 @@ promise_test(async t => {
 
   const result = await model.prompt(TOOL_CALL_TRIGGER + 'Use testTool');
   const toolCallMessage = result.find(msg => msg.type === 'tool-call');
-  const callID = toolCallMessage.value.callID;
+  const callId = toolCallMessage.value.callId;
 
   // Sending valid tool response should succeed.
-  const secondResult = await model.prompt([
-    {
-      role: 'user',
-      content: [{
-        type: 'tool-response',
-        value: new LanguageModelToolSuccess({
-          callID: callID,
-          name: 'testTool',
-          result: [
-            { type: 'text', value: 'Valid string result' },
-            { type: 'text', value: { nested: 'object', data: 123 } },
-            { type: 'text', value: [1, 2, 3, 'array'] }
-          ]
-        })
-      }]
-    }
-  ]);
+  const secondResult = await model.prompt([{
+    role: 'user',
+    content: [{
+      type: 'tool-response',
+      value: new LanguageModelToolSuccess({
+        callId: callId,
+        name: 'testTool',
+        result: [
+          {type: 'text', value: 'Valid string result'},
+          {type: 'text', value: {nested: 'object', data: 123}},
+          {type: 'text', value: [1, 2, 3, 'array']}
+        ]
+      })
+    }]
+  }]);
 
-  assert_equals(typeof secondResult, 'string', 'Valid tool response should succeed');
+  assert_true(Array.isArray(secondResult),
+              'Valid tool response should succeed');
+  assert_equals(secondResult.length, 1);
+  assert_equals(secondResult[0].type, 'text');
+  assert_equals(typeof secondResult[0].value, 'string');
 }, 'Tool response with valid serializable values should succeed');
 
 promise_test(async t => {
@@ -1311,7 +1655,8 @@ promise_test(async t => {
   assert_true(!!toolCallMessage, 'Should have a tool-call message');
 
   const toolCall = toolCallMessage.value;
-  assert_equals(typeof toolCall.callID, 'string', 'Tool call should have callID');
+  assert_equals(typeof toolCall.callId, 'string',
+                'Tool call should have callId');
   assert_equals(toolCall.name, 'search', 'Tool call name should be search');
   assert_equals(typeof toolCall.arguments, 'object', 'Tool call arguments should be an object');
   assert_equals(toolCall.arguments.query, 'test', 'Tool call should use argument hint from description');
@@ -1391,10 +1736,12 @@ promise_test(async t => {
   assert_true(toolNames.includes('tool3'), 'Should have tool3');
   assert_true(toolNames.includes('tool4'), 'Should have tool4');
 
-  // Verify all have valid callIDs.
+  // Verify all have valid callIds.
   for (const msg of toolCallMessages) {
-    assert_equals(typeof msg.value.callID, 'string', 'Tool call should have callID');
-    assert_true(msg.value.callID.length > 0, 'Tool call should have non-empty callID');
+    assert_equals(typeof msg.value.callId, 'string',
+                  'Tool call should have callId');
+    assert_true(msg.value.callId.length > 0,
+                'Tool call should have non-empty callId');
   }
 }, 'prompt() should handle multiple batches of tool calls from model');
 
@@ -1470,9 +1817,11 @@ promise_test(async t => {
   assert_true(toolNames.includes('streamTool3'), 'Should have streamTool3');
   assert_true(toolNames.includes('streamTool4'), 'Should have streamTool4');
 
-  // Verify all have valid callIDs.
+  // Verify all have valid callIds.
   for (const msg of toolCallChunks) {
-    assert_equals(typeof msg.value.callID, 'string', 'Tool call should have callID');
-    assert_true(msg.value.callID.length > 0, 'Tool call should have non-empty callID');
+    assert_equals(typeof msg.value.callId, 'string',
+                  'Tool call should have callId');
+    assert_true(msg.value.callId.length > 0,
+                'Tool call should have non-empty callId');
   }
 }, 'promptStreaming() should handle multiple batches of tool calls from model');

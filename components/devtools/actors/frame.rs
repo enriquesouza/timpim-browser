@@ -2,19 +2,22 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::Arc;
+
 use atomic_refcell::AtomicRefCell;
-use devtools_traits::{DevtoolScriptControlMsg, FrameInfo};
+use devtools_traits::{DevtoolScriptControlMsg, FrameInfo, GetEnvironmentRequest};
 use malloc_size_of_derive::MallocSizeOf;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use servo_base::generic_channel::channel;
 
-use crate::StreamId;
-use crate::actor::{Actor, ActorEncode, ActorError, ActorRegistry};
+use crate::actor::{
+    Actor, ActorEncode, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name,
+};
 use crate::actors::environment::{EnvironmentActor, EnvironmentActorMsg};
-use crate::actors::object::ObjectActor;
 use crate::actors::source::SourceActor;
 use crate::protocol::{ClientRequest, JsonPacketStream};
+use crate::{StreamId, debugger_value_to_json};
 
 #[derive(Serialize)]
 struct FrameEnvironmentReply {
@@ -27,8 +30,8 @@ struct FrameEnvironmentReply {
 #[serde(rename_all = "kebab-case")]
 pub enum FrameState {
     OnStack,
-    _Suspended,
-    _Dead,
+    Suspended,
+    Dead,
 }
 
 #[derive(Serialize)]
@@ -46,7 +49,7 @@ pub(crate) struct FrameActorMsg {
     type_: String,
     arguments: Vec<Value>,
     async_cause: Option<String>,
-    display_name: String,
+    display_name: Option<String>,
     oldest: bool,
     state: FrameState,
     this: Value,
@@ -59,15 +62,27 @@ pub(crate) struct FrameActorMsg {
 #[derive(MallocSizeOf)]
 pub(crate) struct FrameActor {
     name: String,
-    object_actor: String,
+    scope: ActorScope,
     source_name: String,
     frame_result: FrameInfo,
     current_offset: AtomicRefCell<(u32, u32)>,
 }
 
 impl Actor for FrameActor {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Debugger
+    }
+
+    fn is_client_session_actor(&self) -> bool {
+        true
     }
 
     // https://searchfox.org/firefox-main/source/devtools/shared/specs/frame.js
@@ -87,12 +102,15 @@ impl Actor for FrameActor {
                 let source_actor = registry.find::<SourceActor>(&self.source_name);
                 source_actor
                     .script_sender
-                    .send(DevtoolScriptControlMsg::GetEnvironment(self.name(), tx))
+                    .send(DevtoolScriptControlMsg::GetEnvironment(
+                        GetEnvironmentRequest::Frame(self.name().into()),
+                        tx,
+                    ))
                     .map_err(|_| ActorError::Internal)?;
                 let environment_name = rx.recv().map_err(|_| ActorError::Internal)?;
 
                 let msg = FrameEnvironmentReply {
-                    from: self.name(),
+                    from: self.name().into(),
                     environment: registry.encode::<EnvironmentActor, _>(&environment_name),
                 };
                 // This reply has a `type` field but it doesn't need a followup,
@@ -109,21 +127,19 @@ impl Actor for FrameActor {
 impl FrameActor {
     pub fn register(
         registry: &ActorRegistry,
+        scope: ActorScope,
         source_name: String,
         frame_result: FrameInfo,
-    ) -> String {
-        let object_name = ObjectActor::register(registry, None, "Object".to_owned(), None);
-
-        let name = registry.new_name::<Self>();
+    ) -> Arc<Self> {
+        let name = new_actor_name::<Self>();
         let actor = Self {
-            name: name.clone(),
-            object_actor: object_name,
+            name,
+            scope,
             source_name,
             frame_result,
             current_offset: Default::default(),
         };
-        registry.register::<Self>(actor);
-        name
+        registry.register::<Self>(actor)
     }
 
     pub(crate) fn set_offset(&self, column: u32, line: u32) {
@@ -133,8 +149,13 @@ impl FrameActor {
 
 impl ActorEncode<FrameActorMsg> for FrameActor {
     fn encode(&self, registry: &ActorRegistry) -> FrameActorMsg {
-        // TODO: Handle other states
-        let state = FrameState::OnStack;
+        let state = if self.frame_result.terminated {
+            FrameState::Dead
+        } else if self.frame_result.on_stack {
+            FrameState::OnStack
+        } else {
+            FrameState::Suspended
+        };
         let async_cause = if let FrameState::OnStack = state {
             None
         } else {
@@ -143,13 +164,16 @@ impl ActorEncode<FrameActorMsg> for FrameActor {
         let (column, line) = *self.current_offset.borrow();
         // <https://searchfox.org/firefox-main/source/devtools/docs/user/debugger-api/debugger.frame/index.rst>
         FrameActorMsg {
-            actor: self.name(),
+            actor: self.name().into(),
             type_: self.frame_result.type_.clone(),
             arguments: vec![],
             async_cause,
-            // TODO: Should be optional
             display_name: self.frame_result.display_name.clone(),
-            this: registry.encode::<ObjectActor, _>(&self.object_actor),
+            this: debugger_value_to_json(
+                registry,
+                self.scope,
+                self.frame_result.this_value.clone(),
+            ),
             oldest: self.frame_result.oldest,
             state,
             where_: FrameWhere {

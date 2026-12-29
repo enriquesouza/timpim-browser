@@ -4,14 +4,13 @@
 
 use std::collections::HashSet;
 use std::str::FromStr;
-
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
 
 // The GStreamer registry holds the metadata of the set of plugins available in the host.
 // This scanner is used to lazily analyze the registry and to provide information about
 // the set of supported mime types and codecs that the backend is able to deal with.
-pub static GSTREAMER_REGISTRY_SCANNER: Lazy<GStreamerRegistryScanner> =
-    Lazy::new(GStreamerRegistryScanner::new);
+pub static GSTREAMER_REGISTRY_SCANNER: LazyLock<GStreamerRegistryScanner> =
+    LazyLock::new(GStreamerRegistryScanner::new);
 
 pub struct GStreamerRegistryScanner {
     supported_mime_types: HashSet<&'static str>,
@@ -33,7 +32,12 @@ impl GStreamerRegistryScanner {
     }
 
     fn is_codec_supported(&self, codec: &str) -> bool {
-        self.supported_codecs.contains(codec)
+        self.supported_codecs
+            .iter()
+            .any(|entry| match entry.strip_suffix('*') {
+                Some(prefix) => codec.starts_with(prefix),
+                None => codec == *entry,
+            })
     }
 
     pub fn are_all_codecs_supported(&self, codecs: &Vec<&str>) -> bool {
@@ -245,6 +249,21 @@ impl GStreamerRegistryScanner {
         {
             self.supported_codecs.insert("av01*");
         }
+
+        let is_h265_decoder_available =
+            has_element_for_media_type(&video_decoder_factories, "video/x-h265");
+        if is_h265_decoder_available {
+            self.supported_mime_types.insert("video/mp4");
+
+            if has_element_for_media_type(&video_parser_factories, "video/x-h265") {
+                self.supported_codecs.insert("hvc1*");
+                self.supported_codecs.insert("hev1*");
+                self.supported_codecs.insert("dvhe*");
+                self.supported_codecs.insert("dvh1*");
+                self.supported_codecs.insert("x-h265");
+                self.supported_codecs.insert("h265");
+            }
+        }
     }
 }
 
@@ -255,7 +274,7 @@ fn has_element_for_media_type(
     match gstreamer::caps::Caps::from_str(media_type) {
         Ok(caps) => {
             for factory in factories {
-                if factory.can_sink_all_caps(&caps) {
+                if factory.can_sink_any_caps(&caps) {
                     return true;
                 }
             }

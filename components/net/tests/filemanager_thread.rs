@@ -6,10 +6,10 @@ use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
 
+use bytes::BytesMut;
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, FilePickerRequest, FilterPattern,
 };
-use ipc_channel::ipc;
 use net::async_runtime::init_async_runtime;
 use net::embedder::NetToEmbedderMsg;
 use net::filemanager_thread::FileManager;
@@ -17,6 +17,7 @@ use net_traits::blob_url_store::{BlobTokenCommunicator, BlobURLStoreError};
 use net_traits::filemanager_thread::{
     FileManagerThreadError, FileManagerThreadMsg, ReadFileProgress,
 };
+use profile_traits::generic_callback::GenericCallback;
 use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
 use servo_base::{Epoch, generic_channel};
 use servo_config::prefs::Preferences;
@@ -47,12 +48,9 @@ fn test_filemanager() {
     {
         // Try to select a dummy file "components/net/tests/test.jpeg"
         let (result_sender, result_receiver) = crossbeam_channel::unbounded();
-        let callback = profile_traits::generic_callback::GenericCallback::new(
-            profile_traits::time::ProfilerChan(None),
-            move |msg| {
-                result_sender.send(msg.unwrap()).unwrap();
-            },
-        )
+        let callback = profile_traits::generic_callback::GenericCallback::new(move |msg| {
+            result_sender.send(msg.unwrap()).unwrap();
+        })
         .unwrap();
         let control_id = EmbedderControlId {
             webview_id: TEST_WEBVIEW_ID,
@@ -65,6 +63,7 @@ fn test_filemanager() {
             filter_patterns: vec![FilterPattern(".txt".to_string())],
             allow_select_multiple: false,
             accept_current_paths_for_testing: true,
+            select_directory: false,
         };
         filemanager.handle(FileManagerThreadMsg::SelectFiles(
             control_id,
@@ -101,7 +100,8 @@ fn test_filemanager() {
 
         // Test by reading, expecting same content
         {
-            let (tx2, rx2) = ipc::channel().unwrap();
+            let (tx2, rx2) =
+                GenericCallback::new_blocking(profile_traits::time::ProfilerChan(None)).unwrap();
             filemanager.handle(FileManagerThreadMsg::ReadFile(
                 tx2,
                 selected.id.clone(),
@@ -113,7 +113,9 @@ fn test_filemanager() {
             if let ReadFileProgress::Meta(blob_buf) =
                 msg.expect("File manager reading failure is unexpected")
             {
-                let mut bytes = blob_buf.bytes;
+                let in_bytes = blob_buf.bytes;
+                let mut bytes = BytesMut::new();
+                bytes.extend_from_slice(&in_bytes);
 
                 loop {
                     match rx2
@@ -124,8 +126,8 @@ fn test_filemanager() {
                         ReadFileProgress::Meta(_) => {
                             panic!("Invalid FileManager reply");
                         },
-                        ReadFileProgress::Partial(mut bytes_in) => {
-                            bytes.append(&mut bytes_in);
+                        ReadFileProgress::Partial(bytes_in) => {
+                            bytes.extend_from_slice(&bytes_in);
                         },
                         ReadFileProgress::EOF => {
                             break;
@@ -153,7 +155,8 @@ fn test_filemanager() {
 
         // Test by reading again, expecting read error because we invalidated the id
         {
-            let (tx2, rx2) = ipc::channel().unwrap();
+            let (tx2, rx2) =
+                GenericCallback::new_blocking(profile_traits::time::ProfilerChan(None)).unwrap();
             filemanager.handle(FileManagerThreadMsg::ReadFile(
                 tx2,
                 selected.id.clone(),

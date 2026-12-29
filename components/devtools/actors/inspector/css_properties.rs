@@ -6,6 +6,7 @@
 //! alternative names
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use devtools_traits::CssDatabaseProperty;
 use malloc_size_of_derive::MallocSizeOf;
@@ -13,12 +14,13 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::StreamId;
-use crate::actor::{Actor, ActorError, ActorRegistry};
+use crate::actor::{Actor, ActorError, ActorRegistry, ActorScope, MemoryCategory, new_actor_name};
 use crate::protocol::ClientRequest;
 
 #[derive(MallocSizeOf)]
 pub(crate) struct CssPropertiesActor {
     name: String,
+    scope: ActorScope,
     properties: HashMap<String, CssDatabaseProperty>,
 }
 
@@ -29,8 +31,16 @@ struct GetCssDatabaseReply<'a> {
 }
 
 impl Actor for CssPropertiesActor {
-    fn name(&self) -> String {
-        self.name.clone()
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn scope(&self) -> ActorScope {
+        self.scope
+    }
+
+    fn memory_category(&self) -> MemoryCategory {
+        MemoryCategory::Inspector
     }
 
     /// The css properties actor can handle the following messages:
@@ -47,7 +57,7 @@ impl Actor for CssPropertiesActor {
     ) -> Result<(), ActorError> {
         match msg_type {
             "getCSSDatabase" => request.reply_final(&GetCssDatabaseReply {
-                from: self.name(),
+                from: self.name().into(),
                 properties: &self.properties,
             })?,
             _ => return Err(ActorError::UnrecognizedPacketType),
@@ -59,14 +69,15 @@ impl Actor for CssPropertiesActor {
 impl CssPropertiesActor {
     pub fn register(
         registry: &ActorRegistry,
+        scope: ActorScope,
         properties: HashMap<String, CssDatabaseProperty>,
-    ) -> String {
-        let name = registry.new_name::<Self>();
+    ) -> Arc<Self> {
+        let name = new_actor_name::<Self>();
         let actor = Self {
-            name: name.clone(),
+            name,
+            scope,
             properties,
         };
-        registry.register::<Self>(actor);
-        name
+        registry.register::<Self>(actor)
     }
 }

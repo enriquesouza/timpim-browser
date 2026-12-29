@@ -5,16 +5,20 @@
 use std::cell::UnsafeCell;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
+use std::rc::Rc;
 use std::{fmt, mem, ptr};
 
-use js::gc::Traceable as JSTraceable;
-use js::jsapi::{JSObject, JSTracer};
+use js::context::NoGC;
+use js::gc::{Handle, Traceable as JSTraceable};
+use js::jsapi::{Heap, JSObject, JSTracer};
+use js::rust::GCMethods;
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
-use style::thread_state;
 
+use crate::assert::assert_in_script;
 use crate::conversions::DerivedFrom;
+use crate::dom::UnrootedDom;
 use crate::inheritance::Castable;
-use crate::reflector::{DomObject, MutDomObject, Reflector};
+use crate::reflector::{DomObject, HasPrototype, MutDomObject, PrototypeInitializer};
 use crate::trace::trace_reflector;
 
 /// A rooted value.
@@ -70,20 +74,7 @@ where
     T: DomObject,
 {
     fn stable_trace_object(&self) -> *const dyn JSTraceable {
-        // The JSTraceable impl for Reflector doesn't actually do anything,
-        // so we need this shenanigan to actually trace the reflector of the
-        // T pointer in Dom<T>.
-        #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-        struct ReflectorStackRoot<T>(Reflector<T>);
-        unsafe impl<T> JSTraceable for ReflectorStackRoot<T> {
-            unsafe fn trace(&self, tracer: *mut JSTracer) {
-                unsafe { trace_reflector(tracer, "on stack", &self.0) };
-            }
-        }
-        unsafe {
-            &*(self.reflector() as *const Reflector<T::ReflectorType>
-                as *const ReflectorStackRoot<T::ReflectorType>)
-        }
+        self.reflector()
     }
 }
 
@@ -92,9 +83,12 @@ where
     T: DomObject,
 {
     fn stable_trace_object(&self) -> *const dyn JSTraceable {
-        // The JSTraceable impl for Reflector doesn't actually do anything,
-        // so we need this shenanigan to actually trace the reflector of the
-        // T pointer in Dom<T>.
+        // The trace hook for MaybeUnreflectedDom can be called before the
+        // reflector has been initialized in the contained object. Since we still
+        // want to treat the fields of the object as reachable, we explicitly trace
+        // the object's fields in that case. Otherwise, we only need to trace the
+        // reflector so the object's trace hook will be invoked automatically.
+        #[repr(transparent)]
         struct MaybeUnreflectedStackRoot<T>(T);
         unsafe impl<T> JSTraceable for MaybeUnreflectedStackRoot<T>
         where
@@ -104,7 +98,7 @@ where
                 if self.0.reflector().get_jsobject().is_null() {
                     unsafe { self.0.trace(tracer) };
                 } else {
-                    unsafe { trace_reflector(tracer, "on stack", self.0.reflector()) };
+                    unsafe { self.0.reflector().trace(tracer) }
                 }
             }
         }
@@ -168,12 +162,14 @@ impl<T> MallocSizeOf for Dom<T> {
     }
 }
 
+/// Compare by pointer address
 impl<T> PartialEq for Dom<T> {
     fn eq(&self, other: &Dom<T>) -> bool {
         self.ptr.as_ptr() == other.ptr.as_ptr()
     }
 }
 
+/// Compare by pointer address
 impl<'a, T: DomObject> PartialEq<&'a T> for Dom<T> {
     fn eq(&self, other: &&'a T) -> bool {
         *self == Dom::from_ref(*other)
@@ -182,6 +178,7 @@ impl<'a, T: DomObject> PartialEq<&'a T> for Dom<T> {
 
 impl<T> Eq for Dom<T> {}
 
+/// Hashes the pointer address
 impl<T> Hash for Dom<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.ptr.as_ptr().hash(state)
@@ -190,7 +187,6 @@ impl<T> Hash for Dom<T> {
 
 impl<T> Clone for Dom<T> {
     #[inline]
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     fn clone(&self) -> Self {
         assert_in_script();
         Dom { ptr: self.ptr }
@@ -199,7 +195,6 @@ impl<T> Clone for Dom<T> {
 
 impl<T: DomObject> Dom<T> {
     /// Create a `Dom<T>` from a `&T`
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub fn from_ref(obj: &T) -> Dom<T> {
         assert_in_script();
         Dom {
@@ -210,6 +205,12 @@ impl<T: DomObject> Dom<T> {
     /// Return a rooted version of this DOM object ([`DomRoot<T>`]) suitable for use on the stack.
     pub fn as_rooted(&self) -> DomRoot<T> {
         DomRoot::from_ref(self)
+    }
+
+    /// Return an unrooted version of this DOM object ([`UnrootedDom<T>`]) suitable for use on the
+    /// stack which has the lifetime of the provided [`NoGC`] token.
+    pub fn as_unrooted<'no_gc>(&self, no_gc: &'no_gc NoGC) -> UnrootedDom<'no_gc, T> {
+        UnrootedDom::from_dom(self.clone(), no_gc)
     }
 
     pub fn as_ptr(&self) -> *const T {
@@ -249,16 +250,23 @@ pub struct MaybeUnreflectedDom<T> {
 
 impl<T> MaybeUnreflectedDom<T>
 where
-    T: DomObject,
+    T: DomObject + PrototypeInitializer + HasPrototype,
 {
     /// Create a new MaybeUnreflectedDom value from the given boxed DOM object.
-    ///
-    /// # Safety
-    /// TODO: unclear why this is marked unsafe.
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
-    pub unsafe fn from_box(value: Box<T>) -> Self {
+    pub fn from_box(mut value: Box<T>) -> Self {
+        value.set_proto_id(T::PROTOTYPE_ID);
         Self {
             ptr: Box::leak(value).into(),
+        }
+    }
+
+    /// Create a new MaybeUnreflectedDom value from the given RCed DOM object.
+    pub fn from_rc(mut value: Rc<T>) -> Self {
+        Rc::get_mut(&mut value)
+            .expect("Could not set reflector")
+            .set_proto_id(T::PROTOTYPE_ID);
+        Self {
+            ptr: ptr::NonNull::new(Rc::into_raw(value) as *mut T).unwrap(),
         }
     }
 }
@@ -327,9 +335,14 @@ impl<T: DomObject> DomRoot<T> {
     ///
     /// This should never be used to create on-stack values. Instead these values should always
     /// end up as members of other DOM objects.
-    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
     pub fn as_traced(&self) -> Dom<T> {
         Dom::from_ref(self)
+    }
+
+    /// Return an unrooted version of this DOM object ([`UnrootedDom<T>`]) suitable for use on the
+    /// stack which has the lifetime of the provided [`NoGC`] token.
+    pub fn as_unrooted<'no_gc>(&self, no_gc: &'no_gc NoGC) -> UnrootedDom<'no_gc, T> {
+        self.value.as_unrooted(no_gc)
     }
 }
 
@@ -390,9 +403,9 @@ pub struct RootCollection {
 impl RootCollection {
     /// Create an empty collection of roots
     #[expect(clippy::new_without_default)]
-    pub const fn new() -> RootCollection {
+    pub fn new() -> RootCollection {
         RootCollection {
-            roots: UnsafeCell::new(vec![]),
+            roots: UnsafeCell::new(Vec::with_capacity(256)),
         }
     }
 
@@ -428,7 +441,7 @@ impl RootCollection {
     }
 }
 
-thread_local!(pub static STACK_ROOTS: RootCollection = const { RootCollection::new() });
+thread_local!(static STACK_ROOTS: RootCollection =  RootCollection::new());
 
 /// SM Callback that traces the rooted reflectors
 ///
@@ -446,17 +459,13 @@ pub unsafe fn trace_roots(tracer: *mut JSTracer) {
     });
 }
 
-pub fn assert_in_script() {
-    debug_assert!(thread_state::get().is_script());
-}
-
 /// Get a slice of references to DOM objects.
 pub trait DomSlice<T>
 where
     T: JSTraceable + DomObject,
 {
     /// Returns the slice of `T` references.
-    fn r(&self) -> &[&T];
+    fn as_ref_slice(&self) -> &[&T];
 }
 
 impl<T> DomSlice<T> for [Dom<T>]
@@ -464,8 +473,22 @@ where
     T: JSTraceable + DomObject,
 {
     #[inline]
-    fn r(&self) -> &[&T] {
+    fn as_ref_slice(&self) -> &[&T] {
         let _ = mem::transmute::<Dom<T>, &T>;
         unsafe { &*(self as *const [Dom<T>] as *const [&T]) }
     }
+}
+
+/// Returns a handle to a Heap member of a reflected DOM object.
+/// The provided callback acts as a projection of the rooted-ness of
+/// the provided DOM object; it must return a reference to a Heap
+/// member of the DOM object.
+pub fn rooted_heap_handle<'a, T: DomObject, U: GCMethods + Copy>(
+    object: &'a T,
+    f: impl Fn(&'a T) -> &'a Heap<U>,
+) -> Handle<'a, U> {
+    // SAFETY: Heap::handle is safe to call when the Heap is a member
+    //   of a rooted object. Our safety invariants for DOM objects
+    //   ensure that a &T is obtained via a root of T.
+    unsafe { Handle::from_raw(f(object).handle()) }
 }
