@@ -34,6 +34,7 @@ pub struct CookieStorage {
     max_per_host: usize,
     #[serde(skip)]
     listeners: HashMap<CookieStoreId, (ServoUrl, GenericCallback<CookieAsyncResponse>)>,
+    accept_third_party_cookies: bool,
 }
 
 struct ServoCookieChange {
@@ -54,6 +55,7 @@ impl CookieStorage {
             cookies_map: HashMap::new(),
             max_per_host: max_cookies,
             listeners: HashMap::new(),
+            accept_third_party_cookies: true,
         }
     }
 
@@ -221,6 +223,14 @@ impl CookieStorage {
                 }
             }
         }
+    }
+
+    pub fn set_accept_third_party_cookies(&mut self, accept: bool) {
+        self.accept_third_party_cookies = accept;
+    }
+
+    pub fn accept_third_party_cookies(&mut self) -> bool {
+        self.accept_third_party_cookies
     }
 
     // http://tools.ietf.org/html/rfc6265#section-5.3
