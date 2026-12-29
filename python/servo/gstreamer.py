@@ -1,20 +1,12 @@
-# Copyright 2013 The Servo Project Developers. See the COPYRIGHT
-# file at the top-level directory of this distribution.
-#
-# Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
-# http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
-# <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
-# option. This file may not be copied, modified, or distributed
-# except according to those terms.
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 import ast
 import os.path
-import shutil
 import subprocess
 import sys
-from collections.abc import Set
 
 from servo.platform.build_target import BuildTarget  # noqa: E402
-from servo.platform.macos import GSTREAMER_PLUGIN_VERSION  # noqa: E402
 
 GSTREAMER_BASE_LIBS = [
     # gstreamer
@@ -130,195 +122,18 @@ def windows_plugins() -> list[str]:
     return [f"{plugin}.dll" for plugin in plugins]
 
 
-def macos_plugins() -> list[str]:
-    plugins = load_plugin_libraries_from_text_file("common.rs.in")
-    plugins.extend(load_plugin_libraries_from_text_file("macos.rs.in"))
-    return [f"lib{plugin}.dylib" for plugin in plugins]
-
-
-def macos_homebrew_gstreamer() -> tuple[str, str, str] | None:
-    """Fork (alugue-main): locate a Homebrew GStreamer install for MacOS packaging.
-
-    Upstream only supports the official GStreamer.framework; we also accept a
-    Homebrew install so local builds work without sudo. Returns
-    (libs_dir, plugins_dir, version), or None when Homebrew GStreamer is absent."""
-    try:
-        prefix = subprocess.check_output(["brew", "--prefix", "gstreamer"], text=True).strip()
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return None
-    if not prefix or not os.path.exists(prefix):
-        return None
-    try:
-        version = subprocess.check_output(["pkg-config", "--modversion", "gstreamer-1.0"], text=True).strip()
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        version = GSTREAMER_PLUGIN_VERSION
-    # Homebrew's gstreamer formula owns the core libs under its own prefix; the
-    # gst-plugins-* formulas install plugins into the shared <brew>/lib/gstreamer-1.0.
-    brew_lib = os.path.join(os.path.dirname(os.path.dirname(prefix)), "lib")
-    return (os.path.join(prefix, "lib"), os.path.join(brew_lib, "gstreamer-1.0"), version)
-
-
-def is_macos_system_library(library_path: str) -> bool:
-    """Returns true if if the given dependency line from otool refers to
-    a system library that should not be packaged."""
-    return library_path.startswith("/System/Library") or library_path.startswith("/usr/lib") or ".asan." in library_path
-
-
-def rewrite_dependencies_to_be_relative(binary: str, dependency_lines: Set[str], relative_path: str) -> None:
-    """Given a path to a binary (either an executable or a dylib), rewrite the
-    the given dependency lines to be found at the given relative path to
-    the executable in which they are used. In our case, this is typically servoshell."""
-    for dependency_line in dependency_lines:
-        if is_macos_system_library(dependency_line) or dependency_line.startswith("@rpath/"):
-            continue
-
-        new_path = os.path.join("@executable_path", relative_path, os.path.basename(dependency_line))
-        arguments = ["install_name_tool", "-change", dependency_line, new_path, binary]
-        try:
-            subprocess.check_call(arguments)
-        except subprocess.CalledProcessError as exception:
-            print(f"{arguments} install_name_tool exited with return value {exception.returncode}")
-
-
-def make_rpath_path_absolute(dylib_path_from_otool: str, rpath: str) -> str:
-    """Given a dylib dependency from otool, resolve the path into a full path if it
-    contains `@rpath`."""
-    if not dylib_path_from_otool.startswith("@rpath/"):
-        return dylib_path_from_otool
-
-    # Not every dependency is in the same directory as the binary that is references. For
-    # instance, plugins dylibs can be found in "gstreamer-1.0".
-    path_relative_to_rpath = dylib_path_from_otool.replace("@rpath/", "")
-    for relative_directory in ["", "..", "gstreamer-1.0"]:
-        full_path = os.path.join(rpath, relative_directory, path_relative_to_rpath)
-        if os.path.exists(full_path):
-            return os.path.normpath(full_path)
-
-    raise Exception("Unable to satisfy rpath dependency: " + dylib_path_from_otool)
-
-
-def find_non_system_dependencies_with_otool(binary_path: str) -> Set[str]:
-    """Given a binary path, find all dylib dependency lines that do not refer to
-    system libraries."""
-    process = subprocess.Popen(["/usr/bin/otool", "-L", binary_path], stdout=subprocess.PIPE)
-    assert process.stdout is not None
-    output = set()
-
-    for line in map(lambda line: line.decode("utf8"), process.stdout):
-        if not line.startswith("\t"):
-            continue
-        dependency = line.split(" ", 1)[0][1:]
-
-        # No need to do any processing for system libraries. They should be
-        # present on all macOS systems.
-        if not (is_macos_system_library(dependency) or "librustc-stable_rt" in dependency):
-            output.add(dependency)
-    return output
-
-
 def package_gstreamer_dylibs(binary_path: str, library_target_directory: str, target: BuildTarget) -> bool:
-    """Copy all GStreamer dependencies to the "lib" subdirectory of a built version of
-    Servo. Also update any transitive shared library paths so that they are relative to
-    this subdirectory."""
+    """Fork (alugue-main): GStreamer dylib packaging is DISABLED for local builds.
 
-    # Fork (alugue-main): skip dylib packaging entirely for local builds. Copied
-    # Homebrew dylibs break under install_name_tool (transitive dependencies live
-    # in multiple Cellars), and even intact copies cause a DOUBLE LOAD of
-    # libgstreamer (binary links the brew copy by absolute path while the plugin
-    # scan loads the packaged copy) — two GObject type systems = segfault in the
-    # plugin scan. Local builds link GStreamer directly via absolute
-    # /opt/homebrew paths, and Servo's media init falls back to the Homebrew
-    # plugin directory when <exe>/lib has no plugins. Distribution packaging
-    # should return via a real bundling story (e.g. upstream PR #45152,
-    # gstreamer-rs binary bundles via system-deps) — not this installer-copier.
-    return True
+    Copied Homebrew dylibs break under install_name_tool (transitive dependencies
+    live in multiple Cellars, so the rewrite misses some); even intact copies
+    cause a DOUBLE LOAD of libgstreamer (the binary links the brew copy by
+    absolute path while the plugin scan loads the packaged copy), corrupting the
+    GObject type system and segfaulting the plugin scan. Local builds link
+    GStreamer directly via absolute /opt/homebrew paths, and Servo's media init
+    falls back to the Homebrew plugin directory when <exe>/lib has no plugins.
 
-    # This import only works when called from `mach`.
-    import servo.platform
-    import servo.platform.macos
-
-    gstreamer_root = servo.platform.get().gstreamer_root(target)
-    if gstreamer_root is not None:
-        gstreamer_version = servo.platform.macos.GSTREAMER_PLUGIN_VERSION
-        gstreamer_root_libs = os.path.join(gstreamer_root, "lib")
-        plugins_dir = os.path.join(gstreamer_root_libs, "gstreamer-1.0")
-    elif not target.is_cross_build():
-        # Fork (alugue-main): upstream requires the official GStreamer.framework;
-        # we also package a Homebrew GStreamer for local dev builds.
-        homebrew = macos_homebrew_gstreamer()
-        if homebrew is None:
-            raise Exception(
-                "GStreamer not found: install the official framework (./mach bootstrap --yes) "
-                "or GStreamer via Homebrew (brew install gstreamer gst-plugins-base ...)."
-            )
-        gstreamer_root_libs, plugins_dir, gstreamer_version = homebrew
-    else:
-        # Cross-compiling: there is no local GStreamer install to package.
-        return True
-
-    # This is the relative path from the directory we are packaging the dylibs into and
-    # the binary we are packaging them for.
-    relative_path = os.path.relpath(library_target_directory, os.path.dirname(binary_path)) + "/"
-
-    # Detect when the packaged library versions do not reflect our current version of GStreamer,
-    # by writing a marker file with the packaged GStreamer version into the target directory.
-    marker_file = os.path.join(library_target_directory, f".gstreamer-{gstreamer_version}")
-
-    print()
-    if os.path.exists(library_target_directory) and os.path.exists(marker_file):
-        print(" • GStreamer packaging is up-to-date")
-        return True
-
-    if os.path.exists(library_target_directory):
-        print(f" • Packaged GStreamer is out of date. Rebuilding into {library_target_directory}")
-        shutil.rmtree(library_target_directory)
-    else:
-        print(f" • Packaging GStreamer into {library_target_directory}")
-
-    os.makedirs(library_target_directory, exist_ok=True)
-    try:
-        # Collect all the initial binary dependencies for Servo and the plugins that it uses,
-        # which are loaded dynamically at runtime and don't appear in `otool` output.
-        binary_dependencies = set(find_non_system_dependencies_with_otool(binary_path))
-        binary_dependencies.update([os.path.join(plugins_dir, plugin) for plugin in macos_plugins()])
-
-        rewrite_dependencies_to_be_relative(binary_path, binary_dependencies, relative_path)
-
-        number_copied = 0
-        pending_to_be_copied = binary_dependencies
-        already_copied = set()
-
-        while pending_to_be_copied:
-            checking = set(pending_to_be_copied)
-            pending_to_be_copied.clear()
-
-            for otool_dependency in checking:
-                already_copied.add(otool_dependency)
-
-                original_dylib_path = make_rpath_path_absolute(otool_dependency, gstreamer_root_libs)
-                transitive_dependencies = set(find_non_system_dependencies_with_otool(original_dylib_path))
-
-                # First copy the dylib into the directory where we are collecting them all for
-                # packaging, and rewrite its dependencies to be relative to the executable we
-                # are packaging them for.
-                new_dylib_path = os.path.join(library_target_directory, os.path.basename(original_dylib_path))
-                if not os.path.exists(new_dylib_path):
-                    number_copied += 1
-                    shutil.copyfile(original_dylib_path, new_dylib_path)
-                    rewrite_dependencies_to_be_relative(new_dylib_path, transitive_dependencies, relative_path)
-
-                # Now queue up any transitive dependencies for processing in further iteration loops.
-                transitive_dependencies.difference_update(already_copied)
-                pending_to_be_copied.update(transitive_dependencies)
-
-    except Exception as exception:
-        print(f"ERROR: could not package required dylibs: {exception}")
-        raise exception
-
-    with open(marker_file, "w") as file:
-        file.write(gstreamer_version)
-
-    if number_copied:
-        print(f" • Processed {number_copied} GStreamer dylibs. ")
-        print("   This can cause the startup to be slow due to macOS security protections.")
+    If distribution packaging is needed later, return via a real bundling story
+    (upstream PR #45152 — gstreamer-rs binary bundles via system-deps) rather
+    than resurrecting this installer-copier."""
     return True

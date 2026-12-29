@@ -504,6 +504,13 @@ codegen-units = 1
 # selectors = { path = "../stylo/selectors" }
 # servo_arc = { path = "../stylo/servo_arc" }
 # stylo = { path = "../stylo/style" }
+
+# Fork (alugue-main): vendored surfman with a BOUNDED vblank wait in
+# IOSSurface::present — upstream's unbounded wait parked the main thread
+# forever when the deprecated CVDisplayLink stopped signaling (display
+# reconfig/sleep/app-switch), freezing Servo on every click that triggered a
+# repaint. See third_party/surfman/src/base/io_surface/surface.rs.
+surfman = { path = "third_party/surfman" }
 # stylo_atoms = { path = "../stylo/stylo_atoms" }
 # stylo_dom = { path = "../stylo/stylo_dom" }
 # stylo_malloc_size_of = { path = "../stylo/malloc_size_of" }
