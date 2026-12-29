@@ -61,6 +61,10 @@ pub(crate) struct MediaSource {
 
     /// <https://w3c.github.io/media-source/#dfn-has-ever-been-attached>
     has_ever_been_attached: Cell<bool>,
+
+    /// Hands out the byte stream identifiers of the source buffers, which the
+    /// media backend uses to tell their decoder branches apart.
+    next_stream_id: Cell<u64>,
 }
 
 impl MediaSource {
@@ -79,6 +83,7 @@ impl MediaSource {
             media_element: Default::default(),
             live_seekable_range: DomRefCell::new(None),
             has_ever_been_attached: Cell::new(false),
+            next_stream_id: Cell::new(0),
         }
     }
 
@@ -119,6 +124,15 @@ impl MediaSource {
 
     pub(crate) fn media_element(&self) -> Option<DomRoot<HTMLMediaElement>> {
         self.media_element.get()
+    }
+
+    /// The source buffer the media backend knows as `stream_id`, if it is still
+    /// part of this media source.
+    pub(crate) fn source_buffer(&self, stream_id: u64) -> Option<DomRoot<SourceBuffer>> {
+        self.source_buffers
+            .buffers()
+            .into_iter()
+            .find(|source_buffer| source_buffer.stream_id() == stream_id)
     }
 
     /// <https://w3c.github.io/media-source/#dfn-attaching-to-a-media-element>
@@ -659,10 +673,7 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
         // creating a SourceBuffer based on type would result in an unsupported
         // SourceBuffer configuration, then throw a QuotaExceededError exception and abort
         // these steps.
-        //
-        // Every source buffer feeds the same pipeline, so a second one would interleave
-        // its byte stream with the first.
-        if !self.source_buffers.is_empty() {
+        if self.source_buffers.len() >= servo_media::player::MAX_MEDIA_SOURCE_STREAMS {
             return Err(Error::QuotaExceeded {
                 quota: None,
                 requested: None,
@@ -685,7 +696,14 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
         // the new object to "sequence". Otherwise set it to "segments".
         //
         // Neither of the byte stream formats we support sets the generate timestamps flag.
-        let source_buffer = SourceBuffer::new(cx, self, format);
+        let stream_id = self.next_stream_id.get();
+        self.next_stream_id.set(stream_id + 1);
+        let source_buffer = SourceBuffer::new(cx, self, stream_id, format);
+
+        // Associated resources: a byte stream of its own in the media backend.
+        if let Some(media_element) = self.media_element.get() {
+            media_element.register_media_source_stream(stream_id, &type_.str());
+        }
 
         // Step 8. Add the new object to sourceBuffers and queue a task to fire an event
         // named addsourcebuffer at sourceBuffers.
@@ -725,6 +743,9 @@ impl MediaSourceMethods<crate::DomTypeHolder> for MediaSource {
         self.source_buffers.remove(source_buffer);
 
         // Step 11. Destroy all resources for sourceBuffer.
+        if let Some(media_element) = self.media_element.get() {
+            media_element.remove_media_source_stream(source_buffer.stream_id());
+        }
         // The source buffer is now unreachable from the media source, so the collector
         // takes care of the rest.
 

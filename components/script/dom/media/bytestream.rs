@@ -51,6 +51,11 @@ pub(crate) struct InitializationSegment {
 /// Everything a single call to [`ByteStreamParser::parse`] was able to extract.
 #[derive(Debug, Default)]
 pub(crate) struct ParsedSegments {
+    /// Where the parsed bytes start in the byte stream of the source buffer.
+    pub(crate) offset: u64,
+    /// The bytes of the last initialization segment seen, if the append contained
+    /// one, as offsets into the byte stream.
+    pub(crate) initialization_bytes: Option<Range<u64>>,
     /// The last initialization segment seen, if the append contained one.
     pub(crate) initialization: Option<InitializationSegment>,
     /// The presentation intervals, in seconds, covered by the media segments seen.
@@ -64,6 +69,9 @@ pub(crate) struct MediaSegmentRange {
     /// initialization segment, as a WebM cluster does.
     pub(crate) track: Option<u32>,
     pub(crate) range: Range<f64>,
+    /// Where the segment starts in the byte stream, which is where feeding it to a
+    /// demuxer again has to begin.
+    pub(crate) start_offset: u64,
 }
 
 /// An append that could not be parsed, which the caller turns into the
@@ -73,6 +81,10 @@ pub(crate) struct MediaSegmentRange {
 #[derive(Debug, PartialEq)]
 pub(crate) struct ParseError;
 
+/// How many bytes of a structure that is not complete yet the parser is willing to
+/// hold. A real stream stays far below this.
+const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
+
 /// The parser state shared by every byte stream format.
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) struct ByteStreamParser {
@@ -81,6 +93,9 @@ pub(crate) struct ByteStreamParser {
     pending: Vec<u8>,
     /// Payload bytes we are deliberately not buffering, such as `mdat` contents.
     skip: u64,
+    /// Where `pending` starts in the byte stream of the source buffer, so that
+    /// the structures found can be located again for seeking.
+    offset: u64,
     /// Whether a valid initialization segment has been parsed since the last reset.
     have_initialization_segment: bool,
     isobmff: IsoBmffState,
@@ -93,6 +108,7 @@ impl ByteStreamParser {
             format,
             pending: Vec::new(),
             skip: 0,
+            offset: 0,
             have_initialization_segment: false,
             isobmff: IsoBmffState::default(),
             webm: WebMState::default(),
@@ -104,6 +120,7 @@ impl ByteStreamParser {
     /// Only the bytes of a partially parsed segment are discarded. The track information
     /// from the initialization segment stays valid, as required by the algorithm.
     pub(crate) fn reset(&mut self) {
+        self.offset += self.pending.len() as u64;
         self.pending.clear();
         self.skip = 0;
     }
@@ -122,12 +139,19 @@ impl ByteStreamParser {
     }
 
     /// Feeds `data` to the parser and returns everything that could be parsed from the
-    /// bytes accumulated so far.
+    /// bytes accumulated so far, located by their offsets in the byte stream.
     pub(crate) fn parse(&mut self, data: &[u8]) -> Result<ParsedSegments, ParseError> {
+        let mut segments = ParsedSegments::default();
+
+        // The append starts where the bytes of earlier ones left off, before any
+        // of it is dropped: the caller keeps the whole append at this offset.
+        segments.offset = self.offset + self.pending.len() as u64;
+
         // Drop the leading bytes of a payload we decided not to buffer.
         let data = if self.skip > 0 {
             let skipped = self.skip.min(data.len() as u64);
             self.skip -= skipped;
+            self.offset += skipped;
             &data[skipped as usize..]
         } else {
             data
@@ -135,22 +159,27 @@ impl ByteStreamParser {
 
         if self.pending.is_empty() {
             // Fast path: parse straight out of the append, and only copy what is left over.
-            let mut segments = ParsedSegments::default();
             let consumed = self.parse_buffer(data, &mut segments)?;
+            self.offset += consumed as u64;
             self.pending.extend_from_slice(&data[consumed..]);
             Ok(segments)
         } else {
             self.pending.extend_from_slice(data);
-            let mut segments = ParsedSegments::default();
+            // Only a structure declaring an absurd size gets here: no header, movie
+            // header or cluster of a real stream comes close to this.
+            if self.pending.len() > MAX_PENDING_BYTES {
+                return Err(ParseError);
+            }
             let buffer = std::mem::take(&mut self.pending);
             let consumed = self.parse_buffer(&buffer, &mut segments)?;
+            self.offset += consumed as u64;
             self.pending.extend_from_slice(&buffer[consumed..]);
             Ok(segments)
         }
     }
 
-    /// Parses as many complete structures as `buffer` holds, returning how many bytes
-    /// were consumed.
+    /// Parses as many complete structures as `buffer` holds, which starts at
+    /// [`Self::offset`] of the byte stream, returning how many bytes were consumed.
     fn parse_buffer(
         &mut self,
         buffer: &[u8],
@@ -311,6 +340,7 @@ impl ByteStreamParser {
         segments: &mut ParsedSegments,
     ) -> Result<usize, ParseError> {
         let mut offset = 0;
+        let stream_offset = self.offset;
 
         while offset < buffer.len() {
             let header = match read_box_header(&buffer[offset..]) {
@@ -350,12 +380,17 @@ impl ByteStreamParser {
                     let initialization = self.parse_moov(payload).ok_or(ParseError)?;
                     self.have_initialization_segment = true;
                     segments.initialization = Some(initialization);
+                    segments.initialization_bytes = Some(
+                        stream_offset + offset as u64..stream_offset + (offset + total_size) as u64,
+                    );
                 },
                 b"moof" => {
                     if !self.have_initialization_segment {
                         return Err(ParseError);
                     }
-                    segments.media_ranges.extend(self.parse_moof(payload));
+                    segments
+                        .media_ranges
+                        .extend(self.parse_moof(payload, stream_offset + offset as u64));
                 },
                 _ => {},
             }
@@ -443,12 +478,12 @@ impl ByteStreamParser {
     }
 
     /// Computes the presentation interval a `moof` box covers for each of its tracks.
-    fn parse_moof(&self, moof: &[u8]) -> Vec<MediaSegmentRange> {
+    fn parse_moof(&self, moof: &[u8], start_offset: u64) -> Vec<MediaSegmentRange> {
         let mut ranges = Vec::new();
 
         for_each_box(moof, |name, payload| {
             if name == b"traf" &&
-                let Some(range) = self.parse_traf(payload)
+                let Some(range) = self.parse_traf(payload, start_offset)
             {
                 ranges.push(range);
             }
@@ -458,7 +493,7 @@ impl ByteStreamParser {
         ranges
     }
 
-    fn parse_traf(&self, traf: &[u8]) -> Option<MediaSegmentRange> {
+    fn parse_traf(&self, traf: &[u8], start_offset: u64) -> Option<MediaSegmentRange> {
         let mut track = None;
         let mut default_sample_duration = None;
         let mut base_media_decode_time = None;
@@ -530,6 +565,7 @@ impl ByteStreamParser {
         Some(MediaSegmentRange {
             track: Some(track.id),
             range: start..end,
+            start_offset,
         })
     }
 }
@@ -698,6 +734,10 @@ struct WebMState {
     /// The `DefaultDuration` of the track with the finest granularity, in nanoseconds,
     /// used to extend the last block of a cluster to its real end.
     default_duration: Option<u64>,
+    /// The initialization segment being received, as its offset in the byte stream
+    /// and what of it was parsed so far. Its elements often come in separate
+    /// appends, and all of it is what a demuxer needs to see again.
+    initialization: Option<(u64, InitializationSegment)>,
 }
 
 impl Default for WebMState {
@@ -705,6 +745,7 @@ impl Default for WebMState {
         Self {
             timecode_scale: DEFAULT_TIMECODE_SCALE,
             default_duration: None,
+            initialization: None,
         }
     }
 }
@@ -795,7 +836,7 @@ impl ByteStreamParser {
         segments: &mut ParsedSegments,
     ) -> Result<usize, ParseError> {
         let mut offset = 0;
-        let mut initialization: Option<InitializationSegment> = None;
+        let stream_offset = self.offset;
 
         while offset < buffer.len() {
             let Some(header) = read_ebml_header(&buffer[offset..]) else {
@@ -827,16 +868,23 @@ impl ByteStreamParser {
                 break;
             }
             let payload = &buffer[offset + header.payload_start..offset + total_size];
+            let element_offset = stream_offset + offset as u64;
 
             match header.id {
                 EBML_HEADER => {
                     self.webm = WebMState::default();
+                    self.webm.initialization =
+                        Some((element_offset, InitializationSegment::default()));
                 },
                 INFO => {
-                    let info = self.parse_webm_info(payload);
-                    initialization
-                        .get_or_insert_with(InitializationSegment::default)
-                        .duration = info;
+                    let duration = self.parse_webm_info(payload);
+                    // Without an EBML header in this byte stream, the initialization
+                    // segment starts wherever its first element does.
+                    let (_, initialization) = self
+                        .webm
+                        .initialization
+                        .get_or_insert((element_offset, InitializationSegment::default()));
+                    initialization.duration = duration;
                 },
                 TRACKS => {
                     let tracks = self.parse_webm_tracks(payload);
@@ -844,26 +892,36 @@ impl ByteStreamParser {
                         return Err(ParseError);
                     }
                     self.have_initialization_segment = true;
-                    initialization
-                        .get_or_insert_with(InitializationSegment::default)
-                        .tracks = tracks;
+                    // The tracks may come in a later append than the header and the
+                    // info they belong to: the state kept where that segment started
+                    // and what it held so far.
+                    let (start, mut initialization) = self
+                        .webm
+                        .initialization
+                        .take()
+                        .unwrap_or_else(|| (element_offset, InitializationSegment::default()));
+                    initialization.tracks = tracks;
+                    // The initialization segment ends with its tracks; everything from
+                    // its first element to here is what a demuxer needs to see again.
+                    segments.initialization_bytes = Some(start..element_offset + total_size as u64);
+                    segments.initialization = Some(initialization);
                 },
                 CLUSTER => {
                     if !self.have_initialization_segment {
                         return Err(ParseError);
                     }
                     if let Some(range) = self.parse_webm_cluster(payload) {
-                        segments.media_ranges.push(range);
+                        segments.media_ranges.push(MediaSegmentRange {
+                            track: None,
+                            range,
+                            start_offset: element_offset,
+                        });
                     }
                 },
                 _ => {},
             }
 
             offset += total_size;
-        }
-
-        if initialization.is_some() {
-            segments.initialization = initialization;
         }
 
         Ok(offset)
@@ -943,7 +1001,7 @@ impl ByteStreamParser {
 
     /// Computes the presentation interval covered by a `Cluster` element. A cluster
     /// interleaves every track of the segment over the same interval.
-    fn parse_webm_cluster(&self, cluster: &[u8]) -> Option<MediaSegmentRange> {
+    fn parse_webm_cluster(&self, cluster: &[u8]) -> Option<Range<f64>> {
         let mut timecode = None;
         // The largest block timecode relative to the cluster timecode.
         let mut last_relative = 0i64;
@@ -979,10 +1037,7 @@ impl ByteStreamParser {
         // actually covers rather than the presentation time of its final frame.
         let end = last_frame + self.webm.default_duration.unwrap_or(0) as f64 / 1e9;
 
-        Some(MediaSegmentRange {
-            track: None,
-            range: start..end.max(start),
-        })
+        Some(start..end.max(start))
     }
 }
 
@@ -1093,7 +1148,9 @@ mod tests {
     #[test]
     fn isobmff_initialization_segment_reports_tracks_and_duration() {
         let mut parser = ByteStreamParser::new(ByteStreamFormat::IsoBmff);
-        let data = [boxed(b"ftyp", b"isom"), video_moov(10_000)].concat();
+        let ftyp = boxed(b"ftyp", b"isom");
+        let moov = video_moov(10_000);
+        let data = [ftyp.as_slice(), moov.as_slice()].concat();
 
         let segments = parser.parse(&data).unwrap();
         let initialization = segments.initialization.expect("initialization segment");
@@ -1103,18 +1160,24 @@ mod tests {
         assert_eq!(initialization.tracks[0].id, 1);
         assert_eq!(initialization.tracks[0].kind, TrackKind::Video);
         assert!(parser.have_initialization_segment);
+        // Only the `moov` is the initialization segment; the `ftyp` before it is not.
+        assert_eq!(
+            segments.initialization_bytes,
+            Some(ftyp.len() as u64..data.len() as u64)
+        );
+        assert_eq!(segments.offset, 0);
     }
 
     #[test]
     fn isobmff_media_segment_reports_presentation_interval() {
         let mut parser = ByteStreamParser::new(ByteStreamFormat::IsoBmff);
-        parser
-            .parse(&[boxed(b"ftyp", b"isom"), video_moov(0)].concat())
-            .unwrap();
+        let initialization = [boxed(b"ftyp", b"isom"), video_moov(0)].concat();
+        parser.parse(&initialization).unwrap();
 
         // Ten samples of 40ms starting at two seconds.
+        let moof = video_moof(2000, 10, 40);
         let segments = parser
-            .parse(&[video_moof(2000, 10, 40), boxed(b"mdat", &[0; 64])].concat())
+            .parse(&[moof.clone(), boxed(b"mdat", &[0; 64])].concat())
             .unwrap();
 
         assert_eq!(
@@ -1122,7 +1185,87 @@ mod tests {
             vec![MediaSegmentRange {
                 track: Some(1),
                 range: 2.0..2.4,
+                start_offset: initialization.len() as u64,
             }]
+        );
+        assert_eq!(segments.offset, initialization.len() as u64);
+    }
+
+    #[test]
+    fn isobmff_segment_split_across_appends_is_located_where_it_starts() {
+        let mut parser = ByteStreamParser::new(ByteStreamFormat::IsoBmff);
+        let initialization = [boxed(b"ftyp", b"isom"), video_moov(0)].concat();
+        parser.parse(&initialization).unwrap();
+
+        // Half of the segment now, the rest with the next append, as script feeding
+        // data while it downloads does.
+        let moof = video_moof(1000, 10, 40);
+        let (first, second) = moof.split_at(moof.len() / 2);
+        assert!(parser.parse(first).unwrap().media_ranges.is_empty());
+
+        let segments = parser.parse(second).unwrap();
+        assert_eq!(segments.media_ranges.len(), 1);
+        // The segment is reported with the offset of its first byte, not of the
+        // append that completed it.
+        assert_eq!(
+            segments.media_ranges[0].start_offset,
+            initialization.len() as u64
+        );
+        assert_eq!(
+            segments.offset,
+            initialization.len() as u64 + first.len() as u64
+        );
+    }
+
+    #[test]
+    fn reset_keeps_the_position_in_the_byte_stream() {
+        let mut parser = ByteStreamParser::new(ByteStreamFormat::IsoBmff);
+        let initialization = [boxed(b"ftyp", b"isom"), video_moov(0)].concat();
+        parser.parse(&initialization).unwrap();
+
+        // An incomplete segment is dropped by a reset, but the bytes were appended
+        // all the same: what comes next still sits after them in the byte stream.
+        let moof = video_moof(1000, 10, 40);
+        let (first, second) = moof.split_at(moof.len() / 2);
+        parser.parse(first).unwrap();
+        parser.reset();
+        assert!(!parser.is_parsing_segment());
+
+        // What script appends after a reset has to start with a whole box.
+        let segments = parser.parse(&video_moof(1000, 10, 40)).unwrap();
+        assert_eq!(
+            segments.offset,
+            initialization.len() as u64 + first.len() as u64
+        );
+        assert_eq!(segments.media_ranges[0].start_offset, segments.offset);
+        assert!(parser.parse(second).is_err());
+    }
+
+    #[test]
+    fn isobmff_appends_around_a_skipped_payload_keep_their_offsets() {
+        let mut parser = ByteStreamParser::new(ByteStreamFormat::IsoBmff);
+        let initialization = [boxed(b"ftyp", b"isom"), video_moov(0)].concat();
+        parser.parse(&initialization).unwrap();
+        let first_offset = initialization.len() as u64;
+
+        // The payload of a media segment is never kept by the parser, so the next
+        // append resumes in the middle of one.
+        let first = [video_moof(1000, 10, 40), boxed(b"mdat", &[0; 40])].concat();
+        let (head, tail) = first.split_at(first.len() - 16);
+        let segments = parser.parse(head).unwrap();
+        assert_eq!(segments.media_ranges.len(), 1);
+        assert_eq!(segments.offset, first_offset);
+
+        let next_moof = video_moof(1400, 10, 40);
+        let second = [tail, next_moof.as_slice()].concat();
+        let segments = parser.parse(&second).unwrap();
+        // The append is reported where its first byte sits, which is before the
+        // payload the parser dropped, while the segment in it is where it really is.
+        assert_eq!(segments.offset, first_offset + head.len() as u64);
+        assert_eq!(segments.media_ranges.len(), 1);
+        assert_eq!(
+            segments.media_ranges[0].start_offset,
+            first_offset + first.len() as u64
         );
     }
 
@@ -1142,14 +1285,15 @@ mod tests {
                 .duration,
             Some(4.)
         );
+        // The `moov` begins in the first append.
+        assert_eq!(segments.initialization_bytes.unwrap().start, 12);
     }
 
     #[test]
     fn isobmff_large_mdat_payloads_are_not_buffered() {
         let mut parser = ByteStreamParser::new(ByteStreamFormat::IsoBmff);
-        parser
-            .parse(&[boxed(b"ftyp", b"isom"), video_moov(0)].concat())
-            .unwrap();
+        let initialization = [boxed(b"ftyp", b"isom"), video_moov(0)].concat();
+        parser.parse(&initialization).unwrap();
 
         let mdat = boxed(b"mdat", &[0; 4096]);
         // Feed the `mdat` in two pieces so that the skip counter is exercised.
@@ -1164,6 +1308,8 @@ mod tests {
             vec![MediaSegmentRange {
                 track: Some(1),
                 range: 0.0..0.5,
+                // Skipped payload still counts towards the position in the stream.
+                start_offset: (initialization.len() + mdat.len()) as u64,
             }]
         );
     }
@@ -1201,7 +1347,9 @@ mod tests {
         data
     }
 
-    fn webm_initialization_segment(duration_ms: f64) -> Vec<u8> {
+    /// A WebM initialization segment, as the bytes before its tracks and the tracks
+    /// themselves.
+    fn webm_initialization_parts(duration_ms: f64) -> (Vec<u8>, Vec<u8>) {
         let info = element(
             &[0x15, 0x49, 0xa9, 0x66],
             &[
@@ -1221,26 +1369,58 @@ mod tests {
         );
         let tracks = element(&[0x16, 0x54, 0xae, 0x6b], &track_entry);
 
-        [
-            element(&[0x1a, 0x45, 0xdf, 0xa3], &[]),
-            // `Segment` with an unknown size, as authored by most muxers.
-            vec![0x18, 0x53, 0x80, 0x67, 0xff],
-            info,
+        (
+            [
+                element(&[0x1a, 0x45, 0xdf, 0xa3], &[]),
+                // `Segment` with an unknown size, as authored by most muxers.
+                vec![0x18, 0x53, 0x80, 0x67, 0xff],
+                info,
+            ]
+            .concat(),
             tracks,
-        ]
-        .concat()
+        )
+    }
+
+    fn webm_initialization_segment(duration_ms: f64) -> Vec<u8> {
+        let (header, tracks) = webm_initialization_parts(duration_ms);
+        [header, tracks].concat()
     }
 
     #[test]
     fn webm_initialization_segment_reports_tracks_and_duration() {
         let mut parser = ByteStreamParser::new(ByteStreamFormat::WebM);
-        let segments = parser.parse(&webm_initialization_segment(5000.)).unwrap();
+        let data = webm_initialization_segment(5000.);
+        let segments = parser.parse(&data).unwrap();
         let initialization = segments.initialization.expect("initialization segment");
 
         // A `Duration` of 5000 with a timecode scale of a millisecond is five seconds.
         assert_eq!(initialization.duration, Some(5.));
         assert_eq!(initialization.tracks.len(), 1);
         assert_eq!(initialization.tracks[0].kind, TrackKind::Audio);
+        // From the EBML header to the end of the tracks, which is what a demuxer
+        // needs to see again before any cluster.
+        assert_eq!(segments.initialization_bytes, Some(0..data.len() as u64));
+    }
+
+    #[test]
+    fn webm_initialization_segment_split_across_appends_covers_all_of_it() {
+        let mut parser = ByteStreamParser::new(ByteStreamFormat::WebM);
+        let (header, tracks) = webm_initialization_parts(5000.);
+
+        // The tracks come with a later append than the header and the info before
+        // them, as script feeding data while it downloads does.
+        let segments = parser.parse(&header).unwrap();
+        assert!(segments.initialization.is_none());
+
+        let segments = parser.parse(&tracks).unwrap();
+        let initialization = segments.initialization.expect("initialization segment");
+        assert_eq!(initialization.duration, Some(5.));
+        assert_eq!(initialization.tracks.len(), 1);
+        // The whole segment, from where it began in the earlier append.
+        assert_eq!(
+            segments.initialization_bytes,
+            Some(0..(header.len() + tracks.len()) as u64)
+        );
     }
 
     #[test]
@@ -1253,7 +1433,8 @@ mod tests {
     #[test]
     fn webm_cluster_reports_presentation_interval() {
         let mut parser = ByteStreamParser::new(ByteStreamFormat::WebM);
-        parser.parse(&webm_initialization_segment(5000.)).unwrap();
+        let initialization = webm_initialization_segment(5000.);
+        parser.parse(&initialization).unwrap();
 
         // A block for track one, 100ms after the cluster timecode of one second.
         let mut block = vec![0x81];
@@ -1270,9 +1451,11 @@ mod tests {
 
         let segments = parser.parse(&cluster).unwrap();
         assert_eq!(segments.media_ranges.len(), 1);
-        let range = &segments.media_ranges[0].range;
-        assert_eq!(range.start, 1.0);
+        let segment = &segments.media_ranges[0];
+        assert_eq!(segment.track, None);
+        assert_eq!(segment.start_offset, initialization.len() as u64);
+        assert_eq!(segment.range.start, 1.0);
         // The last block starts at 1.1s and lasts for the default duration of 20ms.
-        assert!((range.end - 1.12).abs() < f64::EPSILON * 8.);
+        assert!((segment.range.end - 1.12).abs() < f64::EPSILON * 8.);
     }
 }

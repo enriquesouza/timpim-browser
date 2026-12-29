@@ -27,7 +27,7 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::media::bytestream::{
-    ByteStreamFormat, ByteStreamParser, InitializationSegment, TrackKind,
+    ByteStreamFormat, ByteStreamParser, InitializationSegment, ParsedSegments, TrackKind,
 };
 use crate::dom::media::mediasource::MediaSource;
 use crate::dom::media::videotrack::VideoTrack;
@@ -63,6 +63,44 @@ fn add_continuous_range(ranges: &mut TimeRangesContainer, start: f64, end: f64) 
     let _ = ranges.add(start, end);
 }
 
+/// How many appended bytes one source buffer keeps for seeking: about fifty
+/// seconds of 1080p. The oldest are dropped past it, which also drops them from
+/// `buffered`, so that script knows it has to fetch them again.
+const MAX_RETAINED_BYTES: usize = 32 * 1024 * 1024;
+
+/// The presentation interval a media segment covers, in seconds.
+#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
+struct Interval {
+    start: f64,
+    end: f64,
+}
+
+/// Appended bytes, kept so that a seek into `buffered` can be served from here.
+/// Script appends whatever it has of the data, so a chunk may start in the middle
+/// of a segment; segments are located separately, see [`Fragment`].
+#[derive(JSTraceable, MallocSizeOf)]
+struct StoredChunk {
+    /// Where the first byte sits in the byte stream of this source buffer.
+    start: u64,
+    data: Vec<u8>,
+}
+
+/// A media segment the parser timed, and where it starts in the byte stream.
+#[derive(JSTraceable, MallocSizeOf)]
+struct Fragment {
+    interval: Interval,
+    start: u64,
+}
+
+/// An initialization segment, which the demuxer needs to see again after every
+/// seek before any media segment.
+#[derive(JSTraceable, MallocSizeOf)]
+struct Initialization {
+    data: Vec<u8>,
+    /// Where the media appended after this initialization segment starts.
+    applies_from: u64,
+}
+
 /// <https://w3c.github.io/media-source/#sourcebuffer>
 #[dom_struct]
 pub(crate) struct SourceBuffer {
@@ -71,6 +109,10 @@ pub(crate) struct SourceBuffer {
     /// The media source this object belongs to, cleared once it is removed from the
     /// `sourceBuffers` attribute of its parent media source.
     media_source: MutNullableDom<MediaSource>,
+
+    /// Identifies the byte stream of this buffer in the media backend, where
+    /// every source buffer feeds a decoder branch of its own.
+    stream_id: u64,
 
     /// <https://w3c.github.io/media-source/#dom-sourcebuffer-mode>
     mode: Cell<AppendMode>,
@@ -118,6 +160,19 @@ pub(crate) struct SourceBuffer {
 
     parser: DomRefCell<ByteStreamParser>,
 
+    /// Everything appended to this buffer, in stream order, so that a seek into
+    /// `buffered` can be answered without script fetching anything.
+    retained: DomRefCell<Vec<StoredChunk>>,
+    /// Total size of the data in `retained`, bounded by [`MAX_RETAINED_BYTES`].
+    retained_bytes: Cell<usize>,
+    /// The media segments of `retained`, in stream order.
+    fragments: DomRefCell<Vec<Fragment>>,
+    /// The initialization segments seen so far, oldest first.
+    initializations: DomRefCell<Vec<Initialization>>,
+    /// Stream offsets from which the retained bytes no longer count as buffered,
+    /// because script removed the interval they cover.
+    removed_from: DomRefCell<Vec<u64>>,
+
     /// Bumped whenever an in flight append or range removal is aborted, so that the task
     /// running it knows to stop.
     generation: Cell<u32>,
@@ -129,6 +184,7 @@ pub(crate) struct SourceBuffer {
 impl SourceBuffer {
     fn new_inherited(
         media_source: &MediaSource,
+        stream_id: u64,
         format: ByteStreamFormat,
         audio_tracks: &AudioTrackList,
         video_tracks: &VideoTrackList,
@@ -137,6 +193,7 @@ impl SourceBuffer {
         SourceBuffer {
             eventtarget: EventTarget::new_inherited(),
             media_source: MutNullableDom::new(Some(media_source)),
+            stream_id,
             mode: Cell::new(AppendMode::Segments),
             updating: Cell::new(false),
             timestamp_offset: Cell::new(0.),
@@ -149,6 +206,11 @@ impl SourceBuffer {
             text_tracks: Dom::from_ref(text_tracks),
             input_buffer: DomRefCell::new(Vec::new()),
             parser: DomRefCell::new(ByteStreamParser::new(format)),
+            retained: DomRefCell::new(Vec::new()),
+            retained_bytes: Cell::new(0),
+            fragments: DomRefCell::new(Vec::new()),
+            initializations: DomRefCell::new(Vec::new()),
+            removed_from: DomRefCell::new(Vec::new()),
             generation: Cell::new(0),
             first_initialization_segment_received: Cell::new(false),
         }
@@ -157,6 +219,7 @@ impl SourceBuffer {
     pub(crate) fn new(
         cx: &mut JSContext,
         media_source: &MediaSource,
+        stream_id: u64,
         format: ByteStreamFormat,
     ) -> DomRoot<SourceBuffer> {
         let global = media_source.global();
@@ -175,6 +238,7 @@ impl SourceBuffer {
             cx,
             Box::new(SourceBuffer::new_inherited(
                 media_source,
+                stream_id,
                 format,
                 &audio_tracks,
                 &video_tracks,
@@ -182,6 +246,11 @@ impl SourceBuffer {
             )),
             window,
         )
+    }
+
+    /// The byte stream of this buffer in the media backend.
+    pub(crate) fn stream_id(&self) -> u64 {
+        self.stream_id
     }
 
     pub(crate) fn updating(&self) -> bool {
@@ -268,6 +337,11 @@ impl SourceBuffer {
         self.track_buffers.borrow_mut().clear();
         self.media_source.set(None);
         self.input_buffer.borrow_mut().clear();
+        self.retained.borrow_mut().clear();
+        self.retained_bytes.set(0);
+        self.fragments.borrow_mut().clear();
+        self.initializations.borrow_mut().clear();
+        self.removed_from.borrow_mut().clear();
     }
 
     /// Aborts an in flight append, firing the events the specification asks for when a
@@ -362,20 +436,21 @@ impl SourceBuffer {
             return;
         };
 
-        if let Some(initialization) = parsed.initialization &&
+        if let Some(initialization) = parsed.initialization.clone() &&
             !self.initialization_segment_received(cx, initialization)
         {
             return;
         }
 
         // The coded frames are handed to the media backend in the order they were
-        // appended.
+        // appended, each buffer into the byte stream of this source buffer.
         if !data.is_empty() &&
             let Some(media_element) = self
                 .parent_media_source()
                 .and_then(|media_source| media_source.media_element())
         {
-            media_element.append_media_source_data(data);
+            self.retain(data.clone(), &parsed);
+            media_element.append_media_source_data(self.stream_id, data);
         }
 
         // Step 6. Add the coded frames to the track buffers.
@@ -576,6 +651,226 @@ impl SourceBuffer {
         }
     }
 
+    /// Keeps an append so that a seek into its interval can be served from it.
+    fn retain(&self, data: Vec<u8>, parsed: &ParsedSegments) {
+        let bytes = data.len();
+        {
+            let mut retained = self.retained.borrow_mut();
+            debug_assert!(
+                retained
+                    .last()
+                    .is_none_or(|chunk| { chunk.start + chunk.data.len() as u64 == parsed.offset }),
+                "appended bytes are retained in stream order"
+            );
+            retained.push(StoredChunk {
+                start: parsed.offset,
+                data,
+            });
+        }
+        self.retained_bytes.set(self.retained_bytes.get() + bytes);
+
+        if let Some(bytes) = parsed.initialization_bytes.clone() {
+            let initialization = self.stream_bytes(bytes.start, bytes.end);
+            if initialization.len() as u64 >= bytes.end - bytes.start {
+                let mut initializations = self.initializations.borrow_mut();
+                initializations.push(Initialization {
+                    data: initialization,
+                    applies_from: bytes.end,
+                });
+                // Quality switches append a new one; a handful is all a seek ever needs.
+                if initializations.len() > 4 {
+                    initializations.remove(0);
+                }
+            }
+        }
+
+        {
+            let mut fragments = self.fragments.borrow_mut();
+            for segment in &parsed.media_ranges {
+                let interval = Interval {
+                    start: segment.range.start,
+                    end: segment.range.end,
+                };
+                // A segment interleaving several tracks reports one interval per track.
+                match fragments
+                    .last_mut()
+                    .filter(|fragment| fragment.start == segment.start_offset)
+                {
+                    Some(fragment) => {
+                        fragment.interval.start = fragment.interval.start.min(interval.start);
+                        fragment.interval.end = fragment.interval.end.max(interval.end);
+                    },
+                    None => fragments.push(Fragment {
+                        interval,
+                        start: segment.start_offset,
+                    }),
+                }
+            }
+        }
+        self.evict_retained();
+    }
+
+    /// The retained bytes of the byte stream from `start` up to `stop` (or the end
+    /// of what is held), stopping early where bytes in between are gone.
+    fn stream_bytes(&self, start: u64, stop: u64) -> Vec<u8> {
+        let retained = self.retained.borrow();
+        let mut bytes = Vec::new();
+        let mut position = start;
+        // Chunks are in stream order; the ones entirely before `start` are skipped.
+        let index =
+            retained.partition_point(|chunk| chunk.start + chunk.data.len() as u64 <= start);
+        for chunk in &retained[index..] {
+            if chunk.start > position || position >= stop {
+                break;
+            }
+            let chunk_end = chunk.start + chunk.data.len() as u64;
+            let from = (position - chunk.start) as usize;
+            let to = (chunk_end.min(stop) - chunk.start) as usize;
+            bytes.extend_from_slice(&chunk.data[from..to]);
+            position = chunk_end;
+        }
+        bytes
+    }
+
+    /// Drops the oldest appended bytes past [`MAX_RETAINED_BYTES`]. They stop
+    /// being buffered as well, so that a seek there has script fetch them again.
+    fn evict_retained(&self) {
+        let mut dropped = false;
+        while self.retained_bytes.get() > MAX_RETAINED_BYTES {
+            let freed_from = {
+                let mut retained = self.retained.borrow_mut();
+                // Never everything: the bytes just appended have to survive.
+                if retained.len() < 2 {
+                    break;
+                }
+                let chunk = retained.remove(0);
+                self.retained_bytes
+                    .set(self.retained_bytes.get() - chunk.data.len());
+                chunk.start + chunk.data.len() as u64
+            };
+            // Segments that began in the dropped bytes are gone from `buffered` too.
+            let forgotten = {
+                let mut fragments = self.fragments.borrow_mut();
+                let count = fragments.partition_point(|fragment| fragment.start < freed_from);
+                fragments
+                    .drain(..count)
+                    .map(|fragment| fragment.interval)
+                    .collect::<Vec<_>>()
+            };
+            for interval in forgotten {
+                self.forget_interval(interval);
+            }
+            dropped = true;
+        }
+        if dropped && let Some(media_source) = self.parent_media_source() {
+            media_source.media_data_appended();
+        }
+    }
+
+    /// Takes an interval out of every track buffer, so that it is no longer
+    /// reported as buffered.
+    fn forget_interval(&self, interval: Interval) {
+        for (_, ranges) in self.track_buffers.borrow_mut().iter_mut() {
+            ranges.remove(interval.start, interval.end);
+        }
+    }
+
+    /// Forgets the segments that lie entirely in `[start, end)`, once script
+    /// removed that interval. The bytes stay where later ones need them to be,
+    /// but nothing is fed from there again.
+    fn forget_retained(&self, start: f64, end: f64) {
+        let mut removed_from = Vec::new();
+        self.fragments.borrow_mut().retain(|fragment| {
+            let inside = fragment.interval.start >= start && fragment.interval.end <= end;
+            if inside {
+                removed_from.push(fragment.start);
+            }
+            !inside
+        });
+        self.removed_from.borrow_mut().extend(removed_from);
+    }
+
+    /// Answers a seek of the media backend to `position`: its demuxer is primed
+    /// with the initialization segment again, then fed from the start of the
+    /// retained segment that covers the position, up to the end of what is
+    /// held. Anything else is left to script, which finds it missing from
+    /// `buffered` and fetches it.
+    pub(crate) fn refeed(&self, position: f64) {
+        let Some(media_element) = self
+            .parent_media_source()
+            .and_then(|media_source| media_source.media_element())
+        else {
+            return;
+        };
+
+        // Chunks of this buffer still waiting to be pushed are retained below
+        // already; pushing them after the data of the new position would jump
+        // back to where playback was.
+        media_element.discard_media_source_stream_data(self.stream_id);
+
+        let (target, initialization) = {
+            let fragments = self.fragments.borrow();
+            // The latest segment covering the position, or none when it falls in
+            // a gap.
+            let target = fragments
+                .iter()
+                .rev()
+                .find(|fragment| {
+                    fragment.interval.start <= position + CODED_FRAME_GROUP_FUDGE &&
+                        fragment.interval.end > position
+                })
+                .map(|fragment| fragment.start);
+            let initialization = target.and_then(|start| {
+                // The initialization segment the media at `start` was appended after.
+                self.initializations
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|initialization| initialization.applies_from <= start)
+                    .map(|initialization| initialization.data.clone())
+            });
+            (target, initialization)
+        };
+
+        // Without the segment of the position the demuxer just gets primed again,
+        // and script appends what it fetches from there.
+        let media = match target {
+            Some(start) => {
+                let stop = self
+                    .removed_from
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .filter(|offset| *offset > start)
+                    .min()
+                    .unwrap_or(u64::MAX);
+                self.stream_bytes(start, stop)
+            },
+            None => Vec::new(),
+        };
+
+        let mut chunks = Vec::new();
+        let initialization_len = initialization.as_ref().map_or(0, Vec::len);
+        if let Some(initialization) = initialization {
+            chunks.push(initialization);
+        }
+        let media_len = media.len();
+        if !media.is_empty() {
+            chunks.push(media);
+        }
+        log::debug!(
+            "SourceBuffer {}: feeding {:.3}s again from {} bytes of initialization and {media_len} bytes of media",
+            self.stream_id,
+            position,
+            initialization_len
+        );
+
+        for chunk in chunks {
+            media_element.queue_media_source_data(self.stream_id, chunk);
+        }
+        media_element.drain_media_source_data();
+    }
+
     /// <https://w3c.github.io/media-source/#sourcebuffer-reset-parser-state>
     fn reset_parser_state(&self) {
         self.input_buffer.borrow_mut().clear();
@@ -592,6 +887,7 @@ impl SourceBuffer {
         for (_, ranges) in self.track_buffers.borrow_mut().iter_mut() {
             ranges.remove(start, end);
         }
+        self.forget_retained(start, end);
 
         if generation != self.generation.get() {
             return;

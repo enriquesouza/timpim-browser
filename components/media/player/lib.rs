@@ -78,6 +78,17 @@ pub enum PlayerEvent {
     /// The internal player queue is running out of data. The client should start
     /// pushing more data.
     NeedData,
+    /// Like [`PlayerEvent::NeedData`], for the `MediaSource` byte stream with
+    /// the given id (see [`Player::add_stream`]).
+    StreamNeedData(u64),
+    /// Like [`PlayerEvent::EnoughData`], for the `MediaSource` byte stream with
+    /// the given id (see [`Player::add_stream`]).
+    StreamEnoughData(u64),
+    /// A seek asked for the data that plays at the given time, in seconds, of the
+    /// `MediaSource` byte stream with the given id. Whatever is pushed into that
+    /// stream next has to start there (or at the segment containing it); the
+    /// player waits for it before finishing the seek.
+    StreamSeekData(u64, f64),
     PositionChanged(f64),
     /// The player needs the data to perform a seek to the given offset in bytes.
     /// The next push_data should get the buffers from the new offset.
@@ -96,13 +107,17 @@ pub enum StreamType {
     Stream,
     /// The stream is seekable.
     Seekable,
-    /// The stream is fed incrementally by a `MediaSource` through `push_data`.
-    /// Data arrives as media segments (e.g. WebM) appended by script, so the
-    /// source is configured as an append-only stream: no byte-level seeking,
-    /// unknown size, and seeks are limited to what the demuxer can serve from
-    /// the data it still holds.
+    /// The stream is fed incrementally by a `MediaSource` through
+    /// [`Player::push_stream_data`]. Each `SourceBuffer` is an independent byte
+    /// stream (audio and video usually arrive in separate ones). The sources are
+    /// seekable in time: a seek is answered with [`PlayerEvent::StreamSeekData`]
+    /// and script feeds the data of the new position again.
     MediaSource,
 }
+
+/// Upper bound on the byte streams of one `MediaSource` player. Browsers
+/// allow a handful of `SourceBuffer`s; anything beyond this is a runaway page.
+pub const MAX_MEDIA_SOURCE_STREAMS: usize = 16;
 
 pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn play(&self) -> Result<(), PlayerError>;
@@ -123,6 +138,33 @@ pub trait Player: Send + MediaInstance + MallocSizeOf {
     fn playback_rate(&self) -> f64;
     fn push_data(&self, data: Vec<u8>) -> Result<(), PlayerError>;
     fn end_of_stream(&self) -> Result<(), PlayerError>;
+    /// Registers an independent byte stream of a `MediaSource` player, fed
+    /// through [`Player::push_stream_data`]. `mime` is the `SourceBuffer`
+    /// content type, e.g. `audio/webm; codecs="opus"`. Only meaningful for
+    /// players constructed with [`StreamType::MediaSource`].
+    fn add_stream(&self, id: u64, mime: &str) -> Result<(), PlayerError> {
+        let _ = (id, mime);
+        Err(PlayerError::Backend(
+            "media source streams are not supported".to_owned(),
+        ))
+    }
+    /// Pushes a chunk of media data into the byte stream registered as `id`. The
+    /// chunk stays with the caller, which keeps holding it while the stream
+    /// reports [`PlayerError::EnoughData`].
+    fn push_stream_data(&self, id: u64, data: &[u8]) -> Result<(), PlayerError> {
+        let _ = (id, data);
+        Err(PlayerError::Backend(
+            "media source streams are not supported".to_owned(),
+        ))
+    }
+    /// Drops the byte stream registered as `id`, e.g. because its
+    /// `SourceBuffer` was removed from the `MediaSource`.
+    fn remove_stream(&self, id: u64) -> Result<(), PlayerError> {
+        let _ = id;
+        Err(PlayerError::Backend(
+            "media source streams are not supported".to_owned(),
+        ))
+    }
     /// Get the list of time ranges in seconds that have been buffered.
     fn buffered(&self) -> Vec<Range<f64>>;
     /// Set the stream to be played by the player.

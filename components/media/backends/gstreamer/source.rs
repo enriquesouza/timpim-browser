@@ -13,13 +13,6 @@ use url::Url;
 
 const MAX_SRC_QUEUE_SIZE: u64 = 50 * 1024 * 1024; // 50 MB.
 
-/// How much MediaSource-appended data may sit in the appsrc before `EnoughData`
-/// is signaled to script. The pipeline keeps draining it in the meantime.
-const MEDIA_SOURCE_MAX_QUEUE_SIZE: u64 = 32 * 1024 * 1024; // 32 MB.
-/// Ask script for more MediaSource data (`NeedData`) once the appsrc queue has
-/// drained below this share of [`MEDIA_SOURCE_MAX_QUEUE_SIZE`].
-const MEDIA_SOURCE_MIN_QUEUE_PERCENT: u32 = 50;
-
 // Implementation sub-module of the GObject
 mod imp {
     use std::sync::LazyLock;
@@ -108,70 +101,6 @@ mod imp {
             let mut pos = self.position.lock().unwrap();
             pos.offset = pos.requested_offset;
             pos.requested_offset = 0;
-        }
-
-        /// Configures the source for the append-only feeding style used by the
-        /// MediaSource API: a non-live, non-seekable byte stream that script
-        /// pushes as media segments are appended.
-        ///
-        /// Being non-live is essential. A live appsrc only pulls data (and so
-        /// only emits `need-data`) once the pipeline is PLAYING, so a paused
-        /// media element would never preroll, and `GStreamerPlayer::setup`
-        /// would block the page's script thread forever waiting for that first
-        /// signal. As a regular push source the pipeline consumes appended
-        /// data in PAUSED for the preroll, and the demuxer derives timing from
-        /// the container itself.
-        pub fn configure_media_source(&self) {
-            self.seekable.store(false, Ordering::Relaxed);
-            self.appsrc.set_is_live(false);
-            self.appsrc.set_format(gstreamer::Format::Bytes);
-            self.appsrc
-                .set_stream_type(gstreamer_app::AppStreamType::Stream);
-            self.appsrc.set_do_timestamp(false);
-            self.appsrc.set_size(-1);
-            // The appsrc default of 200 kB is far too small for media
-            // segments; let a healthy chunk of the appended data queue up
-            // before telling script to hold back (`EnoughData`).
-            self.appsrc.set_max_bytes(MEDIA_SOURCE_MAX_QUEUE_SIZE);
-            self.appsrc.set_min_percent(MEDIA_SOURCE_MIN_QUEUE_PERCENT);
-            *self.position.lock().unwrap() = Position::default();
-        }
-
-        /// Pushes one chunk of MediaSource-appended media data (e.g. a WebM
-        /// initialization or media segment) into the appsrc as a single
-        /// buffer. Offsets are the running byte count of the appended stream,
-        /// which is all a sequential byte source needs; the demuxer derives
-        /// timing from the container.
-        pub fn push_media_data<O: IsA<gstreamer::Object>>(
-            &self,
-            parent: &O,
-            data: Vec<u8>,
-        ) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {
-            if self.seeking.load(Ordering::Relaxed) {
-                gstreamer::debug!(self.cat, obj = parent, "seek in progress, ignored data");
-                return Ok(gstreamer::FlowSuccess::Ok);
-            }
-
-            let length = u64::try_from(data.len()).unwrap();
-            let mut pos = self.position.lock().unwrap();
-            let buffer_starting_offset = pos.offset;
-            pos.offset += length;
-
-            let mut buffer = gstreamer::Buffer::from_slice(data);
-            {
-                let buffer = buffer.get_mut().unwrap();
-                buffer.set_offset(buffer_starting_offset);
-                buffer.set_offset_end(buffer_starting_offset + length);
-            }
-            let ret = self.appsrc.push_buffer(buffer);
-            match ret {
-                // The pipeline is gone or is flushing; the append is over,
-                // nothing more to do about this chunk.
-                Err(gstreamer::FlowError::Eos) | Err(gstreamer::FlowError::Flushing) => {
-                    Ok(gstreamer::FlowSuccess::Ok)
-                },
-                ret => ret,
-            }
         }
 
         pub fn push_buffer<O: IsA<gstreamer::Object>>(
@@ -488,20 +417,6 @@ impl ServoSrc {
         data: Vec<u8>,
     ) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {
         self.imp().push_buffer(self, data)
-    }
-
-    /// Puts the appsrc in the append-only MediaSource mode (non-live byte
-    /// stream in push mode, no seeking).
-    pub fn configure_media_source(&self) {
-        self.imp().configure_media_source();
-    }
-
-    /// Pushes one chunk of MediaSource-appended data as a single buffer.
-    pub fn push_media_data(
-        &self,
-        data: Vec<u8>,
-    ) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {
-        self.imp().push_media_data(self, data)
     }
 
     pub fn push_end_of_stream(&self) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {

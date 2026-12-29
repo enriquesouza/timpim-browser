@@ -33,6 +33,7 @@ use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
 use super::BACKEND_BASE_TIME;
 use crate::media_stream::GStreamerMediaStream;
 use crate::media_stream_source::{ServoMediaStreamSrc, register_servo_media_stream_src};
+use crate::mse::MsePipeline;
 use crate::render::GStreamerRender;
 use crate::source::{ServoSrc, register_servo_src};
 
@@ -115,6 +116,12 @@ fn metadata_from_media_info(media_info: &gstreamer_play::PlayMediaInfo) -> Resul
     })
 }
 
+macro_rules! notify(
+    ($observer:expr_2021, $event:expr_2021) => {
+        $observer.lock().unwrap().send($event)
+    };
+);
+
 pub struct GStreamerAudioChunk(gstreamer::buffer::MappedBuffer<gstreamer::buffer::Readable>);
 impl AsRef<[f32]> for GStreamerAudioChunk {
     fn as_ref(&self) -> &[f32] {
@@ -122,12 +129,155 @@ impl AsRef<[f32]> for GStreamerAudioChunk {
     }
 }
 
+/// Called by the sinks the first time a decoded buffer reaches them.
+pub(super) type FirstBufferHook = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Builds the audio `appsink` that forwards decoded interleaved samples to
+/// `audio_renderer`.
+pub(super) fn make_audio_sink(
+    audio_renderer: Arc<Mutex<dyn AudioRenderer>>,
+    first_buffer: Option<FirstBufferHook>,
+) -> Result<gstreamer_app::AppSink, PlayerError> {
+    let audio_sink = gstreamer::ElementFactory::make("appsink")
+        .build()
+        .map_err(|error| PlayerError::Backend(format!("appsink creation failed: {error:?}")))?
+        .dynamic_cast::<gstreamer_app::AppSink>()
+        .expect("appsink factory produced a non-appsink element");
+
+    let weak_audio_renderer = Arc::downgrade(&audio_renderer);
+    // The renderer is handed each buffer as it arrives; the rest would only
+    // pile up when it falls behind.
+    audio_sink.set_max_buffers(2);
+    audio_sink.set_callbacks(
+        gstreamer_app::AppSinkCallbacks::builder()
+            .new_preroll({
+                let first_buffer = first_buffer.clone();
+                move |_| {
+                    if let Some(first_buffer) = &first_buffer {
+                        first_buffer();
+                    }
+                    Ok(gstreamer::FlowSuccess::Ok)
+                }
+            })
+            .new_sample(move |audio_sink| {
+                let Some(audio_renderer) = weak_audio_renderer.upgrade() else {
+                    return Err(gstreamer::FlowError::Flushing);
+                };
+                if let Some(first_buffer) = &first_buffer {
+                    first_buffer();
+                }
+                render_audio_sample(audio_sink, &audio_renderer)
+            })
+            .build(),
+    );
+    Ok(audio_sink)
+}
+
+/// Pulls one decoded sample from `audio_sink` and hands it to the audio
+/// renderer, one call per channel position of the interleaved buffer.
+pub(super) fn render_audio_sample(
+    audio_sink: &gstreamer_app::AppSink,
+    audio_renderer: &Arc<Mutex<dyn AudioRenderer>>,
+) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {
+    let sample = audio_sink
+        .pull_sample()
+        .map_err(|_| gstreamer::FlowError::Eos)?;
+    let buffer = sample.buffer_owned().ok_or(gstreamer::FlowError::Error)?;
+    let audio_info = sample
+        .caps()
+        .and_then(|caps| gstreamer_audio::AudioInfo::from_caps(caps).ok())
+        .ok_or(gstreamer::FlowError::Error)?;
+    let positions = audio_info.positions().ok_or(gstreamer::FlowError::Error)?;
+
+    for position in positions.iter() {
+        let buffer = buffer.clone();
+        let map = match buffer.into_mapped_buffer_readable() {
+            Ok(map) => map,
+            _ => {
+                return Err(gstreamer::FlowError::Error);
+            },
+        };
+        let chunk = Box::new(GStreamerAudioChunk(map));
+        let channel = position.to_mask() as u32;
+
+        audio_renderer.lock().unwrap().render(chunk, channel);
+    }
+    Ok(gstreamer::FlowSuccess::Ok)
+}
+
+/// Builds the closure that turns one decoded video sample into a rendered
+/// frame, used for both the preroll and the regular sample callbacks.
+pub(super) fn video_render_callback(
+    render: Arc<Mutex<GStreamerRender>>,
+    video_renderer: Arc<Mutex<dyn VideoFrameRenderer>>,
+    observer: Arc<Mutex<GenericCallback<PlayerEvent>>>,
+) -> Arc<
+    dyn Fn(gstreamer::Sample) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> + Send + Sync,
+> {
+    let weak_video_renderer = Arc::downgrade(&video_renderer);
+
+    Arc::new(move |sample: gstreamer::Sample| {
+        let Some(frame) = render.lock().unwrap().get_frame_from_sample(sample) else {
+            return Err(gstreamer::FlowError::Error);
+        };
+
+        match weak_video_renderer.upgrade() {
+            Some(video_renderer) => {
+                video_renderer.lock().unwrap().render(frame);
+            },
+            _ => {
+                return Err(gstreamer::FlowError::Flushing);
+            },
+        };
+
+        let _ = notify!(observer, PlayerEvent::VideoFrameUpdated);
+        Ok(gstreamer::FlowSuccess::Ok)
+    })
+}
+
+/// Installs the preroll and sample callbacks of a video `appsink`.
+pub(super) fn set_video_sink_callbacks(
+    video_sink: &gstreamer_app::AppSink,
+    render: Arc<Mutex<GStreamerRender>>,
+    video_renderer: Arc<Mutex<dyn VideoFrameRenderer>>,
+    observer: Arc<Mutex<GenericCallback<PlayerEvent>>>,
+    first_buffer: Option<FirstBufferHook>,
+) {
+    let render_sample = video_render_callback(render, video_renderer, observer);
+    let call_hook = |first_buffer: &Option<FirstBufferHook>| {
+        if let Some(first_buffer) = first_buffer {
+            first_buffer();
+        }
+    };
+    video_sink.set_callbacks(
+        gstreamer_app::AppSinkCallbacks::builder()
+            .new_preroll({
+                let render_sample = render_sample.clone();
+                let first_buffer = first_buffer.clone();
+                move |video_sink| {
+                    call_hook(&first_buffer);
+                    render_sample(
+                        video_sink
+                            .pull_preroll()
+                            .map_err(|_| gstreamer::FlowError::Eos)?,
+                    )
+                }
+            })
+            .new_sample(move |video_sink| {
+                call_hook(&first_buffer);
+                render_sample(
+                    video_sink
+                        .pull_sample()
+                        .map_err(|_| gstreamer::FlowError::Eos)?,
+                )
+            })
+            .build(),
+    );
+}
+
 #[derive(PartialEq)]
 enum PlayerSource {
     Seekable(ServoSrc),
-    /// A ServoSrc configured in append-only MediaSource mode, fed by script
-    /// through `push_data` as media segments are appended.
-    MediaSource(ServoSrc),
     Stream(ServoMediaStreamSrc),
 }
 
@@ -140,6 +290,8 @@ impl MallocSizeOf for PlayerSource {
 
 #[derive(MallocSizeOf)]
 struct PlayerInner {
+    /// The `gstreamer_play::Play` based pipeline, used for every stream type
+    /// but `MediaSource`.
     #[ignore_malloc_size_of = "External Type"]
     player: gstreamer_play::Play,
     #[ignore_malloc_size_of = "External Type"]
@@ -164,6 +316,10 @@ struct PlayerInner {
     enough_data: Arc<AtomicBool>,
     /// To allow teardown to free seek_data that is waiting for the script thread.
     seek_lock: Option<SeekLock>,
+    /// The multi-stream pipeline of a `MediaSource` player; the `Play` based
+    /// fields above are unused in that case.
+    #[ignore_malloc_size_of = "External Type"]
+    mse: Option<MsePipeline>,
 }
 
 impl PlayerInner {
@@ -195,7 +351,11 @@ impl PlayerInner {
         }
 
         self.muted.set(muted);
-        self.player.set_mute(muted);
+        if let Some(mse) = self.mse.as_ref() {
+            mse.set_mute(muted);
+        } else {
+            self.player.set_mute(muted);
+        }
         Ok(())
     }
 
@@ -216,6 +376,11 @@ impl PlayerInner {
         }
 
         self.playback_rate.set(playback_rate);
+
+        if let Some(mse) = self.mse.as_ref() {
+            mse.set_playback_rate(playback_rate);
+            return Ok(());
+        }
 
         // The new playback rate will not be passed to the pipeline if the
         // current GstPlay state is less than GST_STATE_PAUSED, which will be
@@ -238,12 +403,19 @@ impl PlayerInner {
 
         self.paused.set(false);
         self.can_resume.set(false);
+        if let Some(mse) = self.mse.as_mut() {
+            return mse.play();
+        }
         self.player.play();
         Ok(())
     }
 
     pub fn stop(&mut self) -> Result<(), PlayerError> {
-        self.player.stop();
+        if let Some(mse) = self.mse.as_mut() {
+            mse.stop()?;
+        } else {
+            self.player.stop();
+        }
         self.paused.set(true);
         self.can_resume.set(false);
         self.last_metadata = None;
@@ -258,6 +430,9 @@ impl PlayerInner {
 
         self.paused.set(true);
         self.can_resume.set(true);
+        if let Some(mse) = self.mse.as_mut() {
+            return mse.pause();
+        }
         self.player.pause();
         Ok(())
     }
@@ -271,9 +446,12 @@ impl PlayerInner {
     }
 
     pub fn end_of_stream(&mut self) -> Result<(), PlayerError> {
+        if let Some(mse) = self.mse.as_mut() {
+            return mse.end_of_stream();
+        }
         match self.source {
             Some(ref mut source) => match source {
-                PlayerSource::Seekable(source) | PlayerSource::MediaSource(source) => source
+                PlayerSource::Seekable(source) => source
                     .push_end_of_stream()
                     .map(|_| ())
                     .map_err(|_| PlayerError::EOSFailed),
@@ -283,20 +461,30 @@ impl PlayerInner {
         }
     }
 
+    pub fn add_stream(&mut self, id: u64, mime: &str) -> Result<(), PlayerError> {
+        self.mse
+            .as_mut()
+            .ok_or_else(|| PlayerError::Backend("not a media source player".to_owned()))?
+            .add_stream(id, mime)
+    }
+
+    pub fn push_stream_data(&mut self, id: u64, data: &[u8]) -> Result<(), PlayerError> {
+        self.mse
+            .as_mut()
+            .ok_or_else(|| PlayerError::Backend("not a media source player".to_owned()))?
+            .push_stream_data(id, data)
+    }
+
+    pub fn remove_stream(&mut self, id: u64) -> Result<(), PlayerError> {
+        self.mse
+            .as_mut()
+            .ok_or_else(|| PlayerError::Backend("not a media source player".to_owned()))?
+            .remove_stream(id)
+    }
+
     pub fn seek(&mut self, time: f64) -> Result<(), PlayerError> {
-        if self.stream_type == StreamType::MediaSource {
-            // Marco 1 limit: the MediaSource pipeline is fed through an
-            // append-only appsrc, so there is no byte-level rewind. We
-            // forward the seek to the pipeline and let GStreamer decide
-            // whether the demuxer can honor it from the data it still holds
-            // (e.g. a seek back into data that has not been consumed yet, or
-            // the initial seek-to-start). True random-access seeks over the
-            // whole buffered range need a retaining demuxer and are left for
-            // a follow-up milestone.
-            let time = time.max(0.) * 1_000_000_000.;
-            self.player
-                .seek(gstreamer::ClockTime::from_nseconds(time as u64));
-            return Ok(());
+        if let Some(mse) = self.mse.as_mut() {
+            return mse.seek(time);
         }
         if self.stream_type != StreamType::Seekable {
             return Err(PlayerError::NonSeekableStream);
@@ -321,7 +509,11 @@ impl PlayerInner {
         }
 
         self.volume.set(volume);
-        self.player.set_volume(volume);
+        if let Some(mse) = self.mse.as_ref() {
+            mse.set_volume(volume);
+        } else {
+            self.player.set_volume(volume);
+        }
         Ok(())
     }
 
@@ -340,19 +532,8 @@ impl PlayerInner {
                     .map(|_| ())
                     .map_err(|_| PlayerError::BufferPushFailed)
             },
-            // MediaSource appends go to the appsrc as single buffers. When the
-            // internal queue is full, appsrc signaled `enough_data` and the
-            // caller (the script side) must pause buffering until the next
-            // `need_data` arrives, which we surface as `PlayerError::EnoughData`.
-            Some(PlayerSource::MediaSource(ref mut source)) => {
-                if self.enough_data.load(Ordering::Relaxed) {
-                    return Err(PlayerError::EnoughData);
-                }
-                source
-                    .push_media_data(data)
-                    .map(|_| ())
-                    .map_err(|_| PlayerError::BufferPushFailed)
-            },
+            // MediaSource appends are addressed to their stream through
+            // `push_stream_data`.
             _ => Err(PlayerError::BufferPushFailed),
         }
     }
@@ -454,12 +635,6 @@ impl PlayerInner {
         Ok(())
     }
 }
-
-macro_rules! notify(
-    ($observer:expr_2021, $event:expr_2021) => {
-        $observer.lock().unwrap().send($event)
-    };
-);
 
 struct SeekChannel {
     sender: SeekLock,
@@ -574,6 +749,10 @@ impl GStreamerPlayer {
             return Ok(());
         }
 
+        if self.stream_type == StreamType::MediaSource {
+            return self.setup_media_source();
+        }
+
         // Check that we actually have and can load the elements that we need to
         // make this work.
         for element in ["playbin3", "decodebin3", "queue"] {
@@ -592,11 +771,7 @@ impl GStreamerPlayer {
         let pipeline = player.pipeline();
 
         // FIXME(#43421): The progressive downloading breaks playback on Android.
-        // MediaSource streams are fed by script through the source element, so
-        // progressive downloading (a downloadbuffer based on the URI bytes)
-        // does not apply to them.
         if !cfg!(target_os = "android") &&
-            self.stream_type != StreamType::MediaSource &&
             self.download_buffering_enabled.load(Ordering::Relaxed) &&
             ensure_download_directory()
         {
@@ -639,55 +814,8 @@ impl GStreamerPlayer {
             .map_err(|e| PlayerError::Backend(e.to_string()))?;
 
         if let Some(ref audio_renderer) = self.audio_renderer {
-            let audio_sink =
-                gstreamer::ElementFactory::make("appsink")
-                    .build()
-                    .map_err(|error| {
-                        PlayerError::Backend(format!("appsink creation failed: {error:?}"))
-                    })?;
-
+            let audio_sink = make_audio_sink(audio_renderer.clone(), None)?;
             pipeline.set_property("audio-sink", &audio_sink);
-
-            let audio_sink = audio_sink.dynamic_cast::<gstreamer_app::AppSink>().unwrap();
-
-            let weak_audio_renderer = Arc::downgrade(audio_renderer);
-
-            audio_sink.set_callbacks(
-                gstreamer_app::AppSinkCallbacks::builder()
-                    .new_preroll(|_| Ok(gstreamer::FlowSuccess::Ok))
-                    .new_sample(move |audio_sink| {
-                        let sample = audio_sink
-                            .pull_sample()
-                            .map_err(|_| gstreamer::FlowError::Eos)?;
-                        let buffer = sample.buffer_owned().ok_or(gstreamer::FlowError::Error)?;
-                        let audio_info = sample
-                            .caps()
-                            .and_then(|caps| gstreamer_audio::AudioInfo::from_caps(caps).ok())
-                            .ok_or(gstreamer::FlowError::Error)?;
-                        let positions =
-                            audio_info.positions().ok_or(gstreamer::FlowError::Error)?;
-
-                        let Some(audio_renderer) = weak_audio_renderer.upgrade() else {
-                            return Err(gstreamer::FlowError::Flushing);
-                        };
-
-                        for position in positions.iter() {
-                            let buffer = buffer.clone();
-                            let map = match buffer.into_mapped_buffer_readable() {
-                                Ok(map) => map,
-                                _ => {
-                                    return Err(gstreamer::FlowError::Error);
-                                },
-                            };
-                            let chunk = Box::new(GStreamerAudioChunk(map));
-                            let channel = position.to_mask() as u32;
-
-                            audio_renderer.lock().unwrap().render(chunk, channel);
-                        }
-                        Ok(gstreamer::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
         }
 
         let video_sink = self.render.lock().unwrap().setup_video_sink(&pipeline)?;
@@ -708,12 +836,14 @@ impl GStreamerPlayer {
                 })?;
                 "mediastream://".to_value()
             },
-            StreamType::Seekable | StreamType::MediaSource => {
+            StreamType::Seekable => {
                 register_servo_src().map_err(|error| {
                     PlayerError::Backend(format!("servosrc registration error: {error:?}"))
                 })?;
                 "servosrc://".to_value()
             },
+            // `setup` routes MediaSource players to `MsePipeline` before this.
+            StreamType::MediaSource => unreachable!("MediaSource players have no URI"),
         };
         player.set_property("uri", &uri);
 
@@ -740,6 +870,7 @@ impl GStreamerPlayer {
             cat: gstreamer::DebugCategory::get("servoplayer").unwrap(),
             enough_data: Arc::new(AtomicBool::new(false)),
             seek_lock: None,
+            mse: None,
         })));
 
         let inner = self.inner.borrow();
@@ -889,55 +1020,15 @@ impl GStreamerPlayer {
         });
 
         if let Some(video_renderer) = self.video_renderer.clone() {
-            // Creates a closure that renders a frame using the video_renderer
-            // Used in the preroll and sample callbacks
-            let render_sample = {
-                let render = self.render.clone();
-                let observer = self.observer.clone();
-                let weak_video_renderer = Arc::downgrade(&video_renderer);
-
-                move |sample: gstreamer::Sample| {
-                    let Some(frame) = render.lock().unwrap().get_frame_from_sample(sample) else {
-                        return Err(gstreamer::FlowError::Error);
-                    };
-
-                    match weak_video_renderer.upgrade() {
-                        Some(video_renderer) => {
-                            video_renderer.lock().unwrap().render(frame);
-                        },
-                        _ => {
-                            return Err(gstreamer::FlowError::Flushing);
-                        },
-                    };
-
-                    let _ = notify!(observer, PlayerEvent::VideoFrameUpdated);
-                    Ok(gstreamer::FlowSuccess::Ok)
-                }
-            };
-
-            // Set video_sink callbacks.
-            inner.lock().unwrap().video_sink.set_callbacks(
-                gstreamer_app::AppSinkCallbacks::builder()
-                    .new_preroll({
-                        let render_sample = render_sample.clone();
-                        move |video_sink| {
-                            render_sample(
-                                video_sink
-                                    .pull_preroll()
-                                    .map_err(|_| gstreamer::FlowError::Eos)?,
-                            )
-                        }
-                    })
-                    .new_sample(move |video_sink| {
-                        render_sample(
-                            video_sink
-                                .pull_sample()
-                                .map_err(|_| gstreamer::FlowError::Eos)?,
-                        )
-                    })
-                    .build(),
+            let inner = inner.lock().unwrap();
+            set_video_sink_callbacks(
+                &inner.video_sink,
+                self.render.clone(),
+                video_renderer,
+                self.observer.clone(),
+                None,
             );
-        };
+        }
 
         let (receiver, error_handler_id) = {
             let weak_inner = Arc::downgrade(inner);
@@ -956,6 +1047,9 @@ impl GStreamerPlayer {
                 let inner_clone = weak_inner.upgrade()?;
                 let mut inner = inner_clone.lock().unwrap();
                 let source = match inner.stream_type {
+                    // `setup` routes MediaSource players to `MsePipeline`
+                    // before a `Play` pipeline is ever built.
+                    StreamType::MediaSource => unreachable!("MediaSource players have no URI"),
                     StreamType::Seekable => {
                         let servosrc = source
                             .dynamic_cast::<ServoSrc>()
@@ -1025,49 +1119,6 @@ impl GStreamerPlayer {
 
                         PlayerSource::Seekable(servosrc)
                     },
-                    StreamType::MediaSource => {
-                        let servosrc = source
-                            .dynamic_cast::<ServoSrc>()
-                            .expect("Source element is expected to be a ServoSrc!");
-
-                        // Append-only feeding style: a non-live byte-stream
-                        // appsrc, no size and no byte-level seeking. The
-                        // `servosrc://` URI is the same used for seekable
-                        // streams; only the configuration differs.
-                        servosrc.configure_media_source();
-
-                        let sender_clone = sender.clone();
-                        let is_ready = is_ready_clone.clone();
-                        let observer_ = observer.clone();
-                        let observer__ = observer.clone();
-                        let enough_data_ = inner.enough_data.clone();
-                        let enough_data__ = inner.enough_data.clone();
-                        servosrc.set_callbacks(
-                            gstreamer_app::AppSrcCallbacks::builder()
-                                .need_data(move |_, _| {
-                                    is_ready.call_once(|| {
-                                        let _ = sender_clone.lock().unwrap().send(Ok(()));
-                                    });
-
-                                    enough_data_.store(false, Ordering::Relaxed);
-                                    let _ = notify!(observer_, PlayerEvent::NeedData);
-                                })
-                                .enough_data(move |_| {
-                                    // The appsrc queue is full: the script side must
-                                    // pause appends until the next `need_data`. This is
-                                    // surfaced to `push_data` as `PlayerError::EnoughData`.
-                                    enough_data__.store(true, Ordering::Relaxed);
-                                    let _ = notify!(observer__, PlayerEvent::EnoughData);
-                                })
-                                // No seek_data callback: the appsrc is in the append-only
-                                // stream mode, so it never emits it and upstream seeks
-                                // fail. Seeks over the buffered range need a retaining
-                                // demuxer and are not part of Marco 1.
-                                .build(),
-                        );
-
-                        PlayerSource::MediaSource(servosrc)
-                    },
                     StreamType::Stream => {
                         let media_stream_src = source
                             .dynamic_cast::<ServoMediaStreamSrc>()
@@ -1118,6 +1169,51 @@ impl GStreamerPlayer {
             error_handler_id,
         );
         result
+    }
+
+    /// Builds the multi-stream pipeline of a `MediaSource` player. Unlike the
+    /// `Play` based setup this never blocks: the byte streams only appear once
+    /// script adds its source buffers, and each of them asks for data on its
+    /// own.
+    fn setup_media_source(&self) -> Result<(), PlayerError> {
+        let mse = MsePipeline::new(
+            self.render.clone(),
+            self.video_renderer.clone(),
+            self.audio_renderer.clone(),
+            self.observer.clone(),
+        )?;
+        let video_sink = mse.video_sink().unwrap_or_else(|| {
+            gstreamer::ElementFactory::make("appsink")
+                .build()
+                .expect("appsink creation failed")
+                .dynamic_cast::<gstreamer_app::AppSink>()
+                .expect("appsink factory produced a non-appsink element")
+        });
+
+        // The `Play` instance only fills in the fields that the `Play` based
+        // pipeline uses; it is never given a URI nor started.
+        let player = gstreamer_play::Play::default();
+        *self.inner.borrow_mut() = Some(Arc::new(Mutex::new(PlayerInner {
+            signal_adapter: gstreamer_play::PlaySignalAdapter::new_sync_emit(&player),
+            player,
+            source: None,
+            video_sink,
+            input_size: 0,
+            seekable: false,
+            play_state: gstreamer_play::PlayState::Stopped,
+            paused: Cell::new(DEFAULT_PAUSED),
+            can_resume: Cell::new(DEFAULT_CAN_RESUME),
+            playback_rate: Cell::new(DEFAULT_PLAYBACK_RATE),
+            muted: Cell::new(DEFAULT_MUTED),
+            volume: Cell::new(DEFAULT_VOLUME),
+            stream_type: self.stream_type,
+            last_metadata: None,
+            cat: gstreamer::DebugCategory::get("servoplayer").unwrap(),
+            enough_data: Arc::new(AtomicBool::new(false)),
+            seek_lock: None,
+            mse: Some(mse),
+        })));
+        Ok(())
     }
 }
 
@@ -1186,6 +1282,27 @@ impl Player for GStreamerPlayer {
     inner_player_proxy!(set_stream, stream, &MediaStreamId, only_stream, bool);
     inner_player_proxy!(set_audio_track, stream_index, i32, enabled, bool);
     inner_player_proxy!(set_video_track, stream_index, i32, enabled, bool);
+
+    fn add_stream(&self, id: u64, mime: &str) -> Result<(), PlayerError> {
+        self.setup()?;
+        let inner = self.inner.borrow();
+        let mut inner = inner.as_ref().unwrap().lock().unwrap();
+        inner.add_stream(id, mime)
+    }
+
+    fn push_stream_data(&self, id: u64, data: &[u8]) -> Result<(), PlayerError> {
+        self.setup()?;
+        let inner = self.inner.borrow();
+        let mut inner = inner.as_ref().unwrap().lock().unwrap();
+        inner.push_stream_data(id, data)
+    }
+
+    fn remove_stream(&self, id: u64) -> Result<(), PlayerError> {
+        self.setup()?;
+        let inner = self.inner.borrow();
+        let mut inner = inner.as_ref().unwrap().lock().unwrap();
+        inner.remove_stream(id)
+    }
 
     fn set_download_buffering_enabled(&self, enable: bool) -> Result<(), PlayerError> {
         // We can't use the default implementation because we need to set the

@@ -293,11 +293,14 @@ pub(crate) struct HTMLMediaElement {
     ///
     /// <https://w3c.github.io/media-source/#dfn-attaching-to-a-media-element>
     media_source: MutNullableDom<MediaSource>,
-    /// Media data appended to a source buffer that the media backend has not taken yet.
-    media_source_data: DomRefCell<VecDeque<Vec<u8>>>,
-    /// Whether the media backend is currently willing to accept appended media data. It
-    /// starts out unwilling, and toggles with the `NeedData` and `EnoughData` events.
-    media_source_accepts_data: Cell<bool>,
+    /// Media data appended to a source buffer that the media backend has not taken
+    /// yet, tagged with the byte stream it belongs to.
+    media_source_data: DomRefCell<VecDeque<(u64, Vec<u8>)>>,
+    /// The byte streams of the attached media source whose decoder branch the media
+    /// backend is currently willing to accept appended media data for. A stream starts
+    /// out absent, and comes and goes with the `StreamNeedData` and `StreamEnoughData`
+    /// events.
+    media_source_accepts_data: DomRefCell<Vec<u64>>,
     /// Whether the media source signalled the end of the stream while the media backend
     /// still had appended data to consume.
     media_source_end_of_stream: Cell<bool>,
@@ -467,7 +470,7 @@ impl HTMLMediaElement {
             shadow_tree: Default::default(),
             media_source: Default::default(),
             media_source_data: Default::default(),
-            media_source_accepts_data: Cell::new(false),
+            media_source_accepts_data: Default::default(),
             media_source_end_of_stream: Cell::new(false),
         }
     }
@@ -1846,55 +1849,104 @@ impl HTMLMediaElement {
 
         media_source.detach();
         self.media_source_data.borrow_mut().clear();
-        self.media_source_accepts_data.set(false);
+        self.media_source_accepts_data.borrow_mut().clear();
         self.media_source_end_of_stream.set(false);
     }
 
-    /// Queues media data appended to one of the source buffers of the attached media
-    /// source, and hands over as much of it as the media backend is willing to take.
-    pub(crate) fn append_media_source_data(&self, data: Vec<u8>) {
-        self.media_source_data.borrow_mut().push_back(data);
-        self.drain_media_source_data();
+    /// Gives a source buffer of the attached media source a byte stream of its own in
+    /// the media backend, where it feeds a decoder branch.
+    pub(crate) fn register_media_source_stream(&self, stream_id: u64, mime: &str) {
+        let Some(player) = self.player.borrow().clone() else {
+            return;
+        };
+
+        if let Err(error) = player.lock().unwrap().add_stream(stream_id, mime) {
+            warn!("Could not add a media source stream to the player: {error:?}");
+        }
     }
 
-    /// Pushes queued media data into the media backend until it reports that it has
-    /// enough, at which point the rest waits for the next `NeedData` event.
-    fn drain_media_source_data(&self) {
-        if !self.media_source_accepts_data.get() {
-            return;
-        }
+    /// Drops the byte stream of a removed source buffer, along with whatever was still
+    /// queued for it.
+    pub(crate) fn remove_media_source_stream(&self, stream_id: u64) {
+        self.media_source_data
+            .borrow_mut()
+            .retain(|(id, _)| *id != stream_id);
+        self.media_source_accepts_data
+            .borrow_mut()
+            .retain(|id| *id != stream_id);
 
         let Some(player) = self.player.borrow().clone() else {
             return;
         };
 
+        if let Err(error) = player.lock().unwrap().remove_stream(stream_id) {
+            warn!("Could not remove a media source stream from the player: {error:?}");
+        }
+    }
+
+    /// Queues media data appended to one of the source buffers of the attached media
+    /// source, and hands over as much of it as the media backend is willing to take.
+    pub(crate) fn append_media_source_data(&self, stream_id: u64, data: Vec<u8>) {
+        self.media_source_data
+            .borrow_mut()
+            .push_back((stream_id, data));
+        self.drain_media_source_data();
+    }
+
+    /// Pushes queued media data into the media backend until every stream reports that
+    /// it has enough, at which point the rest waits for its next `StreamNeedData` event.
+    pub(crate) fn drain_media_source_data(&self) {
+        let Some(player) = self.player.borrow().clone() else {
+            return;
+        };
+
         loop {
-            // The backend takes the buffer by value and drops it when it reports that it
-            // has enough data, so a chunk is only removed from the queue once it has been
-            // taken. The clone lives in a `let` statement of its own so that the borrow of
-            // the queue ends before the chunk is handed over.
-            let Some(data) = self.media_source_data.borrow().front().cloned() else {
+            // The next chunk of a stream the backend is willing to take. A stream that
+            // reported enough data keeps its chunks queued, which must not hold back the
+            // other streams.
+            let next = {
+                let queue = self.media_source_data.borrow();
+                let accepts = self.media_source_accepts_data.borrow();
+                queue
+                    .iter()
+                    .position(|(stream_id, _)| accepts.contains(stream_id))
+            };
+            let Some(index) = next else {
                 break;
             };
 
-            match player.lock().unwrap().push_data(data) {
+            // The chunk stays queued until the backend took it: it is only borrowed,
+            // so a stream that reports enough data in the meantime keeps it.
+            let (stream_id, result) = {
+                let queue = self.media_source_data.borrow();
+                let (stream_id, data) = &queue[index];
+                (
+                    *stream_id,
+                    player.lock().unwrap().push_stream_data(*stream_id, data),
+                )
+            };
+            match result {
                 Err(PlayerError::EnoughData) => {
-                    self.media_source_accepts_data.set(false);
+                    self.media_source_accepts_data
+                        .borrow_mut()
+                        .retain(|id| *id != stream_id);
                     return;
                 },
                 result => {
                     if let Err(error) = result {
                         warn!("Could not push appended media data to the player: {error:?}");
                     }
-                    self.media_source_data.borrow_mut().pop_front();
+                    self.media_source_data.borrow_mut().remove(index);
                 },
             }
         }
 
-        if self.media_source_end_of_stream.take() &&
-            let Err(error) = player.lock().unwrap().end_of_stream()
-        {
-            warn!("Could not signal the end of the stream to the player: {error:?}");
+        // The end of the stream only reaches the backend once nothing is left to push.
+        if self.media_source_end_of_stream.get() && self.media_source_data.borrow().is_empty() {
+            self.media_source_end_of_stream.set(false);
+            if let Err(error) = player.lock().unwrap().end_of_stream() {
+                warn!("Could not signal the end of the stream to the player: {error:?}");
+            }
         }
     }
 
@@ -3043,15 +3095,63 @@ impl HTMLMediaElement {
         }
     }
 
-    fn playback_need_data(&self) {
-        // When the media data comes from a media source, script decides when to append it
-        // and the media element only forwards what it has been given so far.
-        if self.media_source.get().is_some() {
-            self.media_source_accepts_data.set(true);
-            self.drain_media_source_data();
+    /// The decoder branch of a media source byte stream ran out of data: its queued
+    /// appends may flow into the media backend again.
+    fn playback_stream_need_data(&self, stream_id: u64) {
+        {
+            let mut accepts = self.media_source_accepts_data.borrow_mut();
+            if !accepts.contains(&stream_id) {
+                accepts.push(stream_id);
+            }
+        }
+        self.drain_media_source_data();
+    }
+
+    /// The decoder branch of a media source byte stream has enough data for now:
+    /// its queued appends wait until the next `StreamNeedData`.
+    fn playback_stream_enough_data(&self, stream_id: u64) {
+        self.media_source_accepts_data
+            .borrow_mut()
+            .retain(|id| *id != stream_id);
+    }
+
+    /// The media backend seeks to `position` and needs the byte stream behind
+    /// `stream_id` to start over from there.
+    fn playback_stream_seek_data(&self, stream_id: u64, position: f64) {
+        // The request travels behind a later seek: the backend has moved on to
+        // the position of that one, and feeding this one would end up in the
+        // middle of its stream. A rate change flushes and seeks to where playback
+        // already is, which is no seek of the element.
+        let delta = (position - self.current_seek_position.get()).abs();
+        if self.seeking.get() && delta > SEEK_POSITION_THRESHOLD {
             return;
         }
+        let source_buffer = self
+            .media_source
+            .get()
+            .and_then(|media_source| media_source.source_buffer(stream_id));
+        if let Some(source_buffer) = source_buffer {
+            source_buffer.refeed(position);
+        }
+    }
 
+    /// Takes the chunks of one media source byte stream that were still waiting
+    /// to be pushed out of the queue.
+    pub(crate) fn discard_media_source_stream_data(&self, stream_id: u64) {
+        self.media_source_data
+            .borrow_mut()
+            .retain(|(id, _)| *id != stream_id);
+    }
+
+    /// Queues a chunk for a media source byte stream without pushing it yet,
+    /// unlike [`Self::append_media_source_data`].
+    pub(crate) fn queue_media_source_data(&self, stream_id: u64, data: Vec<u8>) {
+        self.media_source_data
+            .borrow_mut()
+            .push_back((stream_id, data));
+    }
+
+    fn playback_need_data(&self) {
         // The media engine signals that the source needs more data. If we already have a valid
         // fetch request, we do nothing. Otherwise, if we have no request and the previous request
         // was cancelled because we got an EnoughData event, we restart fetching where we left.
@@ -3090,12 +3190,6 @@ impl HTMLMediaElement {
     }
 
     fn playback_enough_data(&self) {
-        // Appended media data is kept until the media engine asks for more.
-        if self.media_source.get().is_some() {
-            self.media_source_accepts_data.set(false);
-            return;
-        }
-
         // The media engine signals that the source has enough data and asks us to stop pushing bytes
         // to avoid excessive buffer queueing, so we cancel the ongoing fetch request if we are able
         // to restart it from where we left. Otherwise, we continue the current fetch request,
@@ -4641,6 +4735,13 @@ impl HTMLMediaElementEventHandler {
                 element.playback_metadata_updated(cx, metadata)
             },
             PlayerEvent::NeedData => element.playback_need_data(),
+            PlayerEvent::StreamNeedData(stream_id) => element.playback_stream_need_data(stream_id),
+            PlayerEvent::StreamEnoughData(stream_id) => {
+                element.playback_stream_enough_data(stream_id)
+            },
+            PlayerEvent::StreamSeekData(stream_id, position) => {
+                element.playback_stream_seek_data(stream_id, position)
+            },
             PlayerEvent::PositionChanged(position) => {
                 element.playback_position_changed(cx, position)
             },
