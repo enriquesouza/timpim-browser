@@ -6,10 +6,11 @@
  * https://www.w3.org/TR/trusted-types/#trusted-type-policy
  */
 
-[Exposed=(Window,Worker), Pref="dom_trusted_types_enabled"]
+[Exposed=(Window,Worker)]
 interface TrustedTypePolicy {
   readonly attribute DOMString name;
-  TrustedHTML createHTML(DOMString input, any... arguments);
-  TrustedScript createScript(DOMString input, any... arguments);
-  TrustedScriptURL createScriptURL(DOMString input, any... arguments);
+  [Throws] TrustedHTML createHTML(DOMString input, any... arguments);
+  [Throws] TrustedScript createScript(DOMString input, any... arguments);
+  [Throws] TrustedScriptURL createScriptURL(DOMString input, any... arguments);
+  [Exposed=Window, Throws] TrustedHTMLParserOptions createParserOptions(optional SetHTMLUnsafeOptions options = {}, any... arguments);
 };

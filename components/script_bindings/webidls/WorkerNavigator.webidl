@@ -7,7 +7,7 @@
 interface WorkerNavigator {};
 WorkerNavigator includes NavigatorID;
 WorkerNavigator includes NavigatorLanguage;
-//WorkerNavigator includes NavigatorOnLine;
+WorkerNavigator includes NavigatorOnLine;
 WorkerNavigator includes NavigatorConcurrentHardware;
 
 // https://w3c.github.io/permissions/#navigator-and-workernavigator-extension
@@ -17,3 +17,8 @@ partial interface WorkerNavigator {
   [Pref="dom_permissions_enabled"] readonly attribute Permissions permissions;
 };
 
+// https://w3c.github.io/ServiceWorker/#navigator-serviceworker
+
+partial interface WorkerNavigator {
+  [SecureContext, SameObject, Pref="dom_serviceworker_enabled"] readonly attribute ServiceWorkerContainer serviceWorker;
+};

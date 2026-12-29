@@ -6,6 +6,7 @@
 #![crate_name = "servo_url"]
 #![crate_type = "rlib"]
 
+pub mod encoding;
 pub mod origin;
 
 use std::collections::hash_map::DefaultHasher;
@@ -14,6 +15,7 @@ use std::hash::Hasher;
 use std::net::IpAddr;
 use std::ops::{Index, Range, RangeFrom, RangeFull, RangeTo};
 use std::path::Path;
+use std::str::FromStr;
 
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,7 @@ use servo_arc::Arc;
 pub use url::Host;
 use url::{Position, Url};
 
-pub use crate::origin::{ImmutableOrigin, MutableOrigin, OpaqueOrigin};
+pub use crate::origin::{ImmutableOrigin, MutableOrigin, OpaqueOrigin, OriginSnapshot};
 
 const DATA_URL_DISPLAY_LENGTH: usize = 40;
 
@@ -35,7 +37,7 @@ pub enum UrlError {
 }
 
 #[derive(Clone, Deserialize, Eq, Hash, MallocSizeOf, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct ServoUrl(#[ignore_malloc_size_of = "Arc"] Arc<Url>);
+pub struct ServoUrl(#[conditional_malloc_size_of] Arc<Url>);
 
 impl ServoUrl {
     pub fn from_url(url: Url) -> Self {
@@ -50,7 +52,7 @@ impl ServoUrl {
     }
 
     pub fn into_string(self) -> String {
-        String::from(self.into_url())
+        String::from(self.as_url().as_str())
     }
 
     pub fn into_url(self) -> Url {
@@ -86,7 +88,7 @@ impl ServoUrl {
     }
 
     pub fn origin(&self) -> ImmutableOrigin {
-        ImmutableOrigin::new(self.0.origin())
+        ImmutableOrigin::new(self.as_url())
     }
 
     pub fn scheme(&self) -> &str {
@@ -102,6 +104,24 @@ impl ServoUrl {
     pub fn is_local_scheme(&self) -> bool {
         let scheme = self.scheme();
         scheme == "about" || scheme == "blob" || scheme == "data"
+    }
+
+    /// <https://url.spec.whatwg.org/#special-scheme>
+    pub fn is_special_scheme(&self) -> bool {
+        let scheme = self.scheme();
+        scheme == "ftp" ||
+            scheme == "file" ||
+            scheme == "http" ||
+            scheme == "https" ||
+            scheme == "ws" ||
+            scheme == "wss"
+    }
+
+    /// <https://url.spec.whatwg.org/#url-equivalence>
+    /// In the future this may be removed if the helper is added upstream in rust-url
+    /// see <https://github.com/servo/rust-url/issues/1063> for details
+    pub fn is_equal_excluding_fragments(&self, other: &ServoUrl) -> bool {
+        self.0[..Position::AfterQuery] == other.0[..Position::AfterQuery]
     }
 
     pub fn as_str(&self) -> &str {
@@ -166,7 +186,7 @@ impl ServoUrl {
         self.0.join(input).map(Self::from_url)
     }
 
-    pub fn path_segments(&self) -> Option<::std::str::Split<char>> {
+    pub fn path_segments(&self) -> Option<::std::str::Split<'_, char>> {
         self.0.path_segments()
     }
 
@@ -215,16 +235,61 @@ impl ServoUrl {
 
     /// <https://w3c.github.io/webappsec-secure-contexts/#potentially-trustworthy-url>
     pub fn is_potentially_trustworthy(&self) -> bool {
-        // Step 1
-        if self.as_str() == "about:blank" || self.as_str() == "about:srcdoc" {
+        // Step 1. If url is "about:blank" or "about:srcdoc", return "Potentially Trustworthy".
+        if self.as_str() == "about:blank" || self.is_about_srcdoc() {
             return true;
         }
-        // Step 2
+
+        // Step 2. If url’s scheme is "data", return "Potentially Trustworthy".
         if self.scheme() == "data" {
             return true;
         }
-        // Step 3
+
+        // Step 3. Return the result of executing § 3.1 Is origin potentially trustworthy? on url’s origin.
         self.origin().is_potentially_trustworthy()
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#matches-about:blank>
+    /// <https://html.spec.whatwg.org/multipage/#matches-about:srcdoc>
+    fn matches_about_url(&self, path_string: &str) -> bool {
+        // its scheme is "about",
+        if self.scheme() != "about" {
+            return false;
+        }
+
+        // its path contains a single string "blank",
+        // its path contains a single string "srcdoc",
+        let path_matches = self.0.path() == path_string;
+
+        // its username and password are the empty string,
+        let empty_username_and_password =
+            self.0.username().is_empty() && self.0.password().is_none();
+
+        // and its host is null.
+        let null_host = self.0.host().is_none();
+
+        path_matches && empty_username_and_password && null_host
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#matches-about:blank>
+    pub fn matches_about_blank(&self) -> bool {
+        self.matches_about_url("blank")
+    }
+
+    /// Whether this is the URL of an iframe srcdoc document. It can have a fragment.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/#matches-about:srcdoc>
+    pub fn matches_about_srcdoc(&self) -> bool {
+        // > its query is null
+        self.matches_about_url("srcdoc") && self.0.query().is_none()
+    }
+
+    /// Whether this is exactly `about:srcdoc`, the URL that srcdoc content is loaded with.
+    ///
+    /// Use this where a specification says that a URL "is about:srcdoc", and
+    /// [`Self::matches_about_srcdoc`] to find out if a document is an iframe srcdoc document.
+    pub fn is_about_srcdoc(&self) -> bool {
+        self.as_str() == "about:srcdoc"
     }
 }
 
@@ -293,5 +358,14 @@ impl From<Url> for ServoUrl {
 impl From<Arc<Url>> for ServoUrl {
     fn from(url: Arc<Url>) -> Self {
         ServoUrl(url)
+    }
+}
+
+impl FromStr for ServoUrl {
+    type Err = <Url as FromStr>::Err;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let url = Url::from_str(value)?;
+        Ok(url.into())
     }
 }

@@ -5,7 +5,6 @@
 /.servobuild
 /.wpt
 /.vs
-/android-toolchains
 /target
 /tests/wpt/reftests-report/report.html
 /python/_virtualenv*
@@ -29,6 +28,10 @@ servo.pftrace
 /glfw
 webrender-captures/
 /screenshots
+/etc/notarization/
+
+# Python setuptools
+/servo.egg-info
 
 # Allow CSV files to be used as resources in tests
 !/tests/**/*.csv
@@ -38,9 +41,6 @@ webrender-captures/
 .idea
 *.iws
 *.iml
-
-## Gradle
-.gradle
 
 ## VSCode
 .vscode
@@ -57,8 +57,13 @@ webrender-captures/
 Session.vim
 Sessionx.vim
 
-/unminified-js
-/unminified-css
+# Zed
+/.zed
+
+# NeoVim
+.nvim.lua
+
+/unminified
 
 # Layout debugger trace files
 layout_trace*
@@ -68,3 +73,15 @@ support/macos/Brewfile.lock.json
 
 # direnv
 .envrc
+
+# Justfiles
+justfile
+
+# devcontainer
+devcontainer-lock.json
+
+# WPT Manifest files (cached and generated)
+tests/wpt/meta/MANIFEST.json
+tests/wpt/webgpu/meta/MANIFEST.json
+tests/wpt/webgl/meta/MANIFEST.json
+tests/wpt/mozilla/meta/MANIFEST.json

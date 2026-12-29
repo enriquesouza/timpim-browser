@@ -30,22 +30,23 @@
         fi
     }
 
-    run_in_nix_if_needed uv run python ${MACH_DIR}/mach "$@"
+    run_in_nix_if_needed uv run --frozen python ${MACH_DIR}/mach "$@"
 }
 '''
 
 import os
 import sys
 
+# On NixOS, prepend nix-provided binary paths so they take precedence over .venv/bin
+if 'SERVO_NIX_BIN_DIR' in os.environ:
+    os.environ['PATH'] = os.environ['SERVO_NIX_BIN_DIR'] + os.pathsep + os.environ.get('PATH', '')
+
 def main(args):
     topdir = os.path.abspath(os.path.dirname(sys.argv[0]))
     sys.path.insert(0, os.path.join(topdir, "python"))
     import mach_bootstrap
-    if len(sys.argv) > 1 and sys.argv[1] == "bootstrap":
-        sys.exit(mach_bootstrap.bootstrap_command_only(topdir))
-    else:
-        mach = mach_bootstrap.bootstrap(topdir)
-        sys.exit(mach.run(sys.argv[1:]))
+    mach = mach_bootstrap.bootstrap(topdir)
+    sys.exit(mach.run(sys.argv[1:]))
 
 
 if __name__ == '__main__':

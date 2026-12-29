@@ -6,21 +6,13 @@ use std::collections::HashMap;
 
 use glow as gl;
 use glow::{Context as Gl, HasContext};
-use surfman::Device as SurfmanDevice;
 use webxr_api::{ContextId, GLContexts, LayerId};
 
 use crate::SurfmanGL;
 
 // A utility to clear a color texture and optional depth/stencil texture
 pub(crate) struct GlClearer {
-    fbos: HashMap<
-        (
-            LayerId,
-            Option<gl::NativeTexture>,
-            Option<gl::NativeTexture>,
-        ),
-        Option<gl::NativeFramebuffer>,
-    >,
+    fbos: HashMap<LayerId, Option<gl::NativeFramebuffer>>,
     should_reverse_winding: bool,
 }
 
@@ -33,63 +25,19 @@ impl GlClearer {
         }
     }
 
-    fn fbo(
-        &mut self,
-        gl: &Gl,
-        layer_id: LayerId,
-        color: Option<gl::NativeTexture>,
-        color_target: u32,
-        depth_stencil: Option<gl::NativeTexture>,
-    ) -> Option<gl::NativeFramebuffer> {
-        let should_reverse_winding = self.should_reverse_winding;
-        *self
-            .fbos
-            .entry((layer_id, color, depth_stencil))
-            .or_insert_with(|| {
-                // Save the current GL state
-                unsafe {
-                    let draw_fbo = gl.get_parameter_framebuffer(gl::DRAW_FRAMEBUFFER_BINDING);
-                    let read_fbo = gl.get_parameter_framebuffer(gl::READ_FRAMEBUFFER_BINDING);
-
-                    // Generate and set attachments of a new FBO
-                    let fbo = gl.create_framebuffer().ok();
-
-                    gl.bind_framebuffer(gl::FRAMEBUFFER, fbo);
-                    gl.framebuffer_texture_2d(
-                        gl::FRAMEBUFFER,
-                        gl::COLOR_ATTACHMENT0,
-                        color_target,
-                        color,
-                        0,
-                    );
-                    gl.framebuffer_texture_2d(
-                        gl::FRAMEBUFFER,
-                        gl::DEPTH_STENCIL_ATTACHMENT,
-                        gl::TEXTURE_2D,
-                        depth_stencil,
-                        0,
-                    );
-
-                    // Necessary if using an OpenXR runtime that does not support mutable FOV,
-                    // as flipping the projection matrix necessitates reversing the winding order.
-                    if should_reverse_winding {
-                        gl.front_face(gl::CW);
-                    }
-
-                    // Restore the GL state
-                    gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, draw_fbo);
-                    gl.bind_framebuffer(gl::READ_FRAMEBUFFER, read_fbo);
-                    debug_assert_eq!(gl.get_error(), gl::NO_ERROR);
-
-                    fbo
-                }
-            })
+    fn fbo(&mut self, gl: &Gl, layer_id: LayerId) -> Option<gl::NativeFramebuffer> {
+        *self.fbos.entry(layer_id).or_insert_with(|| {
+            let fbo = unsafe { gl.create_framebuffer().ok() };
+            debug_assert!(
+                fbo.is_some(),
+                "Failed to create framebuffer for XR layer clearing"
+            );
+            fbo
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn clear(
         &mut self,
-        device: &mut SurfmanDevice,
         contexts: &mut dyn GLContexts<SurfmanGL>,
         context_id: ContextId,
         layer_id: LayerId,
@@ -97,11 +45,13 @@ impl GlClearer {
         color_target: u32,
         depth_stencil: Option<glow::NativeTexture>,
     ) {
-        let gl = match contexts.bindings(device, context_id) {
+        let gl = match contexts.bindings(context_id) {
             None => return,
             Some(gl) => gl,
         };
-        let fbo = self.fbo(gl, layer_id, color, color_target, depth_stencil);
+        let Some(fbo) = self.fbo(gl, layer_id) else {
+            return;
+        };
         unsafe {
             // Save the current GL state
             let mut clear_color = [0., 0., 0., 0.];
@@ -120,8 +70,27 @@ impl GlClearer {
             gl.get_parameter_i32_slice(gl::STENCIL_WRITEMASK, &mut stencil_mask[..]);
             let color_mask = gl.get_parameter_bool_array::<4>(gl::COLOR_WRITEMASK);
 
-            // Clear it
-            gl.bind_framebuffer(gl::FRAMEBUFFER, fbo);
+            // Clear it, set attachments
+            gl.bind_framebuffer(gl::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                gl::FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                color_target,
+                color,
+                0,
+            );
+            gl.framebuffer_texture_2d(
+                gl::FRAMEBUFFER,
+                gl::DEPTH_STENCIL_ATTACHMENT,
+                gl::TEXTURE_2D,
+                depth_stencil,
+                0,
+            );
+            debug_assert_eq!(
+                gl.check_framebuffer_status(gl::FRAMEBUFFER),
+                gl::FRAMEBUFFER_COMPLETE
+            );
+
             gl.clear_color(0., 0., 0., 1.);
             gl.clear_depth(1.);
             gl.clear_stencil(0);
@@ -131,6 +100,12 @@ impl GlClearer {
             gl.stencil_mask(0xFFFFFFFF);
             gl.color_mask(true, true, true, true);
             gl.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT | gl::STENCIL_BUFFER_BIT);
+
+            // Necessary if using an OpenXR runtime that does not support mutable FOV,
+            // as flipping the projection matrix necessitates reversing the winding order.
+            if self.should_reverse_winding {
+                gl.front_face(gl::CW);
+            }
 
             // Restore the GL state
             gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, draw_fbo);
@@ -158,16 +133,15 @@ impl GlClearer {
 
     pub(crate) fn destroy_layer(
         &mut self,
-        device: &mut SurfmanDevice,
         contexts: &mut dyn GLContexts<SurfmanGL>,
         context_id: ContextId,
         layer_id: LayerId,
     ) {
-        let gl = match contexts.bindings(device, context_id) {
+        let gl = match contexts.bindings(context_id) {
             None => return,
             Some(gl) => gl,
         };
-        self.fbos.retain(|&(other_id, _, _), &mut fbo| {
+        self.fbos.retain(|&other_id, &mut fbo| {
             if layer_id != other_id {
                 true
             } else {

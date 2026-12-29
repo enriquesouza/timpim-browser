@@ -14,58 +14,6 @@
 // MLOperand concat(
 //     sequence<MLOperand> inputs, [EnforceRange] unsigned long axis);
 
-
-const getConcatPrecisionTolerance = (graphResources) => {
-  const toleranceValueDict = {float32: 0, float16: 0};
-  const expectedDataType =
-      getExpectedDataTypeOfSingleOutput(graphResources.expectedOutputs);
-  return {metricType: 'ULP', value: toleranceValueDict[expectedDataType]};
-};
-
-const buildAndExecuteGraphWithConcat =
-    async (context, builder, graphResources) => {
-  const graphInputs = graphResources.inputs;
-  const operator = graphResources.operators[0];
-
-  const inputOperands = [];
-  const inputNameArray =
-      operator.arguments[0][Object.keys(operator.arguments[0])[0]];
-  for (const inputName of inputNameArray) {
-    const operand =
-        createOperand(context, builder, inputName, graphInputs[inputName]);
-    inputOperands.push(operand);
-  }
-
-  let outputOperand = builder[operator.name](
-      inputOperands,
-      operator.arguments[1][Object.keys(operator.arguments[1])[0]]);
-  const outputOperandName = Object.keys(graphResources.expectedOutputs)[0];
-  const expectedDescriptor =
-      graphResources.expectedOutputs[outputOperandName].descriptor;
-  if (!context.opSupportLimits().output.dataTypes.includes(
-          expectedDescriptor.dataType)) {
-    const compatibleType = findCompatibleType(
-        expectedDescriptor.dataType,
-        context.opSupportLimits().output.dataTypes);
-    outputOperand = builder.cast(outputOperand, compatibleType);
-    expectedDescriptor.castedType = compatibleType;
-  }
-
-  assertDescriptorsEquals(outputOperand, expectedDescriptor);
-
-  const namedOutputOperand = {};
-  namedOutputOperand[outputOperandName] = outputOperand;
-
-  // Compile the constructed graph.
-  const graph = await builder.build(namedOutputOperand);
-
-  // Execute the compiled graph.
-  const result = await computeGraph(
-      context, graph, graphInputs, graphResources.expectedOutputs);
-
-  return {result, namedOutputOperand};
-};
-
 const concatTests = [
   {
     'name': 'concat two float32 1D constant tensors of same shape along axis 0',
@@ -2422,14 +2370,201 @@ const concatTests = [
         }
       }
     }
-  }
+  },
+
+  // int32 tests
+  {
+    'name': 'concat two int32 2D tensors of same shape along axis 0',
+    'graph': {
+      'inputs': {
+        'concatInput1': {
+          'data': [1, -2, 3, -4, 5, -6],
+          'descriptor': {shape: [2, 3], dataType: 'int32'}
+        },
+        'concatInput2': {
+          'data': [7, -8, 9, -10, 11, -12],
+          'descriptor': {shape: [2, 3], dataType: 'int32'}
+        }
+      },
+      'operators': [{
+        'name': 'concat',
+        'arguments':
+            [{'inputs': ['concatInput1', 'concatInput2']}, {'axis': 0}],
+        'outputs': 'concatOutput'
+      }],
+      'expectedOutputs': {
+        'concatOutput': {
+          'data': [1, -2, 3, -4, 5, -6, 7, -8, 9, -10, 11, -12],
+          'descriptor': {shape: [4, 3], dataType: 'int32'}
+        }
+      }
+    }
+  },
+  {
+    'name':
+        'concat two int32 2D tensors of same others dimensions except different 2nd dimension along axis 1',
+    'graph': {
+      'inputs': {
+        'concatInput1': {
+          'data': [1, -2, 3, -4, 5, -6],
+          'descriptor': {shape: [2, 3], dataType: 'int32'}
+        },
+        'concatInput2': {
+          'data': [7, -8, 9, -10],
+          'descriptor': {shape: [2, 2], dataType: 'int32'}
+        }
+      },
+      'operators': [{
+        'name': 'concat',
+        'arguments':
+            [{'inputs': ['concatInput1', 'concatInput2']}, {'axis': 1}],
+        'outputs': 'concatOutput'
+      }],
+      'expectedOutputs': {
+        'concatOutput': {
+          'data': [1, -2, 3, 7, -8, -4, 5, -6, 9, -10],
+          'descriptor': {shape: [2, 5], dataType: 'int32'}
+        }
+      }
+    }
+  },
+  {
+    'name':
+        'concat a single float32 4D tensor along axis 0 (identity, batch of 1)',
+    'graph': {
+      'inputs': {
+        'concatInput1': {
+          'data': [
+            -0.3944413363933563, 0.861982524394989, 0.337996244430542,
+            -0.990639865398407, 0.576785683631897, 0.32276400923728943,
+            -0.44735023379325867, 0.11028251051902771, -0.5945112705230713,
+            -0.402848482131958, -0.9531654119491577, -0.6731740236282349
+          ],
+          'descriptor': {shape: [1, 2, 2, 3], dataType: 'float32'}
+        }
+      },
+      'operators': [{
+        'name': 'concat',
+        'arguments': [{'inputs': ['concatInput1']}, {'axis': 0}],
+        'outputs': 'concatOutput'
+      }],
+      'expectedOutputs': {
+        'concatOutput': {
+          'data': [
+            -0.3944413363933563, 0.861982524394989, 0.337996244430542,
+            -0.990639865398407, 0.576785683631897, 0.32276400923728943,
+            -0.44735023379325867, 0.11028251051902771, -0.5945112705230713,
+            -0.402848482131958, -0.9531654119491577, -0.6731740236282349
+          ],
+          'descriptor': {shape: [1, 2, 2, 3], dataType: 'float32'}
+        }
+      }
+    }
+  },
+  {
+    'name': 'concat two uint32 2D constant tensors of same shape along axis 0',
+    'graph': {
+      'inputs': {
+        'concatInput1': {
+          'data': [1, 2, 3, 4, 5, 6],
+          'descriptor': {shape: [2, 3], dataType: 'uint32'},
+          'constant': true
+        },
+        'concatInput2': {
+          'data': [7, 8, 9, 10, 11, 12],
+          'descriptor': {shape: [2, 3], dataType: 'uint32'},
+          'constant': true
+        }
+      },
+      'operators': [{
+        'name': 'concat',
+        'arguments':
+            [{'inputs': ['concatInput1', 'concatInput2']}, {'axis': 0}],
+        'outputs': 'concatOutput'
+      }],
+      'expectedOutputs': {
+        'concatOutput': {
+          'data': [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+          'descriptor': {shape: [4, 3], dataType: 'uint32'}
+        }
+      }
+    }
+  },
+  {
+    'name':
+        'concat two float32 4D constant tensors along axis 3 followed by max, min, and add',
+    'graph': {
+      'inputs': {
+        'concatInput1': {
+          'data': [
+            1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12,
+            13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24
+          ],
+          'descriptor': {shape: [3, 1, 4, 2], dataType: 'float32'},
+          'constant': true
+        },
+        'concatInput2': {
+          'data': [
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+            37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48
+          ],
+          'descriptor': {shape: [3, 1, 4, 2], dataType: 'float32'},
+          'constant': true
+        },
+        'minBound': {
+          'data': [-100],
+          'descriptor': {shape: [], dataType: 'float32'},
+          'constant': true
+        },
+        'maxBound': {
+          'data': [100],
+          'descriptor': {shape: [], dataType: 'float32'},
+          'constant': true
+        },
+        'addInput': {
+          'data': [
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+          ],
+          'descriptor': {shape: [3, 1, 4, 4], dataType: 'float32'}
+        }
+      },
+      'operators': [
+        {
+          'name': 'concat',
+          'arguments':
+              [{'inputs': ['concatInput1', 'concatInput2']}, {'axis': 3}],
+          'outputs': 'concatOutput'
+        },
+        {
+          'name': 'max',
+          'arguments': [{'a': 'concatOutput'}, {'b': 'minBound'}],
+          'outputs': 'maxOutput'
+        },
+        {
+          'name': 'min',
+          'arguments': [{'a': 'maxOutput'}, {'b': 'maxBound'}],
+          'outputs': 'minOutput'
+        },
+        {
+          'name': 'add',
+          'arguments': [{'a': 'minOutput'}, {'b': 'addInput'}],
+          'outputs': 'addOutput'
+        }
+      ],
+      'expectedOutputs': {
+        'addOutput': {
+          'data': [
+            2,  3,  26, 27, 4,  5,  28, 29, 6,  7,  30, 31, 8,  9,  32, 33,
+            10, 11, 34, 35, 12, 13, 36, 37, 14, 15, 38, 39, 16, 17, 40, 41,
+            18, 19, 42, 43, 20, 21, 44, 45, 22, 23, 46, 47, 24, 25, 48, 49
+          ],
+          'descriptor': {shape: [3, 1, 4, 4], dataType: 'float32'}
+        }
+      }
+    }
+  },
 ];
 
-if (navigator.ml) {
-  concatTests.forEach((test) => {
-    webnn_conformance_test(
-        buildAndExecuteGraphWithConcat, getConcatPrecisionTolerance, test);
-  });
-} else {
-  test(() => assert_implements(navigator.ml, 'missing navigator.ml'));
-}
+webnn_conformance_test(concatTests, buildAndExecuteGraph, getZeroULPTolerance);

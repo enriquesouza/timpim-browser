@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+// skip-unless CARGO_FEATURE_TESTBINDING
+
 // This interface is entirely internal to Servo, and should not be accessible to
 // web pages.
 
@@ -45,6 +47,11 @@ dictionary TestDictionary {
   DOMString? nonRequiredNullable2;
   SimpleCallback noCallbackImport;
   callbackWithOnlyOneOptionalArg noCallbackImport2;
+  Promise<undefined> promiseValue;
+};
+
+dictionary TestDictionaryWithTypedArray {
+  Uint8Array typedArray;
 };
 
 dictionary TestDictionaryParent {
@@ -92,7 +99,7 @@ dictionary TestDictionaryDefaults {
   ByteString? nullableBytestringValue = "foo";
   DOMString? nullableStringValue = "foo";
   USVString? nullableUsvstringValue = "foo";
-  // TestEnum? nullableEnumValue = "bar";
+  TestEnum? nullableEnumValue = "bar";
   object? nullableObjectValue = null;
 };
 
@@ -120,6 +127,7 @@ interface TestBinding {
            attribute float floatAttribute;
            attribute unrestricted double unrestrictedDoubleAttribute;
            attribute double doubleAttribute;
+           [BindingAlias=stringAttributeAlias, BindingAlias=stringAttributeAlias2]
            attribute DOMString stringAttribute;
            attribute USVString usvstringAttribute;
            attribute ByteString byteStringAttribute;
@@ -240,6 +248,7 @@ interface TestBinding {
   (unsigned long or boolean)? receiveNullableUnion5();
   (ByteString or long)? receiveNullableUnion6();
   sequence<long>? receiveNullableSequence();
+  sequence<object> receiveObjectSequence();
   TestDictionary receiveTestDictionaryWithSuccessOnKeyword();
   boolean dictMatchesPassedValues(TestDictionary arg);
 
@@ -296,6 +305,19 @@ interface TestBinding {
   // https://github.com/servo/servo/pull/26154
   DOMString passOverloadedDict(Node arg);
   DOMString passOverloadedDict(TestURLLike arg);
+
+  DOMString passOverloadedUnionOfObjectAndString((object or DOMString) arg);
+  DOMString passOverloadedUnionOfObjectAndString(boolean arg);
+  DOMString passOverloadedUnionOfObjectAndNumber((object or long) arg);
+  DOMString passOverloadedUnionOfObjectAndNumber(boolean arg);
+  DOMString passOverloadedUnionOfObjectAndBoolean((object or boolean) arg);
+  DOMString passOverloadedUnionOfObjectAndBoolean(long arg);
+  DOMString passOverloadedUnionOfStringAndNumber((DOMString or long) arg);
+  DOMString passOverloadedUnionOfStringAndNumber(boolean arg);
+  DOMString passOverloadedUnionOfStringAndBoolean((DOMString or boolean) arg);
+  DOMString passOverloadedUnionOfStringAndBoolean(long arg);
+  DOMString passOverloadedUnionOfNumberAndBoolean((long or boolean) arg);
+  DOMString passOverloadedUnionOfNumberAndBoolean(DOMString arg);
 
   undefined passNullableBoolean(boolean? arg);
   undefined passNullableByte(byte? arg);
@@ -420,7 +442,7 @@ interface TestBinding {
   undefined passOptionalNullableObjectWithDefault(optional object? arg = null);
   undefined passOptionalNullableUnionWithDefault(optional (HTMLElement or long)? arg = null);
   undefined passOptionalNullableUnion2WithDefault(optional (Event or DOMString)? data = null);
-  // void passOptionalNullableCallbackFunctionWithDefault(optional Function? fun = null);
+  undefined passOptionalNullableCallbackFunctionWithDefault(optional Function? fun = null);
   undefined passOptionalNullableCallbackInterfaceWithDefault(optional EventListener? listener = null);
   undefined passOptionalAnyWithDefault(optional any arg = null);
 
@@ -527,8 +549,6 @@ interface TestBinding {
   static undefined prefControlledStaticMethodDisabled();
   [Pref="dom_testbinding_prefcontrolled_enabled"]
   const unsigned short prefControlledConstDisabled = 0;
-  [Pref="layout_animations_test_enabled"]
-  undefined advanceClock(long millis);
 
   [Pref="dom_testbinding_prefcontrolled2_enabled"]
   readonly attribute boolean prefControlledAttributeEnabled;
@@ -583,8 +603,6 @@ interface TestBinding {
   static Promise<any> staticInternalThrowToRejectPromise([EnforceRange] unsigned long long arg);
   Promise<any> methodInternalThrowToRejectPromise([EnforceRange] unsigned long long arg);
 
-  undefined panic();
-
   GlobalScope entryGlobal();
   GlobalScope incumbentGlobal();
 
@@ -592,6 +610,20 @@ interface TestBinding {
   readonly attribute boolean semiExposedBoolFromInterface;
 
   TestDictionaryWithParent getDictionaryWithParent(DOMString parent, DOMString child);
+  undefined getDictionaryWithTypedArray(optional TestDictionaryWithTypedArray dict = {});
+
+  undefined defaultByte(optional byte value = 0);
+  undefined defaultOctect(optional octet value = 0);
+  undefined defaultShort(optional short value = 0);
+  undefined defaultUnsignedShort(optional unsigned short value = 0);
+  undefined defaultLong(optional long value = 0);
+  undefined defaultUnsignedLong(optional unsigned long value = 0);
+  undefined defaultLongLong(optional long long value = 0);
+  undefined defaultUnsignedLongLong(optional unsigned long long value = 0);
+  undefined defaultFloat(optional float value = 0.0);
+  undefined defaultUnrestrictedFloat(optional unrestricted float value = 0.0);
+  undefined defaultDouble(optional double value = 0.0);
+  undefined defaultUnrestrictedDouble(optional unrestricted double value = 0.0);
 };
 
 [Exposed=(Window)]
@@ -607,15 +639,20 @@ partial interface TestBinding {
 callback SimpleCallback = undefined(any value);
 callback callbackWithOnlyOneOptionalArg = Promise<undefined> (optional any reason);
 
-partial interface TestBinding {
-  [Pref="dom_testable_crash_enabled"]
-  undefined crashHard();
-};
-
 [Exposed=(Window,Worker), Pref="dom_testbinding_enabled"]
 namespace TestNS {
     const unsigned long ONE   = 1;
     const unsigned long TWO   = 0x2;
+    [SameObject] readonly attribute TestBinding testAttribute;
 };
 
 typedef Promise<undefined> PromiseUndefined;
+
+// https://github.com/servo/servo/issues/37038
+dictionary NotUsedAnyWhereElse {};
+dictionary RecordFieldWithUnionInside {
+    record<USVString, (USVString or NotUsedAnyWhereElse)> recordWithUnionField;
+};
+
+// https://github.com/servo/servo/issues/28679
+typedef (USVString or undefined) UnionWithUndefinedVariant;

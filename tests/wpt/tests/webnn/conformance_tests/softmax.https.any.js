@@ -35,7 +35,7 @@ const softmaxTests = [
       },
       'operators': [{
         'name': 'softmax',
-        'arguments': [{'input': 'softmaxInput'}],
+        'arguments': [{'input': 'softmaxInput'}, {'axis': 1}],
         'outputs': 'softmaxOutput'
       }],
       'expectedOutputs': {
@@ -79,7 +79,7 @@ const softmaxTests = [
       },
       'operators': [{
         'name': 'softmax',
-        'arguments': [{'input': 'softmaxInput'}],
+        'arguments': [{'input': 'softmaxInput'}, {'axis': 1}],
         'outputs': 'softmaxOutput'
       }],
       'expectedOutputs': {
@@ -123,7 +123,7 @@ const softmaxTests = [
       },
       'operators': [{
         'name': 'softmax',
-        'arguments': [{'input': 'softmaxInput'}],
+        'arguments': [{'input': 'softmaxInput'}, {'axis': 1}],
         'outputs': 'softmaxOutput'
       }],
       'expectedOutputs': {
@@ -229,7 +229,7 @@ const softmaxTests = [
       },
       'operators': [{
         'name': 'softmax',
-        'arguments': [{'input': 'softmaxInput'}],
+        'arguments': [{'input': 'softmaxInput'}, {'axis': 1}],
         'outputs': 'softmaxOutput'
       }],
       'expectedOutputs': {
@@ -271,7 +271,7 @@ const softmaxTests = [
       },
       'operators': [{
         'name': 'softmax',
-        'arguments': [{'input': 'softmaxInput'}],
+        'arguments': [{'input': 'softmaxInput'}, {'axis': 1}],
         'outputs': 'softmaxOutput'
       }],
       'expectedOutputs': {
@@ -312,7 +312,7 @@ const softmaxTests = [
       },
       'operators': [{
         'name': 'softmax',
-        'arguments': [{'input': 'softmaxInput'}],
+        'arguments': [{'input': 'softmaxInput'}, {'axis': 1}],
         'outputs': 'softmaxOutput'
       }],
       'expectedOutputs': {
@@ -361,13 +361,68 @@ const softmaxTests = [
         }
       }
     }
+  },
+  {
+    'name':
+        'softmax float32 output feeding a conv2d keeps the channel order',
+    'graph': {
+      'inputs': {
+        'softmaxInput': {
+          'data': [
+            0.0, 1.75, 0.75, 1.25, 0.25, 2.0,
+            0.75, 2.5, 1.5, 2.0, 1.0, 0.0,
+            1.5, 0.5, 2.25, 0.0, 1.75, 0.75,
+            2.25, 1.25, 0.25, 0.75, 2.5, 1.5,
+            0.25, 2.0, 1.0, 1.5, 0.5, 2.25,
+            1.0, 0.0, 1.75, 2.25, 1.25, 0.25,
+            1.75, 0.75, 2.5, 0.25, 2.0, 1.0,
+            2.5, 1.5, 0.5, 1.0, 0.0, 1.75,
+            0.5, 2.25, 1.25, 1.75, 0.75, 2.5,
+            1.25, 0.25, 2.0, 2.5, 1.5, 0.5,
+            2.0, 1.0, 0.0, 0.5, 2.25, 1.25,
+            0.0, 1.75, 0.75, 1.25, 0.25, 2.0,
+            0.75, 2.5, 1.5, 2.0, 1.0, 0.0,
+            1.5, 0.5, 2.25, 0.0, 1.75, 0.75,
+            2.25, 1.25, 0.25, 0.75, 2.5, 1.5,
+            0.25, 2.0, 1.0, 1.5, 0.5, 2.25
+          ],
+          'descriptor': {shape: [1, 16, 2, 3], dataType: 'float32'}
+        },
+        'convFilter': {
+          'data': [
+            1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0
+          ],
+          'descriptor': {shape: [1, 16, 1, 1], dataType: 'float32'},
+          'constant': true
+        }
+      },
+      'operators': [
+        {
+          'name': 'softmax',
+          'arguments': [{'input': 'softmaxInput'}, {'axis': 1}],
+          'outputs': 'softmaxOutput'
+        },
+        {
+          'name': 'conv2d',
+          'arguments': [{'input': 'softmaxOutput'}, {'filter': 'convFilter'}],
+          'outputs': 'convOutput'
+        }
+      ],
+      'expectedOutputs': {
+        'convOutput': {
+          'data': [
+            0.014301159419119358, 0.07016168534755707,
+            0.029549425467848778, 0.04983923211693764,
+            0.017087968066334724, 0.09718678891658783
+          ],
+          'descriptor': {shape: [1, 1, 2, 3], dataType: 'float32'}
+        }
+      }
+    }
   }
 ];
 
-if (navigator.ml) {
-  softmaxTests.forEach((test) => {
-    webnn_conformance_test(buildAndExecuteGraph, getPrecisionTolerance, test);
-  });
-} else {
-  test(() => assert_implements(navigator.ml, 'missing navigator.ml'));
-}
+webnn_conformance_test(
+    softmaxTests, buildAndExecuteGraph, getPrecisionTolerance);

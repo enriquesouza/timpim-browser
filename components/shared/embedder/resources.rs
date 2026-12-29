@@ -3,55 +3,98 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::path::PathBuf;
-use std::sync::{LazyLock, RwLock};
+use std::sync::LazyLock;
 
-use cfg_if::cfg_if;
+use bytes::Bytes;
+#[doc(hidden)]
+pub use inventory as _inventory;
+use malloc_size_of::MallocSizeOf;
+use serde::{Deserialize, Serialize};
 
-static RES: LazyLock<RwLock<Option<Box<dyn ResourceReaderMethods + Sync + Send>>>> =
-    LazyLock::new(|| {
-        cfg_if! {
-            if #[cfg(any(servo_production, target_env = "ohos"))] {
-                RwLock::new(None)
-            } else {
-                // Static assert that this is really a non-production build, rather
-                // than a failure of the build script’s production check.
-                const _: () = assert!(cfg!(servo_do_not_use_in_production));
+/// A static reference to a ResourceReader
+///
+/// If you need to initialize the resource reader at runtime, use interior mutability.
+///
+/// # Examples
+///
+/// ```
+/// pub(crate) struct ResourceReaderImpl {
+///     resource_dir: OnceLock<PathBuf>,
+/// }
+/// static RESOURCE_READER: ResourceReaderImpl = ResourceReaderImpl {
+///     resource_dir: OnceLock::new(),
+/// };
+///
+/// servo::submit_resource_reader!(&RESOURCE_READER);
+///
+/// /// This can be called during initialization, e.g. after parsing commandline flags.
+/// pub(crate) fn set_resource_dir(resource_dir: PathBuf) {
+///     RESOURCE_READER.resource_dir.set(resource_dir).expect("Already initialized.")
+/// }
+/// impl ResourceReaderMethods for ResourceReaderImpl {
+///  //
+/// }
+/// ```
+pub type ResourceReader = &'static (dyn ResourceReaderMethods + Sync + Send);
 
-                RwLock::new(Some(resources_for_tests()))
-            }
+/// Register the [`ResourceReader`] implementation.
+///
+/// This should be added at most once in the whole project.
+/// In particular this means you should make sure to disable the (default)
+/// `baked-in-resources` feature of servo if you want to override the default reader.
+///
+/// # Examples
+///
+/// Put `submit_resource_reader` invocations **outside** any function body:
+/// ```
+/// servo_embedder_traits::submit_resource_reader!(my_resource_reader);
+/// ```
+#[macro_export]
+macro_rules! submit_resource_reader {
+    ($resource_reader:expr) => {
+        $crate::resources::_inventory::submit! {
+            $resource_reader as $crate::resources::ResourceReader
         }
-    });
-
-pub fn set(reader: Box<dyn ResourceReaderMethods + Sync + Send>) {
-    *RES.write().unwrap() = Some(reader);
+    };
 }
 
-pub fn read_bytes(res: Resource) -> Vec<u8> {
-    RES.read()
-        .unwrap()
-        .as_ref()
-        .expect("Resource reader not set.")
-        .read(res)
+// The embedder may register a resource reader via `submit_resource_reader!()`
+// Note: A weak symbol would perhaps be preferable, but that isn't available in stable rust yet.
+inventory::collect!(ResourceReader);
+
+static RESOURCE_READER: LazyLock<ResourceReader> = {
+    LazyLock::new(|| {
+        let mut resource_reader_iterator = inventory::iter::<ResourceReader>.into_iter();
+        let Some(resource_reader) = resource_reader_iterator.next() else {
+            panic!("No resource reader registered");
+        };
+        if resource_reader_iterator.next().is_some() {
+            log::error!(
+                "Multiple resource readers registered. Taking the first implementation \
+                (random, non deterministic order). This is a bug! Check usages of \
+                `submit_resource_reader!()`. Perhaps you meant to disable the default resource reader \
+                (selected by depending on the `servo-default-resources` crate) ?"
+            );
+        }
+        *resource_reader
+    })
+};
+
+pub fn read_bytes(res: Resource) -> ResourceBytes {
+    RESOURCE_READER.read(res)
 }
 
+/// Consider using [`read_bytes`] with `str::from_utf8` if you can use a `&str`.
 pub fn read_string(res: Resource) -> String {
-    String::from_utf8(read_bytes(res)).unwrap()
+    String::from_utf8(read_bytes(res).into_vec()).unwrap()
 }
 
 pub fn sandbox_access_files() -> Vec<PathBuf> {
-    RES.read()
-        .unwrap()
-        .as_ref()
-        .expect("Resource reader not set.")
-        .sandbox_access_files()
+    RESOURCE_READER.sandbox_access_files()
 }
 
 pub fn sandbox_access_files_dirs() -> Vec<PathBuf> {
-    RES.read()
-        .unwrap()
-        .as_ref()
-        .expect("Resource reader not set.")
-        .sandbox_access_files_dirs()
+    RESOURCE_READER.sandbox_access_files_dirs()
 }
 
 pub enum Resource {
@@ -79,31 +122,13 @@ pub enum Resource {
     /// The message can contain a placeholder `${reason}` for the error code.
     /// It can be empty but then nothing will be displayed when an internal error occurs.
     NetErrorHTML,
-    /// A CSS file to style the user agent stylesheet.
-    /// It can be empty but then there's simply no user agent stylesheet.
-    UserAgentCSS,
-    /// A CSS file to style the Servo browser.
-    /// It can be empty but several features might not work as expected.
-    ServoCSS,
-    /// A CSS file to style the presentational hints.
-    /// It can be empty but then presentational hints will not be styled.
-    PresentationalHintsCSS,
-    /// A CSS file to style the quirks mode.
-    /// It can be empty but then quirks mode will not be styled.
-    QuirksModeCSS,
     /// A placeholder image to display if we couldn't get the requested image.
     ///
-    /// ## Safety
+    /// ## Panic
     ///
-    /// Servo will crash if this is an invalid image. Check `resources/rippy.png` in Servo codebase to see what
-    /// a default rippy png should look like.
-    RippyPNG,
-    /// A CSS file to style the media controls.
-    /// It can be empty but then media controls will not be styled.
-    MediaControlsCSS,
-    /// A JS file to control the media controls.
-    /// It can be empty but then media controls will not work.
-    MediaControlsJS,
+    /// If the resource is not provided, servo will fallback to a baked in default (See resources/rippy.png).
+    /// However, if the image is provided but invalid, Servo will crash.
+    BrokenImageIcon,
     /// A placeholder HTML page to display when the code responsible for rendering a page panics and the original
     /// page can no longer be displayed.
     /// The message can contain a placeholder `${details}` for the error details.
@@ -115,6 +140,10 @@ pub enum Resource {
     DirectoryListingHTML,
     /// A HTML page that is used for the about:memory url.
     AboutMemoryHTML,
+    /// A HTML page to display a pretty printed view of a json document.
+    JsonViewerHTML,
+    /// RPC script for the Debugger API on behalf of devtools.
+    DebuggerJS,
     /// A HTML page used when loading an image as the top-level content.
     ImageDocumentHTML,
 }
@@ -124,86 +153,80 @@ impl Resource {
         match self {
             Resource::BluetoothBlocklist => "gatt_blocklist.txt",
             Resource::DomainList => "public_domains.txt",
-            Resource::HstsPreloadList => "hsts_preload.json",
+            Resource::HstsPreloadList => "hsts_preload.fstmap",
             Resource::BadCertHTML => "badcert.html",
             Resource::NetErrorHTML => "neterror.html",
-            Resource::UserAgentCSS => "user-agent.css",
-            Resource::ServoCSS => "servo.css",
-            Resource::PresentationalHintsCSS => "presentational-hints.css",
-            Resource::QuirksModeCSS => "quirks-mode.css",
-            Resource::RippyPNG => "rippy.png",
-            Resource::MediaControlsCSS => "media-controls.css",
-            Resource::MediaControlsJS => "media-controls.js",
+            Resource::BrokenImageIcon => "rippy.png",
             Resource::CrashHTML => "crash.html",
             Resource::DirectoryListingHTML => "directory-listing.html",
             Resource::AboutMemoryHTML => "about-memory.html",
+            Resource::DebuggerJS => "debugger.js",
+            Resource::JsonViewerHTML => "json-viewer.html",
             Resource::ImageDocumentHTML => "image-document.html",
         }
     }
 }
 
-pub trait ResourceReaderMethods {
-    fn read(&self, res: Resource) -> Vec<u8>;
-    fn sandbox_access_files(&self) -> Vec<PathBuf>;
-    fn sandbox_access_files_dirs(&self) -> Vec<PathBuf>;
+/// Struct for efficiently referencing bytes from [`ResourceReaderMethods`].
+/// Can be treated as `&[u8]`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ResourceBytes {
+    bytes: Bytes,
 }
 
-/// Bake all of our resources into this crate for tests, unless we are `cfg!(servo_production)`.
-///
-/// Local non-production embedder builds (e.g. servoshell) can still override these with [`set`].
-/// On OpenHarmony we never want to include files, since we ship all the files in the application
-/// bundle anyway.
-#[cfg(not(any(servo_production, target_env = "ohos")))]
-fn resources_for_tests() -> Box<dyn ResourceReaderMethods + Sync + Send> {
-    struct ResourceReader;
-    impl ResourceReaderMethods for ResourceReader {
-        fn sandbox_access_files(&self) -> Vec<PathBuf> {
-            vec![]
-        }
-        fn sandbox_access_files_dirs(&self) -> Vec<PathBuf> {
-            vec![]
-        }
-        fn read(&self, file: Resource) -> Vec<u8> {
-            match file {
-                Resource::BluetoothBlocklist => {
-                    &include_bytes!("../../../resources/gatt_blocklist.txt")[..]
-                },
-                Resource::DomainList => {
-                    &include_bytes!("../../../resources/public_domains.txt")[..]
-                },
-                Resource::HstsPreloadList => {
-                    &include_bytes!("../../../resources/hsts_preload.json")[..]
-                },
-                Resource::BadCertHTML => &include_bytes!("../../../resources/badcert.html")[..],
-                Resource::NetErrorHTML => &include_bytes!("../../../resources/neterror.html")[..],
-                Resource::UserAgentCSS => &include_bytes!("../../../resources/user-agent.css")[..],
-                Resource::ServoCSS => &include_bytes!("../../../resources/servo.css")[..],
-                Resource::PresentationalHintsCSS => {
-                    &include_bytes!("../../../resources/presentational-hints.css")[..]
-                },
-                Resource::QuirksModeCSS => {
-                    &include_bytes!("../../../resources/quirks-mode.css")[..]
-                },
-                Resource::RippyPNG => &include_bytes!("../../../resources/rippy.png")[..],
-                Resource::MediaControlsCSS => {
-                    &include_bytes!("../../../resources/media-controls.css")[..]
-                },
-                Resource::MediaControlsJS => {
-                    &include_bytes!("../../../resources/media-controls.js")[..]
-                },
-                Resource::CrashHTML => &include_bytes!("../../../resources/crash.html")[..],
-                Resource::DirectoryListingHTML => {
-                    &include_bytes!("../../../resources/directory-listing.html")[..]
-                },
-                Resource::AboutMemoryHTML => {
-                    &include_bytes!("../../../resources/about-memory.html")[..]
-                },
-                Resource::ImageDocumentHTML => {
-                    &include_bytes!("../../../resources/image-document.html")[..]
-                },
-            }
-            .to_owned()
+impl AsRef<[u8]> for ResourceBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl MallocSizeOf for ResourceBytes {
+    fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
+        self.bytes.size_of(ops)
+    }
+}
+
+impl ResourceBytes {
+    /// Construct from static. Does not allocate.
+    pub fn from_static(bytes: &'static [u8]) -> Self {
+        ResourceBytes {
+            bytes: Bytes::from_static(bytes),
         }
     }
-    Box::new(ResourceReader)
+
+    /// Construct from vec. Takes the allocation
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        ResourceBytes {
+            bytes: bytes.into(),
+        }
+    }
+
+    /// Construct from owner. Useful for mmap'ed files or similar. Takes the owner.
+    pub fn from_owner<T: AsRef<[u8]> + Send + Sync + 'static>(owner: T) -> Self {
+        ResourceBytes {
+            bytes: Bytes::from_owner(owner),
+        }
+    }
+
+    /// Returns the constructed bytes. This might involve a copy
+    pub fn into_vec(self) -> Vec<u8> {
+        self.bytes.into()
+    }
+}
+
+pub trait ResourceReaderMethods {
+    /// Read a named [`Resource`].
+    ///
+    /// The implementation must be functional in all Servo processes.
+    fn read(&self, res: Resource) -> ResourceBytes;
+    /// Files that should remain accessible after sandboxing the content process.
+    ///
+    /// If the resources are shipped as files, then the files should be listed here,
+    /// or the parent directory in [sandbox_access_files_dirs].
+    fn sandbox_access_files(&self) -> Vec<PathBuf>;
+    /// Directories that should remain accessible after sandboxing the content process.
+    ///
+    /// If resources are shipped as files, then the directory containing them be listed
+    /// here to ensure the content process can access the files.
+    fn sandbox_access_files_dirs(&self) -> Vec<PathBuf>;
 }

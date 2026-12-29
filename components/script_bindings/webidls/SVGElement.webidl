@@ -3,14 +3,12 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://svgwg.org/svg2-draft/types.html#InterfaceSVGElement
-[Exposed=Window, Pref="dom_svg_enabled"]
+[Exposed=Window]
 interface SVGElement : Element {
 
   //[SameObject] readonly attribute SVGAnimatedString className;
 
-  //[SameObject] readonly attribute DOMStringMap dataset;
-
-  //readonly attribute SVGSVGElement? ownerSVGElement;
+  readonly attribute SVGSVGElement? ownerSVGElement;
   //readonly attribute SVGElement? viewportElement;
 
   //attribute long tabIndex;
@@ -18,7 +16,7 @@ interface SVGElement : Element {
   //void blur();
 };
 
-//SVGElement includes GlobalEventHandlers;
+SVGElement includes GlobalEventHandlers;
 //SVGElement includes SVGElementInstance;
 SVGElement includes ElementCSSInlineStyle;
-SVGElement includes HTMLOrSVGElement;
+SVGElement includes HTMLOrSVGOrMathMLElement;

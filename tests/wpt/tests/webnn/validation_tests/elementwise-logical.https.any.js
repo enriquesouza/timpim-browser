@@ -30,6 +30,12 @@
 // META: variant=?op=logicalNot&device=cpu
 // META: variant=?op=logicalNot&device=gpu
 // META: variant=?op=logicalNot&device=npu
+// META: variant=?op=isNaN&device=cpu
+// META: variant=?op=isNaN&device=gpu
+// META: variant=?op=isNaN&device=npu
+// META: variant=?op=isInfinite&device=cpu
+// META: variant=?op=isInfinite&device=gpu
+// META: variant=?op=isInfinite&device=npu
 // META: script=../resources/utils_validation.js
 
 'use strict';
@@ -37,12 +43,40 @@
 const queryParams = new URLSearchParams(window.location.search);
 const operatorName = queryParams.get('op');
 
-if (operatorName === 'logicalNot') {
-  // The `logicalNot()` operator is unary.
+if (operatorName === 'logicalNot' ||
+  operatorName === 'isNaN' ||
+  operatorName === 'isInfinite') {
+  // The `logicalNot`, `isNaN` and `isInfinite` operators are unary.
   validateInputFromAnotherBuilder(operatorName);
 } else {
   const label = 'elementwise_logic_op';
   validateTwoInputsOfSameDataType(operatorName, label);
   validateTwoInputsFromMultipleBuilders(operatorName);
   validateTwoInputsBroadcastable(operatorName, label);
+}
+
+if (operatorName === 'logicalNot' || operatorName === 'isNaN' ||
+    operatorName === 'isInfinite') {
+  // Unary operators use operand key 'a'.
+  validateOperandRank(operatorName, 'a', (builder, a) => {
+    return builder[operatorName](a);
+  });
+} else {
+  // Binary operators: test that ranks below min / above max on either input
+  // throw TypeError.
+  validateOperandRankOutOfRange(operatorName, 'a', (builder, a) => {
+    const b =
+        builder.input('b', {dataType: a.dataType, shape: [kExampleDimSize]});
+    return builder[operatorName](a, b);
+  });
+  validateOperandRankOutOfRange(operatorName, 'b', (builder, b) => {
+    const a =
+        builder.input('a', {dataType: b.dataType, shape: [kExampleDimSize]});
+    return builder[operatorName](a, b);
+  });
+  // Accept every (a rank, b rank) pair where each rank is within its
+  // operand's rankRange from opSupportLimits.
+  validateTwoOperandsRankInRange(operatorName, 'a', 'b', (builder, a, b) => {
+    return builder[operatorName](a, b);
+  });
 }

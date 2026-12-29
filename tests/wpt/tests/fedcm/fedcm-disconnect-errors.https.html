@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <title>Federated Credential Management API disconnect() basic errors.</title>
+<meta name="pac" content="/fedcm/support/proxy.sub.pac">
 <link rel="help" href="https://fedidcg.github.io/FedCM">
 <script src="/resources/testharness.js"></script>
 <script src="/resources/testharnessreport.js"></script>
@@ -10,8 +11,6 @@
 
 <script type="module">
 import {fedcm_test,
-        mark_signed_in,
-        set_fedcm_cookie,
         fedcm_get_and_select_first_account,
         manifest_origin,
         request_options_with_mediation_required,
@@ -19,8 +18,6 @@ import {fedcm_test,
         disconnect_options} from './support/fedcm-helper.sub.js';
 
 fedcm_test(async t => {
-  await mark_signed_in();
-  await set_fedcm_cookie();
   // Get at least one connected account that can be disconnected.
   const cred = await fedcm_get_and_select_first_account(t,
       request_options_with_mediation_required());
@@ -41,8 +38,6 @@ fedcm/support/manifest.py`;
 }, "disconnect requires 3 parameters: configURL, clientId, and accountHint");
 
 fedcm_test(async t => {
-  await mark_signed_in();
-  await set_fedcm_cookie();
   // Get at least one connected account that can be disconnected.
   const cred = await fedcm_get_and_select_first_account(t,
       request_options_with_mediation_required());
@@ -55,8 +50,6 @@ fedcm_test(async t => {
 to the config file");
 
 fedcm_test(async t => {
-  await mark_signed_in();
-  await set_fedcm_cookie();
   // Get at least one connected account that can be disconnected.
   const cred = await fedcm_get_and_select_first_account(t,
       request_options_with_mediation_required());

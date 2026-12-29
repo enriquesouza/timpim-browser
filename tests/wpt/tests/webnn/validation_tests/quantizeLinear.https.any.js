@@ -18,18 +18,18 @@ const tests = [
   },
   {
     name:
-        '[quantizeLinear] Test scale\'s shape = [5] and zeroPoint\'s shape = [5] which is unidirectionally broadcastable to input\'s shape.',
+        '[quantizeLinear] Test scale\'s shape = [1, 1, 5] and zeroPoint\'s shape = [1, 1, 5] which is unidirectionally broadcastable to input\'s shape.',
     input: {dataType: 'float32', shape: [3, 2, 5]},
-    scale: {dataType: 'float32', shape: [5]},
-    zeroPoint: {dataType: 'int8', shape: [5]},
+    scale: {dataType: 'float32', shape: [1, 1, 5]},
+    zeroPoint: {dataType: 'int8', shape: [1, 1, 5]},
     output: {dataType: 'int8', shape: [3, 2, 5]},
   },
   {
     name:
-        '[quantizeLinear] Test scale\'s shape = [] and zeroPoint\'s shape = [] which is unidirectionally broadcastable to input\'s shape.',
+        '[quantizeLinear] Test scale\'s shape = [1, 1, 1] and zeroPoint\'s shape = [1, 1, 1] which is unidirectionally broadcastable to input\'s shape.',
     input: {dataType: 'float32', shape: [3, 2, 5]},
-    scale: {dataType: 'float32', shape: []},
-    zeroPoint: {dataType: 'int8', shape: []},
+    scale: {dataType: 'float32', shape: [1, 1, 1]},
+    zeroPoint: {dataType: 'int8', shape: [1, 1, 1]},
     output: {dataType: 'int8', shape: [3, 2, 5]},
   },
   {
@@ -39,6 +39,13 @@ const tests = [
     scale: {dataType: 'float32', shape: [2, 2, 1]},
     zeroPoint: {dataType: 'int8', shape: [2, 2, 1]},
     output: {dataType: 'int8', shape: [6, 4, 5]},
+  },
+  {
+    name:
+        '[quantizeLinear] Throw if the scale rank is not equal to input rank.',
+    input: {dataType: 'float32', shape: [3, 2, 5]},
+    scale: {dataType: 'float32', shape: [5]},
+    zeroPoint: {dataType: 'int8', shape: [5]},
   },
   {
     name:
@@ -144,3 +151,18 @@ multi_builder_test(async (t, builder, otherBuilder) => {
       TypeError,
       () => builder.quantizeLinear(input, scale, zeroPointFromOtherBuilder));
 }, '[quantizeLinear] throw if zeroPoint is from another builder');
+
+const buildQuantizeLinear = (builder, input) => {
+  const rank = input.shape.length;
+  const shape = Array(rank).fill(kExampleDimSize);
+  const scale = builder.input('scale', {dataType: input.dataType, shape});
+  const zeroPointDataTypeInfo = pickSupportedDataTypeInfo(
+      context.opSupportLimits().quantizeLinear.zeroPoint);
+  if (!zeroPointDataTypeInfo)
+    return null;  // zeroPoint can't be created on this backend; skip.
+  const zeroPoint =
+      buildInputOperand(builder, 'zeroPoint', zeroPointDataTypeInfo, shape);
+  return builder.quantizeLinear(input, scale, zeroPoint);
+};
+
+validateOperandRank('quantizeLinear', 'input', buildQuantizeLinear);

@@ -39,7 +39,6 @@
   .label { color: black; font-weight: bold; }
 </style>
 
-<body onload="checkLayout('.test');">
 <div class="wrapper">
   <div class="test" style="align-content: start" title="start">
     <div class="in-flow" data-offset-y="15"></div>
@@ -67,28 +66,6 @@
     <div class="in-flow" data-offset-y="41"></div>
     <div class="in-flow">
       <span class="label">END</span>
-      <span class="abspos" data-offset-y="26">ABS</span>
-      <span class="relpos" data-offset-y="26">REL</span>
-      <div class="overflow">OVERFLOW</div>
-    </div>
-  </div>
-</div>
-<div class="wrapper">
-  <div class="test" style="align-content: baseline" title="baseline">
-    <div class="in-flow" data-offset-y="15"></div>
-    <div class="in-flow">
-      <span class="label">BASELINE</span>
-      <span class="abspos" data-offset-y="0">ABS</span>
-      <span class="relpos" data-offset-y="0">REL</span>
-      <div class="overflow">OVERFLOW</div>
-    </div>
-  </div>
-</div>
-<div class="wrapper">
-  <div class="test" style="align-content: last baseline" title="last baseline">
-    <div class="in-flow" data-offset-y="41"></div>
-    <div class="in-flow">
-      <span class="label">LAST BASELINE</span>
       <span class="abspos" data-offset-y="26">ABS</span>
       <span class="relpos" data-offset-y="26">REL</span>
       <div class="overflow">OVERFLOW</div>
@@ -230,4 +207,8 @@
 
 <p>
   <button onclick="document.querySelector('style[title]').textContent = 'html { font-size: 12px; }'">Show Text</button>
-</body>
+</p>
+
+<script>
+document.fonts.ready.then(() => checkLayout(".test"));
+</script>

@@ -6,19 +6,28 @@
 //! <http://tools.ietf.org/html/rfc6265>
 
 use std::borrow::ToOwned;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 
-use cookie::Cookie;
-use net_traits::CookieSource;
-use net_traits::pub_domains::is_pub_domain;
+use cookie::{Cookie, SameSite};
+use log::{Level, debug, log_enabled};
+use malloc_size_of_derive::MallocSizeOf;
+use net_traits::pub_domains::{is_pub_domain, reg_suffix};
+use net_traits::{CookieSource, ends_with_ignore_ascii_case};
+use nom::branch::alt;
+use nom::bytes::complete::{tag, tag_no_case, take, take_while_m_n};
+use nom::combinator::{opt, recognize, value};
+use nom::multi::{many0, many1, separated_list1};
+use nom::sequence::{delimited, preceded, terminated};
+use nom::{IResult, Parser};
 use serde::{Deserialize, Serialize};
 use servo_url::ServoUrl;
+use time::{Date, Duration, Month, OffsetDateTime, Time};
 
 /// A stored cookie that wraps the definition in cookie-rs. This is used to implement
 /// various behaviours defined in the spec that rely on an associated request URL,
 /// which cookie-rs and hyper's header parsing do not support.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct ServoCookie {
     #[serde(
         deserialize_with = "hyper_serde::deserialize",
@@ -34,11 +43,31 @@ pub struct ServoCookie {
 
 impl ServoCookie {
     pub fn from_cookie_string(
-        cookie_str: String,
+        cookie_str: &str,
         request: &ServoUrl,
         source: CookieSource,
     ) -> Option<ServoCookie> {
-        let cookie = Cookie::parse(cookie_str).ok()?;
+        let mut cookie = Cookie::parse(cookie_str.to_owned()).ok()?;
+
+        // Cookie::parse uses RFC 2616 <http://tools.ietf.org/html/rfc2616#section-3.3.1> to parse
+        // cookie expiry date. If it fails to parse the expiry date, try to parse again with
+        // less strict algorithm from RFC6265.
+        // TODO: We can remove this code and the ServoCookie::parse_date function if cookie-rs
+        // library fixes this upstream.
+        if cookie.expires_datetime().is_none() {
+            let expiry_date_str = cookie_str
+                .split(';')
+                .filter_map(|key_value| {
+                    key_value
+                        .find('=')
+                        .map(|i| (key_value[..i].trim(), key_value[(i + 1)..].trim()))
+                })
+                .find_map(|(key, value)| key.eq_ignore_ascii_case("expires").then_some(value));
+            if let Some(date_str) = expiry_date_str {
+                cookie.set_expires(Self::parse_date(date_str));
+            }
+        }
+
         ServoCookie::new_wrapped(cookie, request, source)
     }
 
@@ -56,18 +85,36 @@ impl ServoCookie {
             // 1. Set the cookie's persistent-flag to true.
             persistent = true;
 
+            // The user agent MUST limit the maximum value of the Max-Age attribute.
+            // The limit SHOULD NOT be greater than 400 days (34560000 seconds) in the future.
+            // While the spec allows negative max_ages, we currently do not support these and clamp them to zero.
+            let clamped_max_age = max_age
+                .min(Duration::seconds(34_560_000))
+                .max(Duration::ZERO);
+
             // 2. Set the cookie's expiry-time to attribute-value of the last
             // attribute in the cookie-attribute-list with an attribute-name of "Max-Age".
-            expiry_time = Some(SystemTime::now() + max_age);
+            expiry_time = Some(SystemTime::now() + clamped_max_age);
+            cookie.set_max_age(clamped_max_age);
+            // cookie-rs doesn't seem to mirror the max-age value to expiry and vice versa so we do explicitly
+            cookie.set_expires(Some(OffsetDateTime::now_utc() + clamped_max_age));
         }
         // Otherwise, if the cookie-attribute-list contains an attribute with an attribute-name of "Expires":
         else if let Some(date_time) = cookie.expires_datetime() {
             // 1. Set the cookie's persistent-flag to true.
             persistent = true;
 
+            // The user agent MUST limit the maximum value of the Expires attribute.
+            // The limit SHOULD NOT be greater than 400 days (34560000 seconds) in the future.
+            let clamped_date_time =
+                date_time.min(OffsetDateTime::now_utc() + Duration::seconds(34_560_000));
+
             // 2. Set the cookie's expiry-time to attribute-value of the last attribute in the
             // cookie-attribute-list with an attribute-name of "Expires".
-            expiry_time = Some(date_time.into());
+            expiry_time = Some(clamped_date_time.into());
+            cookie.set_expires(Some(clamped_date_time));
+            // cookie-rs doesn't seem to mirror the max-age value to expiry and vice versa so we do explicitly
+            cookie.set_max_age(Some(clamped_date_time - OffsetDateTime::now_utc()));
         }
         //  Otherwise:
         else {
@@ -78,14 +125,16 @@ impl ServoCookie {
             expiry_time = None;
         }
 
-        let url_host = request.host_str().unwrap_or("").to_owned();
+        let url_host = request.host_str().unwrap_or("");
 
         // Step 7. If the cookie-attribute-list contains an attribute with an attribute-name of "Domain":
         let mut domain = if let Some(domain) = cookie.domain() {
             // 1. Let the domain-attribute be the attribute-value of the last attribute in the
             // cookie-attribute-list [..]
             // NOTE: This is done by the cookie crate
-            domain.to_owned()
+            // <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#name-the-domain-attribute-2>
+            // requires the cookie-domain to be converted to lower case.
+            domain.to_ascii_lowercase()
         }
         // Otherwise:
         else {
@@ -116,7 +165,7 @@ impl ServoCookie {
         let host_only;
         if !domain.is_empty() {
             // 1. If the canonicalized request-host does not domain-match the domain-attribute:
-            if !ServoCookie::domain_match(&url_host, &domain) {
+            if !ServoCookie::domain_match(url_host, &domain) {
                 // 1. Abort these steps and ignore the cookie entirely.
                 return None;
             } else {
@@ -133,7 +182,7 @@ impl ServoCookie {
             host_only = true;
 
             // 2. Set the cookie's domain to the canonicalized request-host.
-            cookie.set_domain(url_host);
+            cookie.set_domain(url_host.to_owned());
         };
 
         // Step 11. If the cookie-attribute-list contains an attribute with an attribute-name of "Path",
@@ -176,7 +225,26 @@ impl ServoCookie {
 
         // TODO: Step 16, Ignore cookies from insecure request uris based on existing cookies
 
-        // TODO: Steps 17-19, same-site-flag
+        // Step 17. If the cookie-attribute-list contains an attribute with an attribute-name of
+        // "SameSite", set the cookie's same-site-flag to the attribute-value of the last
+        // attribute in the cookie-attribute-list with an attribute-name of "SameSite".
+        // NOTE: This is done by the cookie crate: `cookie.same_site()` yields "Strict"
+        // (strict-dominant: an explicit attribute always wins), "Lax" or "None" for an explicit
+        // attribute, and `None` (in the Option sense) otherwise, which stands for the
+        // "Default" flag of the storage model. The "Default" flag follows the same rules as
+        // "Lax" (lax-by-default); see `same_site_applies`.
+
+        // TODO: Step 18. Ignore cookies that are not received same-site: a cookie whose
+        // same-site-flag is not "None" is ignored when received from a "non-HTTP" API whose
+        // document's site for cookies is not same-site with the top-level origin, or from a
+        // request that is neither same-site nor a top-level navigation. This needs the
+        // site-for-cookies context of the request, which is not threaded through to this layer.
+
+        // Step 19. If the cookie's same-site-flag is "None" and the cookie's secure-only-flag is
+        // false, abort these steps and ignore the cookie entirely.
+        if cookie.same_site() == Some(SameSite::None) && !secure_only {
+            return None;
+        }
 
         // Step 20. If the cookie-name begins with a case-insensitive match for the string "__Secure-",
         // abort these steps and ignore the cookie entirely unless the cookie's secure-only-flag is true.
@@ -206,7 +274,6 @@ impl ServoCookie {
 
             // 3. The cookie-attribute-list contains an attribute with an attribute-name of "Path",
             // and the cookie's path is /.
-            #[allow(clippy::nonminimal_bool)]
             if !has_path_specified || !cookie.path().is_some_and(|path| path == "/") {
                 return None;
             }
@@ -283,11 +350,8 @@ impl ServoCookie {
 
     /// <http://tools.ietf.org/html/rfc6265#section-5.1.3>
     pub fn domain_match(string: &str, domain_string: &str) -> bool {
-        let string = &string.to_lowercase();
-        let domain_string = &domain_string.to_lowercase();
-
-        string == domain_string ||
-            (string.ends_with(domain_string) &&
+        string.eq_ignore_ascii_case(domain_string) ||
+            (ends_with_ignore_ascii_case(string, domain_string) &&
                 string.as_bytes()[string.len() - domain_string.len() - 1] == b'.' &&
                 string.parse::<Ipv4Addr>().is_err() &&
                 string.parse::<Ipv6Addr>().is_err())
@@ -295,30 +359,384 @@ impl ServoCookie {
 
     /// <http://tools.ietf.org/html/rfc6265#section-5.4> step 1
     pub fn appropriate_for_url(&self, url: &ServoUrl, source: CookieSource) -> bool {
+        if log_enabled!(Level::Debug) {
+            debug!(
+                " === SENT COOKIE : {} {} {:?} {:?}",
+                self.cookie.name(),
+                self.cookie.value(),
+                self.cookie.domain(),
+                self.cookie.path()
+            );
+        }
+
         let domain = url.host_str();
+        // Either: The cookie's host-only-flag is true and the canonicalized host of the
+        // retrieval's URI is identical to the cookie's domain
+        // Or: The cookie's host-only-flag is false and the canonicalized host of the
+        // retrieval's URI domain-matches the cookie's domain
         if self.host_only {
             if self.cookie.domain() != domain {
                 return false;
             }
-        } else if let (Some(domain), Some(cookie_domain)) = (domain, &self.cookie.domain()) {
-            if !ServoCookie::domain_match(domain, cookie_domain) {
-                return false;
-            }
+        } else if let (Some(domain), Some(cookie_domain)) = (domain, &self.cookie.domain()) &&
+            !ServoCookie::domain_match(domain, cookie_domain)
+        {
+            return false;
         }
 
-        if let Some(cookie_path) = self.cookie.path() {
-            if !ServoCookie::path_match(url.path(), cookie_path) {
-                return false;
-            }
+        // The retrieval's URI's path path-matches the cookie's path.
+        if let Some(cookie_path) = self.cookie.path() &&
+            !ServoCookie::path_match(url.path(), cookie_path)
+        {
+            return false;
         }
 
+        // If the cookie's secure-only-flag is true, then the retrieval's URI must denote a "secure" connection
         if self.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
             return false;
         }
+
+        // If the cookie's http-only-flag is true, then exclude the cookie if the retrieval's type is "non-HTTP"
         if self.cookie.http_only().unwrap_or(false) && source == CookieSource::NonHTTP {
             return false;
         }
 
+        // Exclude the cookie if its same-site-flag does not allow this retrieval
+        // (RFC 6265bis, retrieval algorithm). The retrieval's HTTP method and whether it
+        // targets the active browsing context or a top-level traversable are not threaded
+        // through to this layer yet, so they are treated conservatively as unsafe and
+        // non-top-level.
+        if !self.same_site_applies(url, source, None, false) {
+            return false;
+        }
+        // TOOD: Apply Partitioning checks
+
         true
+    }
+
+    /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#name-retrieval-step>
+    ///
+    /// Returns false if the cookie's same-site-flag excludes it from this retrieval:
+    /// "Strict" cookies are only sent same-site; "Lax" (and "Default") cookies are also sent
+    /// for cross-site HTTP retrievals that use a "safe" method and target the active browsing
+    /// context or a top-level traversable; "None" cookies are always sent.
+    ///
+    /// `method` is the retrieval's HTTP method, if known, and `is_top_level_navigation` whether
+    /// the retrieval targets the active browsing context or a top-level traversable. Callers
+    /// without this context should pass `None` and `false`, which is the conservative choice:
+    /// the "Lax" cross-site exception is then never taken.
+    ///
+    /// The same-site status of the retrieval is computed by comparing the site (registrable
+    /// domain, eTLD+1) of the retrieval's URI with the cookie's site. The full algorithm
+    /// instead compares the site for cookies of the request's client with the retrieval URI's
+    /// origin; that context is not threaded through to this layer yet.
+    pub fn same_site_applies(
+        &self,
+        url: &ServoUrl,
+        source: CookieSource,
+        method: Option<&str>,
+        is_top_level_navigation: bool,
+    ) -> bool {
+        let same_site = self.cookie.same_site();
+
+        // SameSite="None" cookies are not subject to the same-site exclusion. They can only
+        // have been stored with the secure-only-flag set (see the creation steps above).
+        if same_site == Some(SameSite::None) {
+            return true;
+        }
+
+        // If the retrieval's URI is same-site with the cookie, the cookie is not subject to
+        // the same-site exclusion.
+        if ServoCookie::same_site_hosts(
+            url.host_str().unwrap_or(""),
+            self.cookie.domain().unwrap_or_default(),
+        ) {
+            return true;
+        }
+
+        // The retrieval is cross-site: "Strict" and "Default" cookies are always excluded,
+        // while a "Lax" cookie is only allowed for a "safe" HTTP method targeting the active
+        // browsing context or a top-level traversable. A cookie without a same-site-flag
+        // (e.g. one persisted before the flag was computed) stands for the "Default" flag and
+        // follows the same rules as "Lax".
+        source == CookieSource::HTTP &&
+            is_top_level_navigation &&
+            ServoCookie::is_safe_method(method) &&
+            same_site != Some(SameSite::Strict)
+    }
+
+    /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#section-2.3>
+    /// The "safe" HTTP methods: GET, HEAD, OPTIONS, TRACE.
+    fn is_safe_method(method: Option<&str>) -> bool {
+        method.is_some_and(|method| matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE"))
+    }
+
+    /// Returns true if `host_a` and `host_b` belong to the same site: for domain hosts the
+    /// comparison uses their registrable domain (eTLD+1), IP address hosts have to be equal.
+    fn same_site_hosts(host_a: &str, host_b: &str) -> bool {
+        ServoCookie::site_host(host_a) == ServoCookie::site_host(host_b)
+    }
+
+    /// The host used for same-site comparisons: the registrable domain (eTLD+1) of a domain
+    /// host, or the address itself for an IP address host. Mirrors `reg_host` in
+    /// `cookie_storage.rs`.
+    fn site_host(host: &str) -> String {
+        let host_for_ip_parse = host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host);
+        if let Ok(address) = host_for_ip_parse.parse::<IpAddr>() {
+            return address.to_string();
+        }
+        reg_suffix(host).to_lowercase()
+    }
+
+    /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-20.html#name-dates>
+    pub fn parse_date(string: &str) -> Option<OffsetDateTime> {
+        let string_in_bytes = string.as_bytes();
+
+        // Helper closures
+        let parse_ascii_u8 =
+            |bytes: &[u8]| -> Option<u8> { std::str::from_utf8(bytes).ok()?.parse::<u8>().ok() };
+        let parse_ascii_i32 =
+            |bytes: &[u8]| -> Option<i32> { std::str::from_utf8(bytes).ok()?.parse::<i32>().ok() };
+
+        // Step 1. Using the grammar below, divide the cookie-date into date-tokens.
+        // *OCTET
+        let any_octets = |input| Ok(("".as_bytes(), input));
+        // delimiter = %x09 / %x20-2F / %x3B-40 / %x5B-60 / %x7B-7E
+        let delimiter: fn(&[u8]) -> IResult<&[u8], u8> = |input| {
+            let (input, bytes) = take(1usize)(input)?;
+            if matches!(bytes[0], 0x09 | 0x20..=0x2F | 0x3B..=0x40 | 0x5B..=0x60 | 0x7B..=0x7E) {
+                Ok((input, bytes[0]))
+            } else {
+                Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::Verify,
+                )))
+            }
+        };
+        // non-delimiter = %x00-08 / %x0A-1F / DIGIT / ":" / ALPHA / %x7F-FF
+        let non_delimiter: fn(&[u8]) -> IResult<&[u8], u8> = |input| {
+            let (input, bytes) = take(1usize)(input)?;
+            if matches!(bytes[0],
+                0x00..=0x08 | 0x0A..=0x1F | b'0'..=b'9' | b':' | b'A'..=b'Z' | b'a'..=b'z' | 0x7F..=0xFF)
+            {
+                Ok((input, bytes[0]))
+            } else {
+                Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::Verify,
+                )))
+            }
+        };
+        // non-digit = %x00-2F / %x3A-FF
+        let non_digit: fn(&[u8]) -> IResult<&[u8], u8> = |input| {
+            let (input, bytes) = take(1usize)(input)?;
+            if matches!(bytes[0], 0x00..=0x2F | 0x3A..=0xFF) {
+                Ok((input, bytes[0]))
+            } else {
+                Err(nom::Err::Error(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::Verify,
+                )))
+            }
+        };
+        // time-field = 1*2DIGIT
+        let time_field =
+            |input| take_while_m_n(1, 2, |byte: u8| byte.is_ascii_digit()).parse(input);
+        // hms-time = time-field ":" time-field ":" time-field
+        let hms_time = |input| {
+            (
+                time_field,
+                preceded(tag(":"), time_field),
+                preceded(tag(":"), time_field),
+            )
+                .parse(input)
+        };
+        // time = hms-time [ non-digit *OCTET ]
+        let time = |input| terminated(hms_time, opt((non_digit, any_octets))).parse(input);
+        // year = 2*4DIGIT [ non-digit *OCTET ]
+        let year = |input| {
+            terminated(
+                take_while_m_n(2, 4, |byte: u8| byte.is_ascii_digit()),
+                opt((non_digit, any_octets)),
+            )
+            .parse(input)
+        };
+        // month = ( "jan" / "feb" / "mar" / "apr" /
+        //           "may" / "jun" / "jul" / "aug" /
+        //           "sep" / "oct" / "nov" / "dec" ) *OCTET
+        let month = |input| {
+            terminated(
+                alt((
+                    value(Month::January, tag_no_case("jan")),
+                    value(Month::February, tag_no_case("feb")),
+                    value(Month::March, tag_no_case("mar")),
+                    value(Month::April, tag_no_case("apr")),
+                    value(Month::May, tag_no_case("may")),
+                    value(Month::June, tag_no_case("jun")),
+                    value(Month::July, tag_no_case("jul")),
+                    value(Month::August, tag_no_case("aug")),
+                    value(Month::September, tag_no_case("sep")),
+                    value(Month::October, tag_no_case("oct")),
+                    value(Month::November, tag_no_case("nov")),
+                    value(Month::December, tag_no_case("dec")),
+                )),
+                any_octets,
+            )
+            .parse(input)
+        };
+        // day-of-month = 1*2DIGIT [ non-digit *OCTET ]
+        let day_of_month = |input| {
+            terminated(
+                take_while_m_n(1, 2, |byte: u8| byte.is_ascii_digit()),
+                opt((non_digit, any_octets)),
+            )
+            .parse(input)
+        };
+        // date-token = 1*non-delimiter
+        let date_token = |input| recognize(many1(non_delimiter)).parse(input);
+        // date-token-list = date-token *( 1*delimiter date-token )
+        let date_token_list = |input| separated_list1(delimiter, date_token).parse(input);
+        // cookie-date = *delimiter date-token-list *delimiter
+        let cookie_date =
+            |input| delimited(many0(delimiter), date_token_list, many0(delimiter)).parse(input);
+
+        // Step 2. Process each date-token sequentially in the order the date-tokens appear in the cookie-date:
+        let mut time_value: Option<(u8, u8, u8)> = None; // Also represents found-time flag.
+        let mut day_of_month_value: Option<u8> = None; // Also represents found-day-of-month flag.
+        let mut month_value: Option<Month> = None; // Also represents found-month flag.
+        let mut year_value: Option<i32> = None; // Also represents found-year flag.
+
+        let (_, date_tokens) = cookie_date(string_in_bytes).ok()?;
+        for date_token in date_tokens {
+            // Step 2.1. If the found-time flag is not set and the token matches the time production,
+            if time_value.is_none() &&
+                let Ok((_, result)) = time(date_token)
+            {
+                // set the found-time flag and set the hour-value, minute-value, and
+                // second-value to the numbers denoted by the digits in the date-token,
+                // respectively.
+                if let (Some(hour), Some(minute), Some(second)) = (
+                    parse_ascii_u8(result.0),
+                    parse_ascii_u8(result.1),
+                    parse_ascii_u8(result.2),
+                ) {
+                    time_value = Some((hour, minute, second));
+                }
+                // Skip the remaining sub-steps and continue to the next date-token.
+                continue;
+            }
+
+            // Step 2.2. If the found-day-of-month flag is not set and the date-token matches the
+            // day-of-month production,
+            if day_of_month_value.is_none() &&
+                let Ok((_, result)) = day_of_month(date_token)
+            {
+                // set the found-day-of-month flag and set the day-of-month-value to the number
+                // denoted by the date-token.
+                day_of_month_value = parse_ascii_u8(result);
+                // Skip the remaining sub-steps and continue to the next date-token.
+                continue;
+            }
+
+            // Step 2.3. If the found-month flag is not set and the date-token matches the month production,
+            if month_value.is_none() &&
+                let Ok((_, result)) = month(date_token)
+            {
+                // set the found-month flag and set the month-value to the month denoted by the date-token.
+                month_value = Some(result);
+                // Skip the remaining sub-steps and continue to the next date-token.
+                continue;
+            }
+
+            // Step 2.4. If the found-year flag is not set and the date-token matches the year production,
+            if year_value.is_none() &&
+                let Ok((_, result)) = year(date_token)
+            {
+                // set the found-year flag and set the year-value to the number denoted by the date-token.
+                year_value = parse_ascii_i32(result);
+                // Skip the remaining sub-steps and continue to the next date-token.
+                continue;
+            }
+        }
+
+        // Step 3. If the year-value is greater than or equal to 70 and less than or equal to 99,
+        // increment the year-value by 1900.
+        if let Some(value) = year_value &&
+            (70..=99).contains(&value)
+        {
+            year_value = Some(value + 1900);
+        }
+
+        // Step 4. If the year-value is greater than or equal to 0 and less than or equal to 69,
+        // increment the year-value by 2000.
+        if let Some(value) = year_value &&
+            (0..=69).contains(&value)
+        {
+            year_value = Some(value + 2000);
+        }
+
+        // Step 5. Abort these steps and fail to parse the cookie-date if:
+        // * at least one of the found-day-of-month, found-month, found-year, or found-time flags is not set,
+        if day_of_month_value.is_none() ||
+            month_value.is_none() ||
+            year_value.is_none() ||
+            time_value.is_none()
+        {
+            return None;
+        }
+        // * the day-of-month-value is less than 1 or greater than 31,
+        if let Some(value) = day_of_month_value &&
+            !(1..=31).contains(&value)
+        {
+            return None;
+        }
+        // * the year-value is less than 1601,
+        if let Some(value) = year_value &&
+            value < 1601
+        {
+            return None;
+        }
+        // * the hour-value is greater than 23,
+        // * the minute-value is greater than 59, or
+        // * the second-value is greater than 59.
+        if let Some((hour_value, minute_value, second_value)) = time_value &&
+            (hour_value > 23 || minute_value > 59 || second_value > 59)
+        {
+            return None;
+        }
+
+        // Step 6. Let the parsed-cookie-date be the date whose day-of-month, month, year, hour,
+        // minute, and second (in UTC) are the day-of-month-value, the month-value, the year-value,
+        // the hour-value, the minute-value, and the second-value, respectively. If no such date
+        // exists, abort these steps and fail to parse the cookie-date.
+        let parsed_cookie_date = OffsetDateTime::new_utc(
+            Date::from_calendar_date(
+                year_value.unwrap(),
+                month_value.unwrap(),
+                day_of_month_value.unwrap(),
+            )
+            .ok()?,
+            Time::from_hms(
+                time_value.unwrap().0,
+                time_value.unwrap().1,
+                time_value.unwrap().2,
+            )
+            .ok()?,
+        );
+
+        // Step 7. Return the parsed-cookie-date as the result of this algorithm.
+        Some(parsed_cookie_date)
+    }
+
+    /// Returns true if the slice only contains bytes that are safe to use in cookie strings.
+    /// Rejects 0x7f, and values < 0x1f except 0x09
+    /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#section-5.6-6>
+    pub fn is_valid_name_or_value(bytes: &[u8]) -> bool {
+        !bytes
+            .iter()
+            .any(|c| *c == 0x7f || (*c <= 0x1f && *c != 0x09))
     }
 }

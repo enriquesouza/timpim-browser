@@ -49,6 +49,12 @@
   }, "Initially snapped to #snapped1, scroll-state() styling #target1")
 
   promise_test(async t => {
+    t.add_cleanup(async () => {
+      await new test_driver.Actions()
+        .addPointer("pointer1", "touch")
+        .pointerUp()
+        .send();
+    });
     await new test_driver.Actions()
         .addPointer("pointer1", "touch")
         .pointerMove(0, 200, {origin: "viewport"})
@@ -57,6 +63,7 @@
         .pointerMove(0, 0, {origin: "viewport"})
         .pause(50)
         .send();
+    await waitForAnimationFrames(2);
     assert_equals(changeTarget, snapped1, "snapchange has not been called for #snapped2");
     assert_equals(changingTarget, snapped2, "snapchanging has been called for #snapped2");
     assert_equals(getComputedStyle(target1).getPropertyValue("--snapped"), "",

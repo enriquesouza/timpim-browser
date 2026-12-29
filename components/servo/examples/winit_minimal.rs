@@ -1,20 +1,21 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
- * License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::error::Error;
 use std::rc::Rc;
 
-use compositing::windowing::{AnimationState, EmbedderMethods, WindowMethods};
-use euclid::{Point2D, Scale, Size2D};
-use servo::{RenderingContext, Servo, TouchEventType, WebView, WindowRenderingContext};
-use servo_geometry::DeviceIndependentPixel;
+use euclid::{Scale, Size2D};
+use servo::{
+    InputEvent, Modifiers, RenderingContext, Servo, ServoBuilder, WebView, WebViewBuilder,
+    WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
+};
 use tracing::warn;
 use url::Url;
-use webrender_api::ScrollLocation;
-use webrender_api::units::{DeviceIntPoint, DevicePixel, LayoutVector2D};
+use webrender_api::units::{DevicePixel, DevicePoint};
 use winit::application::ApplicationHandler;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::PhysicalSize;
 use winit::event::{MouseScrollDelta, WindowEvent};
 use winit::event_loop::EventLoop;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -29,19 +30,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .build()
         .expect("Failed to create EventLoop");
     let mut app = App::new(&event_loop);
-    event_loop.run_app(&mut app)?;
-
-    if let App::Running(state) = app {
-        if let Some(state) = Rc::into_inner(state) {
-            state.servo.deinit();
-        }
-    }
-
-    Ok(())
+    Ok(event_loop.run_app(&mut app)?)
 }
 
 struct AppState {
-    window_delegate: Rc<WindowDelegate>,
+    window: Window,
     servo: Servo,
     rendering_context: Rc<WindowRenderingContext>,
     webviews: RefCell<Vec<WebView>>,
@@ -49,16 +42,7 @@ struct AppState {
 
 impl ::servo::WebViewDelegate for AppState {
     fn notify_new_frame_ready(&self, _: WebView) {
-        self.window_delegate.window.request_redraw();
-    }
-
-    fn request_open_auxiliary_webview(&self, parent_webview: WebView) -> Option<WebView> {
-        let webview = self.servo.new_auxiliary_webview();
-        webview.set_delegate(parent_webview.delegate());
-        webview.focus();
-        webview.raise_to_top(true);
-        self.webviews.borrow_mut().push(webview.clone());
-        Some(webview)
+        self.window.request_redraw();
     }
 }
 
@@ -88,24 +72,16 @@ impl ApplicationHandler<WakerEvent> for App {
                 WindowRenderingContext::new(display_handle, window_handle, window.inner_size())
                     .expect("Could not create RenderingContext for window."),
             );
-            let window_delegate = Rc::new(WindowDelegate::new(window));
 
             let _ = rendering_context.make_current();
 
-            let servo = Servo::new(
-                Default::default(),
-                Default::default(),
-                rendering_context.clone(),
-                Box::new(EmbedderDelegate {
-                    waker: waker.clone(),
-                }),
-                window_delegate.clone(),
-                Default::default(),
-            );
+            let servo = ServoBuilder::default()
+                .event_loop_waker(Box::new(waker.clone()))
+                .build();
             servo.setup_logging();
 
             let app_state = Rc::new(AppState {
-                window_delegate,
+                window,
                 servo,
                 rendering_context,
                 webviews: Default::default(),
@@ -115,10 +91,12 @@ impl ApplicationHandler<WakerEvent> for App {
             let url = Url::parse("https://demo.servo.org/experiments/twgl-tunnel/")
                 .expect("Guaranteed by argument");
 
-            let webview = app_state.servo.new_webview(url);
-            webview.set_delegate(app_state.clone());
-            webview.focus();
-            webview.raise_to_top(true);
+            let webview =
+                WebViewBuilder::new(&app_state.servo, app_state.rendering_context.clone())
+                    .url(url)
+                    .hidpi_scale_factor(Scale::new(app_state.window.scale_factor() as f32))
+                    .delegate(app_state.clone())
+                    .build();
 
             app_state.webviews.borrow_mut().push(webview);
             *self = Self::Running(app_state);
@@ -154,60 +132,37 @@ impl ApplicationHandler<WakerEvent> for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 if let Self::Running(state) = self {
                     if let Some(webview) = state.webviews.borrow().last() {
-                        let moved_by = match delta {
-                            MouseScrollDelta::LineDelta(horizontal, vertical) => {
-                                LayoutVector2D::new(20. * horizontal, 20. * vertical)
+                        let (delta_x, delta_y, mode) = match delta {
+                            MouseScrollDelta::LineDelta(dx, dy) => {
+                                ((dx * 76.0) as f64, (dy * 76.0) as f64, WheelMode::DeltaLine)
                             },
-                            MouseScrollDelta::PixelDelta(pos) => {
-                                LayoutVector2D::new(pos.x as f32, pos.y as f32)
+                            MouseScrollDelta::PixelDelta(delta) => {
+                                (delta.x, delta.y, WheelMode::DeltaPixel)
                             },
                         };
-                        webview.notify_scroll_event(
-                            ScrollLocation::Delta(moved_by),
-                            DeviceIntPoint::new(10, 10),
-                            TouchEventType::Down,
-                        );
-                    }
-                }
-            },
-            WindowEvent::KeyboardInput { event, .. } => {
-                // When pressing 'q' close the latest WebView, then show the next most recently
-                // opened view or quit when none are left.
-                if event.logical_key.to_text() == Some("q") {
-                    if let Self::Running(state) = self {
-                        let _ = state.webviews.borrow_mut().pop();
-                        match state.webviews.borrow().last() {
-                            Some(last) => last.show(true),
-                            None => event_loop.exit(),
-                        }
+
+                        webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                            WheelDelta {
+                                x: delta_x,
+                                y: delta_y,
+                                z: 0.0,
+                                mode,
+                            },
+                            DevicePoint::default().into(),
+                            Modifiers::default(),
+                        )));
                     }
                 }
             },
             WindowEvent::Resized(new_size) => {
                 if let Self::Running(state) = self {
                     if let Some(webview) = state.webviews.borrow().last() {
-                        let mut rect = webview.rect();
-                        rect.set_size(winit_size_to_euclid_size(new_size).to_f32());
-                        webview.move_resize(rect);
                         webview.resize(new_size);
                     }
                 }
             },
             _ => (),
         }
-    }
-}
-
-struct EmbedderDelegate {
-    waker: Waker,
-}
-
-impl EmbedderMethods for EmbedderDelegate {
-    // FIXME: rust-analyzer “Implement missing members” autocompletes this as
-    // webxr_api::MainThreadWaker, which is not available when building without
-    // libservo/webxr, and even if it was, it would fail to compile with E0053.
-    fn create_event_loop_waker(&mut self) -> Box<dyn embedder_traits::EventLoopWaker> {
-        Box::new(self.waker.clone())
     }
 }
 
@@ -234,34 +189,6 @@ impl embedder_traits::EventLoopWaker for Waker {
     }
 }
 
-struct WindowDelegate {
-    window: Window,
-    animation_state: Cell<AnimationState>,
-}
-
-impl WindowDelegate {
-    fn new(window: Window) -> Self {
-        Self {
-            window,
-            animation_state: Cell::new(AnimationState::Idle),
-        }
-    }
-}
-
-impl WindowMethods for WindowDelegate {
-    fn hidpi_factor(&self) -> Scale<f32, DeviceIndependentPixel, DevicePixel> {
-        Scale::new(self.window.scale_factor() as f32)
-    }
-
-    fn set_animation_state(&self, state: compositing::windowing::AnimationState) {
-        self.animation_state.set(state);
-    }
-}
-
 pub fn winit_size_to_euclid_size<T>(size: PhysicalSize<T>) -> Size2D<T, DevicePixel> {
     Size2D::new(size.width, size.height)
-}
-
-pub fn winit_position_to_euclid_point<T>(position: PhysicalPosition<T>) -> Point2D<T, DevicePixel> {
-    Point2D::new(position.x, position.y)
 }

@@ -120,6 +120,8 @@ def main(request, response):
   for report in new_reports:
     report[u"metadata"] = {
       u"content_type": isomorphic_decode(request.headers[b"Content-Type"]),
+      u"referer": isomorphic_decode(request.headers[b"Referer"])
+                  if b"Referer" in request.headers else None,
     }
 
   with request.server.stash.lock:
@@ -140,4 +142,8 @@ def main(request, response):
     request.server.stash.put(key=count_key, value=count)
 
   # Return acknowledgement report.
-  return [(b"Content-Type", b"text/plain")], b"Recorded report " + request.body
+  response_headers = [(b"Content-Type", b"text/plain")]
+  # Keep the same as preflight to not send CORS header for www2
+  if b"www2" not in request.headers[b"Origin"]:
+    response_headers.append((b"Access-Control-Allow-Origin", b"*"))
+  return response_headers, b"Recorded report " + request.body

@@ -6,7 +6,7 @@
  * https://www.w3.org/TR/trusted-types/#trusted-type-policy-factory
  */
 
-[Exposed=(Window,Worker), Pref="dom_trusted_types_enabled"]
+[Exposed=(Window,Worker)]
 interface TrustedTypePolicyFactory {
     [Throws]
     TrustedTypePolicy createPolicy(
@@ -32,7 +32,11 @@ dictionary TrustedTypePolicyOptions {
    CreateHTMLCallback createHTML;
    CreateScriptCallback createScript;
    CreateScriptURLCallback createScriptURL;
+   CreateParserOptionsCallback createParserOptions;
 };
 callback CreateHTMLCallback = DOMString? (DOMString input, any... arguments);
 callback CreateScriptCallback = DOMString? (DOMString input, any... arguments);
 callback CreateScriptURLCallback = USVString? (DOMString input, any... arguments);
+callback CreateParserOptionsCallback = SetHTMLUnsafeOptions? (SetHTMLUnsafeOptions options, any... arguments);
+
+typedef (TrustedHTML or TrustedScript or TrustedScriptURL) TrustedType;

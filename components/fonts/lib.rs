@@ -6,62 +6,49 @@
 
 mod font;
 mod font_context;
+pub mod font_feature_values;
 mod font_store;
-mod font_template;
 mod glyph;
-#[allow(unsafe_code)]
-pub mod platform;
-mod shaper;
+#[expect(unsafe_code)]
+pub mod platform; // Public because integration tests need this
+mod shapers;
 mod system_font_service;
+mod system_font_service_proxy;
 
-use std::sync::Arc;
-
-pub use font::*;
-pub use font_context::*;
-pub use font_store::*;
-pub use font_template::*;
-pub use glyph::*;
-use ipc_channel::ipc::IpcSharedMemory;
-pub use platform::LocalFontIdentifier;
-pub use shaper::*;
-pub use system_font_service::*;
+// These items are not meant to be part of the public API but are used for integration tests
+pub use font::{
+    BaselineSet, Font, FontFamilyDescriptor, FontGroup, FontMetrics, FontRef, FontSearchScope,
+    LAST_RESORT_GLYPH_ADVANCE, PlatformFontMethods, ShapingFlags, ShapingOptions, TypographicMode,
+};
+pub use font_context::{
+    CspViolationHandler, FinishedWebFontLoad, FontContext, FontContextWebFontMethods,
+    NetworkTimingHandler, WebFontDocumentContext,
+};
+pub use font_store::FontTemplates;
+pub use fonts_traits::*;
+pub use glyph::{GlyphInfo, ShapedText, ShapedTextSlice, ShapedTextSlicer, TrailingWhiteSpace};
+use icu_locale_core::subtags::Language;
+use malloc_size_of_derive::MallocSizeOf;
+pub use platform::font_list::fallback_font_families;
+pub(crate) use shapers::*;
+pub use system_font_service::SystemFontService;
+pub use system_font_service_proxy::SystemFontServiceProxy;
 use unicode_properties::{EmojiStatus, UnicodeEmoji, emoji};
-
-/// A data structure to store data for fonts. Data is stored internally in an
-/// [`IpcSharedMemory`] handle, so that it can be send without serialization
-/// across IPC channels.
-#[derive(Clone)]
-pub struct FontData(pub(crate) Arc<IpcSharedMemory>);
-
-impl FontData {
-    pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self(Arc::new(IpcSharedMemory::from_bytes(bytes)))
-    }
-
-    pub(crate) fn as_ipc_shared_memory(&self) -> Arc<IpcSharedMemory> {
-        self.0.clone()
-    }
-}
-
-impl AsRef<[u8]> for FontData {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
 
 /// Whether or not font fallback selection prefers the emoji or text representation
 /// of a character. If `None` then either presentation is acceptable.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum EmojiPresentationPreference {
+#[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+pub(crate) enum EmojiPresentationPreference {
     None,
     Text,
     Emoji,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct FallbackFontSelectionOptions {
-    pub character: char,
-    pub presentation_preference: EmojiPresentationPreference,
+    pub(crate) character: char,
+    pub(crate) presentation_preference: EmojiPresentationPreference,
+    pub(crate) language: Language,
 }
 
 impl Default for FallbackFontSelectionOptions {
@@ -69,12 +56,13 @@ impl Default for FallbackFontSelectionOptions {
         Self {
             character: ' ',
             presentation_preference: EmojiPresentationPreference::None,
+            language: Language::UNKNOWN,
         }
     }
 }
 
 impl FallbackFontSelectionOptions {
-    pub fn new(character: char, next_character: Option<char>) -> Self {
+    pub fn new(character: char, next_character: Option<char>, language: Language) -> Self {
         let presentation_preference = match next_character {
             Some(next_character) if emoji::is_emoji_presentation_selector(next_character) => {
                 EmojiPresentationPreference::Emoji
@@ -102,6 +90,7 @@ impl FallbackFontSelectionOptions {
         Self {
             character,
             presentation_preference,
+            language,
         }
     }
 }

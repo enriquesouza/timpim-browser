@@ -9,6 +9,7 @@ use std::marker::PhantomData;
 use std::mem;
 use std::ops::{Deref, DerefMut};
 
+use atomic_refcell::AtomicRefCell;
 use crossbeam_channel::Sender;
 use html5ever::interface::{Tracer as HtmlTracer, TreeSink};
 use html5ever::tokenizer::{TokenSink, Tokenizer};
@@ -20,7 +21,8 @@ use js::jsapi::{GCTraceKindToAscii, Heap, JSObject, JSTracer, TraceKind};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use parking_lot::RwLock;
 use servo_arc::Arc as ServoArc;
-use smallvec::SmallVec;
+use servo_base::text::{Utf8CodeUnits, Utf16CodeUnits};
+use smallvec::{Array, SmallVec};
 use style::author_styles::AuthorStyles;
 use style::stylesheet_set::{AuthorStylesheetSet, DocumentStylesheetSet};
 use tendril::TendrilSink;
@@ -35,14 +37,18 @@ use xml5ever::tree_builder::{Tracer as XmlTracer, XmlTreeBuilder};
 use crate::JSTraceable;
 use crate::error::Error;
 use crate::reflector::Reflector;
-use crate::str::{DOMString, USVString};
+use crate::str::USVString;
+use crate::tasks::TaskBox;
 
 /// Trace the `JSObject` held by `reflector`.
 ///
 /// # Safety
 /// tracer must point to a valid, non-null JS tracer.
-#[cfg_attr(crown, allow(crown::unrooted_must_root))]
-pub unsafe fn trace_reflector(tracer: *mut JSTracer, description: &str, reflector: &Reflector) {
+pub unsafe fn trace_reflector<T>(
+    tracer: *mut JSTracer,
+    description: &str,
+    reflector: &Reflector<T>,
+) {
     trace!("tracing reflector {}", description);
     unsafe { trace_object(tracer, description, reflector.rootable()) }
 }
@@ -71,7 +77,7 @@ pub(crate) unsafe fn trace_object(
 macro_rules! unsafe_no_jsmanaged_fields(
     ($($ty:ty),+) => (
         $(
-            #[allow(unsafe_code)]
+            #[expect(unsafe_code)]
             unsafe impl crate::JSTraceable for $ty {
                 #[inline]
                 unsafe fn trace(&self, _: *mut ::js::jsapi::JSTracer) {
@@ -82,9 +88,9 @@ macro_rules! unsafe_no_jsmanaged_fields(
     );
 );
 
-unsafe_no_jsmanaged_fields!(DOMString);
 unsafe_no_jsmanaged_fields!(USVString);
 unsafe_no_jsmanaged_fields!(Error);
+unsafe_no_jsmanaged_fields!(Box<dyn TaskBox>);
 
 /// A trait to allow tracing only DOM sub-objects.
 ///
@@ -106,14 +112,14 @@ pub unsafe trait CustomTraceable {
 unsafe impl<T: CustomTraceable> CustomTraceable for Box<T> {
     #[inline]
     unsafe fn trace(&self, trc: *mut JSTracer) {
-        (**self).trace(trc);
+        unsafe { (**self).trace(trc) };
     }
 }
 
 unsafe impl<T: JSTraceable> CustomTraceable for OnceCell<T> {
     unsafe fn trace(&self, tracer: *mut JSTracer) {
         if let Some(value) = self.get() {
-            value.trace(tracer)
+            unsafe { value.trace(tracer) }
         }
     }
 }
@@ -124,13 +130,19 @@ unsafe impl<T> CustomTraceable for Sender<T> {
 
 unsafe impl<T: JSTraceable> CustomTraceable for ServoArc<T> {
     unsafe fn trace(&self, trc: *mut JSTracer) {
-        (**self).trace(trc)
+        unsafe { (**self).trace(trc) }
     }
 }
 
 unsafe impl<T: JSTraceable> CustomTraceable for RwLock<T> {
     unsafe fn trace(&self, trc: *mut JSTracer) {
-        self.read().trace(trc)
+        unsafe { self.read().trace(trc) }
+    }
+}
+
+unsafe impl<T: JSTraceable> CustomTraceable for AtomicRefCell<T> {
+    unsafe fn trace(&self, trc: *mut JSTracer) {
+        unsafe { self.borrow().trace(trc) }
     }
 }
 
@@ -138,18 +150,18 @@ unsafe impl<T: JSTraceable + Eq + Hash> CustomTraceable for indexmap::IndexSet<T
     #[inline]
     unsafe fn trace(&self, trc: *mut JSTracer) {
         for e in self.iter() {
-            e.trace(trc);
+            unsafe { e.trace(trc) };
         }
     }
 }
 
 // XXXManishearth Check if the following three are optimized to no-ops
 // if e.trace() is a no-op (e.g it is an unsafe_no_jsmanaged_fields type)
-unsafe impl<T: JSTraceable + 'static> CustomTraceable for SmallVec<[T; 1]> {
+unsafe impl<T: JSTraceable + 'static, const N: usize> CustomTraceable for SmallVec<[T; N]> {
     #[inline]
     unsafe fn trace(&self, trc: *mut JSTracer) {
         for e in self.iter() {
-            e.trace(trc);
+            unsafe { e.trace(trc) };
         }
     }
 }
@@ -163,8 +175,8 @@ where
     #[inline]
     unsafe fn trace(&self, trc: *mut JSTracer) {
         for (k, v) in self {
-            k.trace(trc);
-            v.trace(trc);
+            unsafe { k.trace(trc) };
+            unsafe { v.trace(trc) };
         }
     }
 }
@@ -175,7 +187,7 @@ where
 {
     unsafe fn trace(&self, tracer: *mut JSTracer) {
         for (s, _origin) in self.iter() {
-            s.trace(tracer)
+            unsafe { s.trace(tracer) };
         }
     }
 }
@@ -186,7 +198,7 @@ where
 {
     unsafe fn trace(&self, tracer: *mut JSTracer) {
         for s in self.iter() {
-            s.trace(tracer)
+            unsafe { s.trace(tracer) };
         }
     }
 }
@@ -196,7 +208,7 @@ where
     S: JSTraceable + ::style::stylesheets::StylesheetInDocument + PartialEq + 'static,
 {
     unsafe fn trace(&self, tracer: *mut JSTracer) {
-        self.stylesheets.trace(tracer)
+        unsafe { self.stylesheets.trace(tracer) };
     }
 }
 
@@ -205,7 +217,7 @@ where
     Sink: JSTraceable + TendrilSink<UTF8>,
 {
     unsafe fn trace(&self, tracer: *mut JSTracer) {
-        self.inner_sink().trace(tracer);
+        unsafe { self.inner_sink().trace(tracer) };
     }
 }
 
@@ -228,15 +240,17 @@ where
             ref ring,
             ref little,
         } = *self;
-        wrist.trace(trc);
-        thumb_metacarpal.trace(trc);
-        thumb_phalanx_proximal.trace(trc);
-        thumb_phalanx_distal.trace(trc);
-        thumb_phalanx_tip.trace(trc);
-        index.trace(trc);
-        middle.trace(trc);
-        ring.trace(trc);
-        little.trace(trc);
+        unsafe {
+            wrist.trace(trc);
+            thumb_metacarpal.trace(trc);
+            thumb_phalanx_proximal.trace(trc);
+            thumb_phalanx_distal.trace(trc);
+            thumb_phalanx_tip.trace(trc);
+            index.trace(trc);
+            middle.trace(trc);
+            ring.trace(trc);
+            little.trace(trc);
+        }
     }
 }
 
@@ -255,11 +269,13 @@ where
             ref phalanx_distal,
             ref phalanx_tip,
         } = *self;
-        metacarpal.trace(trc);
-        phalanx_proximal.trace(trc);
-        phalanx_intermediate.trace(trc);
-        phalanx_distal.trace(trc);
-        phalanx_tip.trace(trc);
+        unsafe {
+            metacarpal.trace(trc);
+            phalanx_proximal.trace(trc);
+            phalanx_intermediate.trace(trc);
+            phalanx_distal.trace(trc);
+            phalanx_tip.trace(trc);
+        }
     }
 }
 
@@ -272,7 +288,6 @@ unsafe impl<Handle: JSTraceable + Clone, Sink: TreeSink<Handle = Handle> + JSTra
 
         impl<Handle: JSTraceable> HtmlTracer for Tracer<Handle> {
             type Handle = Handle;
-            #[cfg_attr(crown, allow(crown::unrooted_must_root))]
             fn trace_handle(&self, node: &Handle) {
                 unsafe {
                     node.trace(self.0);
@@ -281,20 +296,20 @@ unsafe impl<Handle: JSTraceable + Clone, Sink: TreeSink<Handle = Handle> + JSTra
         }
 
         self.trace_handles(&tracer);
-        self.sink.trace(trc);
+        unsafe { self.sink.trace(trc) };
     }
 }
 
-#[allow(unsafe_code)]
+#[expect(unsafe_code)]
 unsafe impl<Handle: JSTraceable + Clone, Sink: TokenSink<Handle = Handle> + CustomTraceable>
     CustomTraceable for Tokenizer<Sink>
 {
     unsafe fn trace(&self, trc: *mut JSTracer) {
-        self.sink.trace(trc);
+        unsafe { self.sink.trace(trc) };
     }
 }
 
-#[allow(unsafe_code)]
+#[expect(unsafe_code)]
 unsafe impl<Handle: JSTraceable + Clone, Sink: JSTraceable + XmlTreeSink<Handle = Handle>>
     CustomTraceable for XmlTokenizer<XmlTreeBuilder<Handle, Sink>>
 {
@@ -304,7 +319,6 @@ unsafe impl<Handle: JSTraceable + Clone, Sink: JSTraceable + XmlTreeSink<Handle 
 
         impl<Handle: JSTraceable> XmlTracer for Tracer<Handle> {
             type Handle = Handle;
-            #[cfg_attr(crown, allow(crown::unrooted_must_root))]
             fn trace_handle(&self, node: &Handle) {
                 unsafe {
                     node.trace(self.0);
@@ -314,22 +328,25 @@ unsafe impl<Handle: JSTraceable + Clone, Sink: JSTraceable + XmlTreeSink<Handle 
 
         let tree_builder = &self.sink;
         tree_builder.trace_handles(&tracer);
-        tree_builder.sink.trace(trc);
+        unsafe { tree_builder.sink.trace(trc) };
     }
 }
 
-/// Roots any JSTraceable thing
+/// Roots any JSTraceable thing, at the cost of wrapping it in a Box.
+/// Unlike the rooted! macro, the resulting RootedTraceableBox can be safely moved.
+/// RootedTraceableBox is slower to create and drop than roots created by rooted!, due to the extra
+/// allocations involved.
 ///
 /// If you have a valid DomObject, use DomRoot.
-/// If you have GC things like *mut JSObject or JSVal, use rooted!.
+/// If you have GC things like *mut JSObject or JSVal, or anything implementing Rootable, use rooted!.
 /// If you have an arbitrary number of DomObjects to root, use rooted_vec!.
-/// If you know what you're doing, use this.
+/// If your needs are not covered by the previous options, use RootedTraceableBox.
 #[cfg_attr(crown, crown::unrooted_must_root_lint::allow_unrooted_interior)]
 pub struct RootedTraceableBox<T: JSTraceable + 'static>(js::gc::RootedTraceableBox<T>);
 
 unsafe impl<T: JSTraceable + 'static> JSTraceable for RootedTraceableBox<T> {
     unsafe fn trace(&self, tracer: *mut JSTracer) {
-        self.0.trace(tracer);
+        unsafe { self.0.trace(tracer) };
     }
 }
 
@@ -343,6 +360,14 @@ impl<T: JSTraceable + 'static> RootedTraceableBox<T> {
     pub fn from_box(boxed_traceable: Box<T>) -> RootedTraceableBox<T> {
         Self(js::gc::RootedTraceableBox::from_box(boxed_traceable))
     }
+
+    pub fn into_box(self) -> Box<T> {
+        self.0.into_box()
+    }
+
+    pub fn into_inner(self) -> T {
+        *self.into_box()
+    }
 }
 
 impl<T> RootedTraceableBox<Heap<T>>
@@ -350,7 +375,7 @@ where
     Heap<T>: JSTraceable + 'static,
     T: GCMethods + Copy,
 {
-    pub fn handle(&self) -> Handle<T> {
+    pub fn handle(&self) -> Handle<'_, T> {
         self.0.handle()
     }
 }
@@ -404,7 +429,7 @@ impl<T> From<T> for NoTrace<T> {
     }
 }
 
-#[allow(unsafe_code)]
+#[expect(unsafe_code)]
 unsafe impl<T> JSTraceable for NoTrace<T> {
     #[inline]
     unsafe fn trace(&self, _: *mut ::js::jsapi::JSTracer) {}
@@ -413,5 +438,60 @@ unsafe impl<T> JSTraceable for NoTrace<T> {
 impl<T: MallocSizeOf> MallocSizeOf for NoTrace<T> {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         self.0.size_of(ops)
+    }
+}
+
+unsafe impl CustomTraceable for Utf8CodeUnits {
+    #[inline]
+    unsafe fn trace(&self, _: *mut JSTracer) {}
+}
+
+unsafe impl CustomTraceable for Utf16CodeUnits {
+    #[inline]
+    unsafe fn trace(&self, _: *mut JSTracer) {}
+}
+
+unsafe impl<T: CustomTraceable> CustomTraceable for Option<T> {
+    #[inline]
+    unsafe fn trace(&self, tracer: *mut JSTracer) {
+        unsafe {
+            self.as_ref().inspect(|value| value.trace(tracer));
+        }
+    }
+}
+
+/// A newtype wrapper for [`SmallVec`] that allows tracing its contents. This allows creating
+/// [`SmallVec`]s of unrooted nodes on the stack that are contained within a containing
+/// [`RootedTraceableBox`].
+pub struct TraceableSmallVec<A: Array>(SmallVec<A>);
+
+impl<A: Array> Default for TraceableSmallVec<A> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<A: Array> Deref for TraceableSmallVec<A> {
+    type Target = SmallVec<A>;
+    fn deref(&self) -> &SmallVec<A> {
+        &self.0
+    }
+}
+
+impl<A: Array> DerefMut for TraceableSmallVec<A> {
+    fn deref_mut(&mut self) -> &mut SmallVec<A> {
+        &mut self.0
+    }
+}
+
+unsafe impl<A: Array> js::rust::Trace for TraceableSmallVec<A>
+where
+    A::Item: JSTraceable,
+{
+    #[inline]
+    unsafe fn trace(&self, tracer: *mut JSTracer) {
+        for value in self.0.iter() {
+            unsafe { value.trace(tracer) };
+        }
     }
 }

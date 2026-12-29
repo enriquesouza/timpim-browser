@@ -5,45 +5,45 @@
 //! Trait representing the concept of [transferable objects]
 //! (<https://html.spec.whatwg.org/multipage/#transferable-objects>).
 
-use std::collections::HashMap;
-use std::num::NonZeroU32;
+use std::hash::Hash;
 
-use base::id::PipelineNamespaceId;
+use rustc_hash::FxHashMap;
+use script_bindings::reflector::DomObject;
+use script_bindings::structuredclone::{MarkedAsTransferableInIdl, StructuredData};
+use servo_base::id::NamespaceIndex;
 
-use crate::dom::bindings::reflector::DomObject;
+use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::root::DomRoot;
-use crate::dom::bindings::structuredclone::{StructuredData, StructuredDataReader};
 use crate::dom::globalscope::GlobalScope;
 
-pub(crate) trait IdFromComponents
+pub(crate) trait Transferable: DomObject + MarkedAsTransferableInIdl
 where
     Self: Sized,
 {
-    fn from(namespace_id: PipelineNamespaceId, index: NonZeroU32) -> Self;
-}
-
-pub(crate) trait ExtractComponents {
-    fn components(&self) -> (PipelineNamespaceId, NonZeroU32);
-}
-
-pub(crate) trait Transferable: DomObject
-where
-    Self: Sized,
-{
-    type Id: Eq + std::hash::Hash + Copy + IdFromComponents + ExtractComponents;
+    type Index: Copy + Eq + Hash;
     type Data;
 
     fn can_transfer(&self) -> bool {
         true
     }
 
-    fn transfer(&self) -> Result<(Self::Id, Self::Data), ()>;
+    /// <https://html.spec.whatwg.org/multipage/#transfer-steps>
+    fn transfer(
+        &self,
+        cx: &mut js::context::JSContext,
+    ) -> Fallible<(NamespaceIndex<Self::Index>, Self::Data)>;
+
+    /// <https://html.spec.whatwg.org/multipage/#transfer-receiving-steps>
     fn transfer_receive(
+        cx: &mut js::context::JSContext,
         owner: &GlobalScope,
-        id: Self::Id,
+        id: NamespaceIndex<Self::Index>,
         serialized: Self::Data,
     ) -> Result<DomRoot<Self>, ()>;
 
-    fn serialized_storage(data: StructuredData<'_>) -> &mut Option<HashMap<Self::Id, Self::Data>>;
-    fn deserialized_storage(reader: &mut StructuredDataReader) -> &mut Option<Vec<DomRoot<Self>>>;
+    fn serialized_storage<'a>(
+        data: StructuredData<'a, '_>,
+    ) -> &'a mut Option<FxHashMap<NamespaceIndex<Self::Index>, Self::Data>>;
 }
+
+pub(crate) fn assert_transferable<T: Transferable>() {}

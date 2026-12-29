@@ -81,6 +81,26 @@ class EditorTestUtils {
     return this.sendKey(kArrowRight, modifier);
   }
 
+  sendMoveWordLeftKey(modifier) {
+    const kArrowLeft = "\uE012";
+    return this.sendKey(
+      kArrowLeft,
+      this.window.navigator.platform.includes("Mac")
+        ? this.kAlt
+        : this.kControl
+    );
+  }
+
+  sendMoveWordRightKey(modifier) {
+    const kArrowRight = "\uE014";
+    return this.sendKey(
+      kArrowRight,
+      this.window.navigator.platform.includes("Mac")
+        ? this.kAlt
+        : this.kControl
+    );
+  }
+
   sendHomeKey(modifier) {
     const kHome = "\uE011";
     return this.sendKey(kHome, modifier);
@@ -130,6 +150,24 @@ class EditorTestUtils {
         ? this.kMeta
         : this.kControl
     );
+  }
+
+  sendUndoShortcutKey() {
+    return this.sendKey(
+      "z",
+      this.window.navigator.platform.includes("Mac")
+        ? this.kMeta
+        : this.kControl
+    );
+  }
+
+  sendRedoShortcutKey() {
+    const accel = this.window.navigator.platform.includes("Mac") ? this.kMeta : this.kControl;
+    let actions = new this.window.test_driver.Actions();
+    actions = actions.keyDown(accel).keyDown(this.kShift);
+    actions = actions.keyDown("z").keyUp("z");
+    actions = actions.keyUp(accel).keyUp(this.kShift);
+    return actions.send();
   }
 
   sendPasteAsPlaintextShortcutKey() {
@@ -548,5 +586,8 @@ class EditorTestUtils {
         }) - (${EditorTestUtils.getNodeDescription(range.endContainer)}, ${range.endOffset})`;
   }
 
+  static waitForRender() {
+    return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  }
 
 }

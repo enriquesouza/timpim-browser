@@ -3,13 +3,22 @@
 
 "use strict"
 
+const sameOrigin =
+  'https://{{host}}:{{ports[https][0]}}';
+const subdomainOrigin =
+  'https://{{hosts[][www2]}}:{{ports[https][0]}}';
+const crossSiteOrigin =
+  'https://{{hosts[alt][]}}:{{ports[https][0]}}';
+const subdomainCrossSiteOrigin =
+  'https://{{hosts[alt][www2]}}:{{ports[https][0]}}';
+
 /**
  * Constructs a url for an intermediate "bounce" hop which represents a tracker.
  * @param {string} cacheHelper - Unique uuid for this test
  * @param {*} options - URL generation options.
- * @param {boolean} [options.second_origin = true] - whether domain should be a different origin
+ * @param {boolean} [options.crossSite = false] - whether domain should be a different site
  * @param {boolean} [options.subdomain = false] - whether the domain should start with
- *        a different subdomain
+ *        a different subdomain to make a request cross origin
  * @param {boolean} [options.cache = false] - whether the resource should be cacheable
  * @param {(null|'cache'|'all')} [options.clear] - whether to send the
  *        Clear-Site-Data header.
@@ -22,24 +31,23 @@
  */
 function getUrl(cacheHelper, {
     subdomain = false,
-    secondOrigin = false,
+    crossSite = false,
     cache = false,
     clear = null,
     clearFirst = null,
     response = "single_html",
     iframe = null,
 }) {
-    let url = "https://";
-    if (subdomain && secondOrigin) {
-        url += "{{hosts[alt][www2]}}";
-    } else if (subdomain) { // && !second_origin
-        url += "{{hosts[][www2]}}";
-    } else if (secondOrigin) { // && !subdomain
-        url += "{{hosts[alt][]}}";
-    } else { // !second_origin && !subdomain
-        url += "{{hosts[][]}}";
+    let url;
+    if (subdomain && crossSite) {
+        url = subdomainCrossSiteOrigin;
+    } else if (subdomain) { // && !crossSite
+        url = subdomainOrigin;
+    } else if (crossSite) { // && !subdomain
+        url = crossSiteOrigin;
+    } else { // !crossSite && !subdomain
+        url = sameOrigin;
     }
-    url += ":{{ports[https][1]}}";
     url += "/clear-site-data/support/clear-site-data-cache.py";
     url = new URL(url);
     let params = new URLSearchParams();
@@ -68,8 +76,8 @@ function getUrl(cacheHelper, {
  * @param {string} firstUuid - uuid returned by first url
  * @param {array[string]} testUrls - array of all urls that should be visited
  * @param {integer} curIdx - index in testUrls that is visited in the current function call
- * @param {function assert_not_equal|assert_equal} assert - function that gets passed first and last
- *        uuid and determines the success of the test case
+ * @param {function assert_not_equals|assert_equals} assert - whether the first and last uuid are
+ *        expected to be equal (resource served from cache) or different (cache was cleared)
  * @param {function} resolve - function to call when test case is complete
  * @param {*} options - URL generation options.
  */
@@ -84,12 +92,22 @@ function openTestPageHelper(test, firstUuid, testUrls, curIdx, assert, resolve) 
             openTestPageHelper(test, firstUuid, testUrls, curIdx + 1, assert, resolve);
         } else {
             // Last Step
-            assert(firstUuid, curUuid);
+            // The values are random on every server response (uuid4 strings,
+            // random image dimensions). Don't include them in the assertion,
+            // otherwise the failure message differs on every run. Only report
+            // whether the two values were equal.
+            const equal = firstUuid === curUuid;
+            if (assert === assert_equals) {
+                assert_true(equal, "first and last value should be equal (served from cache)");
+            } else {
+                assert_false(equal, "first and last value should differ (cache was cleared)");
+            }
             resolve();
         }
     }), {once: true});
 
-    window.open(testUrls[curIdx]);
+    const win = window.open(testUrls[curIdx]);
+    test.add_cleanup(() => win?.close());
 }
 
 // Here's the set-up for this test: Step 1 and Step 2 are repeated for each param in params
@@ -129,5 +147,50 @@ function testCacheClear(test, params, assert) {
     return new Promise(resolve => {
         openTestPageHelper(test, null, testUrls, 0, assert, resolve)
     });
+}
+
+// The tests are built on top of the back-forward-cache test harness.
+// Here is the steps for the tests:
+// 1. Open a new window and navigate to a test URL.
+// 2. Navigate the window to a second page.
+// 3. Trigger the clear-site-data header either by window.open() or loading an
+//    iframe from the second page.
+// 4. Navigate back to the first page.
+// 5. Assert that the first page is or is not cached.
+
+function runBfCacheClearTest(params, description) {
+  runBfcacheTest(
+    {
+      targetOrigin: sameOrigin,
+      scripts: ["/clear-site-data/support/clear-cache-helper.sub.js"],
+      funcBeforeBackNavigation: async (getUrlParams, mode) => {
+
+        const cacheHelper = self.crypto.randomUUID();
+        const testUrl = getUrl(cacheHelper, getUrlParams);
+
+        let clearingPromise;
+        if (mode === "window") {
+          clearingPromise = new Promise(resolve => {
+            window.addEventListener("message", resolve, {once: true});
+            window.open(testUrl);
+          });
+        } else if (mode === "iframe") {
+          clearingPromise = new Promise(resolve => {
+            const iframe = document.createElement("iframe");
+            iframe.src = testUrl;
+            document.body.appendChild(iframe);
+            iframe.onload = resolve;
+          });
+        } else {
+          throw new Error("Unsupported mode");
+        }
+
+        await clearingPromise;
+      },
+      argsBeforeBackNavigation: [params.getUrlParams, params.mode],
+      ...params,
+    },
+    description
+  );
 }
 

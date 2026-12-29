@@ -7,8 +7,8 @@
 interface HTMLScriptElement : HTMLElement {
   [HTMLConstructor] constructor();
 
-  [CEReactions]
-           attribute USVString src;
+  [CEReactions, SetterThrows]
+           attribute (TrustedScriptURL or USVString) src;
   [CEReactions]
            attribute DOMString type;
   [CEReactions]
@@ -19,14 +19,24 @@ interface HTMLScriptElement : HTMLElement {
            attribute boolean async;
   [CEReactions]
            attribute boolean defer;
+  [SameObject, PutForwards=value]
+           readonly attribute DOMTokenList blocking;
   [CEReactions]
            attribute DOMString? crossOrigin;
-  [CEReactions, Pure]
-           attribute DOMString text;
+  [CEReactions, SetterThrows]
+           attribute (TrustedScript or DOMString) innerText;
+  [CEReactions, Pure, SetterThrows]
+           attribute (TrustedScript or DOMString) text;
+  [CEReactions, SetterThrows]
+           attribute (TrustedScript or DOMString)? textContent;
   [CEReactions]
            attribute DOMString integrity;
   [CEReactions]
+           attribute DOMString fetchPriority;
+  [CEReactions]
            attribute DOMString referrerPolicy;
+
+  static boolean supports(DOMString type);
 
   // also has obsolete members
 };
