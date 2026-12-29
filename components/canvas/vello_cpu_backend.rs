@@ -607,8 +607,23 @@ fn paint(style: FillOrStrokeStyle, alpha: f64) -> vello_cpu::PaintType {
                     vello_cpu::ImageSource::Pixmap(pixmap) => Arc::get_mut(pixmap)
                         .expect("pixmap should not be shared with anyone at this point")
                         .multiply_alpha((alpha * 255.0) as u8),
-                    vello_cpu::ImageSource::Atlas(_) => unimplemented!(),
-                    vello_cpu::ImageSource::ExternalTexture { .. } => unimplemented!(),
+                    // `Atlas` images are only created by vello_cpu's internal glyph
+                    // caching and `ExternalTexture` must be registered with the
+                    // renderer directly, so neither variant can be produced by this
+                    // backend. Still, rather than panicking the whole tab, drop the
+                    // draw by returning a fully transparent paint.
+                    vello_cpu::ImageSource::Atlas(_) => {
+                        log::warn!(
+                            "Drawing image with an unsupported atlas source; dropping the draw."
+                        );
+                        return vello_cpu::PaintType::Solid(peniko::Color::TRANSPARENT);
+                    },
+                    vello_cpu::ImageSource::ExternalTexture { .. } => {
+                        log::warn!(
+                            "Drawing image with an unsupported external texture; dropping the draw."
+                        );
+                        return vello_cpu::PaintType::Solid(peniko::Color::TRANSPARENT);
+                    },
                 };
                 vello_cpu::PaintType::Image(image)
             },
