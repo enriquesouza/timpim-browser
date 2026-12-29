@@ -5658,6 +5658,46 @@ impl VirtualMethods for Element {
         if self.focus_state() {
             self.set_focus_within_state_for_inclusive_ancestors(cx.no_gc(), None, true);
         }
+
+        // Below is adhoc code required due to servo specific optimisations. It keeps the
+        // getElementById/name maps consistent when a node is moved with `moveBefore`.
+        //
+        // Registering the element in its new location is already handled by
+        // `register_current_id_and_name_attribute` in `Node::add_child` (`MoveOrInsert::Move`),
+        // so only unregistering from the old location happens here. The maps are
+        // reference-counted and unregistration matches by key alone, so we only unregister
+        // when the element was actually registered in the old location's registry:
+        //   - a disconnected old location never registered the element, and
+        //   - elements inside shadow roots of the moved subtree keep their original
+        //     registration, which is the case whenever the element gains a containing
+        //     shadow root that the old parent does not have (except for the subtree root
+        //     itself, whose registration always lived in the old parent's registry).
+        let old_document = context.old_ancestor.owner_document();
+        let old_shadow_root = context.old_ancestor.containing_shadow_root();
+        let new_shadow_root = self.containing_shadow_root();
+
+        let old_location_was_registered = (context.old_ancestor.is_in_a_document_tree() ||
+            context.old_ancestor.is_in_a_shadow_tree()) &&
+            !(old_shadow_root.is_none() &&
+                new_shadow_root.is_some() &&
+                !context.is_subtree_root);
+
+        if old_location_was_registered {
+            if let Some(ref id) = *self.id_attribute.borrow() {
+                if let Some(ref old_shadow_root) = old_shadow_root {
+                    old_shadow_root.unregister_element_id(id);
+                } else {
+                    old_document.unregister_element_id(cx, id);
+                }
+            }
+
+            // Names are only ever registered in the document map, never in shadow roots.
+            if old_shadow_root.is_none() &&
+                let Some(ref name) = self.name_attribute()
+            {
+                old_document.unregister_element_name(name);
+            }
+        }
     }
 
     fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
