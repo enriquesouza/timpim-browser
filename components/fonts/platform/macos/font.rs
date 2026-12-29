@@ -332,7 +332,10 @@ impl PlatformFontMethods for PlatformFont {
 
     /// Get the necessary [`FontInstanceFlags`]` for this font.
     fn webrender_font_instance_flags(&self) -> FontInstanceFlags {
-        let mut flags = {
+        // Fork: glyphs are placed at their fractional positions (in quarter-pixel
+        // steps) instead of being snapped to whole pixels, as Core Text does for
+        // the other macOS browsers; the Windows backend already asks for this.
+        let mut flags = FontInstanceFlags::SUBPIXEL_POSITION | {
             // TODO: Should this also validate these tables?
             if self.table_for_tag(COLR).is_some() ||
                 self.table_for_tag(CBDT).is_some() ||

@@ -51,7 +51,8 @@ use tokio::sync::{Mutex as TokioMutex, watch};
 
 use crate::async_runtime::{init_async_runtime, spawn_task};
 use crate::connector::{
-    CACertificates, CertificateErrorOverrideManager, create_http_client, create_tls_config,
+    CACertificates, CertificateErrorOverrideManager, create_http_client,
+    create_http_client_with_local_access, create_tls_config,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -229,6 +230,14 @@ fn create_http_states(
             ignore_certificate_errors,
             override_manager.clone(),
         )),
+        client_local: create_http_client_with_local_access(
+            create_tls_config(
+                ca_certificates.clone(),
+                ignore_certificate_errors,
+                override_manager.clone(),
+            ),
+            true,
+        ),
         override_manager,
         embedder_proxy: embedder_proxy.clone(),
     };
@@ -242,10 +251,18 @@ fn create_http_states(
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Private),
         client: create_http_client(create_tls_config(
-            ca_certificates,
+            ca_certificates.clone(),
             ignore_certificate_errors,
             override_manager.clone(),
         )),
+        client_local: create_http_client_with_local_access(
+            create_tls_config(
+                ca_certificates,
+                ignore_certificate_errors,
+                override_manager.clone(),
+            ),
+            true,
+        ),
         override_manager,
         embedder_proxy,
     };

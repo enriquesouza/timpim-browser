@@ -7,10 +7,11 @@ use std::ffi::c_void;
 use fonts_traits::LocalFontIdentifier;
 use icu_locale_core::subtags::language;
 use log::debug;
-use objc2_core_foundation::{CFDictionary, CFRetained, CFSet, CFString, CFType, CFURL};
+use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFSet, CFString, CFType, CFURL};
 use objc2_core_text::{
-    CTFontDescriptor, CTFontManagerCopyAvailableFontFamilyNames, kCTFontFamilyNameAttribute,
-    kCTFontNameAttribute, kCTFontTraitsAttribute, kCTFontURLAttribute,
+    CTFont, CTFontDescriptor, CTFontManagerCopyAvailableFontFamilyNames, CTFontSymbolicTraits,
+    kCTFontFamilyNameAttribute, kCTFontNameAttribute, kCTFontTraitsAttribute, kCTFontURLAttribute,
+    kCTFontWeightTrait,
 };
 use servo_base::text::{UnicodeBlock, UnicodeBlockMethod, unicode_plane};
 use style::Atom;
@@ -162,6 +163,63 @@ where
     for deprecated_font in &DEPRECATED_FONTS {
         callback(deprecated_font);
     }
+    // Core Text leaves the user interface font out of that list; see
+    // [`SYSTEM_UI_FONT_FAMILY`].
+    callback(SYSTEM_UI_FONT_FAMILY);
+}
+
+/// The family Core Text keeps for the user interface font (San Francisco),
+/// which is what `system-ui` and `-apple-system` mean on this platform. It is
+/// left out of the list of available families, and matching descriptors by family
+/// name yields faces that carry no file, so the ordinary lookup never finds it.
+/// It is asked for by name instead, once per weight, as Gecko does for
+/// `-apple-system`.
+pub(crate) const SYSTEM_UI_FONT_FAMILY: &str = ".AppleSystemUIFont";
+
+/// Core Text's weight axis for the named faces of the user interface font: Light,
+/// Regular, Medium, Semibold, Bold and Heavy. The style engine picks the nearest
+/// face for a CSS weight, as it does for any other family.
+const SYSTEM_UI_FONT_WEIGHTS: [f32; 6] = [-0.4, 0.0, 0.23, 0.3, 0.4, 0.56];
+
+fn for_each_system_ui_variation<F>(mut callback: F)
+where
+    F: FnMut(FontTemplate),
+{
+    let base = unsafe {
+        CTFont::with_name(
+            &CFString::from_str(SYSTEM_UI_FONT_FAMILY),
+            0.0,
+            std::ptr::null(),
+        )
+    };
+    for weight in SYSTEM_UI_FONT_WEIGHTS {
+        let weight_value = CFNumber::new_f32(weight);
+        let traits = CFDictionary::<CFString, CFNumber>::from_slices(
+            &[unsafe { kCTFontWeightTrait }],
+            &[weight_value.as_ref()],
+        );
+        let attributes = CFDictionary::<CFString, CFType>::from_slices(
+            &[unsafe { kCTFontTraitsAttribute }],
+            &[traits.as_ref()],
+        );
+        let descriptor = unsafe { CTFontDescriptor::with_attributes(attributes.as_ref()) };
+        let upright =
+            unsafe { base.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor)) };
+        let italic = unsafe {
+            upright.copy_with_symbolic_traits(
+                0.0,
+                std::ptr::null(),
+                CTFontSymbolicTraits::TraitItalic,
+                CTFontSymbolicTraits::TraitItalic,
+            )
+        };
+        for ctfont in std::iter::once(upright).chain(italic) {
+            let font_descriptor = unsafe { ctfont.font_descriptor() };
+            if let Some(font_template) = font_template_for_local_font_descriptor(font_descriptor) {
+                callback(font_template);
+            }
+        }
+    }
 }
 
 pub(crate) fn font_template_for_local_font_descriptor(
@@ -201,6 +259,11 @@ where
     F: FnMut(FontTemplate),
 {
     debug!("Looking for faces of family: {}", family_name);
+
+    if family_name.eq_ignore_ascii_case(SYSTEM_UI_FONT_FAMILY) {
+        for_each_system_ui_variation(callback);
+        return;
+    }
 
     let specified_attributes: CFRetained<CFDictionary<CFString, CFType>> =
         CFDictionary::from_slices(
@@ -366,7 +429,10 @@ pub(crate) fn default_system_generic_font_family(
         GenericFontFamily::Monospace => "Menlo",
         GenericFontFamily::Cursive => "Apple Chancery",
         GenericFontFamily::Fantasy => "Papyrus",
-        GenericFontFamily::SystemUi => "Helvetica",
+        // Fork: the user interface font (San Francisco), which is what `system-ui`
+        // and `-apple-system` mean to Safari and Chrome on this platform. It is
+        // asked for by name; see [`SYSTEM_UI_FONT_FAMILY`].
+        GenericFontFamily::SystemUi => SYSTEM_UI_FONT_FAMILY,
     }
     .into()
 }

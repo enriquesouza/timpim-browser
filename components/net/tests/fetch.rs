@@ -46,7 +46,7 @@ use net_traits::{
     FetchTaskTarget, IncludeSubdomains, NetworkError, ReferrerPolicy, get_current_locale,
 };
 use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::ServoUrl;
 use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
 
@@ -436,6 +436,8 @@ fn test_cors_preflight_cache_fetch() {
         };
     let (server, url) = make_server(handler);
 
+    // The origin is local, as a page talking to a server on loopback has to be
+    // (`local_network_access`), and still cross-origin to that server.
     let mut request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url, Referrer::NoReferrer)
         .policy_container(Default::default())
         .origin(mock_origin())
@@ -515,6 +517,29 @@ fn test_cors_preflight_fetch_network_error() {
     request.method = Method::from_bytes(b"CHICKEN").unwrap();
     request.use_cors_preflight = true;
     request.mode = RequestMode::CorsMode;
+    let fetch_response = fetch(request, None);
+    let _ = server.close();
+
+    assert!(fetch_response.is_network_error());
+}
+
+#[test]
+fn test_fetch_public_page_cannot_reach_a_local_server() {
+    static MESSAGE: &'static [u8] = b"";
+    let handler =
+        move |_: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            *response.body_mut() = make_body(MESSAGE.to_vec());
+        };
+    let (server, url) = make_server(handler);
+
+    // A page on a public site may not drive the browser at a server on loopback,
+    // nor at any other local address (`local_network_access`).
+    let public_origin = ServoUrl::parse("http://servo.org").unwrap().origin();
+    let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url, Referrer::NoReferrer)
+        .policy_container(Default::default())
+        .origin(public_origin)
+        .build();
     let fetch_response = fetch(request, None);
     let _ = server.close();
 
@@ -646,10 +671,12 @@ fn test_fetch_response_is_opaque_filtered() {
         };
     let (server, url) = make_server(handler);
 
-    // an origin mis-match will fall through to an Opaque filtered response
+    // an origin mis-match will fall through to an Opaque filtered response; the
+    // mismatching origin is local because only a local page reaches loopback
+    // (`local_network_access`).
     let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url, Referrer::NoReferrer)
         .policy_container(Default::default())
-        .origin(ImmutableOrigin::new_opaque())
+        .origin(mock_origin())
         .build();
     let fetch_response = fetch(request, None);
     let _ = server.close();
@@ -1374,7 +1401,7 @@ fn test_opaque_filtered_fetch_async_returns_complete_response() {
     // an origin mis-match will fall through to an Opaque filtered response
     let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url, Referrer::NoReferrer)
         .policy_container(Default::default())
-        .origin(ImmutableOrigin::new_opaque())
+        .origin(mock_origin())
         .build();
     let fetch_response = fetch(request, None);
 

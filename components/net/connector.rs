@@ -137,15 +137,19 @@ impl IpFilter {
 #[derive(Clone)]
 pub struct ServoHttpConnector {
     inner: HyperHttpConnector,
+    /// Whether connections to local addresses pass the local-access guard.
+    /// The client that serves requests allowed to reach the local network
+    /// (see `local_network_access`) sets it; every other client refuses them.
+    allow_local: bool,
 }
 
 impl ServoHttpConnector {
-    fn new() -> ServoHttpConnector {
+    fn new(allow_local: bool) -> ServoHttpConnector {
         let mut inner = HyperHttpConnector::new();
         inner.enforce_http(false);
         inner.set_happy_eyeballs_timeout(None);
         inner.set_connect_timeout(Some(Duration::from_secs(pref!(network_connection_timeout))));
-        ServoHttpConnector { inner }
+        ServoHttpConnector { inner, allow_local }
     }
 }
 
@@ -192,6 +196,7 @@ impl Service<Destination> for ServoHttpConnector {
         }
 
         let future = self.inner.call(new_dest);
+        let allow_local = self.allow_local;
         Box::pin(async move {
             let stream = future
                 .await
@@ -203,7 +208,7 @@ impl Service<Destination> for ServoHttpConnector {
             // resolves). Note this also covers proxy tunnels: the check then applies
             // to the proxy address that we actually dial, while the tunnel target is
             // resolved by the proxy itself.
-            if pref!(network_enforce_local_access_rules) && !is_host_table_mapping {
+            if pref!(network_enforce_local_access_rules) && !is_host_table_mapping && !allow_local {
                 if let Err(error) = verify_peer_address_is_public(stream.inner()) {
                     return Err(ConnectionError::HttpError(error));
                 }
@@ -812,13 +817,13 @@ pub struct ProxyConnector {
 }
 
 impl ProxyConnector {
-    fn new() -> Self {
+    fn new(allow_local: bool) -> Self {
         let matcher_builder = hyper_util::client::proxy::matcher::Matcher::builder()
             .http(servo_config::pref!(network_http_proxy_uri))
             .https(servo_config::pref!(network_https_proxy_uri))
             .no(servo_config::pref!(network_http_no_proxy));
         ProxyConnector {
-            client: ServoHttpConnector::new(),
+            client: ServoHttpConnector::new(allow_local),
             matcher: std::sync::Arc::new(matcher_builder.build()),
         }
     }
@@ -862,12 +867,23 @@ impl Service<Destination> for ProxyConnector {
 pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
 
 pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+    create_http_client_with_local_access(tls_config, false)
+}
+
+/// Like [`create_http_client`], with the local-access guard either kept
+/// (`allow_local == false`, the default) or lifted for this client only. The
+/// network thread keeps one client of each kind and picks per request, as
+/// decided by `local_network_access::may_reach_local_network`.
+pub fn create_http_client_with_local_access(
+    tls_config: TlsConfig,
+    allow_local: bool,
+) -> ServoClient {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
         .enable_http2()
-        .wrap_connector(ProxyConnector::new());
+        .wrap_connector(ProxyConnector::new(allow_local));
 
     Client::builder(TokioExecutor {})
         .http1_title_case_headers(true)

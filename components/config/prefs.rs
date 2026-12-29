@@ -69,6 +69,10 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_ellipse_corners_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.has-selector.enabled",
+        preferences.layout_css_has_selector_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.font-variations.enabled",
         preferences.layout_css_font_variations_enabled
     );
@@ -356,6 +360,8 @@ pub struct Preferences {
     pub layout_css_columns_enabled: bool,
     pub layout_css_container_queries_enabled: bool,
     pub layout_css_ellipse_corners_enabled: bool,
+    // feature: :has() | #27452 | Web/CSS/:has
+    pub layout_css_has_selector_enabled: bool,
     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
     pub layout_css_font_variations_enabled: bool,
     pub layout_css_webkit_text_fill_color_enabled: bool,
@@ -496,7 +502,10 @@ impl Preferences {
             dom_adoptedstylesheet_enabled: false,
             dom_allow_preloading_module_descendants: false,
             dom_allow_scripts_to_close_windows: false,
-            dom_async_clipboard_enabled: false,
+            // Fork default-on: these are complete enough that upstream ships them behind
+            // `--enable-experimental-web-platform-features`; a daily browser should have
+            // them on, since sites gate features on their presence.
+            dom_async_clipboard_enabled: true,
             dom_bluetooth_enabled: false,
             dom_bluetooth_testing_enabled: false,
             dom_canvas_capture_enabled: false,
@@ -508,8 +517,8 @@ impl Preferences {
             dom_crypto_subtle_enabled: true,
             dom_document_dblclick_dist: 1,
             dom_document_dblclick_timeout: 300,
-            dom_entries_api_enabled: false,
-            dom_exec_command_enabled: false,
+            dom_entries_api_enabled: true,
+            dom_exec_command_enabled: true,
             // Fork default-on: FontFace JS API sits on top of the already-working @font-face
             // CSS support, so enabling it costs little and helps sites that load fonts
             // programmatically.
@@ -535,14 +544,14 @@ impl Preferences {
             dom_media_source_enabled: true,
             dom_microdata_testing_enabled: false,
             dom_navigator_protocol_handlers_enabled: false,
-            dom_notification_enabled: false,
+            dom_notification_enabled: true,
             dom_parallel_css_parsing_enabled: true,
-            dom_offscreen_canvas_enabled: false,
-            dom_permissions_enabled: false,
+            dom_offscreen_canvas_enabled: true,
+            dom_permissions_enabled: true,
             dom_permissions_testing_allowed_in_nonsecure_contexts: false,
-            dom_sanitizer_enabled: false,
+            dom_sanitizer_enabled: true,
             dom_script_asynch: false,
-            dom_storage_manager_api_enabled: false,
+            dom_storage_manager_api_enabled: true,
             dom_serviceworker_enabled: false,
             dom_serviceworker_timeout_seconds: 60,
             dom_sharedworker_enabled: true,
@@ -567,6 +576,9 @@ impl Preferences {
             dom_touch_events_legacy_apis_enabled: cfg!(target_os = "android") |
                 cfg!(target_env = "ohos"),
             dom_transient_activation_duration_ms: 5000,
+            // Off by default on purpose: with it on, a page whose first action is
+            // `element.animate()` never ran its timers in a test (29 Dec); the
+            // implementation needs a look before it is on in daily use.
             dom_web_animations_enabled: false,
             // Fork default-on: WebGL2 is functional for much real content after the 0.8.0
             // fixes wave; sites probing for WebGL2 fall back worse without it.
@@ -654,10 +666,14 @@ impl Preferences {
             layout_css_columns_enabled: true,
             layout_css_container_queries_enabled: false,
             layout_css_ellipse_corners_enabled: false,
+            // Fork default-on: the style engine implements `:has()` including its
+            // invalidation, and modern sites lean on it heavily.
+            layout_css_has_selector_enabled: true,
             // Fork default-on: variable fonts fixed real sites (lichess, Zulip); Stylo's
             // variation support is stable enough for daily browsing.
             layout_css_font_variations_enabled: true,
-            layout_css_webkit_text_fill_color_enabled: false,
+            // Fork default-on: the display list paints it (icon fonts rely on it).
+            layout_css_webkit_text_fill_color_enabled: true,
             layout_css_writing_mode_enabled: false,
             layout_style_sharing_cache_enabled: true,
             // TODO(mrobinson): This should likely be based on the number of processors.

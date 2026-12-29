@@ -132,6 +132,14 @@ fn create_http_state(
             false, /* ignore_certificate_errors */
             override_manager.clone(),
         )),
+        client_local: net::connector::create_http_client_with_local_access(
+            create_tls_config(
+                net::connector::CACertificates::Default,
+                false, /* ignore_certificate_errors */
+                override_manager.clone(),
+            ),
+            true,
+        ),
         override_manager,
         embedder_proxy: fc.unwrap_or_else(|| create_generic_embedder_proxy()),
     }
@@ -213,6 +221,10 @@ fn fetch_with_cors_cache(request: Request, cache: &mut CorsCache) -> Response {
     response
 }
 
+/// The origin pages stand in for in these tests: another host on loopback. The
+/// test servers listen on loopback too, and only a page that is itself local may
+/// reach it (`net::local_network_access`); a different host keeps the requests
+/// cross-origin, as `http://servo.org` made them before the guard existed.
 pub(crate) fn mock_origin() -> ImmutableOrigin {
-    ServoUrl::parse("http://servo.org").unwrap().origin()
+    ServoUrl::parse("http://127.0.0.1").unwrap().origin()
 }

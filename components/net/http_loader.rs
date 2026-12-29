@@ -116,6 +116,7 @@ use crate::http_cache::{
     CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
     invalidate_cached_resources, refresh,
 };
+use crate::local_network_access;
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
 
@@ -144,6 +145,9 @@ pub struct HttpState {
     pub cors_cache: RwLock<CorsCache>,
     pub history_states: RwLock<FxHashMap<HistoryStateId, Vec<u8>>>,
     pub client: ServoClient,
+    /// The same client with the local-access guard lifted, for requests that are
+    /// allowed to reach the local network (`local_network_access`).
+    pub client_local: ServoClient,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
 }
@@ -2339,9 +2343,17 @@ async fn http_network_fetch(
         // Let connection be the result of obtaining a connection, given networkPartitionKey,
         // request’s current URL, includeCredentials, and newConnection.
         _ => {
+            // The user's own navigation and pages that are themselves local may reach
+            // the local network; a public page may not (see `local_network_access`).
+            let may_reach_local = local_network_access::may_reach_local_network(request);
+            let client = if may_reach_local {
+                &context.state.client_local
+            } else {
+                &context.state.client
+            };
             let response_future = obtain_response(
                 fetch_params,
-                &context.state.client,
+                client,
                 &url,
                 body,
                 Some(&request_id),
