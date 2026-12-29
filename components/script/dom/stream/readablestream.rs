@@ -385,8 +385,8 @@ impl PipeTo {
         let native_handler = PromiseNativeHandler::new(
             cx,
             global,
-            fulfillment_handler.take().map(|h| h as Box<dyn Callback>),
-            rejection_handler.take().map(|h| h as Box<dyn Callback>),
+            fulfillment_handler.take().map(|h| Box::new(h) as Box<dyn Callback>),
+            rejection_handler.take().map(|h| Box::new(h) as Box<dyn Callback>),
         );
         abort_promise.append_native_handler(cx, &native_handler);
         delayed_cancel
