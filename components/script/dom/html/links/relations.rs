@@ -16,8 +16,6 @@ use style::str::HTML_SPACE_CHARACTERS;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::referrer_policy_for_element;
-use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
-use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlformelement::HTMLFormElement;
 use crate::dom::html::htmllinkelement::HTMLLinkElement;
 use crate::dom::node::NodeTraits;
@@ -206,7 +204,7 @@ impl LinkRelations {
 
         let allowed_relations = if element.is::<HTMLLinkElement>() {
             Self::ALLOWED_LINK_RELATIONS
-        } else if element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>() {
+        } else if element.as_maybe_hyperlink().is_some() {
             Self::ALLOWED_ANCHOR_OR_AREA_RELATIONS
         } else if element.is::<HTMLFormElement>() {
             Self::ALLOWED_FORM_RELATIONS
@@ -345,11 +343,7 @@ pub(crate) fn get_element_target(
     subject: &Element,
     target: Option<DOMString>,
 ) -> Option<DOMString> {
-    assert!(
-        subject.is::<HTMLAreaElement>() ||
-            subject.is::<HTMLAnchorElement>() ||
-            subject.is::<HTMLFormElement>()
-    );
+    assert!(subject.as_maybe_hyperlink().is_some() || subject.is::<HTMLFormElement>());
 
     // Step 1. If target is null, then:
     let target = target.or_else(|| {
@@ -367,12 +361,9 @@ pub(crate) fn get_element_target(
                 .owner_document()
                 .target_base_element()
                 .and_then(|base_element| {
-                    let element = base_element.upcast::<Element>();
-                    if element.has_attribute(&local_name!("target")) {
-                        Some(element.get_string_attribute(&local_name!("target")))
-                    } else {
-                        None
-                    }
+                    base_element
+                        .upcast::<Element>()
+                        .get_nullable_string_attribute(&local_name!("target"))
                 })
         }
     });
@@ -408,19 +399,16 @@ pub(crate) fn follow_hyperlink(
     // Also allow the user to open links in a new WebView by pressing either the meta or
     // control key (depending on the platform).
     let document = subject.owner_document();
-    let target_attribute_value =
-        if subject.is::<HTMLAreaElement>() || subject.is::<HTMLAnchorElement>() {
-            if document
-                .event_handler()
-                .alternate_action_keyboard_modifier_active()
-            {
-                Some(DOMString::from_static("_blank"))
-            } else {
-                get_element_target(subject, None)
-            }
+    let target_attribute_value = subject.as_maybe_hyperlink().and_then(|_| {
+        if document
+            .event_handler()
+            .alternate_action_keyboard_modifier_active()
+        {
+            Some(DOMString::from_static("_blank"))
         } else {
-            None
-        };
+            get_element_target(subject, None)
+        }
+    });
 
     // Step 4: Let urlRecord be the result of encoding-parsing a URL given subject's href
     //         attribute value, relative to subject's node document.
@@ -441,7 +429,8 @@ pub(crate) fn follow_hyperlink(
     };
     let (maybe_chosen, history_handling) = match target_attribute_value {
         Some(name) => {
-            let (maybe_chosen, window_open_type) = source.choose_a_navigable(cx, &name, noopener);
+            let (maybe_chosen, window_open_type) =
+                source.choose_a_navigable(cx, &source, &name, noopener);
             let history_handling = if window_open_type != WindowOpenType::ExistingOrNone {
                 NavigationHistoryBehavior::Replace
             } else {
@@ -504,9 +493,10 @@ pub(crate) fn follow_hyperlink(
             document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
         debug!("following hyperlink to {}", load_data.url);
-        navigate(
+        let _ = navigate(
             cx,
             target_window,
+            Some(&*document),
             history_handling,
             false,
             load_data,

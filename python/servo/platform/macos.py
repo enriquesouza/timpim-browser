@@ -36,9 +36,11 @@ class MacOS(Base):
             return None
         return GSTREAMER_ROOT
 
-    def is_gstreamer_installed(self, target: BuildTarget) -> bool:
-        # Servo only supports the official GStreamer distribution on MacOS.
-        return not target.is_cross_build() and os.path.exists(GSTREAMER_ROOT)
+    # Fork (alugue-main): upstream hard-codes "only the official GStreamer
+    # distribution" by checking for GStreamer.framework. We removed that
+    # override so the Base implementation applies instead, which validates any
+    # GStreamer via pkg-config (>= 1.18) — e.g. a Homebrew install. If the
+    # official framework is present, gstreamer_root() still prefers it.
 
     def _platform_bootstrap(self, force: bool, yes: bool) -> bool:
         installed_something = False

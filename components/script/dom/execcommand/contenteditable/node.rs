@@ -11,6 +11,7 @@ use html5ever::local_name;
 use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::RangeBinding::RangeMethods;
 use script_bindings::inheritance::Castable;
+use script_bindings::root::Dom;
 use style::attr::parse_legacy_color;
 use style::values::specified::box_::DisplayOutside;
 
@@ -179,8 +180,8 @@ where
     let end_container = active_range.end_container();
     let end_offset = active_range.end_offset();
 
-    let should_adjust_start = !node.is_inclusive_ancestor_of(&start_container);
-    let should_adjust_end = !node.is_inclusive_ancestor_of(&end_container);
+    let should_adjust_start = !node.is_inclusive_ancestor_of(cx.no_gc(), &start_container);
+    let should_adjust_end = !node.is_inclusive_ancestor_of(cx.no_gc(), &end_container);
 
     if move_(cx).is_err() {
         unreachable!("Must always be able to move");
@@ -2325,7 +2326,7 @@ impl Node {
             assert!(self.has_parent());
             self.remove_self(cx);
         } else {
-            rooted_vec!(let children <- self.children().map(|child| DomRoot::as_traced(&child)));
+            rooted_vec!(let children <- self.children_unrooted(cx.no_gc()).map(|node| Dom::from_ref(&**node)));
             split_the_parent(cx, children.as_ref_slice());
         }
     }
@@ -2484,7 +2485,7 @@ impl Node {
             // It could be that all ancestors up to and including the editing host are all inline. In that case
             // we should only consider up to the editing host, as it acts as the bounding box for considering
             // whether something is collapsed.
-            .filter(|block_node| editing_host.is_ancestor_of(block_node))
+            .filter(|block_node| editing_host.is_ancestor_of(cx.no_gc(), block_node))
             .unwrap_or(editing_host);
 
         for following in self.following_nodes(&root, ShadowIncluding::No) {

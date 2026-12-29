@@ -26,7 +26,7 @@ use cssparser::SourceLocation;
 use dom_struct::dom_struct;
 use embedder_traits::user_contents::UserScript;
 use embedder_traits::{
-    AlertResponse, ConfirmResponse, EmbedderMsg, LoadStatus, PromptResponse, ScriptToEmbedderChan,
+    AlertResponse, ConfirmResponse, EmbedderMsg, PromptResponse, ScriptToEmbedderChan,
     SimpleDialogRequest, Theme, UntrustedNodeAddress, ViewportDetails,
 };
 use euclid::{Point2D, Rect, Scale, Size2D, Vector2D};
@@ -45,12 +45,13 @@ use js::rust::{
     CustomAutoRooterGuard, HandleObject, HandleValue, MutableHandleObject, MutableHandleValue,
 };
 use layout_api::{
-    AccessibilityActionRequest, AxesOverflow, BoxAreaType, CSSPixelRectVec, ContainerTimingRecord,
-    FragmentType, HitTestFlags, LCPCandidate, Layout, LayoutImageDestination, PendingImage,
-    PendingImageState, PendingRasterizationImage, PhysicalSides, QueryMsg, ReflowGoal,
-    ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle,
-    ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, ScrollContainerResponse,
-    SegmentGranularity, TrustedNodeAddress, combine_id_with_fragment_type,
+    AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
+    ContainerTimingRecord, FragmentType, HitTestFlags, LCPCandidate, Layout,
+    LayoutImageDestination, PendingImage, PendingImageState, PendingRasterizationImage,
+    PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
+    ReflowRequestAccessibility, ReflowRequestRestyle, ReflowStatistics, RestyleReason,
+    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress,
+    combine_id_with_fragment_type,
 };
 use malloc_size_of::MallocSizeOf;
 use media::WindowGLContext;
@@ -81,7 +82,6 @@ use selectors::Parser;
 use selectors::attr::CaseSensitivity;
 use selectors::parser::is_css2_pseudo_element;
 use servo_arc::Arc as ServoArc;
-use servo_base::Epoch;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{self, GenericCallback, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
@@ -198,6 +198,7 @@ use crate::dom::types::{FontFace, ImageBitmap, SVGSVGElement, UIEvent};
 use crate::dom::visualviewport::{VisualViewport, VisualViewportChanges};
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
+use crate::dom::window::barprop::BarProp;
 use crate::dom::window::layout_image::fetch_image_for_layout;
 use crate::dom::window::screen::Screen;
 use crate::dom::window::scrolling_box::{ScrollingBox, ScrollingBoxSource};
@@ -527,6 +528,19 @@ pub(crate) struct Window {
 
     /// <https://html.spec.whatwg.org/multipage/#close-watcher-manager>
     close_watcher_manager: CloseWatcherManager,
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-window-locationbar>
+    location_bar: MutNullableDom<BarProp>,
+    /// <https://html.spec.whatwg.org/multipage/#dom-window-menubar>
+    menu_bar: MutNullableDom<BarProp>,
+    /// <https://html.spec.whatwg.org/multipage/#dom-window-personalbar>
+    personal_bar: MutNullableDom<BarProp>,
+    /// <https://html.spec.whatwg.org/multipage/#dom-window-scrollbars>
+    scrollbars: MutNullableDom<BarProp>,
+    /// <https://html.spec.whatwg.org/multipage/#dom-window-statusbar>
+    status_bar: MutNullableDom<BarProp>,
+    /// <https://html.spec.whatwg.org/multipage/#dom-window-toolbar>
+    toolbar: MutNullableDom<BarProp>,
 }
 
 impl Window {
@@ -935,10 +949,9 @@ impl Window {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#nav-stop>
-    fn stop_loading(&self, cx: &mut JSContext) {
+    pub(crate) fn stop_loading(&self, cx: &mut JSContext) {
         // 1. Let document be navigable's active document.
         let document = self.Document();
-        let was_loading = document.ReadyState() != DocumentReadyState::Complete;
 
         // 2. If document's unload counter is 0, and navigable's ongoing navigation is a navigation
         // ID, then set the ongoing navigation for navigable to null.
@@ -957,13 +970,6 @@ impl Window {
         // frames need to be notified that this frame is no longer blocking the load.
         // See <https://github.com/whatwg/html/issues/10252>.
         document.notify_constellation_that_load_finished(true /* aborted */);
-
-        if self.is_top_level() && was_loading {
-            self.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
-                self.webview_id(),
-                LoadStatus::Stopped,
-            ));
-        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-top-level-traversable>
@@ -1609,11 +1615,16 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Note: check the length of the "session history", as opposed to the joint session history?
         // see https://github.com/whatwg/html/issues/3734
         if let Ok(history_length) = self.History(cx).GetLength() {
+            // Keep this check for windows moved across ScriptThreads after a cross-site
+            // navigation. Their new WindowProxy doesn't carry is_created_by_web_content
+            // yet, but they always have an opener.
             let is_auxiliary = window_proxy.is_auxiliary();
+            let is_created_by_web_content = window_proxy.is_created_by_web_content();
 
             // https://html.spec.whatwg.org/multipage/#script-closable
             let is_script_closable = (self.is_top_level() && history_length == 1) ||
                 is_auxiliary ||
+                is_created_by_web_content ||
                 pref!(dom_allow_scripts_to_close_windows);
 
             // TODO: rest of Step 3:
@@ -1686,9 +1697,9 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 2. Let map be the result of running obtain a session storage bottle map
         // with this's relevant settings object and "sessionStorage".
         // Step 3. If map is failure, then throw a "SecurityError" DOMException.
-        if !self.origin().is_tuple() {
+        if self.as_global_scope().obtain_storage_key().is_none() {
             return Err(Error::Security(Some(
-                "Cannot access sessionStorage from opaque origin.".to_string(),
+                "Cannot obtain a storage key for sessionStorage.".to_owned(),
             )));
         }
 
@@ -1713,9 +1724,9 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         // Step 2. Let map be the result of running obtain a local storage bottle map
         // with this's relevant settings object and "localStorage".
         // Step 3. If map is failure, then throw a "SecurityError" DOMException.
-        if !self.origin().is_tuple() {
+        if self.as_global_scope().obtain_storage_key().is_none() {
             return Err(Error::Security(Some(
-                "Cannot access localStorage from opaque origin.".to_string(),
+                "Cannot obtain a storage key for localStorage.".to_owned(),
             )));
         }
 
@@ -1875,6 +1886,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
             None,
             options,
             realm,
+            move |buffer| self.image_cache().decode_image(buffer),
         )
     }
 
@@ -1898,6 +1910,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
             Some(sh),
             options,
             realm,
+            move |buffer| self.image_cache().decode_image(buffer),
         )
     }
 
@@ -2555,6 +2568,30 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         self.trusted_types
             .or_init(|| TrustedTypePolicyFactory::new(cx, self.as_global_scope()))
     }
+
+    fn Locationbar(&self, cx: &mut JSContext) -> DomRoot<BarProp> {
+        self.location_bar.or_init(|| BarProp::new(cx, self))
+    }
+
+    fn Menubar(&self, cx: &mut JSContext) -> DomRoot<BarProp> {
+        self.location_bar.or_init(|| BarProp::new(cx, self))
+    }
+
+    fn Personalbar(&self, cx: &mut JSContext) -> DomRoot<BarProp> {
+        self.personal_bar.or_init(|| BarProp::new(cx, self))
+    }
+
+    fn Scrollbars(&self, cx: &mut JSContext) -> DomRoot<BarProp> {
+        self.scrollbars.or_init(|| BarProp::new(cx, self))
+    }
+
+    fn Statusbar(&self, cx: &mut JSContext) -> DomRoot<BarProp> {
+        self.status_bar.or_init(|| BarProp::new(cx, self))
+    }
+
+    fn Toolbar(&self, cx: &mut JSContext) -> DomRoot<BarProp> {
+        self.toolbar.or_init(|| BarProp::new(cx, self))
+    }
 }
 
 impl Window {
@@ -2643,6 +2680,10 @@ impl Window {
         // Callbacks may contain `Trusted` references, which are rooted and would
         // prevent the window from being GCed.
         self.pending_image_callbacks.borrow_mut().clear();
+
+        // Last, so that the teardown steps above can still use the connection.
+        self.upcast::<GlobalScope>()
+            .close_client_storage_connection();
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-window-scroll>
@@ -3362,8 +3403,7 @@ impl Window {
         element: TrustedNodeAddress,
     ) -> Option<accesskit::Node> {
         debug_assert!(pref!(accessibility_enabled));
-        self.layout()
-            .set_accessibility_active(true, Epoch::default());
+        self.layout().set_accessibility_active(true, None);
         self.layout_reflow(cx, QueryMsg::AccessKitNodeQuery);
         self.layout().query_accesskit_node(element)
     }
@@ -3550,12 +3590,14 @@ impl Window {
             let address = UntrustedNodeAddress(node.0 as *const c_void);
             unsafe { from_untrusted_node_address(address) }
         };
+        let node = from_opaque_node(item.node);
         Some(HitTestResult {
-            node: from_opaque_node(item.node),
+            node,
             dom_position_for_selection: result.dom_position_for_selection.map(|(node, offset)| {
                 RootedSelectionBoundary::new_with_utf32_offset(from_opaque_node(node), offset)
             }),
-            cursor: item.cursor,
+            named_cursor: item.named_cursor,
+            custom_cursors: item.custom_cursors,
             point_in_node: item.point_in_target,
             point_in_frame,
             point_relative_to_initial_containing_block,
@@ -3631,12 +3673,21 @@ impl Window {
     /// Handle a potential change to the [`ViewportDetails`] of this [`Window`],
     /// triggering a reflow if any change occurred.
     pub(crate) fn set_viewport_details(&self, viewport_details: ViewportDetails) {
+        let viewport_size_changed = self.viewport_details.get().size != viewport_details.size;
         self.viewport_details.set(viewport_details);
         if !self.layout_mut().set_viewport_details(viewport_details) {
             return;
         }
-        self.Document()
-            .add_restyle_reason(RestyleReason::ViewportChanged);
+        let document = self.Document();
+        document.add_restyle_reason(RestyleReason::ViewportChanged);
+        if viewport_size_changed && document.accessibility_active() {
+            document
+                .accessibility_data_mut()
+                .add_pending_accessibility_damage_for_node(
+                    document.upcast(),
+                    AccessibilityDamage::Layout,
+                );
+        }
     }
 
     pub(crate) fn viewport_details(&self) -> ViewportDetails {
@@ -4387,6 +4438,12 @@ impl Window {
                 UserActivationTimestamp::PositiveInfinity,
             ),
             close_watcher_manager: CloseWatcherManager::new(),
+            location_bar: MutNullableDom::new(None),
+            menu_bar: MutNullableDom::new(None),
+            personal_bar: MutNullableDom::new(None),
+            scrollbars: MutNullableDom::new(None),
+            status_bar: MutNullableDom::new(None),
+            toolbar: MutNullableDom::new(None),
         });
 
         WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win)
@@ -4555,7 +4612,7 @@ impl Window {
                     this.upcast(),
                     this.upcast(),
                     message_clone.handle(),
-                    Some(source_origin.ascii_serialization().as_ref()),
+                    Some(source_origin.ascii_serialization()),
                     Some(&*source),
                     ports,
                 );

@@ -38,7 +38,6 @@ use servo_config::pref;
 use servo_url::ServoUrl;
 use skrifa::font::Blob;
 use style::Atom;
-use style::computed_values::font_variant_caps::T as FontVariantCaps;
 use style::font_face::{
     FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source, SourceList, UrlSource,
 };
@@ -65,8 +64,6 @@ use crate::font_feature_values::{
 use crate::font_store::{CrossThreadFontStore, FontStore};
 use crate::system_font_service_proxy::SystemFontServiceProxy;
 use crate::{FontData, LowercaseFontFamilyName, SkrifaFont};
-
-static SMALL_CAPS_SCALE_FACTOR: f32 = 0.8; // Matches FireFox (see gfxFont.h)
 
 #[derive(Eq, Hash, MallocSizeOf, PartialEq)]
 pub(crate) struct FontParameters {
@@ -141,7 +138,7 @@ pub struct FontContext {
     /// resolved [`FontGroup`] which contains information about all fonts that
     /// can be selected with that style.
     #[conditional_malloc_size_of]
-    resolved_font_groups: RwLock<HashMap<FontGroupCacheKey, FontGroupRef>>,
+    resolved_font_groups: RwLock<FxHashMap<FontGroupCacheKey, FontGroupRef>>,
 
     web_fonts: CrossThreadFontStore,
 
@@ -151,7 +148,7 @@ pub struct FontContext {
 
     /// A collection of WebRender [`FontInstanceKey`]s generated for the web fonts that
     /// this [`FontContext`] controls.
-    webrender_font_instance_keys: RwLock<HashMap<FontParameters, FontInstanceKey>>,
+    webrender_font_instance_keys: RwLock<FxHashMap<FontParameters, FontInstanceKey>>,
 
     /// The data for each web font [`FontIdentifier`]. This data might be used by more than one
     /// [`FontTemplate`] as each identifier refers to a URL.
@@ -325,36 +322,6 @@ impl FontContext {
         font_template: FontTemplateRef,
         font_descriptor: &FontDescriptor,
     ) -> Option<FontRef> {
-        self.get_font_maybe_synthesizing_small_caps(
-            font_template,
-            font_descriptor,
-            true, /* synthesize_small_caps */
-        )
-    }
-
-    fn get_font_maybe_synthesizing_small_caps(
-        &self,
-        font_template: FontTemplateRef,
-        font_descriptor: &FontDescriptor,
-        synthesize_small_caps: bool,
-    ) -> Option<FontRef> {
-        // TODO: (Bug #3463): Currently we only support fake small-caps
-        // painting. We should also support true small-caps (where the
-        // font supports it) in the future.
-        let synthesized_small_caps_font =
-            if font_descriptor.variant == FontVariantCaps::SmallCaps && synthesize_small_caps {
-                let mut small_caps_descriptor = font_descriptor.clone();
-                small_caps_descriptor.pt_size =
-                    font_descriptor.pt_size.scale_by(SMALL_CAPS_SCALE_FACTOR);
-                self.get_font_maybe_synthesizing_small_caps(
-                    font_template.clone(),
-                    &small_caps_descriptor,
-                    false, /* synthesize_small_caps */
-                )
-            } else {
-                None
-            };
-
         let cache_key = FontCacheKey {
             font_identifier: font_template.identifier().to_owned(),
             font_descriptor: font_descriptor.clone(),
@@ -392,11 +359,7 @@ impl FontContext {
         // TODO: Inserting `None` into the cache here is a bit bogus. Instead we should somehow
         // mark this template as invalid so it isn't tried again.
         let font = self
-            .create_font(
-                font_template,
-                font_descriptor.to_owned(),
-                synthesized_small_caps_font,
-            )
+            .create_font(font_template, font_descriptor.to_owned())
             .ok();
 
         let font = if is_shareable_system_font {
@@ -467,13 +430,11 @@ impl FontContext {
         &self,
         font_template: FontTemplateRef,
         font_descriptor: FontDescriptor,
-        synthesized_small_caps: Option<FontRef>,
     ) -> Result<FontRef, &'static str> {
         Ok(FontRef(Arc::new(Font::new(
             font_template.clone(),
             font_descriptor,
             self.get_font_data(&font_template.identifier()),
-            synthesized_small_caps,
             &self.skrifa_font_cache,
         )?)))
     }
@@ -600,35 +561,6 @@ impl FontContext {
         }
 
         false
-    }
-
-    fn is_local_or_unknown_url_font(
-        &self,
-        family_name: &LowercaseFontFamilyName,
-        source: &Source,
-    ) -> bool {
-        match source {
-            Source::Url(url) => !url
-                .url
-                .url()
-                .cloned()
-                .map(ServoUrl::from)
-                .map(FontIdentifier::Web)
-                .filter(|font_identifier| self.font_data.read().contains_key(font_identifier))
-                .is_some_and(|font_identifier| {
-                    self.web_fonts
-                        .read()
-                        .families
-                        .get(family_name)
-                        .is_some_and(|templates| {
-                            templates
-                                .templates
-                                .iter()
-                                .any(|template| template.borrow().identifier == font_identifier)
-                        })
-                }),
-            Source::Local(_) => true,
-        }
     }
 
     /// Adds the provided new web font request to the list of pending downloads.
@@ -899,6 +831,10 @@ impl FontContextWebFontMethods for Arc<FontContext> {
             .lock()
             .diff_old_and_new_font_face_rules(stylist, guards);
 
+        // Remove the old rule first, then load the new rule to avoid removing the overriden rule
+        for removed_rule in &difference.removed_font_faces {
+            self.remove_single_font_face_rule(removed_rule, &mut self.web_fonts.write());
+        }
         for added_rule in &difference.added_font_faces {
             self.load_single_font_face_rule(
                 webview_id,
@@ -906,9 +842,6 @@ impl FontContextWebFontMethods for Arc<FontContext> {
                 callback.clone(),
                 document_context,
             );
-        }
-        for removed_rule in &difference.removed_font_faces {
-            self.remove_single_font_face_rule(removed_rule, &mut self.web_fonts.write());
         }
 
         if !difference.removed_font_faces.is_empty() || difference.cascade_index_of_any_rule_changed
@@ -1133,15 +1066,6 @@ impl FontContext {
             .iter()
             .rev()
             .filter(Self::is_supported_web_font_source)
-            // A script `FontFace` must load even if the same URL was already loaded for this
-            // family, otherwise the load would fail with no sources left.
-            .filter(|source| {
-                matches!(completion_handler, WebFontLoadInitiator::Script(_)) ||
-                    self.is_local_or_unknown_url_font(
-                        &css_font_face_descriptors.family_name,
-                        source,
-                    )
-            })
             .cloned()
             .collect();
 
@@ -1596,7 +1520,8 @@ impl Hash for FontGroupCacheKey {
     where
         H: Hasher,
     {
-        self.style.hash.hash(hasher)
+        self.style.hash.hash(hasher);
+        self.size.hash(hasher);
     }
 }
 

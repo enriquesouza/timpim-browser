@@ -65,45 +65,7 @@ pub struct AxesScrollSensitivity {
     pub y: ScrollType,
 }
 
-/// A simplified representation of the CSS `touch-action` property, used by the
-/// compositor to decide how a touch gesture may scroll a given node.
-///
-/// NOTE: Directional variants (`pan-left`/`pan-right`/...) are not supported in Stylo at all.
-/// Firefox also fails the parsing.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
-pub enum TouchAction {
-    /// `touch-action: auto` (and `manipulation`, `pan-x pan-y`). The compositor
-    /// applies the scroll-chaining axis lock: lock to the dominant axis only
-    /// when the hit node cannot scroll that axis.
-    Auto,
-    /// `touch-action: pan-x`. The vertical axis is excluded from input-event
-    /// scrolling (chains to ancestor); the gesture locks to its dominant axis.
-    PanX,
-    /// `touch-action: pan-y`. The horizontal axis is excluded from input-event
-    /// scrolling (chains to ancestor); the gesture locks to its dominant axis.
-    PanY,
-    /// `touch-action: none` (and `pinch-zoom` alone). No single-finger direct
-    /// manipulation: do not scroll.
-    None,
-}
-
-impl From<style::values::specified::TouchAction> for TouchAction {
-    fn from(stylo: style::values::specified::TouchAction) -> Self {
-        use style::values::specified::TouchAction as T;
-        if stylo.contains(T::NONE) {
-            return TouchAction::None;
-        }
-        if stylo.contains(T::AUTO) || stylo.contains(T::MANIPULATION) {
-            return TouchAction::Auto;
-        }
-        match (stylo.contains(T::PAN_X), stylo.contains(T::PAN_Y)) {
-            (true, true) => TouchAction::Auto,
-            (true, false) => TouchAction::PanX,
-            (false, true) => TouchAction::PanY,
-            (false, false) => TouchAction::None,
-        }
-    }
-}
+pub use embedder_traits::TouchAction;
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub enum SpatialTreeNodeInfo {
@@ -340,6 +302,12 @@ impl ScrollableNodeInfo {
         };
 
         self.scroll_to_offset(self.offset + delta, context)
+    }
+
+    pub(crate) fn sensitive_to_user_input(&self) -> bool {
+        let user_input = ScrollType::InputEvents | ScrollType::Touch;
+        self.scroll_sensitivity.x.intersects(user_input) ||
+            self.scroll_sensitivity.y.intersects(user_input)
     }
 }
 
@@ -583,7 +551,7 @@ impl ScrollTree {
 
     /// Look up the [`TouchAction`] and the structurally scrollable axes
     /// for the scroll node with the given [`ExternalScrollId`].
-    /// Used by the compositor at pan-start to decide the axis-lock policy.
+    /// Used by the paint side at pan-start to decide the axis-lock policy.
     pub fn touch_action_and_scrollable_axes_for(
         &self,
         external_id: ExternalScrollId,
@@ -886,12 +854,15 @@ impl ScrollTree {
     fn external_scroll_id_for_scroll_tree_node(
         &self,
         id: ScrollTreeNodeId,
+        only_user_scrollable: bool,
     ) -> Option<ExternalScrollId> {
         let mut maybe_node = Some(self.get_node(id));
 
         while let Some(node) = maybe_node {
-            if let Some(external_scroll_id) = node.external_id() {
-                return Some(external_scroll_id);
+            if let SpatialTreeNodeInfo::Scroll(ref info) = node.info &&
+                (!only_user_scrollable || info.sensitive_to_user_input())
+            {
+                return Some(info.external_id);
             }
             maybe_node = node.parent.map(|id| self.get_node(id));
         }
@@ -1142,12 +1113,17 @@ impl PaintDisplayListInfo {
     /// Find the [`ExternalScrollId`] of the scroll node identified by the given
     /// [`ScrollTreeNodeId`]. This will walk up the tree to find the first inclusive
     /// ancestor scroll node.
+    ///
+    /// If `only_user_scrollable` is true, this will look up the tree for the first
+    /// node sensitive to user input, which means that `overflow: hidden` nodes will
+    /// be skipped.
     pub fn external_scroll_id_for_scroll_tree_node(
         &self,
         id: ScrollTreeNodeId,
+        only_user_scrollable: bool,
     ) -> ExternalScrollId {
         self.scroll_tree
-            .external_scroll_id_for_scroll_tree_node(id)
+            .external_scroll_id_for_scroll_tree_node(id, only_user_scrollable)
             .unwrap_or(ExternalScrollId(0, self.pipeline_id))
     }
 }

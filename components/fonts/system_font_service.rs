@@ -238,6 +238,31 @@ impl SystemFontService {
                 .entry(family_name.into())
                 .or_default();
         });
+
+        // Font families can be known to the platform primarily by their localized
+        // names, so register those as aliases of the canonical names, allowing a
+        // lookup by either name. Core Text resolves localized names when matching
+        // font descriptors, so the aliases lazily load the same templates as the
+        // canonical families.
+        #[cfg(target_os = "macos")]
+        self.register_localized_family_names();
+    }
+
+    /// Register localized family names as aliases of their canonical names, by
+    /// asking the platform for the localized name of each registered family in
+    /// the user's preferred languages.
+    #[cfg(target_os = "macos")]
+    fn register_localized_family_names(&mut self) {
+        let family_names: Vec<LowercaseFontFamilyName> =
+            self.local_families.families.keys().cloned().collect();
+        for family_name in family_names {
+            if let Some(localized_name) = localized_family_name(&family_name) {
+                self.local_families
+                    .families
+                    .entry(localized_name.into())
+                    .or_default();
+            }
+        }
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -246,7 +271,9 @@ impl SystemFontService {
         descriptor_to_match: Option<&FontDescriptor>,
         family: &SingleFontFamily,
     ) -> Vec<FontTemplateRef> {
-        // TODO(Issue #188): look up localized font family names if canonical name not found
+        // Localized family names are registered as aliases of canonical names in
+        // `refresh_local_families` on macOS, so a lookup with either name succeeds.
+        // TODO(Issue #188): register localized family names on other platforms too.
         // look up canonical name
         let family_name = self.family_name_for_single_font_family(family);
         self.local_families
@@ -362,3 +389,41 @@ impl SystemFontService {
             .clone()
     }
 }
+
+/// Ask the platform for the localized family name of the given font family, in
+/// the user's preferred languages. Returns `None` when the family has no
+/// localized name that differs from the given one.
+///
+/// See `CTFontDescriptorCopyLocalizedAttribute`:
+/// <https://developer.apple.com/documentation/coretext/ctfontdescriptercopylocalizedattribute(_:_:_:)>
+#[cfg(target_os = "macos")]
+mod core_text_localized_family_name {
+    #![expect(unsafe_code)] // Core Text FFI, like `platform::font_list` (see lib.rs)
+
+    use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
+    use objc2_core_text::{CTFontDescriptor, kCTFontFamilyNameAttribute};
+
+    pub(super) fn localized_family_name(family_name: &str) -> Option<String> {
+        let specified_attributes: CFRetained<CFDictionary<CFString, CFType>> =
+            CFDictionary::from_slices(
+                &[unsafe { kCTFontFamilyNameAttribute }],
+                &[CFString::from_str(family_name).as_ref()],
+            );
+        let family_descriptor =
+            unsafe { CTFontDescriptor::with_attributes(specified_attributes.as_ref()) };
+
+        let localized_name = unsafe {
+            family_descriptor.localized_attribute(kCTFontFamilyNameAttribute, std::ptr::null_mut())
+        }
+        .and_then(|attribute| attribute.downcast::<CFString>().ok())?;
+
+        let localized_name = localized_name.to_string();
+        if localized_name.to_lowercase() == family_name {
+            return None;
+        }
+        Some(localized_name)
+    }
+}
+
+#[cfg(target_os = "macos")]
+use core_text_localized_family_name::localized_family_name;

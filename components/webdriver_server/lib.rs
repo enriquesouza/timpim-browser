@@ -28,8 +28,8 @@ use cookie::{CookieBuilder, Expiration, SameSite};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use embedder_traits::{
     CustomHandlersAutomationMode, EventLoopWaker, ImeEvent, InputEvent, JSValue,
-    JavaScriptEvaluationError, JavaScriptEvaluationResultSerializationError, NewWindowTypeHint,
-    WebDriverCommandMsg, WebDriverFrameId, WebDriverJSResult, WebDriverLoadStatus,
+    JavaScriptEvaluationError, JavaScriptEvaluationResultSerializationError, LoadStatus,
+    NewWindowTypeHint, WebDriverCommandMsg, WebDriverFrameId, WebDriverJSResult,
     WebDriverLoadStatusMessage, WebDriverScriptCommand,
 };
 use euclid::{Point2D, Rect, Size2D};
@@ -774,14 +774,13 @@ impl Handler {
     /// Manages [`Self::navigating_webviews`] based on [`WebDriverLoadStatusMessage`].
     fn handle_load_status(&mut self, message: WebDriverLoadStatusMessage) {
         match message.status {
-            WebDriverLoadStatus::NavigationStart => {
+            LoadStatus::Started => {
                 self.navigating_webviews.insert(message.webview_id);
             },
-            WebDriverLoadStatus::NavigationStop |
-            WebDriverLoadStatus::Complete |
-            WebDriverLoadStatus::Blocked => {
+            LoadStatus::Stopped | LoadStatus::Complete => {
                 self.navigating_webviews.remove(&message.webview_id);
             },
+            LoadStatus::HeadParsed => {},
         }
     }
 
@@ -869,9 +868,25 @@ impl Handler {
         // Step 3. Let timeout be the session's page load timeout.
         let timeout = self.session()?.session_timeouts().page_load;
 
-        // Steps 4-5. Wait for the navigation to mature and then for the document to reach
-        // the readiness target.
-        // TODO: Implement document readiness.
+        // Step 4. If session's page loading strategy is "eager", let readiness target be
+        // "interactive"; otherwise, let readiness target be "complete".
+        //
+        // The only readiness signal in the constellation-to-WebDriver plumbing is
+        // [`LoadStatus::Complete`], which the constellation sends once the top-level
+        // document fires its `load` event, i.e. `document.readyState == "complete"`.
+        // There is no DOMContentLoaded-level signal, so "complete" is the only readiness
+        // target that can be awaited. This matches the target of the "normal" page
+        // loading strategy; the "eager" strategy currently waits for "complete" as well,
+        // which is stricter than the spec requires.
+        //
+        // TODO: Implement document readiness for the "eager" page loading strategy. This
+        // requires a DOMContentLoaded-level signal in the script-to-constellation-to-WebDriver
+        // plumbing so that the wait below can stop once
+        // `document.readyState == "interactive"` instead of waiting for the `load` event.
+        //
+        // Step 5. Wait for the navigation to mature (`LoadStatus::Started` marks it in
+        // `navigating_webviews`) and then for the document to reach the readiness target.
+        // `LoadStatus::Stopped` also ends the wait, since an aborted load never becomes ready.
         let deadline = timeout.map(|timeout| Instant::now() + Duration::from_millis(timeout));
         loop {
             let message = self.receive_load_status(deadline)?;

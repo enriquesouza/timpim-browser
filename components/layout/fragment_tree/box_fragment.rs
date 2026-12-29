@@ -16,6 +16,7 @@ use servo_base::id::{AtomicOptionScrollTreeNodeId, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
 use servo_geometry::f32_rect_to_au_rect;
 use style::Zero;
+use style::computed_values::baseline_source::T as BaselineSource;
 use style::computed_values::border_collapse::T as BorderCollapse;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::logical_geometry::WritingMode;
@@ -193,6 +194,8 @@ pub(crate) struct BoxFragment {
     /// When this [`BoxFragment`] is for content that has a baseline, this tracks
     /// the first and last baselines of that content. This is used to propagate baselines
     /// to things such as tables and inline formatting contexts.
+    // Note this is private to ensure it's only set via [`BoxFragment::with_baselines()`],
+    // which adjusts the baselines depending on various conditions.
     baselines: Baselines,
 
     /// The scrollable overflow of this box fragment in the same coordiante system as
@@ -269,11 +272,6 @@ impl BoxFragment {
         }
     }
 
-    pub(crate) fn with_baselines(mut self, baselines: Baselines) -> Self {
-        self.baselines = baselines;
-        self
-    }
-
     pub(crate) fn style<'a>(&'a self) -> AtomicRef<'a, ServoArc<ComputedValues>> {
         self.style.borrow()
     }
@@ -285,17 +283,24 @@ impl BoxFragment {
         }
     }
 
-    /// Get the baselines for this [`BoxFragment`] if they are compatible with the given [`WritingMode`].
-    /// If they are not compatible, [`Baselines::default()`] is returned.
-    pub(crate) fn baselines(&self, writing_mode: WritingMode) -> Baselines {
-        let style = self.style();
-        let mut baselines = if writing_mode.is_horizontal() == style.writing_mode.is_horizontal() {
-            self.baselines
-        } else {
+    /// Get the baselines for this [`BoxFragment`].
+    pub(crate) fn baselines(&self) -> Baselines {
+        self.baselines
+    }
+
+    /// Set the baselines for this [`BoxFragment`], adjusting the provided value as needed.
+    pub(crate) fn with_baselines(
+        mut self,
+        mut baselines: Baselines,
+        container_writing_mode: WritingMode,
+        is_block_container: bool,
+    ) -> Self {
+        let style = self.style.borrow();
+        if container_writing_mode.is_horizontal() != style.writing_mode.is_horizontal() {
             // If the writing mode of the container requesting baselines is not
             // compatible, ensure that the baselines established by this fragment are
             // not used.
-            Baselines::default()
+            baselines = Baselines::default();
         };
 
         // From the <https://drafts.csswg.org/css-align-3/#baseline-export> section on "block containers":
@@ -305,8 +310,8 @@ impl BoxFragment {
         // > margin edge.
         //
         // This applies even if there is no baseline set, so we unconditionally set the value here
-        // and ignore anything that is set via [`Self::with_baselines`].
-        // TODO(#50720): Only apply this adjustment for `baseline-source: auto`.
+        // and ignore anything that is set via [`Self::with_baselines`]. However, buttons are excluded
+        // from this this legacy behavior, see <https://github.com/w3c/csswg-drafts/issues/15105>.
         //
         // Also from <https://drafts.csswg.org/css-align-3/#baseline-export>:
         // > if the position of a scroll container’s first/last baseline is outside its border edge,
@@ -314,24 +319,32 @@ impl BoxFragment {
         //
         // TODO(#50726): For now we clamp the first baseline here, but e.g. flex layout doesn't use this
         // method, so it remains unclamped.
-        // TODO(#50720): Once the last baseline adjustment gets restricted to `baseline-source: auto`,
-        // the last baseline will also need clamping for other `baseline-source` values.
         if style.establishes_scroll_container(self.base.flags) {
             let content_rect_size =
-                LogicalVec2::from_physical_size(&self.content_rect().size, writing_mode);
-            let padding = LogicalSides::from_physical(&self.sides.padding, writing_mode);
-            let border = LogicalSides::from_physical(&self.sides.border, writing_mode);
-            let margin = LogicalSides::from_physical(&self.sides.margin, writing_mode);
+                LogicalVec2::from_physical_size(&self.content_rect().size, container_writing_mode);
+            let padding = LogicalSides::from_physical(&self.sides.padding, container_writing_mode);
+            let border = LogicalSides::from_physical(&self.sides.border, container_writing_mode);
+            let margin = LogicalSides::from_physical(&self.sides.margin, container_writing_mode);
             let block_start_border_edge = -padding.block_start - border.block_start;
             let block_end_border_edge =
                 content_rect_size.block + padding.block_end + border.block_end;
-            let block_end_margin_edge = block_end_border_edge + margin.block_end;
             if let Some(ref mut baseline) = baselines.first {
                 *baseline = (*baseline).clamp(block_start_border_edge, block_end_border_edge);
             }
-            baselines.last = Some(block_end_margin_edge);
+            if is_block_container &&
+                *style.get_baseline_source() == BaselineSource::Auto &&
+                !self.base.flags.contains(FragmentFlags::IS_BUTTON)
+            {
+                let block_end_margin_edge = block_end_border_edge + margin.block_end;
+                baselines.last = Some(block_end_margin_edge);
+            } else if let Some(ref mut baseline) = baselines.last {
+                *baseline = (*baseline).clamp(block_start_border_edge, block_end_border_edge);
+            }
         }
-        baselines
+        drop(style);
+
+        self.baselines = baselines;
+        self
     }
 
     pub(crate) fn add_extra_background(&mut self, extra_background: ExtraBackground) {
@@ -739,7 +752,8 @@ impl<'a> BoxFragmentWithStyle<'a> {
         // table tracks with `visibility: collapse`) should not contribute to scrollable
         // overflow. This behavior matches Chrome, but not Firefox.
         // See https://github.com/w3c/csswg-drafts/issues/12689
-        if self.base.flags.contains(FragmentFlags::IS_COLLAPSED) {
+        let flags = self.base.flags;
+        if flags.contains(FragmentFlags::IS_COLLAPSED) {
             return Rect::zero();
         }
 
@@ -802,9 +816,8 @@ impl<'a> BoxFragmentWithStyle<'a> {
         //
         // TODO: For input elements, we also disable the padding in the inline direction, as we
         // do not have a way to scroll the textual input element in inline direction yet.
-        let should_include_additional_padding =
-            self.style().establishes_scroll_container(self.base.flags) &&
-                !self.base.flags.intersects(FragmentFlags::IS_INPUT_ELEMENT);
+        let should_include_additional_padding = self.style().establishes_scroll_container(flags) &&
+            !flags.intersects(FragmentFlags::IS_TEXTUAL_OR_PASSWORD_INPUT_ELEMENT);
 
         if should_include_additional_padding {
             scrollable_overflow = self

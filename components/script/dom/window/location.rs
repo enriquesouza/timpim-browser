@@ -110,20 +110,20 @@ impl Location {
         navigable: &Window,
         url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
-    ) {
+    ) -> ErrorResult {
         // Step 1. Let navigable be location's relevant global object's navigable.
         let navigable_document = navigable.Document();
         // Step 2. Let sourceDocument be the incumbent global object's associated Document.
         let incumbent_global = GlobalScope::incumbent().expect("no incumbent global object");
-        let mut load_data = incumbent_global
-            .as_window()
-            .load_data_for_document(url, incumbent_global.pipeline_id());
+        let incumbent_window = incumbent_global.as_window();
+        let mut load_data =
+            incumbent_window.load_data_for_document(url, incumbent_global.pipeline_id());
         load_data.about_base_url = navigable_document.about_base_url();
         // Step 3. If location's relevant Document is not yet completely loaded,
         // and the incumbent global object does not have transient activation, then set historyHandling to "replace".
-        //
-        // TODO: check for transient activation
-        let history_handling = if !navigable_document.completely_loaded() {
+        let history_handling = if !navigable_document.completely_loaded() &&
+            !incumbent_global.as_window().has_transient_activation()
+        {
             NavigationHistoryBehavior::Replace
         } else {
             history_handling
@@ -132,11 +132,12 @@ impl Location {
         navigate(
             cx,
             navigable,
+            Some(&*incumbent_window.Document()),
             history_handling,
             false,
             load_data,
             NavigationCheckType::Other,
-        );
+        )
     }
 
     /// Navigate the relevant `Document`'s browsing context.
@@ -151,7 +152,7 @@ impl Location {
         url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
         navigation_type: NavigationType,
-    ) {
+    ) -> ErrorResult {
         fn incumbent_window() -> DomRoot<Window> {
             let incumbent_global = GlobalScope::incumbent().expect("no incumbent global object");
             DomRoot::downcast(incumbent_global).expect("global object is not a Window")
@@ -196,7 +197,6 @@ impl Location {
         };
 
         // Initiate navigation
-        // TODO: rethrow exceptions, set exceptions enabled flag.
         let load_data = LoadData::new(
             LoadOrigin::Script(load_origin),
             url,
@@ -216,11 +216,12 @@ impl Location {
         navigate(
             cx,
             window,
+            Some(&*source_document),
             history_handling,
             reload_triggered,
             load_data,
             NavigationCheckType::Other,
-        );
+        )
     }
 
     /// Get if this `Location`'s [relevant `Document`][1] is non-null.
@@ -330,7 +331,7 @@ impl Location {
                     copy_url,
                     NavigationHistoryBehavior::Push,
                     NavigationType::Normal,
-                );
+                )?;
             }
         }
         Ok(())
@@ -346,7 +347,7 @@ impl Location {
         // > navigate the browsing context to the same resource as that
         // > `Document`, with `historyHandling` set to "reload".
         let url = window.get_url();
-        self.navigate(
+        let _ = self.navigate(
             cx,
             window,
             url,
@@ -381,8 +382,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
             url,
             NavigationHistoryBehavior::Replace,
             NavigationType::ReloadByScript,
-        );
-        Ok(())
+        )
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-location-replace>
@@ -399,7 +399,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
                 Err(e) => return Err(Error::Syntax(Some(format!("Couldn't parse URL: {}", e)))),
             };
             // Step 4. Location-object navigate this to urlRecord given "replace".
-            self.navigate_a_location(cx, window, url, NavigationHistoryBehavior::Replace);
+            self.navigate_a_location(cx, window, url, NavigationHistoryBehavior::Replace)?;
         }
         Ok(())
     }
@@ -436,7 +436,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
             // Step 8. If copyURL's fragment is thisURLFragment, then return.
             if copy_url.fragment() != Some(&this_url_fragment) {
                 // Step 9. Location-object navigate this to copyURL.
-                self.navigate_a_location(cx, window, copy_url, NavigationHistoryBehavior::Auto);
+                self.navigate_a_location(cx, window, copy_url, NavigationHistoryBehavior::Auto)?;
             }
         }
         Ok(())
@@ -508,7 +508,7 @@ impl LocationMethods<crate::DomTypeHolder> for Location {
                 Err(e) => return Err(Error::Syntax(Some(format!("Couldn't parse URL: {}", e)))),
             };
             // Step 4: Location-object navigate this to url.
-            self.navigate_a_location(cx, window, url, NavigationHistoryBehavior::Auto);
+            self.navigate_a_location(cx, window, url, NavigationHistoryBehavior::Auto)?;
         }
         Ok(())
     }

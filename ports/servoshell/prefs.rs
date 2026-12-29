@@ -33,7 +33,6 @@ use crate::VERSION;
 /// [experimental features documentation](https://book.servo.org/design-documentation/experimental-features.html).
 pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "dom_async_clipboard_enabled",
-    "dom_cookiestore_enabled",
     "dom_entries_api_enabled",
     "dom_exec_command_enabled",
     "dom_fontface_enabled",
@@ -54,6 +53,7 @@ pub(crate) static EXPERIMENTAL_PREFS: &[&str] = &[
     "layout_css_ellipse_corners_enabled",
     "layout_css_font_variations_enabled",
     "layout_css_writing_mode_enabled",
+    "largest_contentful_paint_enabled",
 ];
 
 #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
@@ -112,6 +112,9 @@ pub(crate) struct ServoShellPreferences {
     /// Enable memory output if tracing is enabled.
     #[allow(unused)]
     pub memory_output: bool,
+    /// Whether to check the SQL implementation used for storage at startup.
+    #[cfg(feature = "storage-sql-conformance")]
+    pub check_storage_sql_conformance: bool,
 }
 
 impl Default for ServoShellPreferences {
@@ -139,6 +142,8 @@ impl Default for ServoShellPreferences {
             log_to_file: false,
             experimental_preferences_enabled: false,
             memory_output: false,
+            #[cfg(feature = "storage-sql-conformance")]
+            check_storage_sql_conformance: false,
         }
     }
 }
@@ -431,6 +436,10 @@ struct CmdArgs {
     ///  Whether or not to enable experimental web platform features.
     #[bpaf(long)]
     enable_experimental_web_platform_features: bool,
+
+    /// Check the storage SQL provider conformance at startup.
+    #[bpaf(long)]
+    check_storage_sql_conformance: bool,
 
     // Exit after Servo has loaded the page and detected a stable output image.
     #[bpaf(short('x'), long)]
@@ -728,6 +737,12 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         log::error!("Memory reporting only works with tracing and tracing-hitrace enabled.");
     }
 
+    if cmd_args.check_storage_sql_conformance && !cfg!(feature = "storage-sql-conformance") {
+        log::error!("--check-storage-sql-conformance needs the `storage-sql-conformance` feature");
+        eprintln!("--check-storage-sql-conformance needs the `storage-sql-conformance` feature");
+        return ArgumentParsingResult::ErrorParsing;
+    }
+
     let servoshell_preferences = ServoShellPreferences {
         url: Some(cmd_args.url),
         no_native_titlebar: cmd_args.no_native_titlebar,
@@ -751,6 +766,8 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         #[cfg(target_env = "ohos")]
         log_to_file: cmd_args.log_to_file,
         memory_output: cmd_args.memory_output,
+        #[cfg(feature = "storage-sql-conformance")]
+        check_storage_sql_conformance: cmd_args.check_storage_sql_conformance,
         ..Default::default()
     };
 
@@ -930,6 +947,27 @@ fn test_profiling_args() {
         test_parse("-p foo.txt").0.time_profiling.unwrap(),
         OutputOptions::FileName(String::from("foo.txt"))
     );
+}
+
+#[cfg(feature = "storage-sql-conformance")]
+#[test]
+fn test_check_storage_sql_conformance_flag() {
+    assert!(!test_parse("").2.check_storage_sql_conformance);
+    assert!(
+        test_parse("--check-storage-sql-conformance")
+            .2
+            .check_storage_sql_conformance
+    );
+}
+
+#[cfg(not(feature = "storage-sql-conformance"))]
+#[test]
+fn test_check_storage_sql_conformance_flag_needs_the_feature() {
+    let args = ["--check-storage-sql-conformance"];
+    assert!(matches!(
+        parse_command_line_arguments(args.as_slice()),
+        ArgumentParsingResult::ErrorParsing
+    ));
 }
 
 #[test]

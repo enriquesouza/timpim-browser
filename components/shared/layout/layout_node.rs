@@ -117,6 +117,9 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// Initialize this node with empty opaque layout data.
     fn initialize_layout_data<RequestedLayoutDataType: LayoutDataTrait>(&self);
 
+    /// Whether this node is the `Document` node of the DOM tree.
+    fn is_document(&self) -> bool;
+
     /// Returns an iterator over this node's children in the [flat tree]. This
     /// takes into account shadow tree children and slottables.
     ///
@@ -270,6 +273,9 @@ pub trait LayoutNode<'dom>: Copy + Debug + NodeInfo + Send + Sync {
     /// the parsed value of that attribute, falling back to the default amount if needed.
     /// Otherwise, returns None.
     fn input_size(&self) -> Option<u32>;
+
+    /// Whether this node is an `<input>` element with a textual or password type.
+    fn is_textual_or_password_input(&self) -> bool;
 
     /// Whether this is a container for the text within a single-line text input. This
     /// is used to solve the special case of line height for a text entry widget.

@@ -223,11 +223,11 @@ impl HTMLScriptElement {
             },
             ExternalScriptKind::AsapInOrder => {
                 let document = self.preparation_time_document.get().unwrap();
-                document.asap_in_order_script_loaded(cx, self, load)
+                document.asap_in_order_script_loaded(self, load)
             },
             ExternalScriptKind::Deferred => {
                 let document = self.parser_document.as_rooted();
-                document.deferred_script_loaded(cx, self, load);
+                document.deferred_script_loaded(self, load);
             },
             ExternalScriptKind::ParsingBlocking => {
                 let document = self.parser_document.as_rooted();
@@ -721,14 +721,18 @@ impl HTMLScriptElement {
 
         // Step 20. If el has an event attribute and a for attribute, and el's type is "classic", then:
         if script_type == ScriptType::Classic {
-            let for_attribute = element.get_attribute_string_value(&local_name!("for"));
-            let event_attribute = element.get_attribute_string_value(&local_name!("event"));
+            let for_attribute = element.get_attribute_string_ref(&local_name!("for"));
+            let event_attribute = element.get_attribute_string_ref(&local_name!("event"));
             if let (Some(for_attribute), Some(event_attribute)) = (for_attribute, event_attribute) {
+                let for_attribute = for_attribute.value();
+                let for_attribute = for_attribute.as_ref();
                 let for_value = for_attribute.trim_matches(HTML_SPACE_CHARACTERS);
                 if !for_value.eq_ignore_ascii_case("window") {
                     return;
                 }
 
+                let event_attribute = event_attribute.value();
+                let event_attribute = event_attribute.as_ref();
                 let event_value = event_attribute.trim_matches(HTML_SPACE_CHARACTERS);
                 if !event_value.eq_ignore_ascii_case("onload") &&
                     !event_value.eq_ignore_ascii_case("onload()")
@@ -743,8 +747,8 @@ impl HTMLScriptElement {
         // If el does not have a charset attribute, or if getting an encoding failed,
         // then let encoding be el's node document's the encoding.
         let encoding = element
-            .get_attribute_string_value(&local_name!("charset"))
-            .and_then(|charset| Encoding::for_label(charset.as_bytes()))
+            .get_attribute_string_ref(&local_name!("charset"))
+            .and_then(|charset| Encoding::for_label(charset.value().as_ref().as_bytes()))
             .unwrap_or_else(|| doc.encoding());
 
         // Step 22. CORS setting.
@@ -1070,8 +1074,7 @@ impl HTMLScriptElement {
                 document.set_current_script(None);
 
                 // Step 6."module".2. Run the module script given by el's result.
-                self.owner_global()
-                    .run_a_module_script(cx, module_tree, false);
+                self.owner_global().run_a_module_script(cx, module_tree);
             },
             Script::ImportMap(import_map) => {
                 // Step 6."importmap".1. Register an import map given el's relevant global object and el's result.
@@ -1284,7 +1287,7 @@ impl HTMLScriptElementMethods<crate::DomTypeHolder> for HTMLScriptElement {
             value,
             &format!("HTMLScriptElement {}", local_name),
         )?;
-        element.set_attribute(cx, local_name, AttrValue::String(value.str().to_owned()));
+        element.set_attribute(cx, local_name, AttrValue::String(String::from(value)));
         Ok(())
     }
 

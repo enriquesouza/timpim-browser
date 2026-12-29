@@ -7,12 +7,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use crossbeam_channel::Sender;
 use http::header::CACHE_CONTROL;
 use http::{HeaderValue, Method, StatusCode};
 use http_body_util::combinators::BoxBody;
 use hyper::body::Incoming;
 use hyper::{Request as HyperRequest, Response as HyperResponse};
-use net::async_runtime::{self, spawn_task};
+use net::async_runtime::{self, spawn_blocking_task, spawn_task};
 use net::http_cache::CacheKey;
 use net::test_util::{make_body, make_server};
 use net_traits::request::{CacheMode, Referrer, RequestBuilder};
@@ -137,4 +138,110 @@ fn simple_disk_restore() {
     receiver2
         .recv_deadline(Instant::now() + Duration::from_secs(2))
         .expect("Timeout");
+}
+
+fn find_current_serialized_cache_size(body_size: usize, sender: Sender<usize>) {
+    servo_config::prefs::set(Preferences {
+        network_http_cache_size: 1,
+        ..Default::default()
+    });
+
+    let mut fetch_context = new_fetch_context_with_cache(None, None, None, None);
+    let mut bytes = vec![0u8; body_size];
+    rand::fill(&mut bytes);
+    let handler =
+        move |_request: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("max-age=36000"));
+            *response.body_mut() = make_body(bytes.to_vec());
+            *response.status_mut() = StatusCode::OK;
+        };
+    let (server, url) = make_server(handler);
+
+    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .method(Method::GET)
+        .cache_mode(CacheMode::ForceCache)
+        .origin(url.origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .build();
+
+    let _response = fetch_with_context(request, &mut fetch_context);
+    server.close();
+    let state = fetch_context.state.clone();
+    spawn_task(async move {
+        let mut guard = state
+            .http_cache
+            .get_or_guard(CacheKey::from_url(url.url()))
+            .await;
+        let response = guard.try_as_mut().unwrap();
+        let length = postcard::to_stdvec(response).unwrap().len();
+        assert!(sender.send(length).is_ok());
+    });
+}
+
+#[test]
+fn disk_cache_evict_oldest_entry_first() {
+    const BODY_SIZE: usize = 1000;
+    let _runtime = async_runtime::init_async_runtime();
+    let disk_cache_folder = tempfile::tempdir().unwrap();
+    let disk_cache_path = disk_cache_folder.path().to_owned();
+
+    let (sender, receiver) = crossbeam_channel::unbounded();
+
+    find_current_serialized_cache_size(BODY_SIZE, sender);
+
+    let serialized_size = receiver
+        .recv_deadline(Instant::now() + Duration::from_secs(2))
+        .expect("Deadline reached");
+
+    // There is only enough space for one entry.
+    servo_config::prefs::set(Preferences {
+        network_http_disk_cache_enabled: true,
+        network_http_disk_cache_size: ((serialized_size as f64) * 1.5).round() as u64,
+        ..Default::default()
+    });
+
+    let mut fetch_context = new_fetch_context_with_cache(None, None, None, Some(disk_cache_path));
+    let disk_cache = fetch_context.state.http_cache.disk_cache().unwrap();
+    assert!(disk_cache.keys_in_database().is_empty());
+
+    for _i in 0..4 {
+        let mut bytes = vec![0u8; BODY_SIZE];
+        rand::fill(&mut bytes);
+        let handler =
+            move |_request: HyperRequest<Incoming>,
+                  response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+                response
+                    .headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("max-age=36000"));
+                *response.body_mut() = make_body(bytes.clone());
+                *response.status_mut() = StatusCode::OK;
+            };
+        let (server, url) = make_server(handler);
+
+        let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+            .method(Method::GET)
+            .cache_mode(CacheMode::ForceCache)
+            .origin(url.origin())
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .policy_container(Default::default())
+            .build();
+
+        let _response = fetch_with_context(request, &mut fetch_context);
+        server.close();
+
+        // Don't wait for the memory cache to evict the entry. Which one it
+        // evicts depends on whether the response is already complete when it
+        // is inserted.
+        spawn_blocking_task(fetch_context.state.http_cache.drain_to_disk());
+
+        // The previous entry had to go.
+        assert_eq!(
+            disk_cache.keys_in_database(),
+            vec![CacheKey::from_url(url.url())]
+        );
+    }
 }

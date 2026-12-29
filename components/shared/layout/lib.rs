@@ -34,7 +34,9 @@ use app_units::Au;
 use background_hang_monitor_api::BackgroundHangMonitorRegister;
 use bitflags::bitflags;
 pub use container_timing_record::ContainerTimingRecord;
-use embedder_traits::{Cursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails};
+use embedder_traits::{
+    NamedCursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
+};
 use euclid::{Point2D, Rect};
 use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
@@ -85,6 +87,7 @@ use style::stylist::Stylist;
 #[cfg(debug_assertions)]
 use style::thread_state::{self, ThreadState};
 use style::values::computed::Overflow;
+use style::values::computed::ui::CursorImage;
 use style_traits::CSSPixel;
 use uuid::Uuid;
 use webrender_api::units::{DeviceIntSize, LayoutPoint, LayoutVector2D};
@@ -434,8 +437,17 @@ pub trait Layout {
     fn stylist_mut(&mut self) -> &mut Stylist;
 
     /// Set whether the accessibility tree should be constructed for this Layout.
-    /// This should be called by the embedder when accessibility is requested by the user.
-    fn set_accessibility_active(&self, enabled: bool, epoch: Epoch);
+    ///
+    /// If an embedder has called this via [`ScriptThreadMessage::SetAccessibilityActive`],
+    /// `embedder_epoch` will be set to allow coordinating between active and inactive pipelines;
+    /// see <https://book.servo.org/design-documentation/accessibility/webview-internals.html#handling-navigations-grafted-tree-epoch>
+    /// for more information.
+    ///
+    /// If this method is called from within the pipeline, such as when ensuring the accessibility
+    /// tree has been built before querying accessibility properties, the `embedder_epoch` should
+    /// be `None`. This allows the embedder epoch to be set in the accessibility tree if an embedder
+    /// activates accessibility at a later stage.
+    fn set_accessibility_active(&self, enabled: bool, embedder_epoch: Option<Epoch>);
 
     /// Returns whether accessibility is active for this Layout.
     fn accessibility_active(&self) -> bool;
@@ -1002,9 +1014,11 @@ pub struct HitTestResultItem {
     /// The [`Point2D`] of the original query point relative to the
     /// node fragment rectangle.
     pub point_in_target: Point2D<f32, CSSPixel>,
-    /// The [`Cursor`] that's defined on the item that is hit by this
-    /// hit test result.
-    pub cursor: Cursor,
+    /// The [`NamedCursor`] defined on the item that is hit by this hit test result.
+    pub named_cursor: NamedCursor,
+    /// All custom cursor images defined on the item that is hit by this hit test result. These
+    /// include a hotspot and a URL.
+    pub custom_cursors: Vec<CursorImage>,
 }
 
 #[derive(Debug, Default, MallocSizeOf)]
@@ -1136,6 +1150,7 @@ mod test {
             load_time: None,
             loop_count: Some(Repeat::Infinite),
             is_opaque: false,
+            cursor_hotspot: None,
         };
         let mut image_animation_state = ImageAnimationState::new(Arc::new(image), 0.0);
 
@@ -1178,6 +1193,7 @@ mod test {
             load_time: None,
             loop_count: Some(Repeat::Finite(NonZeroU32::new(1).unwrap())),
             is_opaque: false,
+            cursor_hotspot: None,
         };
         let mut image_animation_state = ImageAnimationState::new(Arc::new(image), 0.0);
 

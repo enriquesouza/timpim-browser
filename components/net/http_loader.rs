@@ -43,20 +43,23 @@ use log::{debug, error, info, log_enabled, warn};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::headers::get_value_from_header_list;
+use net_traits::fetch::{
+    CrossOriginResourcePolicy, ForNavigation, cross_origin_resource_policy_check,
+};
 use net_traits::http_status::HttpStatus;
-use net_traits::policy_container::{EmbedderPolicyValue, RequestPolicyContainer};
-use net_traits::pub_domains::{is_same_site, reg_suffix};
+use net_traits::policy_container::RequestPolicyContainer;
+use net_traits::pub_domains::is_same_site;
 use net_traits::request::{
     BackpressureMode, BodyChunkRequest, BodyChunkResponse, CacheMode, CredentialsMode, Destination,
-    Initiator, Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestClient, RequestMode,
+    Initiator, Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestMode,
     ResponseTainting, ServiceWorkersMode, TraversableForUserPrompts, get_cors_unsafe_header_names,
     is_cors_non_wildcard_request_header_name, is_cors_safelisted_method,
     is_cors_safelisted_request_header,
 };
 use net_traits::response::{CacheState, RedirectTaint, Response, ResponseBody, ResponseType};
 use net_traits::{
-    CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError, RedirectEndValue,
-    RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
+    ConnectionTimingInfo, CookieSource, DOCUMENT_ACCEPT_HEADER_VALUE, DiscardFetch, NetworkError,
+    RedirectEndValue, RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ServoCipherSuite,
     ServoNamedGroup, ServoProtocolVersion, TlsSecurityInfo, TlsSecurityState,
 };
@@ -71,6 +74,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::HistoryStateId;
 use servo_config::pref;
+use servo_url::origin::Scheme;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::futures::OwnedNotified;
 use tokio::sync::mpsc::{
@@ -276,28 +280,6 @@ fn strict_origin_when_cross_origin(
     strip_url_for_use_as_referrer(referrer_url, true)
 }
 
-/// <https://html.spec.whatwg.org/multipage/#schemelessly-same-site>
-fn is_schemelessy_same_site(site_a: &ImmutableOrigin, site_b: &ImmutableOrigin) -> bool {
-    // Step 1
-    if !site_a.is_tuple() && !site_b.is_tuple() && site_a == site_b {
-        true
-    } else if site_a.is_tuple() && site_b.is_tuple() {
-        // Step 2.1
-        let host_a = site_a.host().map(|h| h.to_string()).unwrap_or_default();
-        let host_b = site_b.host().map(|h| h.to_string()).unwrap_or_default();
-
-        let host_a_reg = reg_suffix(&host_a);
-        let host_b_reg = reg_suffix(&host_b);
-
-        // Step 2.2-2.3
-        (site_a.host() == site_b.host() && host_a_reg.is_empty()) ||
-            (host_a_reg == host_b_reg && !host_a_reg.is_empty())
-    } else {
-        // Step 3
-        false
-    }
-}
-
 /// <https://w3c.github.io/webappsec-referrer-policy/#strip-url>
 fn strip_url_for_use_as_referrer(mut url: ServoUrl, origin_only: bool) -> Option<ServoUrl> {
     const MAX_REFERRER_URL_LENGTH: usize = 4096;
@@ -381,9 +363,18 @@ fn set_request_cookies(
     }
 }
 
-fn set_cookie_for_url(cookie_jar: &RwLock<CookieStorage>, request: &ServoUrl, cookie_val: &str) {
+fn set_cookie_for_url(
+    cookie_jar: &RwLock<CookieStorage>,
+    request: &ServoUrl,
+    cookie_val: &str,
+    is_third_party: bool,
+) {
     let mut cookie_jar = cookie_jar.write();
     let source = CookieSource::HTTP;
+
+    if is_third_party && !cookie_jar.accept_third_party_cookies() {
+        return;
+    }
 
     if let Some(cookie) = ServoCookie::from_cookie_string(cookie_val, request, source) {
         cookie_jar.push(cookie, request, source);
@@ -394,6 +385,7 @@ fn set_cookies_from_headers(
     url: &ServoUrl,
     headers: &HeaderMap,
     cookie_jar: &RwLock<CookieStorage>,
+    is_third_party: bool,
 ) {
     for cookie in headers.get_all(header::SET_COOKIE) {
         let cookie_bytes = cookie.as_bytes();
@@ -401,7 +393,7 @@ fn set_cookies_from_headers(
             continue;
         }
         if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
-            set_cookie_for_url(cookie_jar, url, cookie_str);
+            set_cookie_for_url(cookie_jar, url, cookie_str, is_third_party);
         }
     }
 }
@@ -757,6 +749,67 @@ async fn obtain_response(
     {
         client_future.await
     }
+}
+
+/// <https://fetch.spec.whatwg.org/#clamp-and-coarsen-connection-timing-info>
+fn clamp_and_coarsen_connection_timing_info(
+    timing_info: &ConnectionTimingInfo,
+    default_start_time: CrossProcessInstant,
+) -> ConnectionTimingInfo {
+    // Step 1: If timingInfo's connection start time is less than defaultStartTime,
+    // then return a new connection timing info whose domain lookup start time is
+    // defaultStartTime, domain lookup end time is defaultStartTime, connection
+    // start time is defaultStartTime, connection end time is defaultStartTime,
+    // secure connection start time is defaultStartTime, and ALPN negotiated
+    // protocol is timingInfo's ALPN negotiated protocol.
+    if timing_info
+        .connection_start_time
+        .is_some_and(|time| time < default_start_time)
+    {
+        return ConnectionTimingInfo {
+            domain_lookup_start_time: Some(default_start_time),
+            connection_start_time: Some(default_start_time),
+            connection_end_time: Some(default_start_time),
+            // Only a secure connection has a secure connection start time to
+            // clamp. When a secure transport is not used, secureConnectionStart
+            // must be zero.
+            // <https://www.w3.org/TR/resource-timing-1/#dom-performanceresourcetiming-secureconnectionstart>
+            secure_connection_start_time: timing_info
+                .secure_connection_start_time
+                .map(|_| default_start_time),
+            // TODO: Set domain lookup end time and ALPN once modeled.
+        };
+    }
+
+    // Step 2: Return a new connection timing info whose domain lookup start time
+    // is the result of coarsen time given timingInfo's domain lookup start time
+    // and crossOriginIsolatedCapability, domain lookup end time is the result of
+    // coarsen time given timingInfo's domain lookup end time and
+    // crossOriginIsolatedCapability, connection start time is the result of
+    // coarsen time given timingInfo's connection start time and
+    // crossOriginIsolatedCapability, connection end time is the result of
+    // coarsen time given timingInfo's connection end time and
+    // crossOriginIsolatedCapability, secure connection start time is the result
+    // of coarsen time given timingInfo's connection end time and
+    // crossOriginIsolatedCapability, and ALPN negotiated protocol is
+    // timingInfo's ALPN negotiated protocol.
+    //
+    // Note: The specification currently says to use the connection end time for
+    // the secure connection start time; we coarsen the secure connection start
+    // time.
+    ConnectionTimingInfo {
+        domain_lookup_start_time: timing_info.domain_lookup_start_time.map(coarsen_time),
+        connection_start_time: timing_info.connection_start_time.map(coarsen_time),
+        connection_end_time: timing_info.connection_end_time.map(coarsen_time),
+        secure_connection_start_time: timing_info.secure_connection_start_time.map(coarsen_time),
+    }
+}
+
+/// <https://w3c.github.io/hr-time/#dfn-coarsen-time>
+///
+/// TODO: Implement coarsening properly.
+fn coarsen_time(time: CrossProcessInstant) -> CrossProcessInstant {
+    time
 }
 
 /// Setup the callback mechanism to forward chunks from the request received to the `chunk_requester`.
@@ -2039,139 +2092,6 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut 
     *done_chan = None;
 }
 
-/// <https://fetch.spec.whatwg.org/#cross-origin-resource-policy-check>
-///
-/// This is obtained from [cross_origin_resource_policy_check]
-#[derive(PartialEq)]
-enum CrossOriginResourcePolicy {
-    Allowed,
-    Blocked,
-}
-
-enum ForNavigation {
-    #[expect(dead_code)]
-    Yes,
-    No,
-}
-
-/// <https://fetch.spec.whatwg.org/#cross-origin-resource-policy-check>
-fn cross_origin_resource_policy_check(
-    origin: &Origin,
-    request_client: &RequestClient,
-    response: &Response,
-    for_navigation: ForNavigation,
-) -> CrossOriginResourcePolicy {
-    // Step 1. Set forNavigation to false if it is not given.
-    //
-    // That's the default value of the enum
-
-    // Step 2. Let embedderPolicy be settingsObject’s policy container’s embedder policy.
-    let embedder_policy = &request_client.policy_container.embedder_policy;
-
-    // Step 3. If the cross-origin resource policy internal check with origin, "unsafe-none",
-    // response, and forNavigation returns blocked, then return blocked.
-    if cross_origin_resource_policy_internal_check(
-        origin,
-        EmbedderPolicyValue::UnsafeNone,
-        response,
-        &for_navigation,
-    ) == CrossOriginResourcePolicy::Blocked
-    {
-        return CrossOriginResourcePolicy::Blocked;
-    }
-
-    // TODO Step 4. If the cross-origin resource policy internal check with origin,
-    // embedderPolicy’s report only value, response, and forNavigation returns blocked, then queue
-    // a cross-origin embedder policy CORP violation report with response, settingsObject,
-    // destination, and true.
-
-    // Step 5. If the cross-origin resource policy internal check with origin, embedderPolicy’s
-    // value, response, and forNavigation returns allowed, then return allowed.
-    if cross_origin_resource_policy_internal_check(
-        origin,
-        embedder_policy.value,
-        response,
-        &for_navigation,
-    ) == CrossOriginResourcePolicy::Allowed
-    {
-        return CrossOriginResourcePolicy::Allowed;
-    }
-
-    // TODO Step 6. Queue a cross-origin embedder policy CORP violation report with response,
-    // settingsObject, destination, and false.
-
-    // Step 7. Return blocked.
-    CrossOriginResourcePolicy::Blocked
-}
-
-/// <https://fetch.spec.whatwg.org/#cross-origin-resource-policy-internal-check>
-fn cross_origin_resource_policy_internal_check(
-    origin: &Origin,
-    embedder_policy_value: EmbedderPolicyValue,
-    response: &Response,
-    for_navigation: &ForNavigation,
-) -> CrossOriginResourcePolicy {
-    // Step 1. If forNavigation is true and embedderPolicyValue is "unsafe-none", then return allowed.
-    if let ForNavigation::Yes = for_navigation &&
-        let EmbedderPolicyValue::UnsafeNone = embedder_policy_value
-    {
-        return CrossOriginResourcePolicy::Allowed;
-    }
-
-    // Step 2. Let policy be the result of getting `Cross-Origin-Resource-Policy` from response’s header list.
-    let policy = response
-        .headers
-        .get(HeaderName::from_static("cross-origin-resource-policy"))
-        .and_then(|h| h.to_str().ok());
-
-    // Step 3. If policy is neither `same-origin`, `same-site`, nor `cross-origin`, then set policy to null.
-    let policy = policy
-        .filter(|&s| s == "same-origin" || s == "same-site" || s == "cross-origin")
-        // Step 4. If policy is null, then switch on embedderPolicyValue:
-        .or(match embedder_policy_value {
-            // Do nothing.
-            EmbedderPolicyValue::UnsafeNone => None,
-            // Set policy to `same-origin`.
-            EmbedderPolicyValue::RequireCorp => Some("same-origin"),
-        });
-
-    // Step 5. Switch on policy:
-    match policy {
-        Some("same-origin") => {
-            // If origin is same origin with response’s URL’s origin, then return allowed.
-            if let Origin::Origin(request_origin) = origin &&
-                response
-                    .url()
-                    .is_some_and(|url| request_origin == &url.origin())
-            {
-                return CrossOriginResourcePolicy::Allowed;
-            }
-
-            // Otherwise, return blocked.
-            CrossOriginResourcePolicy::Blocked
-        },
-        Some("same-site") => {
-            if let Some(response_url) = response.url() {
-                // If all of the following are true
-                // origin is schemelessly same site with response’s URL’s origin
-                // origin’s scheme is "https" or response’s URL’s scheme is not "https"
-                if let Origin::Origin(request_origin) = origin &&
-                    is_schemelessy_same_site(request_origin, &response_url.origin()) &&
-                    (request_origin.scheme() == Some("https") ||
-                        response_url.scheme() != "https")
-                {
-                    return CrossOriginResourcePolicy::Allowed;
-                }
-            }
-            // Otherwise, return blocked.
-            CrossOriginResourcePolicy::Blocked
-        },
-        // null / 'cross-origin'
-        // Return allowed.
-        _ => CrossOriginResourcePolicy::Allowed,
-    }
-}
-
 // Convenience struct that implements Done, for setting responseEnd on function return
 struct ResponseEndTimer(Option<ResourceFetchTimingContainer>);
 
@@ -2303,6 +2223,7 @@ async fn http_network_fetch(
             // This will only get the headers, the body is read later
             let (response_stream, msg) = match response_future.await {
                 Ok(wrapped_response) => wrapped_response,
+                // Step 8.1: If connection is failure, then return a network error.
                 Err(error) => return Response::network_error(error),
             };
             (response_stream, msg)
@@ -2326,7 +2247,37 @@ async fn http_network_fetch(
         _ => warn!("Failed to receive confirmation request was streamed without error."),
     }
 
-    let timing = fetch_params.timing_info.inner().clone();
+    // Step 8: Run these steps, but abort when fetchParams is canceled:
+    // Step 8.2: Set timingInfo's final connection timing info to the result of
+    // calling clamp and coarsen connection timing info with connection's timing
+    // info, timingInfo's post-redirect start time, and fetchParams's
+    // cross-origin isolated capability.
+    // TODO: The timing allow check should gate the Resource Timing getters
+    // rather than whether the final connection timing info is stored.
+    let timing = {
+        let mut timing = fetch_params.timing_info.inner();
+        // TODO: Pass TimingInfo's post-redirect start time instead of fetch_start
+        // once it is modeled.
+        if timing.timing_check_passed &&
+            let Some(fetch_start) = timing.fetch_start
+        {
+            let mut timing_info = timing
+                .final_connection_timing_info
+                .clone()
+                .unwrap_or_default();
+            // Use the connection's recorded start time for the reuse check.
+            if let Some(connection_timing_info) =
+                response_stream.extensions().get::<ConnectionTimingInfo>()
+            {
+                timing_info.connection_start_time = connection_timing_info.connection_start_time;
+            }
+            timing.final_connection_timing_info = Some(clamp_and_coarsen_connection_timing_info(
+                &timing_info,
+                fetch_start,
+            ));
+        }
+        timing.clone()
+    };
     let mut response = Response::new(url.clone(), timing);
 
     if let Some(handshake_info) = response_stream.extensions().get::<TlsHandshakeInfo>() {
@@ -2474,7 +2425,17 @@ async fn http_network_fetch(
     // TODO this step isn't possible yet
     // Step 15
     if credentials_flag {
-        set_cookies_from_headers(&url, &response.headers, &context.state.cookie_jar);
+        let is_third_party = match &request.origin {
+            Origin::Origin(page_origin) => page_origin != &url.origin(),
+            Origin::Client => false,
+        };
+
+        set_cookies_from_headers(
+            &url,
+            &response.headers,
+            &context.state.cookie_jar,
+            is_third_party,
+        );
     }
     context
         .state
@@ -2979,13 +2940,15 @@ pub fn serialize_origin(origin: &ImmutableOrigin) -> headers::Origin {
         ImmutableOrigin::Tuple(scheme, host, port) => {
             // Note: This must be kept in sync with `Origin::ascii_serialization()`, which does not
             // use the port number when a default port is used.
-            let port = match (scheme.as_ref(), port) {
-                ("http" | "ws", 80) | ("https" | "wss", 443) | ("ftp", 21) => None,
+            let port = match (scheme, port) {
+                (Scheme::Http | Scheme::Ws, 80) |
+                (Scheme::Https | Scheme::Wss, 443) |
+                (Scheme::Ftp, 21) => None,
                 _ => Some(*port),
             };
 
             // TODO: Ensure that hyper/servo don't disagree about valid origin headers
-            headers::Origin::try_from_parts(scheme, &host.to_string(), port)
+            headers::Origin::try_from_parts(scheme.as_str(), &host.to_string(), port)
                 .unwrap_or(headers::Origin::NULL)
         },
     }
@@ -3027,7 +2990,7 @@ fn append_a_request_origin_header(request: &mut Request) {
                     // If request’s origin is a tuple origin, its scheme is "https", and
                     // request’s current URL’s scheme is not "https", then set serializedOrigin to `null`.
                     if let ImmutableOrigin::Tuple(scheme, _, _) = &request_origin &&
-                        scheme == "https" &&
+                        scheme == &Scheme::Https &&
                         request.current_url().scheme() != "https"
                     {
                         serialized_origin = headers::Origin::NULL;
