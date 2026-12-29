@@ -93,7 +93,8 @@ impl IpFilter {
             // Multicast: 224.0.0.0/4.
             addr.is_multicast() ||
             // Reserved, including 255.255.255.255 broadcast: 240.0.0.0/4.
-            addr.is_reserved() ||
+            // (std `is_reserved` is unstable; manual bit test is stable.)
+            (octets[0] & 0xF0) == 240 ||
             // Documentation ranges (RFC 5737): TEST-NET-1/2/3.
             addr.is_documentation()
     }
@@ -103,8 +104,9 @@ impl IpFilter {
         addr.is_unspecified() ||
             // ::1 loopback.
             addr.is_loopback() ||
-            // Link-local: fe80::/10.
-            addr.is_link_local() ||
+            // Link-local: fe80::/10. (std `is_unicast_link_local` is unstable;
+            // manual bit test is stable.)
+            (segments[0] & 0xffc0) == 0xfe80 ||
             // Multicast: ff00::/8.
             addr.is_multicast() ||
             // Unique-local addresses (RFC 4193): fc00::/7.

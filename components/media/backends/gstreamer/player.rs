@@ -268,14 +268,12 @@ impl PlayerInner {
 
     pub fn end_of_stream(&mut self) -> Result<(), PlayerError> {
         match self.source {
-            Some(ref mut source) => {
-                match source {
-                    PlayerSource::Seekable(source) | PlayerSource::MediaSource(source) => source
-                        .push_end_of_stream()
-                        .map(|_| ())
-                        .map_err(|_| PlayerError::EOSFailed),
-                    PlayerSource::Stream(_) => Ok(()),
-                }
+            Some(ref mut source) => match source {
+                PlayerSource::Seekable(source) | PlayerSource::MediaSource(source) => source
+                    .push_end_of_stream()
+                    .map(|_| ())
+                    .map_err(|_| PlayerError::EOSFailed),
+                PlayerSource::Stream(_) => Ok(()),
             },
             _ => Ok(()),
         }
