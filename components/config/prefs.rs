@@ -424,6 +424,16 @@ pub struct Preferences {
     pub network_use_webpki_roots: bool,
     /// The maximum content size we will forward for preallocation, defaults to 5MB
     pub network_max_content_length: u64,
+    /// Fork: send browser-realistic default request headers. When enabled:
+    /// (1) `Accept-Encoding` is never sent without `Accept-Language` — some
+    /// bot-protection frontends (e.g. Akamai on canada.ca) RST the HTTP/2
+    /// stream when a client sends `Accept-Encoding` alone (also observed by
+    /// Lightpanda, see `lightpanda-browser/src/Config.zig`); (2) navigations
+    /// send a Chrome-shaped `Accept` header; and (3) navigations send the
+    /// `sec-ch-ua` client-hints trio, but only when the configured user-agent
+    /// looks Chromium-like (otherwise we would be lying twice). Explicit
+    /// user/embedder-set headers always take precedence.
+    pub network_send_browser_realistic_headers: bool,
     /// Experimental option. If enabled servo will attempt to optimize thread placement
     /// and/or priority of critical servo threads to optimize performance.
     #[doc(hidden)]
@@ -663,6 +673,10 @@ impl Preferences {
             network_local_directory_listing_enabled: true,
             network_use_webpki_roots: false,
             network_max_content_length: 5 * 1024 * 1024,
+            // Fork default-on: header-set consistency (Accept-Language paired with
+            // Accept-Encoding, Chrome-shaped navigation Accept) avoids bot-protection
+            // RSTs like Akamai's; see the field docs above.
+            network_send_browser_realistic_headers: true,
             perf_thread_boost_enabled: true,
             session_history_max_length: 20,
             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],

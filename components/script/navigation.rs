@@ -24,8 +24,9 @@ use net_traits::request::{
 };
 use net_traits::response::ResponseInit;
 use net_traits::{
-    BoxedFetchCallback, CoreResourceThread, DOCUMENT_ACCEPT_HEADER_VALUE, FetchResponseMsg,
-    Metadata, ReferrerPolicy, fetch_async, set_default_accept_language,
+    BoxedFetchCallback, CoreResourceThread, DOCUMENT_ACCEPT_HEADER_VALUE,
+    DOCUMENT_ACCEPT_HEADER_VALUE_CHROME, FetchResponseMsg, Metadata, ReferrerPolicy, fetch_async,
+    set_default_accept_language,
 };
 use script_bindings::error::{Error, ErrorResult};
 use script_bindings::inheritance::Castable;
@@ -275,10 +276,18 @@ impl InProgressLoad {
         request_builder.reload_navigation = self.load_data.reload_navigation;
         request_builder.history_navigation = self.load_data.history_navigation;
 
+        // User/embedder-provided headers (e.g. `LoadData::headers`) stay
+        // authoritative: we only fill in a default when `Accept` is absent.
         if !request_builder.headers.contains_key(header::ACCEPT) {
-            request_builder
-                .headers
-                .insert(header::ACCEPT, DOCUMENT_ACCEPT_HEADER_VALUE);
+            // Fork: with `network_send_browser_realistic_headers`, send the
+            // Chrome-shaped navigation `Accept` so outgoing navigations match
+            // what a real browser sends (see the pref docs for why).
+            let accept_value = if servo_config::pref!(network_send_browser_realistic_headers) {
+                DOCUMENT_ACCEPT_HEADER_VALUE_CHROME
+            } else {
+                DOCUMENT_ACCEPT_HEADER_VALUE
+            };
+            request_builder.headers.insert(header::ACCEPT, accept_value);
         }
         set_default_accept_language(&mut request_builder.headers);
 

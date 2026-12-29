@@ -62,6 +62,7 @@ use net_traits::{
     RedirectEndValue, RedirectStartValue, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, ServoCipherSuite,
     ServoNamedGroup, ServoProtocolVersion, TlsSecurityInfo, TlsSecurityState,
+    set_default_accept_language,
 };
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
@@ -241,6 +242,124 @@ fn set_default_accept_encoding(headers: &mut HeaderMap) {
         header::ACCEPT_ENCODING,
         HeaderValue::from_static("gzip, deflate, br, zstd"),
     );
+}
+
+/// Fork: make the outgoing header set look like a real browser's, without ever
+/// overriding explicit user/embedder headers (every injection below is guarded
+/// by a `contains_key` check on the target header).
+///
+/// Gated by the `network_send_browser_realistic_headers` pref. Two behaviors:
+///
+/// 1. Never send `Accept-Encoding` without `Accept-Language`: some
+///    bot-protection frontends (e.g. Akamai on canada.ca) RST the HTTP/2
+///    stream when a client sends `Accept-Encoding` alone (also observed by
+///    Lightpanda; see `lightpanda-browser/src/Config.zig`).
+/// 2. On document navigations, send the `sec-ch-ua` client-hints trio — but
+///    only when the configured user-agent looks Chromium-like, so we never
+///    claim to be Chrome twice (a Chromium UA without hints, or hints without
+///    a matching Chromium UA, are both tells).
+fn apply_browser_realistic_headers(
+    headers: &mut HeaderMap,
+    user_agent: &str,
+    destination: Destination,
+) {
+    if !pref!(network_send_browser_realistic_headers) {
+        return;
+    }
+
+    pair_accept_language_with_accept_encoding(headers);
+
+    if matches!(
+        destination,
+        Destination::Document | Destination::Frame | Destination::IFrame
+    ) {
+        add_chromium_client_hint_headers(headers, user_agent);
+    }
+}
+
+/// If the request would go out with `Accept-Encoding` but no `Accept-Language`,
+/// inject the same default `Accept-Language` the fetch algorithm uses
+/// (`set_default_accept_language`, which prefers the `intl.locale.override`
+/// pref, then the system locale, then "en-US"). Keeping both paths in sync
+/// means a consistent header set regardless of which one runs first.
+fn pair_accept_language_with_accept_encoding(headers: &mut HeaderMap) {
+    if !headers.contains_key(header::ACCEPT_ENCODING) {
+        return;
+    }
+
+    // `set_default_accept_language` is a no-op when the header is present.
+    set_default_accept_language(headers);
+}
+
+/// Derives Chrome-style client-hint headers (`sec-ch-ua`, `sec-ch-ua-mobile`,
+/// `sec-ch-ua-platform`) from the user-agent string for document navigations.
+/// Skipped entirely when the UA does not look Chromium-based, and individual
+/// headers are never overridden when already present.
+fn add_chromium_client_hint_headers(headers: &mut HeaderMap, user_agent: &str) {
+    // All Chromium-based browsers (Chrome, Chromium, Edge, Brave, Opera, ...)
+    // include `Chrome/<major>` in their UA; Firefox and Servo do not. Note
+    // that this intentionally does not match iOS Chrome ("CriOS/"), which is
+    // WebKit-based.
+    let Some((_, version)) = user_agent.split_once("Chrome/") else {
+        return;
+    };
+    let major_version: String = version
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    if major_version.is_empty() {
+        return;
+    }
+
+    let Some(platform) = chromium_ua_platform(user_agent) else {
+        return;
+    };
+
+    // Chrome-style GREASE brand list, with the major version derived from the UA
+    // so the hints agree with `User-Agent`.
+    if !headers.contains_key("sec-ch-ua") {
+        let sec_ch_ua = format!(
+            "\"Chromium\";v=\"{major_version}\", \"Not:A-Brand\";v=\"24\", \
+             \"Google Chrome\";v=\"{major_version}\""
+        );
+        if let Ok(value) = HeaderValue::from_str(&sec_ch_ua) {
+            headers.insert(HeaderName::from_static("sec-ch-ua"), value);
+        }
+    }
+
+    if !headers.contains_key("sec-ch-ua-mobile") {
+        headers.insert(
+            HeaderName::from_static("sec-ch-ua-mobile"),
+            HeaderValue::from_static("?0"),
+        );
+    }
+
+    if !headers.contains_key("sec-ch-ua-platform") &&
+        let Ok(value) = HeaderValue::from_str(&format!("\"{platform}\""))
+    {
+        headers.insert(HeaderName::from_static("sec-ch-ua-platform"), value);
+    }
+}
+
+/// Maps platform markers in a Chromium-style user-agent string to the
+/// `sec-ch-ua-platform` value Chrome would send for it.
+fn chromium_ua_platform(user_agent: &str) -> Option<&'static str> {
+    // Order matters: Android and ChromeOS UAs also contain "Linux".
+    const PLATFORM_MARKERS: &[(&str, &str)] = &[
+        ("Windows NT", "Windows"),
+        ("Android", "Android"),
+        ("CrOS", "Chrome OS"),
+        ("Mac OS X", "macOS"),
+        ("Macintosh", "macOS"),
+        ("iPhone", "iOS"),
+        ("iPad", "iOS"),
+        ("Linux", "Linux"),
+    ];
+
+    PLATFORM_MARKERS
+        .iter()
+        .find(|(marker, _)| user_agent.contains(marker))
+        .map(|(_, platform)| *platform)
 }
 
 /// <https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-state-no-referrer-when-downgrade>
@@ -1632,6 +1751,16 @@ async fn http_network_or_cache_fetch(
     http_request.headers.remove(header::HOST);
     // unlike http_loader, we should not set the accept header here
     set_default_accept_encoding(&mut http_request.headers);
+
+    // Fork: keep the outgoing header set consistent with what a real browser
+    // sends (Accept-Language paired with Accept-Encoding, Chromium client hints
+    // on document navigations). No-ops unless the
+    // `network_send_browser_realistic_headers` pref is enabled.
+    apply_browser_realistic_headers(
+        &mut http_request.headers,
+        &context.user_agent,
+        http_request.destination,
+    );
 
     let current_url = http_request.current_url();
 
