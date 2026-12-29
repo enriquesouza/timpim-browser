@@ -169,6 +169,22 @@ fn make_appsink() -> Result<gstreamer_app::AppSink, PlayerError> {
     Ok(sink)
 }
 
+/// The audio output of the system, for the usual case of a media element that
+/// the page did not route through Web Audio: the sound goes to the speakers
+/// as it does with playbin. Sharing the pipeline with the video sink is also
+/// what synchronizes the two, since the audio sink provides the pipeline
+/// clock. Without a usable audio output the media stays silent rather than
+/// failing to play.
+fn make_system_audio_sink() -> Result<gstreamer::Element, PlayerError> {
+    match gstreamer::ElementFactory::make("autoaudiosink").build() {
+        Ok(sink) => Ok(sink),
+        Err(error) => {
+            log::warn!("No system audio output available, media will be silent: {error}");
+            make_element("fakesink")
+        },
+    }
+}
+
 /// Adds a sink branch `funnel ! elements... ! sink` to the pipeline. Every
 /// decoded pad of the matching kind is later linked to a request pad of the
 /// funnel.
@@ -291,7 +307,7 @@ impl MsePipeline {
             .transpose()?;
         let audio_sink = match &audio_appsink {
             Some(sink) => sink.upcast_ref::<gstreamer::Element>().clone(),
-            None => make_element("fakesink")?,
+            None => make_system_audio_sink()?,
         };
         add_sink_branch(&pipeline, &audio_funnel, &[&volume, &audio_sink])?;
 

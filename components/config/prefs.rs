@@ -530,7 +530,9 @@ impl Preferences {
             // Fork default-on: IntersectionObserver is the standard lazy-load/visibility
             // mechanism; partial support keeps real sites from stalling on scroll observers.
             dom_intersection_observer_enabled: true,
-            dom_media_source_enabled: false,
+            // Fork default-on: Media Source Extensions is how YouTube, Facebook and
+            // Instagram deliver video; the pipeline plays audio to the system output.
+            dom_media_source_enabled: true,
             dom_microdata_testing_enabled: false,
             dom_navigator_protocol_handlers_enabled: false,
             dom_notification_enabled: false,
