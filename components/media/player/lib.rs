@@ -96,6 +96,12 @@ pub enum StreamType {
     Stream,
     /// The stream is seekable.
     Seekable,
+    /// The stream is fed incrementally by a `MediaSource` through `push_data`.
+    /// Data arrives as media segments (e.g. WebM) appended by script, so the
+    /// source is configured as an append-only stream: no byte-level seeking,
+    /// unknown size, and seeks are limited to what the demuxer can serve from
+    /// the data it still holds.
+    MediaSource,
 }
 
 pub trait Player: Send + MediaInstance + MallocSizeOf {

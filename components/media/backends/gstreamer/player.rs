@@ -121,6 +121,9 @@ impl AsRef<[f32]> for GStreamerAudioChunk {
 #[derive(PartialEq)]
 enum PlayerSource {
     Seekable(ServoSrc),
+    /// A ServoSrc configured in append-only MediaSource mode, fed by script
+    /// through `push_data` as media segments are appended.
+    MediaSource(ServoSrc),
     Stream(ServoMediaStreamSrc),
 }
 
@@ -197,7 +200,10 @@ impl PlayerInner {
     }
 
     pub fn set_playback_rate(&mut self, playback_rate: f64) -> Result<(), PlayerError> {
-        if self.stream_type != StreamType::Seekable {
+        // MediaSource streams support playback rate changes because the
+        // pipeline decodes appended segments just like a regular seekable
+        // stream; only live MediaStreams cannot change the rate.
+        if self.stream_type == StreamType::Stream {
             return Err(PlayerError::NonSeekableStream);
         }
 
@@ -263,13 +269,12 @@ impl PlayerInner {
     pub fn end_of_stream(&mut self) -> Result<(), PlayerError> {
         match self.source {
             Some(ref mut source) => {
-                if let PlayerSource::Seekable(source) = source {
-                    source
+                match source {
+                    PlayerSource::Seekable(source) | PlayerSource::MediaSource(source) => source
                         .push_end_of_stream()
                         .map(|_| ())
-                        .map_err(|_| PlayerError::EOSFailed)
-                } else {
-                    Ok(())
+                        .map_err(|_| PlayerError::EOSFailed),
+                    PlayerSource::Stream(_) => Ok(()),
                 }
             },
             _ => Ok(()),
@@ -277,6 +282,20 @@ impl PlayerInner {
     }
 
     pub fn seek(&mut self, time: f64) -> Result<(), PlayerError> {
+        if self.stream_type == StreamType::MediaSource {
+            // Marco 1 limit: the MediaSource pipeline is fed through an
+            // append-only appsrc, so there is no byte-level rewind. We
+            // forward the seek to the pipeline and let GStreamer decide
+            // whether the demuxer can honor it from the data it still holds
+            // (e.g. a seek back into data that has not been consumed yet, or
+            // the initial seek-to-start). True random-access seeks over the
+            // whole buffered range need a retaining demuxer and are left for
+            // a follow-up milestone.
+            let time = time.max(0.) * 1_000_000_000.;
+            self.player
+                .seek(gstreamer::ClockTime::from_nseconds(time as u64));
+            return Ok(());
+        }
         if self.stream_type != StreamType::Seekable {
             return Err(PlayerError::NonSeekableStream);
         }
@@ -309,16 +328,31 @@ impl PlayerInner {
     }
 
     pub fn push_data(&mut self, data: Vec<u8>) -> Result<(), PlayerError> {
-        if let Some(PlayerSource::Seekable(ref mut source)) = self.source {
-            if self.enough_data.load(Ordering::Relaxed) {
-                return Err(PlayerError::EnoughData);
-            }
-            return source
-                .push_buffer(data)
-                .map(|_| ())
-                .map_err(|_| PlayerError::BufferPushFailed);
+        match self.source {
+            Some(PlayerSource::Seekable(ref mut source)) => {
+                if self.enough_data.load(Ordering::Relaxed) {
+                    return Err(PlayerError::EnoughData);
+                }
+                source
+                    .push_buffer(data)
+                    .map(|_| ())
+                    .map_err(|_| PlayerError::BufferPushFailed)
+            },
+            // MediaSource appends go to the appsrc as single buffers. When the
+            // internal queue is full, appsrc signaled `enough_data` and the
+            // caller (the script side) must pause buffering until the next
+            // `need_data` arrives, which we surface as `PlayerError::EnoughData`.
+            Some(PlayerSource::MediaSource(ref mut source)) => {
+                if self.enough_data.load(Ordering::Relaxed) {
+                    return Err(PlayerError::EnoughData);
+                }
+                source
+                    .push_media_data(data)
+                    .map(|_| ())
+                    .map_err(|_| PlayerError::BufferPushFailed)
+            },
+            _ => Err(PlayerError::BufferPushFailed),
         }
-        Err(PlayerError::BufferPushFailed)
     }
 
     pub fn set_src(&mut self, source: PlayerSource) {
@@ -556,7 +590,11 @@ impl GStreamerPlayer {
         let pipeline = player.pipeline();
 
         // FIXME(#43421): The progressive downloading breaks playback on Android.
+        // MediaSource streams are fed by script through the source element, so
+        // progressive downloading (a downloadbuffer based on the URI bytes)
+        // does not apply to them.
         if !cfg!(target_os = "android") &&
+            self.stream_type != StreamType::MediaSource &&
             self.download_buffering_enabled.load(Ordering::Relaxed) &&
             ensure_download_directory()
         {
@@ -668,7 +706,7 @@ impl GStreamerPlayer {
                 })?;
                 "mediastream://".to_value()
             },
-            StreamType::Seekable => {
+            StreamType::Seekable | StreamType::MediaSource => {
                 register_servo_src().map_err(|error| {
                     PlayerError::Backend(format!("servosrc registration error: {error:?}"))
                 })?;
@@ -984,6 +1022,54 @@ impl GStreamerPlayer {
                         );
 
                         PlayerSource::Seekable(servosrc)
+                    },
+                    StreamType::MediaSource => {
+                        let servosrc = source
+                            .dynamic_cast::<ServoSrc>()
+                            .expect("Source element is expected to be a ServoSrc!");
+
+                        // Append-only feeding style: live appsrc in the time
+                        // format, no size and no byte-level seeking. The
+                        // `servosrc://` URI is the same used for seekable
+                        // streams; only the configuration differs.
+                        servosrc.configure_media_source();
+
+                        let sender_clone = sender.clone();
+                        let is_ready = is_ready_clone.clone();
+                        let observer_ = observer.clone();
+                        let observer__ = observer.clone();
+                        let enough_data_ = inner.enough_data.clone();
+                        let enough_data__ = inner.enough_data.clone();
+                        servosrc.set_callbacks(
+                            gstreamer_app::AppSrcCallbacks::builder()
+                                .need_data(move |_, _| {
+                                    // We block the caller of the setup method until we get
+                                    // the first need-data signal, so we ensure that we
+                                    // don't miss any data between the moment the client
+                                    // calls setup and the player is actually ready to
+                                    // get any data.
+                                    is_ready.call_once(|| {
+                                        let _ = sender_clone.lock().unwrap().send(Ok(()));
+                                    });
+
+                                    enough_data_.store(false, Ordering::Relaxed);
+                                    let _ = notify!(observer_, PlayerEvent::NeedData);
+                                })
+                                .enough_data(move |_| {
+                                    // The appsrc queue is full: the script side must
+                                    // pause appends until the next `need_data`. This is
+                                    // surfaced to `push_data` as `PlayerError::EnoughData`.
+                                    enough_data__.store(true, Ordering::Relaxed);
+                                    let _ = notify!(observer__, PlayerEvent::EnoughData);
+                                })
+                                // No seek_data callback: the appsrc is in the append-only
+                                // stream mode, so it never emits it and upstream seeks
+                                // fail. Seeks over the buffered range need a retaining
+                                // demuxer and are not part of Marco 1.
+                                .build(),
+                        );
+
+                        PlayerSource::MediaSource(servosrc)
                     },
                     StreamType::Stream => {
                         let media_stream_src = source

@@ -2438,6 +2438,10 @@ impl HTMLMediaElement {
                     return Err(());
                 }
             },
+            // A MediaSource-backed element is fed by script through append
+            // operations, which the GStreamer backend serves with an
+            // append-only appsrc -> decodebin pipeline.
+            Resource::MediaSource(_) => StreamType::MediaSource,
             _ => StreamType::Seekable,
         };
 

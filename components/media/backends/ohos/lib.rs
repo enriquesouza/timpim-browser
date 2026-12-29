@@ -118,6 +118,9 @@ impl Backend for OhosBackend {
             StreamType::Stream => {
                 warn!("Stream Type currently not supported!");
             },
+            StreamType::MediaSource => {
+                warn!("MediaSource Type currently not supported!");
+            },
             StreamType::Seekable => (),
         }
 
