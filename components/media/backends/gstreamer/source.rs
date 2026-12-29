@@ -103,6 +103,48 @@ mod imp {
             pos.requested_offset = 0;
         }
 
+        /// Configures the source for the append-only feeding style used by the
+        /// MediaSource API: the appsrc behaves like a live stream whose data is
+        /// pushed by script as media segments are appended, with time format
+        /// (timestamps come from the container itself once the demuxer parses
+        /// it) and no byte-level seeking.
+        pub fn configure_media_source(&self) {
+            self.seekable.store(false, Ordering::Relaxed);
+            self.appsrc.set_is_live(true);
+            self.appsrc.set_format(gstreamer::Format::Time);
+            self.appsrc
+                .set_stream_type(gstreamer_app::AppStreamType::Stream);
+            self.appsrc.set_do_timestamp(false);
+            self.appsrc.set_size(-1);
+        }
+
+        /// Pushes one chunk of MediaSource-appended media data (e.g. a WebM
+        /// initialization or media segment) into the appsrc as a single
+        /// buffer. Unlike `push_buffer`, no byte offsets are stamped: in the
+        /// append-only time format the offsets are meaningless and the
+        /// demuxer derives timing from the container.
+        pub fn push_media_data<O: IsA<gstreamer::Object>>(
+            &self,
+            parent: &O,
+            data: Vec<u8>,
+        ) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {
+            if self.seeking.load(Ordering::Relaxed) {
+                gstreamer::debug!(self.cat, obj = parent, "seek in progress, ignored data");
+                return Ok(gstreamer::FlowSuccess::Ok);
+            }
+
+            let buffer = gstreamer::Buffer::from_slice(data);
+            let ret = self.appsrc.push_buffer(buffer);
+            match ret {
+                // The pipeline is gone or is flushing; the append is over,
+                // nothing more to do about this chunk.
+                Err(gstreamer::FlowError::Eos) | Err(gstreamer::FlowError::Flushing) => {
+                    Ok(gstreamer::FlowSuccess::Ok)
+                },
+                ret => ret,
+            }
+        }
+
         pub fn push_buffer<O: IsA<gstreamer::Object>>(
             &self,
             parent: &O,
@@ -417,6 +459,20 @@ impl ServoSrc {
         data: Vec<u8>,
     ) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {
         self.imp().push_buffer(self, data)
+    }
+
+    /// Puts the appsrc in the append-only MediaSource mode (live, time
+    /// format, no seeking).
+    pub fn configure_media_source(&self) {
+        self.imp().configure_media_source();
+    }
+
+    /// Pushes one chunk of MediaSource-appended data as a single buffer.
+    pub fn push_media_data(
+        &self,
+        data: Vec<u8>,
+    ) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {
+        self.imp().push_media_data(self, data)
     }
 
     pub fn push_end_of_stream(&self) -> Result<gstreamer::FlowSuccess, gstreamer::FlowError> {
