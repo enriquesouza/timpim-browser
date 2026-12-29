@@ -8,6 +8,7 @@ use std::f64::consts::PI;
 use std::mem;
 use std::time::{Duration, Instant};
 
+use content_security_policy::NavigationCheckType;
 use embedder_traits::{
     Cursor, CursorMetadata, EditingAction, EmbedderMsg, ImeEvent, InputEvent, InputEventId,
     InputEventOutcome, InputEventResult, KeyboardEvent as EmbedderKeyboardEvent, MouseButton,
@@ -3522,7 +3523,15 @@ impl DocumentEventHandler {
         let load_data = LoadData::new_for_new_unrelated_webview(url);
         let task = task!(open_link_in_new_webview: move |cx| {
             let window = target.root();
-            let _ = navigate(cx, &window, Some(&*window.Document()), NavigationHistoryBehavior::Replace, false, load_data);
+            let _ = navigate(
+                cx,
+                &window,
+                Some(&*window.Document()),
+                NavigationHistoryBehavior::Replace,
+                false,
+                load_data,
+                NavigationCheckType::Other,
+            );
         });
         target_document
             .owner_global()

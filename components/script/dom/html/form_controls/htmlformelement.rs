@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use bytes::BufMut;
+use content_security_policy::NavigationCheckType;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
 use encoding_rs::{Encoding, UTF_8};
@@ -1229,6 +1230,9 @@ impl HTMLFormElement {
             }
 
             // 4.2 Navigate targetNavigable to url
+            // Note: form submissions always pass a formDataEntryList to navigate, so
+            // cspNavigationType is "form-submission".
+            // <https://html.spec.whatwg.org/multipage/#navigate>
             // <https://github.com/whatwg/html/issues/13497>
             let _ = navigate(
                 cx,
@@ -1237,6 +1241,7 @@ impl HTMLFormElement {
                 history_handling,
                 false,
                 load_data,
+                NavigationCheckType::FormSubmission,
             );
         });
 

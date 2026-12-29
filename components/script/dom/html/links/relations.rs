@@ -4,6 +4,7 @@
 
 //! Defines shared hyperlink behaviour for `<link>`, `<a>`, `<area>` and `<form>` elements.
 
+use content_security_policy::NavigationCheckType;
 use html5ever::local_name;
 use js::context::JSContext;
 use malloc_size_of::malloc_size_of_is_0;
@@ -499,6 +500,7 @@ pub(crate) fn follow_hyperlink(
             history_handling,
             false,
             load_data,
+            NavigationCheckType::Other,
         );
     };
 }
