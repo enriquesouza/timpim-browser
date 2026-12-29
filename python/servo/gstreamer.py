@@ -14,6 +14,7 @@ import sys
 from collections.abc import Set
 
 from servo.platform.build_target import BuildTarget  # noqa: E402
+from servo.platform.macos import GSTREAMER_PLUGIN_VERSION  # noqa: E402
 
 GSTREAMER_BASE_LIBS = [
     # gstreamer
