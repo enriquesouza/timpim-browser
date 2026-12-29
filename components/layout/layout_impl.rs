@@ -86,12 +86,13 @@ use style_traits::{CSSPixel, SpeculativePainter};
 use stylo_atoms::Atom;
 use url::Url;
 use webrender_api::ExternalScrollId;
-use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
+use webrender_api::units::{DevicePixel, LayoutRect, LayoutSize, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{
     DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+    display_port_rebuild_threshold,
 };
 use crate::dom::NodeExt;
 use crate::query::{
@@ -207,6 +208,10 @@ pub struct LayoutThread {
 
     /// The [`StackingContextTree`] cached from previous layouts.
     stacking_context_tree: RefCell<Option<StackingContextTree>>,
+
+    /// The scroll offsets that the display list currently in paint was built with, if
+    /// any. See [`DisplayListBuildScrollOffsets`].
+    display_list_build_scroll_offsets: RefCell<Option<DisplayListBuildScrollOffsets>>,
 
     // A cache that maps image resources specified in CSS (e.g as the `url()` value
     // for `background-image` or `content` properties) to either the final resolved
@@ -770,16 +775,33 @@ impl Layout for LayoutThread {
         &mut self,
         scroll_states: &FxHashMap<ExternalScrollId, LayoutVector2D>,
     ) {
-        let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
-        let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
-            warn!("Received scroll offsets before finishing layout.");
-            return;
+        let changed_offsets = {
+            let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+            let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
+                warn!("Received scroll offsets before finishing layout.");
+                return;
+            };
+
+            stacking_context_tree
+                .paint_info
+                .scroll_tree
+                .set_all_scroll_offsets(scroll_states)
         };
 
-        let offsets = stacking_context_tree
-            .paint_info
-            .scroll_tree
-            .set_all_scroll_offsets(scroll_states);
+        // If any scroll offset moved far enough from the offsets that the current
+        // display list was built with, content outside of its display port may be
+        // revealed, so a new display list is necessary. See `DisplayPortState` in
+        // `display_list`.
+        if self
+            .display_list_build_scroll_offsets
+            .borrow()
+            .as_ref()
+            .is_some_and(|build_offsets| {
+                build_offsets.any_offset_moved_beyond_rebuild_threshold(&changed_offsets)
+            })
+        {
+            self.need_new_display_list.set(true);
+        }
 
         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
         // makes every one of them stale without any reflow occurring. Requesting an accessibility
@@ -789,7 +811,7 @@ impl Layout for LayoutThread {
         if self.accessibility_active() {
             let mut accessibility_tree = self.accessibility_tree.borrow_mut();
             if let Some(accessibility_tree) = accessibility_tree.as_mut() {
-                accessibility_tree.add_pending_scroll_updates(offsets);
+                accessibility_tree.add_pending_scroll_updates(changed_offsets);
             };
 
             self.set_force_accessibility_update_if_active();
@@ -937,6 +959,7 @@ impl LayoutThread {
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
+            display_list_build_scroll_offsets: Default::default(),
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
@@ -1741,6 +1764,22 @@ impl LayoutThread {
             .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys);
         self.last_display_list_was_empty.set(false);
         self.have_ever_generated_display_list.set(true);
+
+        // Record the scroll offsets that this display list was culled to the display
+        // port with, so that we can detect when scrolling has moved far enough that
+        // this display list must be rebuilt. See `DisplayPortState` in `display_list`.
+        *self.display_list_build_scroll_offsets.borrow_mut() =
+            Some(DisplayListBuildScrollOffsets::new(
+                stacking_context_tree
+                    .paint_info
+                    .scroll_tree
+                    .scroll_offsets(),
+                stacking_context_tree
+                    .paint_info
+                    .viewport_details
+                    .layout_size(),
+            ));
+
         self.need_new_display_list.set(false);
         self.previously_highlighted_dom_node
             .set(reflow_request.highlighted_dom_node);
@@ -1752,40 +1791,62 @@ impl LayoutThread {
         external_scroll_id: ExternalScrollId,
         offset: LayoutVector2D,
     ) -> bool {
-        let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
-        let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
-            return false;
+        let changed_offset = {
+            let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+            let Some(stacking_context_tree) = stacking_context_tree.as_mut() else {
+                return false;
+            };
+
+            let changed_offset = stacking_context_tree
+                .paint_info
+                .scroll_tree
+                .set_scroll_offset_for_node_with_external_scroll_id(
+                    external_scroll_id,
+                    offset,
+                    ScrollType::Script,
+                );
+
+            if let Some(offset) = &changed_offset {
+                self.paint_api.scroll_node_to_offset(
+                    self.webview_id,
+                    self.id.into(),
+                    *offset,
+                    external_scroll_id,
+                );
+
+                if self.accessibility_active() &&
+                    let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
+                {
+                    accessibility_tree.add_pending_scroll_update(external_scroll_id, *offset);
+
+                    // Ensure the scroll updates are applied in the accessibility tree and sent to the
+                    // embedder, even if there are no other changes which affect the accessibility tree.
+                    self.set_force_accessibility_update_if_active();
+                }
+            }
+            changed_offset
         };
 
-        if let Some(offset) = stacking_context_tree
-            .paint_info
-            .scroll_tree
-            .set_scroll_offset_for_node_with_external_scroll_id(
-                external_scroll_id,
-                offset,
-                ScrollType::Script,
-            )
-        {
-            self.paint_api.scroll_node_to_offset(
-                self.webview_id,
-                self.id.into(),
-                offset,
-                external_scroll_id,
-            );
-
-            if self.accessibility_active() &&
-                let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
+        // If the scroll offset moved far enough from the offsets that the current
+        // display list was built with, content outside of its display port may be
+        // revealed, so a new display list is necessary. See `DisplayPortState` in
+        // `display_list`.
+        if let Some(offset) = changed_offset {
+            let mut changed_offsets = FxHashMap::default();
+            changed_offsets.insert(external_scroll_id, offset);
+            if self
+                .display_list_build_scroll_offsets
+                .borrow()
+                .as_ref()
+                .is_some_and(|build_offsets| {
+                    build_offsets.any_offset_moved_beyond_rebuild_threshold(&changed_offsets)
+                })
             {
-                accessibility_tree.add_pending_scroll_update(external_scroll_id, offset);
-
-                // Ensure the scroll updates are applied in the accessibility tree and sent to the
-                // embedder, even if there are no other changes which affect the accessibility tree.
-                self.set_force_accessibility_update_if_active();
+                self.need_new_display_list.set(true);
             }
-            true
-        } else {
-            false
         }
+
+        changed_offset.is_some()
     }
 
     /// Returns profiling information which is passed to the time profiler.
@@ -1814,6 +1875,7 @@ impl LayoutThread {
         self.box_tree.borrow_mut().take();
         self.fragment_tree.borrow_mut().take();
         self.stacking_context_tree.borrow_mut().take();
+        self.display_list_build_scroll_offsets.borrow_mut().take();
         self.need_new_stacking_context_tree.set(false);
         self.need_new_display_list.set(false);
 
@@ -2149,6 +2211,49 @@ bitflags! {
     pub struct ReflowPhases: u8 {
         const StackingContextTreeConstruction = 1 << 0;
         const DisplayListConstruction = 1 << 1;
+    }
+}
+
+/// The scroll offsets that the display list currently in paint was built with, along
+/// with the per-axis distance that any offset can move from these before that display
+/// list must be rebuilt (see [`display_port_rebuild_threshold`]).
+///
+/// Since WebRender applies scroll offsets to the display list at frame build time,
+/// scrolling does not normally require a new display list. This is only necessary once
+/// scrolling has moved far enough that content outside of the display port that the
+/// display list was culled to could be revealed.
+#[derive(Default)]
+struct DisplayListBuildScrollOffsets {
+    offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
+    rebuild_threshold: LayoutSize,
+}
+
+impl DisplayListBuildScrollOffsets {
+    fn new(
+        offsets: FxHashMap<ExternalScrollId, LayoutVector2D>,
+        viewport_size: LayoutSize,
+    ) -> Self {
+        Self {
+            offsets,
+            rebuild_threshold: display_port_rebuild_threshold(viewport_size),
+        }
+    }
+
+    /// Whether any of the given (changed) scroll offsets has moved far enough from the
+    /// offset that the display list was built with that its content may be missing
+    /// from the display port.
+    fn any_offset_moved_beyond_rebuild_threshold(
+        &self,
+        changed_offsets: &FxHashMap<ExternalScrollId, LayoutVector2D>,
+    ) -> bool {
+        changed_offsets.iter().any(|(external_scroll_id, offset)| {
+            self.offsets
+                .get(external_scroll_id)
+                .is_some_and(|built_offset| {
+                    (offset.x - built_offset.x).abs() > self.rebuild_threshold.width ||
+                        (offset.y - built_offset.y).abs() > self.rebuild_threshold.height
+                })
+        })
     }
 }
 

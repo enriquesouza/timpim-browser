@@ -116,6 +116,148 @@ const OUTLINE_AUTO_WIDTH: f32 = 2.0;
 /// not already have a border radius.
 const OUTLINE_AUTO_BORDER_RADIUS: f32 = 2.0;
 
+/// The size of the "display port" margin, expressed in viewport sizes. When building a
+/// display list, only content that intersects the viewport expanded by this margin (in
+/// every scrollable direction) has display items built for it.
+///
+/// This is a memory/CPU-per-frame versus rebuild-frequency trade-off while scrolling:
+/// WebRender applies scroll offsets to the display list without rebuilding it, so the
+/// margin is the amount of scrolling that can happen before unpainted content could be
+/// revealed. A larger margin means larger display lists (more memory and more per-frame
+/// display list / scene building work, which is proportional to the display port size
+/// rather than the viewport), but fewer display list rebuilds while scrolling. A margin
+/// of one viewport allows scrolling a full viewport before any content outside of the
+/// display port could possibly be revealed, which matches what other engines do.
+const DISPLAY_PORT_MARGIN_VIEWPORTS: f32 = 1.0;
+
+/// The distance (per axis) that a scroll offset is allowed to move from the offsets a
+/// display list was built with before that display list must be rebuilt. This is half
+/// of the display port margin, so that the content revealed by scrolling that distance
+/// is still guaranteed to be in the display list that was built.
+pub(crate) fn display_port_rebuild_threshold(viewport_size: LayoutSize) -> LayoutSize {
+    LayoutSize::new(
+        viewport_size.width * DISPLAY_PORT_MARGIN_VIEWPORTS / 2.,
+        viewport_size.height * DISPLAY_PORT_MARGIN_VIEWPORTS / 2.,
+    )
+}
+
+/// The "display port" for a single pipeline: for every spatial tree node, the rectangle
+/// of content, in that node's content coordinates, that should get display items built
+/// for it.
+///
+/// This is `Some` for every node unless culling is disabled for that node, in which case
+/// it is `None`. Culling is disabled:
+///  - inside reference frames with a non-identity transform, because those transforms
+///    can move arbitrarily far away content into the viewport;
+///  - inside sticky frames, because their content moves relative to the scroll offset
+///    at frame build time in WebRender;
+///  - for the whole display list when it must contain everything (for instance when
+///    highlighting a DOM node for the devtools).
+pub(crate) struct DisplayPortState {
+    /// The display port rectangle per [`ScrollTreeNodeId::index`], in the coordinate
+    /// space of that node's content. An empty rectangle means that no content of that
+    /// node is near enough to the viewport to be painted at all.
+    rects: Vec<Option<PhysicalRect<Au>>>,
+}
+
+impl DisplayPortState {
+    pub(crate) fn new(paint_info: &PaintDisplayListInfo) -> Self {
+        let viewport_size = paint_info.viewport_details.layout_size();
+        let viewport_rect = PhysicalRect::new(
+            PhysicalPoint::zero(),
+            PhysicalSize::new(
+                Au::from_f32_px(viewport_size.width),
+                Au::from_f32_px(viewport_size.height),
+            ),
+        );
+        let margin = PhysicalSize::new(
+            Au::from_f32_px(viewport_size.width * DISPLAY_PORT_MARGIN_VIEWPORTS),
+            Au::from_f32_px(viewport_size.height * DISPLAY_PORT_MARGIN_VIEWPORTS),
+        );
+        let viewport_with_margin = viewport_rect.inflate(margin.width, margin.height);
+
+        let mut rects = Vec::with_capacity(paint_info.scroll_tree.nodes.len());
+        for node in paint_info.scroll_tree.nodes.iter() {
+            let rect = match &node.info {
+                // The root reference frame contains fixed-position content, which is
+                // positioned relative to the viewport and does not scroll with the page.
+                SpatialTreeNodeInfo::ReferenceFrame(..) if node.parent.is_none() => {
+                    Some(viewport_with_margin)
+                },
+                // A transform can move arbitrary content into the viewport, so disable
+                // culling inside non-root reference frames.
+                SpatialTreeNodeInfo::ReferenceFrame(..) => None,
+                // Sticky content is moved relative to the scroll offset at frame build
+                // time in WebRender, so it must always be painted.
+                SpatialTreeNodeInfo::Sticky(..) => None,
+                SpatialTreeNodeInfo::Scroll(scroll_info) => {
+                    let parent_rect: Option<PhysicalRect<Au>> = node
+                        .parent
+                        .and_then(|parent| rects.get(parent.index).copied().flatten());
+                    parent_rect.and_then(|parent_rect: PhysicalRect<Au>| {
+                        // Content inside a scroll frame at content coordinate `x` is
+                        // painted at `x - offset`, clipped to the scroll frame's clip
+                        // rect (which is in the parent's coordinate space). Content is
+                        // therefore visible when `x` is in `(parent ∩ clip) + offset`.
+                        // The margin ensures that moving the scroll offset by up to
+                        // `margin` never reveals content that isn't in this display
+                        // list, which would otherwise only be fixed by a rebuild.
+                        let clip_rect = PhysicalRect::new(
+                            PhysicalPoint::new(
+                                Au::from_f32_px(scroll_info.clip_rect.min.x),
+                                Au::from_f32_px(scroll_info.clip_rect.min.y),
+                            ),
+                            PhysicalSize::new(
+                                Au::from_f32_px(scroll_info.clip_rect.width()),
+                                Au::from_f32_px(scroll_info.clip_rect.height()),
+                            ),
+                        );
+                        let visible_now = match parent_rect.intersection(&clip_rect) {
+                            Some(visible_now) => visible_now,
+                            // If the parent display port does not overlap this scroll
+                            // frame's clip at all, no content inside of it can be near
+                            // the viewport. Keep the port empty so that everything
+                            // inside is culled.
+                            None => return Some(PhysicalRect::zero()),
+                        };
+                        Some(
+                            visible_now
+                                .translate(Vector2D::new(
+                                    Au::from_f32_px(scroll_info.offset.x),
+                                    Au::from_f32_px(scroll_info.offset.y),
+                                ))
+                                .inflate(margin.width, margin.height),
+                        )
+                    })
+                },
+            };
+            rects.push(rect);
+        }
+
+        Self { rects }
+    }
+
+    /// The display port rectangle for content in the coordinate space of the given
+    /// spatial tree node, or `None` if culling is disabled for that node (all of its
+    /// content should be painted).
+    fn rect_for_scroll_tree_node(&self, id: ScrollTreeNodeId) -> Option<PhysicalRect<Au>> {
+        self.rects.get(id.index).copied().flatten()
+    }
+}
+
+/// Whether the given display port rectangle intersects the given WebRender layout unit
+/// rectangle.
+fn rects_intersect(display_port_rect: PhysicalRect<Au>, rect: LayoutRect) -> bool {
+    let rect = PhysicalRect::new(
+        PhysicalPoint::new(Au::from_f32_px(rect.min.x), Au::from_f32_px(rect.min.y)),
+        PhysicalSize::new(
+            Au::from_f32_px(rect.width()),
+            Au::from_f32_px(rect.height()),
+        ),
+    );
+    display_port_rect.intersects(&rect)
+}
+
 /// A struct which stores the details of the previously added hit test item. This is used
 /// to avoid pushing redundant hit test items to the display list.
 struct HitTestItemDetails {
@@ -212,6 +354,10 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
     glyph_buffer: Vec<GlyphInstance>,
+
+    /// The "display port" used to cull display items to those near the viewport.
+    /// `None` means that display items should be built for everything.
+    display_port: Option<DisplayPortState>,
 }
 
 struct InspectorHighlight {
@@ -293,6 +439,18 @@ impl DisplayListBuilder<'_> {
         };
 
         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
+
+        // When highlighting a DOM node for the devtools, paint everything so that the
+        // highlight covers all of the node's fragments, even those far away from the
+        // viewport. This is also the mode that any code path which needs to paint the
+        // entire page (such as a future full-page screenshot or print implementation)
+        // would use.
+        let display_port = if highlighted_dom_node.is_none() {
+            Some(DisplayPortState::new(paint_info))
+        } else {
+            None
+        };
+
         let mut builder = DisplayListBuilder {
             fragment_tree,
             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
@@ -311,6 +469,7 @@ impl DisplayListBuilder<'_> {
             shell_background_color,
             frame_focused,
             glyph_buffer: Vec::new(),
+            display_port,
         };
 
         // Clear any caret color from previous display list constructions.
@@ -343,6 +502,23 @@ impl DisplayListBuilder<'_> {
 
     fn wr(&mut self) -> &mut wr::DisplayListBuilder {
         self.webrender_display_list_builder
+    }
+
+    /// The display port rectangle for content in the coordinate space of `state`'s
+    /// spatial tree node, or `None` if everything in that node should be painted.
+    fn display_port_rect(&self, state: &TraversalState) -> Option<PhysicalRect<Au>> {
+        self.display_port
+            .as_ref()
+            .and_then(|display_port| display_port.rect_for_scroll_tree_node(state.spatial_id))
+    }
+
+    /// Whether the given rectangle, in the coordinate space of `state`'s spatial tree
+    /// node, overlaps the display port and should get display items built for it.
+    fn rect_is_in_display_port(&self, state: &TraversalState, rect: &PhysicalRect<Au>) -> bool {
+        match self.display_port_rect(state) {
+            Some(display_port_rect) => display_port_rect.intersects(rect),
+            None => true,
+        }
     }
 
     fn pipeline_id(&self) -> wr::PipelineId {
@@ -1009,6 +1185,16 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .rect()
             .translate(state.origin.to_vector())
             .to_webrender();
+
+        // Cull `<iframe>`s that are outside of the display port. When scrolling
+        // brings the iframe close enough to the viewport, the display list is
+        // rebuilt and its contents will be painted then.
+        if let Some(display_port_rect) = self.display_port_rect(state) &&
+            !rects_intersect(display_port_rect, rect)
+        {
+            return;
+        }
+
         let pipeline_id = fragment.pipeline_id.into();
 
         // The scroll tree transforms are calculated for query coordinates (relative
@@ -1069,6 +1255,14 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .rect()
             .translate(containing_block.origin.to_vector())
             .to_webrender();
+
+        // Cull images that are outside of the display port.
+        if let Some(display_port_rect) = self.display_port_rect(state) &&
+            !rects_intersect(display_port_rect, rect)
+        {
+            return;
+        }
+
         let clip = fragment
             .clip
             .translate(containing_block.origin.to_vector())
@@ -1247,6 +1441,15 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         if fragment.style().get_inherited_box().visibility != Visibility::Visible {
             return;
         };
+        let border_rect = fragment
+            .border_rect()
+            .translate(state.origin.to_vector())
+            .to_webrender();
+        if let Some(display_port_rect) = self.display_port_rect(state) &&
+            !rects_intersect(display_port_rect, border_rect)
+        {
+            return;
+        }
         BuilderForBoxFragment::new(&fragment, state.origin).build_outline(self, state)
     }
 
@@ -1258,6 +1461,15 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
         if fragment.style().get_inherited_box().visibility != Visibility::Visible {
             return;
         };
+        let content_rect = fragment
+            .content_rect()
+            .translate(state.origin.to_vector())
+            .to_webrender();
+        if let Some(display_port_rect) = self.display_port_rect(state) &&
+            !rects_intersect(display_port_rect, content_rect)
+        {
+            return;
+        }
         BuilderForBoxFragment::new(fragment, state.origin)
             .build_collapsed_table_borders(self, state)
     }
@@ -1317,6 +1529,14 @@ impl Fragment {
         let typographic_mode = parent_style.typographic_mode();
         let metrics = fragment.font.metrics(typographic_mode);
         let rect = fragment.base.rect().translate(state.origin.to_vector());
+
+        // Cull text fragments that are outside of the display port. When scrolling
+        // brings them close enough to the viewport, the display list is rebuilt and
+        // they will be painted then.
+        if !builder.rect_is_in_display_port(state, &rect) {
+            return;
+        }
+
         let orientation = fragment.orientation;
 
         // This is the calculation of the baseline of the entire `TextRun`. In vertical typographic
@@ -1708,6 +1928,28 @@ impl<'a> BuilderForBoxFragment<'a> {
             .contains(FragmentFlags::DO_NOT_PAINT)
         {
             return;
+        }
+
+        // Cull this box if it is outside of the display port. The rectangle is
+        // inflated by the maximum extent of any box shadow, since those paint
+        // outside of the border box.
+        if let Some(display_port_rect) = builder.display_port_rect(state) {
+            let mut shadow_extent: f32 = 0.;
+            for box_shadow in self.fragment.style().get_effects().box_shadow.0.iter() {
+                let extent = box_shadow
+                    .base
+                    .horizontal
+                    .px()
+                    .abs()
+                    .max(box_shadow.base.vertical.px().abs()) +
+                    box_shadow.spread.px() +
+                    (box_shadow.base.blur.px() * 3.);
+                shadow_extent = shadow_extent.max(extent);
+            }
+            let culling_rect = self.border_rect.inflate(shadow_extent, shadow_extent);
+            if !rects_intersect(display_port_rect, culling_rect) {
+                return;
+            }
         }
 
         self.build_backdrop_filter(builder, state);
