@@ -53,7 +53,6 @@ use crate::dom::SuppressObserver;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
     DocumentMethods, DocumentReadyState,
 };
-use crate::dom::bindings::codegen::Bindings::HTMLImageElementBinding::HTMLImageElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::HTMLMediaElementMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
@@ -83,7 +82,6 @@ use crate::dom::html::document_metadata::processingoptions::{
     LinkHeader, LinkProcessingPhase, extract_links_from_headers, process_link_headers,
 };
 use crate::dom::html::htmlformelement::{FormControlElementHelpers, HTMLFormElement};
-use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::iterators::ShadowIncluding;
@@ -1270,6 +1268,26 @@ impl ParserContext {
         // Step 8. Act as if the user agent had stopped parsing document.
         self.is_synthesized_document = true;
 
+        // For images, display a resource document instead of synthesizing an
+        // `<img>` element. It provides zoom in / zoom out when the image does
+        // not fit the viewport, and a checkerboard background when the image
+        // has transparency. The document itself loads the image from
+        // `location.href`.
+        // NB: no premature `last_chunk_received.set(true)` here — that was the
+        // panic fixed by PR #45984 (integrated in this fork).
+        if media_type == MediaType::Image {
+            // Step 3. Populate with html/head/body given document.
+            let page = resources::read_string(Resource::ImageDocumentHTML);
+            parser.push_string_input_chunk(cx, page);
+            parser.parse_sync(cx);
+            // Step 2. Set document's mode to "no-quirks".
+            parser.document.set_quirks_mode(ServoQuirksMode::NoQuirks);
+            // Step 7. Process link headers given document, navigationParams's response, and "media".
+            let link_headers = std::mem::take(&mut self.navigation_params.link_headers);
+            process_link_headers(&link_headers, &parser.document, LinkProcessingPhase::Media);
+            return;
+        }
+
         // Step 3. Populate with html/head/body given document.
         let page = "<html><body></body></html>".into();
         parser.push_string_input_chunk(cx, page);
@@ -1279,21 +1297,8 @@ impl ParserContext {
 
         let doc = &parser.document;
         // Step 5. Set the appropriate attribute of the element host element, as described below,
-        // to the address of the image, video, or audio resource.
-        let node = if media_type == MediaType::Image {
-            let img = Element::create(
-                cx,
-                QualName::new(None, ns!(html), local_name!("img")),
-                None,
-                doc,
-                ElementCreator::ParserCreated(1),
-                CustomElementCreationMode::Asynchronous,
-                None,
-            );
-            let img = DomRoot::downcast::<HTMLImageElement>(img).unwrap();
-            img.SetSrc(cx, USVString(self.url.to_string()));
-            DomRoot::upcast::<Node>(img)
-        } else if mime_type.type_() == mime::AUDIO {
+        // to the address of the video or audio resource.
+        let node = if mime_type.type_() == mime::AUDIO {
             let audio = Element::create(
                 cx,
                 QualName::new(None, ns!(html), local_name!("audio")),

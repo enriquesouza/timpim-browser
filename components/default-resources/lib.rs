@@ -31,6 +31,7 @@ impl ResourceReaderMethods for DefaultResourceReader {
             Resource::AboutMemoryHTML => &include_bytes!("resources/about-memory.html")[..],
             Resource::DebuggerJS => &include_bytes!("resources/debugger.js")[..],
             Resource::JsonViewerHTML => &include_bytes!("resources/json-viewer.html")[..],
+            Resource::ImageDocumentHTML => &include_bytes!("resources/image-document.html")[..],
         })
     }
 }

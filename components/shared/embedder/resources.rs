@@ -140,10 +140,12 @@ pub enum Resource {
     DirectoryListingHTML,
     /// A HTML page that is used for the about:memory url.
     AboutMemoryHTML,
-    /// RPC script for the Debugger API on behalf of devtools.
-    DebuggerJS,
     /// A HTML page to display a pretty printed view of a json document.
     JsonViewerHTML,
+    /// RPC script for the Debugger API on behalf of devtools.
+    DebuggerJS,
+    /// A HTML page used when loading an image as the top-level content.
+    ImageDocumentHTML,
 }
 
 impl Resource {
@@ -160,6 +162,7 @@ impl Resource {
             Resource::AboutMemoryHTML => "about-memory.html",
             Resource::DebuggerJS => "debugger.js",
             Resource::JsonViewerHTML => "json-viewer.html",
+            Resource::ImageDocumentHTML => "image-document.html",
         }
     }
 }
