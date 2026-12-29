@@ -829,6 +829,18 @@ impl HeadedWindow {
                     !should_forward_mouse_event_to_egui()
                 {
                     consumed = false;
+                } else if matches!(
+                    event,
+                    WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
+                ) && !should_forward_mouse_event_to_egui()
+                {
+                    // Fork (alugue-main): egui 0.38's `is_pointer_over_egui` falls back
+                    // to true when `root_ui_available_rect` is not yet recorded, so it
+                    // can claim every click and the webview never receives it (real
+                    // user clicks dead everywhere; WebDriver synthetic clicks bypass
+                    // egui and work). Below the toolbar is web content — do not trust
+                    // egui's consumed verdict for button/wheel events there.
+                    consumed = false;
                 } else {
                     consumed = response.consumed;
                 }
