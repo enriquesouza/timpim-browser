@@ -389,7 +389,8 @@ pub enum CACertificates<'de> {
 /// Create a [TlsConfig] to use for managing a HTTP connection. This currently creates
 /// a rustls [ClientConfig].
 ///
-/// FIXME: The `ignore_certificate_errors` argument ignores all certificate errors. This
+/// When `ignore_certificate_errors` is true, only certificate validation errors are
+/// ignored; errors unrelated to certificate validation still fail the connection. This
 /// is used when running the WPT tests, because rustls currently rejects the WPT certificiate.
 /// See <https://github.com/servo/servo/issues/30080>
 #[servo_tracing::instrument(skip_all)]
@@ -597,7 +598,15 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
             Err(error) => error,
         };
 
-        if self.ignore_certificate_errors {
+        // Only ignore errors caused by certificate validation itself. Other errors (e.g.
+        // protocol errors, or the peer not presenting any certificate) mean the connection
+        // is broken and must not be downgraded to a success.
+        if self.ignore_certificate_errors &&
+            matches!(
+                error,
+                rustls::Error::InvalidCertificate(_) | rustls::Error::InvalidCertRevocationList(_)
+            )
+        {
             warn!("Ignoring certficate error: {error:?}");
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
