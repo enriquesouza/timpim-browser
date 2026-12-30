@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 pub mod audio_decoder;
+pub mod audio_decoder_symphonia;
 pub mod audio_sink;
 pub mod audio_stream_reader;
 mod datachannel;
@@ -136,6 +137,9 @@ impl GStreamerBackend {
         if !errors.is_empty() {
             return Err(ErrorLoadingPlugins(errors));
         }
+
+        #[cfg(target_os = "macos")]
+        configure_videotoolbox_decoder_ranks();
 
         type MediaInstancesVec = Vec<(usize, Weak<Mutex<dyn MediaInstance>>)>;
         let instances: HashMap<ClientContextId, MediaInstancesVec> = Default::default();
@@ -332,7 +336,14 @@ impl Backend for GStreamerBackend {
 impl AudioBackend for GStreamerBackend {
     type Sink = audio_sink::GStreamerAudioSink;
     fn make_decoder() -> Box<dyn AudioDecoder> {
-        Box::new(audio_decoder::GStreamerAudioDecoder::new())
+        // Fork (timpim): piece 1 of the GStreamer retirement — the
+        // pure-Rust Symphonia decoder, with runtime fallback to
+        // GStreamer inside it for formats Symphonia cannot handle.
+        if servo_config::pref!(media_rust_audio_decoder_enabled) {
+            Box::new(audio_decoder_symphonia::SymphoniaAudioDecoder::new())
+        } else {
+            Box::new(audio_decoder::GStreamerAudioDecoder::new())
+        }
     }
     fn make_sink() -> Result<Self::Sink, AudioSinkError> {
         audio_sink::GStreamerAudioSink::new()
@@ -356,6 +367,31 @@ impl WebRtcBackend for GStreamerBackend {
         controller: WebRtcController,
     ) -> Self::Controller {
         ::webrtc::construct(signaller, controller).expect("WebRTC creation failed")
+    }
+}
+
+/// Rank Apple's VideoToolbox decoders above the software decoders so that
+/// `decodebin3` prefers hardware decoding on macOS, or remove them from
+/// auto-plugging entirely when hardware decoding is disabled by pref.
+/// Either way the software decoders stay registered, so a stream that
+/// VideoToolbox cannot handle still falls back to software decoding.
+#[cfg(target_os = "macos")]
+fn configure_videotoolbox_decoder_ranks() {
+    let registry = gstreamer::Registry::get();
+    let factory_type = gstreamer::ElementFactory::static_type();
+    let hardware_enabled = servo_config::pref!(media_hardware_video_decoding_enabled);
+    for (name, enabled_rank) in [
+        ("vtdec_hw", gstreamer::Rank::PRIMARY + 2),
+        ("vtdec", gstreamer::Rank::PRIMARY + 1),
+    ] {
+        let Some(feature) = registry.find_feature(name, factory_type) else {
+            continue;
+        };
+        feature.set_rank(if hardware_enabled {
+            enabled_rank
+        } else {
+            gstreamer::Rank::NONE
+        });
     }
 }
 

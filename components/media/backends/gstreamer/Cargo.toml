@@ -36,6 +36,7 @@ log = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
 servo-base = { workspace = true }
+servo-config = { workspace = true }
 servo-media = { workspace = true }
 servo-media-audio = { workspace = true }
 servo-media-gstreamer-render = { workspace = true }
@@ -43,6 +44,8 @@ servo-media-player = { workspace = true }
 servo-media-streams = { workspace = true }
 servo-media-traits = { workspace = true }
 servo-media-webrtc = { workspace = true }
+speexdsp-resampler = { workspace = true }
+symphonia = { workspace = true }
 url = { workspace = true }
 webrtc = { workspace = true }
 
