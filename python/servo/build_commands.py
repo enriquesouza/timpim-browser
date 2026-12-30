@@ -213,12 +213,12 @@ class MachCommands(CommandBase):
                 if not package_gstreamer_dylibs(built_binary, library_target_directory, self.target):
                     return 1
 
-            # On the Mac, set a lovely icon. This makes it easier to pick out the Servo binary in tools
+            # On the Mac, set a lovely icon. This makes it easier to pick out the timpim binary in tools
             # like Instruments.app.
             try:
                 import Cocoa  # pyrefly: ignore[missing-import]
 
-                icon_path = path.join(self.get_top_dir(), "resources", "servo_1024.png")
+                icon_path = path.join(self.get_top_dir(), "resources", "timpim_1024.png")
                 icon = Cocoa.NSImage.alloc().initWithContentsOfFile_(icon_path)
                 if icon is not None:
                     Cocoa.NSWorkspace.sharedWorkspace().setIcon_forFile_options_(icon, built_binary, 0)

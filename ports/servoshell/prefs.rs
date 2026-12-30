@@ -123,7 +123,7 @@ impl Default for ServoShellPreferences {
             clean_shutdown: false,
             device_pixel_ratio_override: None,
             headless: false,
-            homepage: "https://servo.org".into(),
+            homepage: servo::prefs::PRODUCT_HOME.into(),
             initial_window_size: Size2D::new(1024, 740),
             no_native_titlebar: true,
             screen_size_override: None,
@@ -150,17 +150,17 @@ impl Default for ServoShellPreferences {
 
 #[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
 pub fn default_config_directory() -> Option<PathBuf> {
-    Some(::dirs::config_dir()?.join("servoshell"))
+    Some(::dirs::config_dir()?.join(servo::prefs::PRODUCT_NAME))
 }
 
 #[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
 pub fn default_storage_directory() -> Option<PathBuf> {
-    Some(::dirs::data_local_dir()?.join("servoshell"))
+    Some(::dirs::data_local_dir()?.join(servo::prefs::PRODUCT_NAME))
 }
 
 #[cfg(all(not(target_os = "android"), not(target_env = "ohos")))]
 pub fn default_cache_directory() -> Option<PathBuf> {
-    Some(::dirs::cache_dir()?.join("servoshell"))
+    Some(::dirs::cache_dir()?.join(servo::prefs::PRODUCT_NAME))
 }
 
 /// The default application files directory for Android and OHOS, which use the same directory for
@@ -209,7 +209,7 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
         apply_preferences(&mut preferences, read_prefs_file(pref_file_path))
     }
 
-    preferences.embedder_name = "servoshell".into();
+    preferences.embedder_name = servo::prefs::PRODUCT_NAME.into();
 
     preferences
 }
@@ -386,7 +386,7 @@ fn unminification_output_directory() -> Option<PathBuf> {
 }
 
 #[derive(Bpaf, Clone, Debug)]
-#[bpaf(options, version(VERSION), usage("servoshell [OPTIONS] URL"))]
+#[bpaf(options, version(VERSION), usage("timpim [OPTIONS] URL"))]
 // Newlines in comments are intentional to have the right formatting for the help message.
 struct CmdArgs {
     /// Background Hang Monitor enabled.
@@ -596,7 +596,7 @@ struct CmdArgs {
     zealous_gc: bool,
 
     /// The url we should load.
-    #[bpaf(positional("URL"), fallback(String::from("https://www.servo.org")))]
+    #[bpaf(positional("URL"), fallback(String::from(servo::prefs::PRODUCT_HOME)))]
     url: String,
 }
 
@@ -820,7 +820,7 @@ fn parse_diagnostics_logging(cli_options: Vec<String>) -> Result<DiagnosticsLogg
 
     if cli_options.contains(&"help".into()) {
         // TODO: Remove hardcoded binary name by perhaps receiving this as an argument.
-        println!("Usage: servoshell -Z option,[option,...]\n\twhere options include:");
+        println!("Usage: timpim -Z option,[option,...]\n\twhere options include:");
         print_option("help", "Show this help message");
         for option in DiagnosticsLoggingOption::iter() {
             print_option(option.help_option(), option.help_message())

@@ -115,7 +115,15 @@ pub fn init_tracing(filter_directives: Option<&str>) {
     }
 }
 
-pub const VERSION: &str = concat!("Servo ", env!("CARGO_PKG_VERSION"), "-", env!("GIT_SHA"));
+/// Fork (timpim): the product's own version, with the version and commit of the engine
+/// underneath it (see `servo::prefs::PRODUCT_NAME`).
+pub const VERSION: &str = concat!(
+    "timpim 0.1.0 (Servo ",
+    env!("CARGO_PKG_VERSION"),
+    "-",
+    env!("GIT_SHA"),
+    ")"
+);
 
 /// Plumbs tracing spans into HiTrace, with the following caveats:
 ///

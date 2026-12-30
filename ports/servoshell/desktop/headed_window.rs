@@ -62,7 +62,7 @@ use crate::window::{
     ServoShellWindowId, TopLevelWebViewCreationRequest,
 };
 
-pub(crate) const INITIAL_WINDOW_TITLE: &str = "Servo";
+pub(crate) const INITIAL_WINDOW_TITLE: &str = servo::prefs::PRODUCT_NAME;
 
 pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 
@@ -211,7 +211,8 @@ impl HeadedWindow {
 
         // Set a name so it can be pinned to taskbars in Linux.
         #[cfg(target_os = "linux")]
-        let window_attr = window_attr.with_name("org.servo.Servo", "Servo");
+        let window_attr =
+            window_attr.with_name(servo::prefs::PRODUCT_ID, servo::prefs::PRODUCT_NAME);
 
         #[allow(deprecated)]
         let winit_window = event_loop
@@ -220,7 +221,7 @@ impl HeadedWindow {
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            let icon_bytes = include_bytes!("../../../resources/servo_64.png");
+            let icon_bytes = include_bytes!("../../../resources/timpim_64.png");
             winit_window.set_window_icon(Some(load_icon(icon_bytes)));
         }
 
@@ -1199,7 +1200,7 @@ impl PlatformWindow for HeadedWindow {
         let size = self.winit_window.outer_size();
 
         let window_attr = winit::window::Window::default_attributes()
-            .with_title("Servo XR".to_string())
+            .with_title(format!("{} XR", servo::prefs::PRODUCT_NAME))
             .with_inner_size(size)
             .with_visible(false);
 

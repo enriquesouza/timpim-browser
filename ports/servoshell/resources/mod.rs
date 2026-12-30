@@ -43,8 +43,8 @@ pub(crate) fn open_resource_protocol_file(path: &str) -> Option<Box<dyn Read + S
         "newtab.css",
         "newtab.html",
         "preferences.html",
-        "servo-color-negative-no-container.svg",
-        "servo-color-positive-no-container.svg",
+        "timpim-mark-negative.svg",
+        "timpim-mark-positive.svg",
     );
     Some(Box::new(bytes))
 }

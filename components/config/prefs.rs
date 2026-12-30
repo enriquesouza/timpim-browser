@@ -13,6 +13,19 @@ use servo_config_macro::ServoPreferences;
 
 pub use crate::pref_util::PrefValue;
 
+/// Fork (timpim): the product built on this engine, as sites and the system see it. The engine
+/// underneath is still Servo, which is why `Firefox/153.0` and `rv:153.0` stay in the user
+/// agent: sites serve their Firefox build to them. The name is lowercase because that is how
+/// the brand is written (same as the `timpim` AI assistant); it is also the name of the
+/// profile directory.
+pub const PRODUCT_NAME: &str = "timpim";
+pub const PRODUCT_VERSION: &str = "0.1.0";
+/// Reverse-DNS identifier of the application, used for the macOS bundle and for window classes.
+/// `browser` leaves room for the other products of the line (the assistant is `ai.aizzy.app`).
+pub const PRODUCT_ID: &str = "app.timpim.browser";
+/// Home page of the product.
+pub const PRODUCT_HOME: &str = "https://enriquesouza.github.io/timpim/";
+
 static PREFERENCES: RwLock<Preferences> = RwLock::new(Preferences::const_default());
 
 /// A trait to be implemented by components that wish to be notified about runtime changes to the
@@ -820,35 +833,31 @@ impl UserAgentPlatform {
     /// Convert this [`UserAgentPlatform`] into its corresponding `String` value, ie the
     /// default user-agent to use for this platform.
     pub fn to_user_agent_string(&self) -> String {
-        const SERVO_VERSION: &str = env!("CARGO_PKG_VERSION");
+        let product = format!("{PRODUCT_NAME}/{PRODUCT_VERSION}");
         match self {
             UserAgentPlatform::Desktop
                 if cfg!(all(target_os = "windows", target_arch = "x86_64")) =>
             {
                 format!(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; {ARCH}; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; {ARCH}; rv:153.0) {product} Firefox/153.0"
                 )
             },
             UserAgentPlatform::Desktop if cfg!(target_os = "macos") => {
                 format!(
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) {product} Firefox/153.0"
                 )
             },
             UserAgentPlatform::Desktop => {
-                format!(
-                    "Mozilla/5.0 (X11; Linux {ARCH}; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
-                )
+                format!("Mozilla/5.0 (X11; Linux {ARCH}; rv:153.0) {product} Firefox/153.0")
             },
             UserAgentPlatform::Android => {
-                format!(
-                    "Mozilla/5.0 (Android 10; Mobile; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
-                )
+                format!("Mozilla/5.0 (Android 10; Mobile; rv:153.0) {product} Firefox/153.0")
             },
-            UserAgentPlatform::OpenHarmony => format!(
-                "Mozilla/5.0 (OpenHarmony; Mobile; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
-            ),
+            UserAgentPlatform::OpenHarmony => {
+                format!("Mozilla/5.0 (OpenHarmony; Mobile; rv:153.0) {product} Firefox/153.0")
+            },
             UserAgentPlatform::Ios => format!(
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X; rv:153.0) Servo/{SERVO_VERSION} Firefox/153.0"
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X; rv:153.0) {product} Firefox/153.0"
             ),
         }
     }

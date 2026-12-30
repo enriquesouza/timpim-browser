@@ -2,6 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+/* Fork (timpim): the new tab page wears the brand of the timpim line — cream paper,
+   lavender ink and the golden spark (same palette as the timpim AI assistant). */
+
 html,
 body {
   height: 100%;
@@ -19,9 +22,15 @@ body {
   justify-content: center;
 }
 
+.mark {
+  display: block;
+  line-height: 0;
+}
+
 img {
   margin-bottom: 1em;
   width: 25vw;
+  max-width: 180px;
 }
 
 form {
@@ -63,8 +72,9 @@ a {
 }
 
 :root {
-  --theme-color-primary: #1191e8;
-  --theme-color-secondary: #42bf64;
+  --theme-color-primary: #4a5fd0;
+  --theme-color-secondary: #3547a8;
+  --theme-color-gold: #f4be52;
 }
 
 /* These link colors work well for both light and dark mode */
@@ -82,20 +92,22 @@ a:hover {
   }
 
   body {
-    background: #f9f9f9;
+    background: #faf8f0;
+    color: #1a2137;
   }
 
   input {
     background-color: white;
+    color: #1a2137;
   }
 
   button {
-    background-color: var(--theme-color-secondary);
+    background-color: var(--theme-color-primary);
     color: white;
   }
 
   button:hover {
-    background-color: #3baa59;
+    background-color: #3b4eb8;
   }
 }
 
@@ -105,21 +117,21 @@ a:hover {
   }
 
   body {
-    background-color: #121619;
+    background-color: #1a2137;
     color: hsl(0, 0%, 96%);
   }
 
   input {
-    background-color: #333;
+    background-color: #2d3650;
     color: white;
   }
 
   button {
-    background-color: #333;
-    color: var(--theme-color-secondary);
+    background-color: var(--theme-color-primary);
+    color: white;
   }
 
   button:hover {
-    background-color: #292929;
+    background-color: #3b4eb8;
   }
 }

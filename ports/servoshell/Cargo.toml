@@ -8,7 +8,8 @@ edition.workspace = true
 publish = false
 rust-version.workspace = true
 repository.workspace = true
-description.workspace = true
+# Fork (timpim): the shell is the product; the workspace description describes the engine.
+description = "timpim, a web browser built on the Servo engine"
 
 [lib]
 name = "servoshell"

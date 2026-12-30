@@ -5,19 +5,19 @@
 	<key>CFBundleExecutable</key>
 	<string>servoshell</string>
 	<key>CFBundleGetInfoString</key>
-	<string>ServoShell</string>
+	<string>timpim</string>
 	<key>CFBundleIconFile</key>
-	<string>servo.icns</string>
+	<string>timpim.icns</string>
 	<key>CFBundleIdentifier</key>
-	<string>org.servo.ServoShell</string>
+	<string>app.timpim.browser</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>ServoShell</string>
+	<string>timpim</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.9.0</string>
+	<string>0.1.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>
@@ -25,9 +25,9 @@
 	<key>NSQuitAlwaysKeepsWindows</key>
 	<false/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Servo needs Bluetooth access to support the Web Bluetooth API</string>
+	<string>timpim needs Bluetooth access to support the Web Bluetooth API</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Servo needs your location to support websites that use the Geolocation API</string>
+	<string>timpim needs your location to support websites that use the Geolocation API</string>
 	<key>CFBundleSupportedPlatforms</key>
     <array>
         <string>MacOSX</string>

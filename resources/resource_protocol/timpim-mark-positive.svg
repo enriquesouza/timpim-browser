@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="80 74 530 524" fill="none">
+  <!-- timpim mascot for light backgrounds: the ghost and its golden spark, no container. -->
+  <path d="M322 108 C416 108 468 182 466 292 C466 322 464 344 462 362 C490 344 516 322 536 334 C554 346 540 388 504 414 C484 429 462 436 448 434 C444 462 438 486 430 504 C412 538 380 546 350 526 C334 515 322 522 302 540 C276 564 236 562 212 536 C198 522 184 520 162 526 C132 534 114 510 130 484 C156 442 174 378 184 286 C196 176 242 108 322 108 Z" fill="#FFFFFF" stroke="#94A3D8" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M226 382 C238 416 276 426 296 404" stroke="#94A3D8" stroke-width="22" stroke-linecap="round" fill="none"/>
+  <ellipse cx="288" cy="276" rx="22" ry="33" fill="#273145"/>
+  <ellipse cx="384" cy="276" rx="22" ry="33" fill="#273145"/>
+  <path d="M312 318 C314 352 358 352 360 318 Q336 322 312 318 Z" fill="#273145"/>
+  <path d="M540 162 C544 196 554 206 588 210 C554 214 544 224 540 258 C536 224 526 214 492 210 C526 206 536 196 540 162 Z" fill="#F4BE52"/>
+</svg>
