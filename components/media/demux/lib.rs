@@ -142,6 +142,33 @@ pub fn is_mp4(data: &[u8]) -> bool {
     data.len() >= 8 && &data[4..8] == b"ftyp"
 }
 
+/// Whether `data` contains a top-level box of the given type, by
+/// walking box headers (so type bytes inside `mdat` never match).
+/// Malformed sizes stop the walk; `mp4parse` reports those.
+fn has_top_level_box(data: &[u8], kind: &[u8; 4]) -> bool {
+    let mut offset = 0usize;
+    while data.len() - offset >= 8 {
+        let size32 = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap());
+        if &data[offset + 4..offset + 8] == kind {
+            return true;
+        }
+        let (size, header) = match size32 {
+            1 if data.len() - offset >= 16 => (
+                u64::from_be_bytes(data[offset + 8..offset + 16].try_into().unwrap()),
+                16usize,
+            ),
+            1 => break,
+            0 => ((data.len() - offset) as u64, 8usize),
+            size => (u64::from(size), 8usize),
+        };
+        if size < header as u64 || size > (data.len() - offset) as u64 {
+            break;
+        }
+        offset += size as usize;
+    }
+    false
+}
+
 struct Parsed {
     context: mp4parse::MediaContext,
     infos: Vec<TrackInfo>,
@@ -191,6 +218,15 @@ impl Mp4Demuxer {
     /// end of a progressive file, this is only expected to succeed
     /// once the caller has the whole file (end of stream).
     pub fn finish(&mut self) -> Result<()> {
+        // Fragmented files carry their samples in `moof` segments,
+        // not in the `stbl` tables this demuxer expands; mp4parse
+        // does not surface the `mvex`/`trex` boxes, so sniff the
+        // top-level box sequence directly.
+        if has_top_level_box(&self.buffer, b"moof") {
+            return Err(DemuxError::Unsupported(
+                "fragmented MP4 (moof present)",
+            ));
+        }
         let mut cursor = Cursor::new(self.buffer.as_slice());
         let context =
             mp4parse::read_mp4(&mut cursor).map_err(|e| DemuxError::Parse(format!("{e:?}")))?;
@@ -213,6 +249,11 @@ impl Mp4Demuxer {
             }
             infos.push(build_track_info(index, track, track_samples.len()));
             samples.push(track_samples);
+        }
+        if total_samples == 0 {
+            return Err(DemuxError::Unsupported(
+                "no samples in any track (fragmented or empty file)",
+            ));
         }
         let cursors = vec![0; infos.len()];
         self.parsed = Some(Parsed {
@@ -735,7 +776,10 @@ mod tests {
         // with zero samples would look like a fully demuxed file.
         let fragmented = include_bytes!("../../../tests/wpt/tests/media-source/mp4/test.mp4");
         assert!(
-            Mp4Demuxer::from_bytes(fragmented).is_err(),
+            matches!(
+                Mp4Demuxer::from_bytes(fragmented),
+                Err(DemuxError::Unsupported("fragmented MP4 (moof present)"))
+            ),
             "fragmented input must not demux as an empty success"
         );
     }
