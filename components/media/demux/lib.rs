@@ -202,8 +202,15 @@ impl Mp4Demuxer {
         }
         let mut infos = Vec::with_capacity(context.tracks.len());
         let mut samples = Vec::with_capacity(context.tracks.len());
+        let mut total_samples: usize = 0;
         for (index, track) in context.tracks.iter().enumerate() {
             let track_samples = build_samples(track)?;
+            total_samples += track_samples.len();
+            if total_samples > MAX_SAMPLES_PER_TRACK {
+                return Err(DemuxError::Unsupported(
+                    "file has too many samples across all tracks",
+                ));
+            }
             infos.push(build_track_info(index, track, track_samples.len()));
             samples.push(track_samples);
         }
@@ -408,19 +415,10 @@ fn build_track_info(index: usize, track: &mp4parse::Track, sample_count: usize) 
     }
     if width == 0 {
         if let Some(tkhd) = &track.tkhd {
-            // `tkhd` stores 16.16 fixed point unless mp4parse already
-            // shifted it down; prefer the sample entry above and only
-            // trust values that cannot be 16.16 fractions of a pixel.
-            width = if tkhd.width > 0xffff {
-                tkhd.width >> 16
-            } else {
-                tkhd.width
-            };
-            height = if tkhd.height > 0xffff {
-                tkhd.height >> 16
-            } else {
-                tkhd.height
-            };
+            // mp4parse surfaces `tkhd` dimensions as raw 16.16 fixed
+            // point; the sample entry above is preferred when present.
+            width = tkhd.width >> 16;
+            height = tkhd.height >> 16;
         }
     }
     TrackInfo {
@@ -440,14 +438,17 @@ fn build_track_info(index: usize, track: &mp4parse::Track, sample_count: usize) 
 /// Expand a track's `stbl` tables into per-sample locations/times.
 ///
 /// Tracks whose samples live outside `stbl` (fragmented files) or
-/// that are missing a table yield an empty vector rather than an
-/// error: the track metadata stays available and the caller can
-/// decide that this demuxer is not the right backend for the file.
+/// that are missing a table are `Unsupported`, not empty: an empty
+/// success would be indistinguishable from a legitimately empty
+/// track, and the caller must fall back to another demuxer for the
+/// file instead of treating it as fully demuxed.
 fn build_samples(track: &mp4parse::Track) -> Result<Vec<SampleInfo>> {
     let (Some(stts), Some(stsc), Some(stsz), Some(stco)) =
         (&track.stts, &track.stsc, &track.stsz, &track.stco)
     else {
-        return Ok(Vec::new());
+        return Err(DemuxError::Unsupported(
+            "track has no sample tables (fragmented file?)",
+        ));
     };
 
     // Decode timestamps and durations from the `stts` runs.
@@ -492,8 +493,18 @@ fn build_samples(track: &mp4parse::Track) -> Result<Vec<SampleInfo>> {
         .iter()
         .map(|s| (s.first_chunk, s.samples_per_chunk))
         .collect();
+    if runs.first().is_some_and(|run| run.0 != 1) {
+        return Err(DemuxError::Malformed(
+            "first sample-to-chunk run does not start at chunk 1",
+        ));
+    }
     let mut offsets: Vec<u64> = Vec::with_capacity(total);
     for (run_index, &(first_chunk, per_chunk)) in runs.iter().enumerate() {
+        if run_index > 0 && first_chunk <= runs[run_index - 1].0 {
+            return Err(DemuxError::Malformed(
+                "sample-to-chunk runs are not increasing",
+            ));
+        }
         if first_chunk == 0 {
             return Err(DemuxError::Malformed(
                 "sample-to-chunk run starts at chunk 0",
@@ -530,6 +541,12 @@ fn build_samples(track: &mp4parse::Track) -> Result<Vec<SampleInfo>> {
     // Composition offsets (`ctts`) turn DTS into presentation time.
     let mut composition: Vec<i64> = vec![0; total];
     if let Some(ctts) = &track.ctts {
+        let ctts_total: u64 = ctts.samples.iter().map(|s| u64::from(s.sample_count)).sum();
+        if ctts_total != total as u64 {
+            return Err(DemuxError::Malformed(
+                "composition offset table does not cover every sample",
+            ));
+        }
         let mut index = 0;
         for run in ctts.samples.iter() {
             let offset = match run.time_offset {
@@ -711,12 +728,56 @@ mod tests {
     }
 
     #[test]
-    fn fragmented_input_does_not_panic() {
+    fn fragmented_input_is_unsupported_not_empty_success() {
         // MSE-style fragmented file (moov + moof/mdat segments):
-        // samples live outside `stbl`, so whatever this returns, it
-        // must be a clean Ok/Err — the caller keeps such streams on
-        // the GStreamer path.
+        // samples live outside `stbl`. This must be a clean error so
+        // the caller keeps the stream on the GStreamer path — an Ok
+        // with zero samples would look like a fully demuxed file.
         let fragmented = include_bytes!("../../../tests/wpt/tests/media-source/mp4/test.mp4");
-        let _ = Mp4Demuxer::from_bytes(fragmented);
+        assert!(
+            Mp4Demuxer::from_bytes(fragmented).is_err(),
+            "fragmented input must not demux as an empty success"
+        );
+    }
+
+    fn find_box(haystack: &[u8], kind: &[u8; 4]) -> usize {
+        haystack
+            .windows(4)
+            .position(|window| window == kind)
+            .expect("fixture contains the box")
+    }
+
+    #[test]
+    fn stsc_first_run_must_start_at_chunk_one() {
+        let mut hostile = FIXTURE.to_vec();
+        // stsc body: version/flags (4) + entry_count (4), then the
+        // first entry starts with `first_chunk` (1-based per spec).
+        let first_chunk_at = find_box(&hostile, b"stsc") + 4 + 4 + 4;
+        hostile[first_chunk_at..first_chunk_at + 4].copy_from_slice(&5u32.to_be_bytes());
+        assert!(matches!(
+            Mp4Demuxer::from_bytes(&hostile),
+            Err(DemuxError::Malformed(
+                "first sample-to-chunk run does not start at chunk 1"
+            )) | Err(DemuxError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn tkhd_dimensions_are_16_16_fixed_point() {
+        let mut patched = FIXTURE.to_vec();
+        let box_at = find_box(&patched, b"tkhd") - 4;
+        // Width/height sit after the matrix; version 1 headers carry
+        // 64-bit times/duration, shifting them by 12 bytes.
+        let version = patched[box_at + 8];
+        let width_at = box_at + if version == 1 { 96 } else { 84 };
+        // A raw value of 320 is 0.0049 pixels in 16.16 fixed point,
+        // not a 320-pixel track; only the shifted value is a size.
+        patched[width_at..width_at + 4].copy_from_slice(&320u32.to_be_bytes());
+        patched[width_at + 4..width_at + 8]
+            .copy_from_slice(&(240u32 << 16).to_be_bytes());
+        let demuxer = Mp4Demuxer::from_bytes(&patched).expect("patched fixture parses");
+        let track = &demuxer.tracks().expect("tracks")[0];
+        assert_eq!(track.width, 0);
+        assert_eq!(track.height, 240);
     }
 }
