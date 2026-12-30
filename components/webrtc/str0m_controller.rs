@@ -678,12 +678,14 @@ mod str0m_engine {
                     };
                     self.events.push_back(EngineEvent::ChannelOpen { servo_id });
                 },
-                Event::ChannelData { id, binary, data } => {
-                    if let Some(servo_id) = self.str0m_to_servo.get(&id).copied() {
-                        let message = if binary {
-                            DataChannelMessage::Binary(data)
+                Event::ChannelData(channel_data) => {
+                    if let Some(servo_id) = self.str0m_to_servo.get(&channel_data.id).copied() {
+                        let message = if channel_data.binary {
+                            DataChannelMessage::Binary(channel_data.data)
                         } else {
-                            DataChannelMessage::Text(String::from_utf8_lossy(&data).into_owned())
+                            DataChannelMessage::Text(
+                                String::from_utf8_lossy(&channel_data.data).into_owned(),
+                            )
                         };
                         self.events
                             .push_back(EngineEvent::ChannelData { servo_id, message });
