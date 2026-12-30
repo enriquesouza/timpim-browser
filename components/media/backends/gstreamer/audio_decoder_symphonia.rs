@@ -89,10 +89,15 @@ fn append_planes<S: Sample + IntoSample<f32>>(buf: &AudioBuffer<S>, channels: &m
 }
 
 /// Encoder priming/padding to cut, in samples at the source rate.
+/// `total_samples` is the sample count the tag declares for the
+/// original audio (0 when the source declares none, e.g. an edit
+/// list); a declared total that does not add up against the decoded
+/// length marks the tag as stale and the trim is ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GaplessTrim {
     priming: u32,
     padding: u32,
+    total_samples: u64,
 }
 
 /// Parse an iTunSMPB value: whitespace-separated hex fields
@@ -102,14 +107,40 @@ fn parse_itunsmpb(value: &str) -> Option<GaplessTrim> {
     let _version = fields.next()?;
     let priming = u32::from_str_radix(fields.next()?, 16).ok()?;
     let padding = u32::from_str_radix(fields.next()?, 16).ok()?;
-    Some(GaplessTrim { priming, padding })
+    let total_samples = fields
+        .next()
+        .and_then(|field| u64::from_str_radix(field, 16).ok())
+        .unwrap_or(0);
+    Some(GaplessTrim {
+        priming,
+        padding,
+        total_samples,
+    })
 }
 
-fn itunsmpb_in_revision(revision: &MetadataRevision) -> Option<GaplessTrim> {
+fn itunsmpb_text(value: &RawValue) -> Option<std::borrow::Cow<'_, str>> {
+    match value {
+        RawValue::String(text) => Some(std::borrow::Cow::Borrowed(text.as_str())),
+        RawValue::StringList(list) => list
+            .first()
+            .map(|text| std::borrow::Cow::Borrowed(text.as_str())),
+        // Writers that store iTunSMPB with data type 0 (implicit)
+        // surface as Binary even though the payload is the same hex
+        // text.
+        RawValue::Binary(bytes) => Some(String::from_utf8_lossy(bytes)),
+        _ => None,
+    }
+}
+
+fn itunsmpb_in_revision(revision: &MetadataRevision, track_id: u32) -> Option<GaplessTrim> {
+    // File-level tags describe the (single) song; per-track tags must
+    // belong to the track actually being decoded, or a second audio
+    // track's trim would cut this track's samples.
     let tags = revision.media.tags.iter().chain(
         revision
             .per_track
             .iter()
+            .filter(|track| track.track_id == u64::from(track_id))
             .flat_map(|track| track.metadata.tags.iter()),
     );
     for tag in tags {
@@ -117,12 +148,7 @@ fn itunsmpb_in_revision(revision: &MetadataRevision) -> Option<GaplessTrim> {
         if key != "itunsmpb" && !key.ends_with(":itunsmpb") {
             continue;
         }
-        let text = match &tag.raw.value {
-            RawValue::String(text) => Some(text.as_str()),
-            RawValue::StringList(list) => list.first().map(|text| text.as_str()),
-            _ => None,
-        };
-        if let Some(trim) = text.and_then(parse_itunsmpb) {
+        if let Some(trim) = itunsmpb_text(&tag.raw.value).as_deref().and_then(parse_itunsmpb) {
             return Some(trim);
         }
     }
@@ -133,16 +159,24 @@ fn itunsmpb_in_revision(revision: &MetadataRevision) -> Option<GaplessTrim> {
 /// revisions with `pop` discards the ones already checked, which is
 /// harmless here: this reader is local to one `decodeAudioData` call
 /// and nothing else consumes its metadata.
-fn itunsmpb_trim(format: &mut Box<dyn FormatReader + '_>) -> Option<GaplessTrim> {
+fn itunsmpb_trim(format: &mut Box<dyn FormatReader + '_>, track_id: u32) -> Option<GaplessTrim> {
     let mut metadata = format.metadata();
     loop {
-        if let Some(trim) = metadata.current().and_then(itunsmpb_in_revision) {
+        if let Some(trim) = metadata
+            .current()
+            .and_then(|revision| itunsmpb_in_revision(revision, track_id))
+        {
             return Some(trim);
         }
         if metadata.pop().is_none() {
             return None;
         }
     }
+}
+
+fn read_i16_be(data: &[u8], offset: usize) -> Option<i16> {
+    data.get(offset..offset.checked_add(2)?)
+        .map(|bytes| i16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
 fn read_u32_be(data: &[u8], offset: usize) -> Option<u32> {
@@ -221,7 +255,8 @@ fn mp4_trak_priming(data: &[u8], trak: (usize, usize), source_rate: u32) -> Opti
     let (start, end) = mp4_find_box(data, edts.0, edts.1, b"elst")?;
     let version = *data.get(start)?;
     let entry_count = read_u32_be(data, start.checked_add(4)?)?.min(16) as usize;
-    let (entry_size, media_time_offset) = if version == 1 { (20, 8) } else { (12, 4) };
+    let (entry_size, media_time_offset, media_rate_offset) =
+        if version == 1 { (20, 8, 16) } else { (12, 4, 8) };
     for index in 0..entry_count {
         let entry = start
             .checked_add(8)?
@@ -237,38 +272,73 @@ fn mp4_trak_priming(data: &[u8], trak: (usize, usize), source_rate: u32) -> Opti
         } else {
             read_u32_be(data, at)? as i32 as i64
         };
-        // -1 is an empty (dwell) edit; the first real edit's media_time
-        // is where playback starts inside the media, i.e. the priming.
-        if media_time > 0 {
-            let samples = (media_time as u64)
-                .checked_mul(source_rate as u64)?
-                .checked_add(timescale / 2)?
-                / timescale;
-            return u32::try_from(samples).ok();
+        // Negative media_time is an empty (dwell) edit holding silence
+        // before the media starts; zero means the media plays from its
+        // first sample, so no priming is declared.
+        if media_time < 0 {
+            continue;
         }
+        if media_time == 0 {
+            return None;
+        }
+        // Only a normal-speed first edit declares encoder priming. A
+        // rate other than 1 (still frame, slow/fast editorial edit)
+        // describes presentation, not samples to drop.
+        if read_i16_be(data, entry.checked_add(media_rate_offset)?) != Some(1) {
+            return None;
+        }
+        let samples = (media_time as u64)
+            .checked_mul(source_rate as u64)?
+            .checked_add(timescale / 2)?
+            / timescale;
+        return u32::try_from(samples).ok();
     }
     None
+}
+
+/// The `tkhd` track ID of one track, if present and parseable.
+fn mp4_tkhd_track_id(data: &[u8], trak: (usize, usize)) -> Option<u32> {
+    let (start, _) = mp4_find_box(data, trak.0, trak.1, b"tkhd")?;
+    // After version/flags: v1 has two u64 timestamps, v0 two u32,
+    // then the track ID.
+    let id_offset = match data.get(start)? {
+        1 => start.checked_add(20)?,
+        _ => start.checked_add(12)?,
+    };
+    read_u32_be(data, id_offset)
 }
 
 /// Priming declared by the MP4 edit list (`moov/trak/edts/elst`), which
 /// Symphonia 0.6's ISOMP4 demuxer parses into a private atom and never
 /// surfaces. Scans box headers only; `mdat` bodies are skipped by size.
-fn mp4_elst_priming(data: &[u8], source_rate: u32) -> Option<u32> {
+/// With a single audio track the choice is unambiguous; with several,
+/// only the decoded track's own edit list (matched by `tkhd` ID) may
+/// cut its samples.
+fn mp4_elst_priming(data: &[u8], source_rate: u32, track_id: u32) -> Option<u32> {
     if source_rate == 0 {
         return None;
     }
     let moov = mp4_find_box(data, 0, data.len(), b"moov")?;
+    let mut audio_traks: Vec<(Option<u32>, (usize, usize))> = Vec::new();
     let mut offset = moov.0;
     while offset < moov.1 {
         let (kind, body_start, box_end) = mp4_box(data, offset, moov.1)?;
         if kind == *b"trak" {
-            if let Some(priming) = mp4_trak_priming(data, (body_start, box_end), source_rate) {
-                return Some(priming);
+            let trak = (body_start, box_end);
+            if let Some(mdia) = mp4_find_box(data, trak.0, trak.1, b"mdia") {
+                if mp4_is_audio_track(data, mdia) {
+                    audio_traks.push((mp4_tkhd_track_id(data, trak), trak));
+                }
             }
         }
         offset = box_end;
     }
-    None
+    let chosen = if audio_traks.len() == 1 {
+        audio_traks.first()
+    } else {
+        audio_traks.iter().find(|(id, _)| *id == Some(track_id))
+    };
+    chosen.and_then(|(_, trak)| mp4_trak_priming(data, *trak, source_rate))
 }
 
 /// Resolve the AAC gapless trim for one decoded file. iTunSMPB is the
@@ -279,49 +349,65 @@ fn mp4_elst_priming(data: &[u8], source_rate: u32) -> Option<u32> {
 /// priming. `None` keeps today's behaviour sample-for-sample.
 fn aac_gapless_trim(
     format: &mut Box<dyn FormatReader + '_>,
+    track_id: u32,
     track_delay: Option<u32>,
     track_padding: Option<u32>,
     data: &[u8],
     source_rate: u32,
 ) -> Option<GaplessTrim> {
-    if let Some(trim) = itunsmpb_trim(format) {
+    if let Some(trim) = itunsmpb_trim(format, track_id) {
         return Some(trim);
     }
     if track_delay.is_some() || track_padding.is_some() {
         return Some(GaplessTrim {
             priming: track_delay.unwrap_or(0),
             padding: track_padding.unwrap_or(0),
+            total_samples: 0,
         });
     }
-    mp4_elst_priming(data, source_rate).map(|priming| GaplessTrim {
+    mp4_elst_priming(data, source_rate, track_id).map(|priming| GaplessTrim {
         priming,
         padding: 0,
+        total_samples: 0,
     })
 }
 
 /// Cut `trim` from every channel, in samples at `source_rate`. A trim
-/// that is implausible for encoder priming (over one second, or at
-/// least the whole buffer) means the metadata disagrees with the
-/// decoded audio; failing hands the file to the GStreamer fallback
-/// instead of returning a silently mangled buffer.
-fn apply_gapless_trim(
-    channels: &mut [Vec<f32>],
-    trim: GaplessTrim,
-    source_rate: u32,
-) -> Result<(), AudioDecoderError> {
+/// that disagrees with the decoded audio — implausible for encoder
+/// priming (over one second, or at least the whole buffer), or an
+/// iTunSMPB whose declared total does not add up (a stale tag copied
+/// across a re-encode) — is ignored: the untrimmed samples are
+/// exactly what this decoder returned before the trim existed, while
+/// failing the decode would make a playable file depend on the
+/// GStreamer fallback for no benefit.
+fn apply_gapless_trim(channels: &mut [Vec<f32>], trim: GaplessTrim, source_rate: u32) {
     let priming = trim.priming as usize;
     let padding = trim.padding as usize;
     if priming == 0 && padding == 0 {
-        return Ok(());
+        return;
     }
+    let len = channels.first().map_or(0, |channel| channel.len());
     let max_sane = source_rate as usize;
-    if max_sane == 0 || priming > max_sane || padding > max_sane {
-        return Err(AudioDecoderError::InvalidMediaFormat);
-    }
-    for channel in channels.iter() {
-        if priming + padding >= channel.len() {
-            return Err(AudioDecoderError::InvalidMediaFormat);
-        }
+    // The decoded stream is a whole number of 1024-sample AAC frames,
+    // so the declared priming+total+padding may fall up to two frames
+    // short of the decoded length; more than that means the tag
+    // describes different audio.
+    let stale_total = trim.total_samples > 0 && {
+        let declared = trim.total_samples + priming as u64 + padding as u64;
+        declared > len as u64 || len as u64 - declared >= 2048
+    };
+    if max_sane == 0 ||
+        priming > max_sane ||
+        padding > max_sane ||
+        stale_total ||
+        channels
+            .iter()
+            .any(|channel| priming + padding >= channel.len())
+    {
+        log::debug!(
+            "Ignoring implausible AAC gapless trim {trim:?} for {len} samples at {source_rate} Hz"
+        );
+        return;
     }
     log::debug!(
         "Cutting AAC priming ({priming} samples) and padding ({padding}) at {source_rate} Hz"
@@ -331,7 +417,6 @@ fn apply_gapless_trim(
         let keep = channel.len() - padding;
         channel.truncate(keep);
     }
-    Ok(())
 }
 
 /// Decode `data` fully into per-channel f32 samples at `target_rate`.
@@ -376,6 +461,7 @@ fn decode_with_symphonia(
 
     let mut channels: Vec<Vec<f32>> = Vec::new();
     let mut source_rate: u32 = 0;
+    let mut skipped_packet = false;
 
     loop {
         let packet = match format.next_packet() {
@@ -394,7 +480,10 @@ fn decode_with_symphonia(
             Ok(decoded) => decoded,
             // Skip undecodable packets, as GStreamer's decodebin would
             // drop corrupted frames and keep going.
-            Err(SymphoniaError::IoError(_)) | Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(SymphoniaError::IoError(_)) | Err(SymphoniaError::DecodeError(_)) => {
+                skipped_packet = true;
+                continue;
+            },
             Err(_) => return Err(AudioDecoderError::InvalidMediaFormat),
         };
         if channels.is_empty() {
@@ -431,11 +520,18 @@ fn decode_with_symphonia(
     // Reading the metadata after the packet loop also picks up
     // revisions a fragmented file only surfaces while demuxing. A file
     // that declares no trim is returned exactly as decoded.
-    if is_aac {
-        if let Some(trim) =
-            aac_gapless_trim(&mut format, track_delay, track_padding, data, source_rate)
-        {
-            apply_gapless_trim(&mut channels, trim, source_rate)?;
+    // A decode that dropped packets no longer lines up with the
+    // container's sample accounting, so it is never trimmed.
+    if is_aac && !skipped_packet {
+        if let Some(trim) = aac_gapless_trim(
+            &mut format,
+            track_id,
+            track_delay,
+            track_padding,
+            data,
+            source_rate,
+        ) {
+            apply_gapless_trim(&mut channels, trim, source_rate);
         }
     }
 
@@ -533,15 +629,31 @@ mod tests {
         bytes
     }
 
-    /// Minimal `moov(trak(edts(elst), mdia(mdhd, hdlr)))` declaring
-    /// `media_time` priming in a `timescale`-unit edit list.
-    fn mp4_with_elst(timescale: u32, media_time: i32, handler: &[u8; 4]) -> Vec<u8> {
+    fn tkhd_bytes(track_id: u32) -> Vec<u8> {
+        let mut tkhd = Vec::new();
+        tkhd.extend_from_slice(&[0, 0, 0, 0]); // version/flags
+        tkhd.extend_from_slice(&0u32.to_be_bytes()); // creation time
+        tkhd.extend_from_slice(&0u32.to_be_bytes()); // modification time
+        tkhd.extend_from_slice(&track_id.to_be_bytes());
+        tkhd.extend_from_slice(&[0; 16]);
+        mp4_box_bytes(b"tkhd", &tkhd)
+    }
+
+    /// One `trak(tkhd, edts(elst), mdia(mdhd, hdlr))` declaring
+    /// `media_time` at edit `rate` in a `timescale`-unit edit list.
+    fn trak_bytes(
+        timescale: u32,
+        media_time: i32,
+        handler: &[u8; 4],
+        track_id: u32,
+        rate: i16,
+    ) -> Vec<u8> {
         let mut elst = Vec::new();
         elst.extend_from_slice(&[0, 0, 0, 0]); // version/flags
         elst.extend_from_slice(&1u32.to_be_bytes()); // entry count
         elst.extend_from_slice(&48000u32.to_be_bytes()); // segment duration
         elst.extend_from_slice(&media_time.to_be_bytes());
-        elst.extend_from_slice(&1i16.to_be_bytes()); // rate
+        elst.extend_from_slice(&rate.to_be_bytes());
         elst.extend_from_slice(&0i16.to_be_bytes()); // reserved
         let edts = mp4_box_bytes(b"edts", &mp4_box_bytes(b"elst", &elst));
 
@@ -563,9 +675,14 @@ mod tests {
         mdia_body.extend_from_slice(&mp4_box_bytes(b"hdlr", &hdlr));
         let mdia = mp4_box_bytes(b"mdia", &mdia_body);
 
-        let mut trak_body = edts;
+        let mut trak_body = tkhd_bytes(track_id);
+        trak_body.extend_from_slice(&edts);
         trak_body.extend_from_slice(&mdia);
-        mp4_box_bytes(b"moov", &mp4_box_bytes(b"trak", &trak_body))
+        mp4_box_bytes(b"trak", &trak_body)
+    }
+
+    fn mp4_with_elst(timescale: u32, media_time: i32, handler: &[u8; 4]) -> Vec<u8> {
+        mp4_box_bytes(b"moov", &trak_bytes(timescale, media_time, handler, 1, 1))
     }
 
     #[test]
@@ -575,7 +692,8 @@ mod tests {
             parse_itunsmpb(" 0 00000662 000002A4 000000000004B320"),
             Some(GaplessTrim {
                 priming: 1634,
-                padding: 676
+                padding: 676,
+                total_samples: 308_256
             })
         );
         assert_eq!(parse_itunsmpb("not a tag"), None);
@@ -585,34 +703,34 @@ mod tests {
     #[test]
     fn elst_media_time_is_the_priming() {
         let data = mp4_with_elst(48000, 1634, b"soun");
-        assert_eq!(mp4_elst_priming(&data, 48000), Some(1634));
+        assert_eq!(mp4_elst_priming(&data, 48000, 1), Some(1634));
     }
 
     #[test]
     fn elst_media_time_is_scaled_from_the_timescale() {
         // 34 units at a 1000 Hz timescale is 1632 samples at 48 kHz.
         let data = mp4_with_elst(1000, 34, b"soun");
-        assert_eq!(mp4_elst_priming(&data, 48000), Some(1632));
+        assert_eq!(mp4_elst_priming(&data, 48000, 1), Some(1632));
     }
 
     #[test]
     fn elst_of_a_video_track_is_ignored() {
         let data = mp4_with_elst(48000, 1634, b"vide");
-        assert_eq!(mp4_elst_priming(&data, 48000), None);
+        assert_eq!(mp4_elst_priming(&data, 48000, 1), None);
     }
 
     #[test]
     fn elst_without_positive_media_time_declares_no_priming() {
         assert_eq!(
-            mp4_elst_priming(&mp4_with_elst(48000, 0, b"soun"), 48000),
+            mp4_elst_priming(&mp4_with_elst(48000, 0, b"soun"), 48000, 1),
             None
         );
         assert_eq!(
-            mp4_elst_priming(&mp4_with_elst(48000, -1, b"soun"), 48000),
+            mp4_elst_priming(&mp4_with_elst(48000, -1, b"soun"), 48000, 1),
             None
         );
-        assert_eq!(mp4_elst_priming(b"not an mp4", 48000), None);
-        assert_eq!(mp4_elst_priming(&[], 48000), None);
+        assert_eq!(mp4_elst_priming(b"not an mp4", 48000, 1), None);
+        assert_eq!(mp4_elst_priming(&[], 48000, 1), None);
     }
 
     #[test]
@@ -626,10 +744,10 @@ mod tests {
             GaplessTrim {
                 priming: 2,
                 padding: 3,
+                total_samples: 0,
             },
             48000,
-        )
-        .expect("plausible trim");
+        );
         assert_eq!(channels[0], vec![0.2, 0.3, 0.4]);
         assert_eq!(channels[1], vec![1.2, 1.3, 1.4]);
     }
@@ -642,41 +760,83 @@ mod tests {
             GaplessTrim {
                 priming: 0,
                 padding: 0,
+                total_samples: 0,
             },
             48000,
-        )
-        .expect("zero trim");
+        );
         assert_eq!(channels[0], vec![0.0, 0.5, 1.0]);
     }
 
     #[test]
-    fn implausible_trim_fails_back_to_gstreamer() {
+    fn implausible_trim_is_ignored() {
         // Over one second cannot be encoder priming.
         let mut channels = vec![vec![0.0; 96000]];
-        assert!(
-            apply_gapless_trim(
-                &mut channels,
-                GaplessTrim {
-                    priming: 48001,
-                    padding: 0
-                },
-                48000
-            )
-            .is_err()
+        apply_gapless_trim(
+            &mut channels,
+            GaplessTrim {
+                priming: 48001,
+                padding: 0,
+                total_samples: 0,
+            },
+            48000,
         );
+        assert_eq!(channels[0].len(), 96000, "ignored trim must not mutate");
         // A trim swallowing the whole buffer must not yield silence.
         let mut channels = vec![vec![0.0; 100]];
-        assert!(
-            apply_gapless_trim(
-                &mut channels,
-                GaplessTrim {
-                    priming: 60,
-                    padding: 40
-                },
-                48000
-            )
-            .is_err()
+        apply_gapless_trim(
+            &mut channels,
+            GaplessTrim {
+                priming: 60,
+                padding: 40,
+                total_samples: 0,
+            },
+            48000,
         );
-        assert_eq!(channels[0].len(), 100, "failed trim must not mutate");
+        assert_eq!(channels[0].len(), 100, "ignored trim must not mutate");
+    }
+
+    #[test]
+    fn stale_itunsmpb_total_is_not_cut() {
+        // The tag account (2 + 999 + 3) disagrees with the 8 decoded
+        // samples: the tag describes different audio, so nothing is cut.
+        let mut channels = vec![vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]];
+        apply_gapless_trim(
+            &mut channels,
+            GaplessTrim {
+                priming: 2,
+                padding: 3,
+                total_samples: 999,
+            },
+            48000,
+        );
+        assert_eq!(channels[0].len(), 8);
+        // A total that adds up (2 + 3 + 3 = 8) is cut.
+        apply_gapless_trim(
+            &mut channels,
+            GaplessTrim {
+                priming: 2,
+                padding: 3,
+                total_samples: 3,
+            },
+            48000,
+        );
+        assert_eq!(channels[0], vec![0.2, 0.3, 0.4]);
+    }
+
+    #[test]
+    fn elst_with_rate_other_than_one_declares_no_priming() {
+        // A still/editorial edit (rate 0) is presentation, not priming.
+        let data = mp4_box_bytes(b"moov", &trak_bytes(48000, 1634, b"soun", 1, 0));
+        assert_eq!(mp4_elst_priming(&data, 48000, 1), None);
+    }
+
+    #[test]
+    fn elst_priming_comes_from_the_decoded_track() {
+        let mut moov_body = trak_bytes(48000, 100, b"soun", 1, 1);
+        moov_body.extend_from_slice(&trak_bytes(48000, 200, b"soun", 2, 1));
+        let data = mp4_box_bytes(b"moov", &moov_body);
+        assert_eq!(mp4_elst_priming(&data, 48000, 2), Some(200));
+        assert_eq!(mp4_elst_priming(&data, 48000, 1), Some(100));
+        assert_eq!(mp4_elst_priming(&data, 48000, 9), None);
     }
 }
