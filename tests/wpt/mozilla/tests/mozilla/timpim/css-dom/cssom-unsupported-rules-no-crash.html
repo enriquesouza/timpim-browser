@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Iterating a style sheet with unsupported rule types must not crash</title>
+<link rel="help" href="https://drafts.csswg.org/cssom-1/#concept-css-rule">
+<meta name="assert" content="Rules the engine has no CSSOM wrapper for (@container, @scope, @counter-style) surface as placeholder rules with empty cssText instead of panicking when document.styleSheets is read.">
+<style>
+  @container (min-width: 0px) {
+    .container-child { color: red; }
+  }
+  @scope (.scope-root) {
+    .scoped { color: green; }
+  }
+  @counter-style tick {
+    system: cyclic;
+    symbols: "\25CE";
+  }
+  .plain { color: black; }
+</style>
+<div id="log"></div>
+<script>
+"use strict";
+
+test(() => {
+  const sheet = document.styleSheets[0];
+  const rules = sheet.cssRules;
+
+  assert_equals(rules.length, 4, "all four rules are listed");
+
+  for (const rule of rules) {
+    assert_true(rule instanceof CSSRule, "every entry is a CSSRule");
+    assert_equals(typeof rule.cssText, "string", "every entry exposes a cssText string");
+  }
+
+  const last = rules[3];
+  assert_true(last instanceof CSSStyleRule, "a supported rule still gets its real wrapper");
+  assert_equals(last.selectorText, ".plain", "the supported rule keeps its selector");
+}, "document.styleSheets survives @container, @scope and @counter-style rules");
+</script>

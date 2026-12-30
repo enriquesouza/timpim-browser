@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>A plain in-flow block gets its block size from its preferred aspect ratio</title>
+<link rel="help" href="https://drafts.csswg.org/css-sizing-4/#aspect-ratio">
+<meta name="assert" content="A non-replaced block box with a definite inline size and an auto block size resolves its height from aspect-ratio.">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  body { margin: 0; }
+  .ratio {
+    width: 200px;
+    aspect-ratio: 2 / 1;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .no-ratio {
+    width: 200px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+</style>
+<div class="ratio" id="ratio"></div>
+<div class="no-ratio" id="no-ratio"></div>
+<div id="log"></div>
+<script>
+"use strict";
+
+test(() => {
+  const ratio = document.getElementById("ratio").getBoundingClientRect();
+  const noRatio = document.getElementById("no-ratio").getBoundingClientRect();
+
+  assert_equals(noRatio.height, 0, "sanity: an empty plain block has no content height");
+  assert_equals(ratio.height, 100, "aspect-ratio: 2 / 1 with width 200px gives height 100px");
+}, "aspect-ratio sizes an empty non-replaced block");
+</script>

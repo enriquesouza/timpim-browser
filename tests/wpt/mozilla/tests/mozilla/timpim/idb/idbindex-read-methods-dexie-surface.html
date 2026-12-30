@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>IDBIndex exposes the read methods Dexie relies on, and keeps getAllRecords hidden</title>
+<link rel="help" href="https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-get">
+<meta name="assert" content="IDBIndex has get, getKey, getAll, getAllKeys and count, but not getAllRecords: Dexie feature-detects IDB3 through getAllRecords and would then call getAll/getAllKeys with an options dictionary, which the shipped signatures do not implement.">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+"use strict";
+
+// Regression test for the fork commit 8ec111ec68d ("IndexedDB - IDBIndex
+// answers get, getKey, getAll, getAllKeys and count"), which un-commented
+// those five methods in components/script_bindings/webidls/IDBIndex.webidl and
+// deliberately kept getAllRecords commented out for Dexie's IDB3 detection.
+//
+// On a pre-fix engine the five read methods do not exist on IDBIndex.prototype
+// (they were commented out of the WebIDL), so every assertion here fails; the
+// only TypeError-free signal was calling a missing method, which is not the
+// same as a working surface.
+
+const dexieMethods = ["get", "getKey", "getAll", "getAllKeys", "count"];
+
+// Nothing here is asynchronous: the surface is there from the start.
+test(() => {
+  for (const method of dexieMethods) {
+    assert_equals(typeof IDBIndex.prototype[method], "function",
+      `IDBIndex.prototype.${method} must be a function`);
+  }
+  // The heart of the Dexie contract: getAllRecords must stay absent so Dexie
+  // keeps treating this engine as an IDB2 browser and calls getAll/getAllKeys
+  // with plain keys and counts instead of options dictionaries.
+  assert_equals(typeof IDBIndex.prototype.getAllRecords, "undefined",
+    "IDBIndex.prototype.getAllRecords must stay hidden (Dexie IDB3 detection)");
+}, "IDBIndex exposes the five read methods and hides getAllRecords");
+
+promise_test(async t => {
+  const name = "timpim-idb-dexie-surface";
+  let db = null;
+  t.add_cleanup(() => {
+    if (db) db.close();
+    return new Promise((resolve) => {
+      const request = indexedDB.deleteDatabase(name);
+      request.onsuccess = request.onerror = request.onblocked = () => resolve();
+    });
+  });
+
+  db = await new Promise((resolve, reject) => {
+    const open = indexedDB.open(name, 1);
+    open.onupgradeneeded = () => {
+      const store = open.result.createObjectStore("store");
+      store.createIndex("by-name", "name");
+    };
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+
+  const fill = new Promise((resolve, reject) => {
+    const tx = db.transaction("store", "readwrite");
+    const store = tx.objectStore("store");
+    store.put({ name: "wilma" }, 7);
+    tx.oncomplete = resolve;
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  await fill;
+
+  const read = new Promise((resolve, reject) => {
+    const tx = db.transaction("store", "readonly");
+    const index = tx.objectStore("store").index("by-name");
+    // getKey is Dexie's most-used primitive: the index key only selects the
+    // record, and what comes back is its primary key.
+    index.getKey("wilma").onsuccess = (event) => resolve(event.target.result);
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  assert_equals(await read, 7,
+    "index.getKey() resolves with the primary key of the record the index key selects");
+}, "a real index read through the Dexie surface resolves with the primary key");
+</script>

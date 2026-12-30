@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Index read queries order their entries by index key, then primary key</title>
+<link rel="help" href="https://www.w3.org/TR/IndexedDB-3/#index-referenced-values">
+<meta name="assert" content="getAllKeys, getKey, getAll and count derive index entries from the object store records and sort them by index key with ties broken by primary key; mixed key types sort number < Date < DOMString.">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+"use strict";
+
+// Regression test for the fork commit 8ec111ec68d ("IndexedDB - IDBIndex
+// answers get, getKey, getAll, getAllKeys and count"): the engine stores no
+// index entries, so compute_index_entries (components/script/dom/indexeddb/
+// idbindex.rs) derives them from the store records on the script thread and
+// must impose the specification order - index key first, primary key as
+// tie-break - no matter in which order the records were written.
+//
+// The upstream suite covers this ordering only through openCursor
+// (index_sort_order.any.js checks number < Date < DOMString) and through
+// get() with duplicates (idbindex_get.any.js); the getAllKeys/getAll/count
+// ordering with out-of-order primary keys is not covered upstream.
+
+// Opens `name`, runs `upgrade` inside onupgradeneeded, and resolves with the
+// database once the upgrade transaction has committed.
+function openDb(name, version, upgrade) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(name, version);
+    open.onupgradeneeded = () => upgrade(open);
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+}
+
+// Wraps a single IDBRequest in a promise (no timers anywhere: every result is
+// driven by success/error events).
+function awaitRequest(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+// Deletes the database after closing `db`; used as a cleanup so reruns start
+// from an empty store even when an assertion failed mid-test.
+function deleteDb(name, db) {
+  if (db) db.close();
+  return new Promise((resolve) => {
+    const request = indexedDB.deleteDatabase(name);
+    request.onsuccess = request.onerror = request.onblocked = () => resolve();
+  });
+}
+
+promise_test(async t => {
+  const name = "timpim-idb-tiebreak";
+  let db = null;
+  t.add_cleanup(() => deleteDb(name, db));
+
+  db = await openDb(name, 1, (open) => {
+    const store = open.result.createObjectStore("store");
+    store.createIndex("by-name", "name");
+  });
+
+  const fill = new Promise((resolve, reject) => {
+    const tx = db.transaction("store", "readwrite");
+    const store = tx.objectStore("store");
+    // Primary keys deliberately out of order within each index-key group.
+    store.put({ name: "a", tag: "v10" }, 10);
+    store.put({ name: "a", tag: "v5" }, 5);
+    store.put({ name: "a", tag: "v2" }, 2);
+    store.put({ name: "b", tag: "v7" }, 7);
+    store.put({ name: "b", tag: "v1" }, 1);
+    tx.oncomplete = resolve;
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  await fill;
+
+  const tx = db.transaction("store", "readonly");
+  const index = tx.objectStore("store").index("by-name");
+  const keys = await awaitRequest(index.getAllKeys());
+  assert_array_equals(keys, [2, 5, 10, 1, 7],
+    "getAllKeys() walks entries ordered by index key, then primary key");
+
+  const count = await awaitRequest(index.count());
+  assert_equals(count, 5, "count() over the whole index sees every entry");
+}, "getAllKeys() lists primary keys ordered by index key, then primary key");
+
+promise_test(async t => {
+  const name = "timpim-idb-tiebreak-getkey";
+  let db = null;
+  t.add_cleanup(() => deleteDb(name, db));
+
+  db = await openDb(name, 1, (open) => {
+    const store = open.result.createObjectStore("store");
+    store.createIndex("by-name", "name");
+  });
+
+  const fill = new Promise((resolve, reject) => {
+    const tx = db.transaction("store", "readwrite");
+    const store = tx.objectStore("store");
+    store.put({ name: "a", tag: "v10" }, 10);
+    store.put({ name: "a", tag: "v2" }, 2);
+    store.put({ name: "b", tag: "v1" }, 1);
+    tx.oncomplete = resolve;
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  await fill;
+
+  const tx = db.transaction("store", "readonly");
+  const index = tx.objectStore("store").index("by-name");
+  assert_equals(await awaitRequest(index.getKey("a")), 2,
+    "getKey('a') returns the smallest primary key among the 'a' entries");
+  assert_equals(await awaitRequest(index.getKey("b")), 1,
+    "getKey('b') returns the smallest primary key among the 'b' entries");
+}, "getKey() returns the first primary key in index order");
+
+promise_test(async t => {
+  const name = "timpim-idb-tiebreak-getall";
+  let db = null;
+  t.add_cleanup(() => deleteDb(name, db));
+
+  db = await openDb(name, 1, (open) => {
+    const store = open.result.createObjectStore("store");
+    store.createIndex("by-name", "name");
+  });
+
+  const fill = new Promise((resolve, reject) => {
+    const tx = db.transaction("store", "readwrite");
+    const store = tx.objectStore("store");
+    store.put({ name: "a", tag: "v10" }, 10);
+    store.put({ name: "a", tag: "v5" }, 5);
+    store.put({ name: "a", tag: "v2" }, 2);
+    store.put({ name: "b", tag: "v7" }, 7);
+    store.put({ name: "b", tag: "v1" }, 1);
+    tx.oncomplete = resolve;
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  await fill;
+
+  const tx = db.transaction("store", "readonly");
+  const index = tx.objectStore("store").index("by-name");
+  const values = await awaitRequest(index.getAll());
+  assert_array_equals(values.map((value) => value.tag),
+    ["v2", "v5", "v10", "v1", "v7"],
+    "getAll() returns the records in index order, not insertion order");
+
+  const limited = await awaitRequest(index.getAll(undefined, 2));
+  assert_array_equals(limited.map((value) => value.tag), ["v2", "v5"],
+    "getAll() with a count truncates the ordered entry list");
+}, "getAll() returns values in index order and honors count");
+
+promise_test(async t => {
+  const name = "timpim-idb-tiebreak-range";
+  let db = null;
+  t.add_cleanup(() => deleteDb(name, db));
+
+  db = await openDb(name, 1, (open) => {
+    const store = open.result.createObjectStore("store");
+    store.createIndex("by-name", "name");
+  });
+
+  const fill = new Promise((resolve, reject) => {
+    const tx = db.transaction("store", "readwrite");
+    const store = tx.objectStore("store");
+    store.put({ name: "a", tag: "v10" }, 10);
+    store.put({ name: "a", tag: "v2" }, 2);
+    store.put({ name: "b", tag: "v7" }, 7);
+    tx.oncomplete = resolve;
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  await fill;
+
+  const tx = db.transaction("store", "readonly");
+  const index = tx.objectStore("store").index("by-name");
+  // The range is applied to the index keys after they are derived, so
+  // count() only sees entries inside it.
+  const inRange = await awaitRequest(index.count(IDBKeyRange.bound("a", "a")));
+  assert_equals(inRange, 2, "count() counts the entries inside the range");
+  const rangeKeys = await awaitRequest(index.getAllKeys(IDBKeyRange.bound("b", "b")));
+  assert_array_equals(rangeKeys, [7],
+    "getAllKeys() keeps only the entries whose index key is in the range");
+}, "count() and getAllKeys() apply the range to the derived index keys");
+
+promise_test(async t => {
+  const name = "timpim-idb-tiebreak-types";
+  let db = null;
+  t.add_cleanup(() => deleteDb(name, db));
+
+  db = await openDb(name, 1, (open) => {
+    const store = open.result.createObjectStore("mixed");
+    store.createIndex("by-v", "v");
+  });
+
+  const fill = new Promise((resolve, reject) => {
+    const tx = db.transaction("mixed", "readwrite");
+    const store = tx.objectStore("mixed");
+    // Inserted in the opposite order of the required sort: string <, then
+    // number, then date. The specification sorts number < Date < DOMString.
+    store.put({ v: "zzz" }, "s1");
+    store.put({ v: 1 }, "n1");
+    store.put({ v: new Date(1700000000000) }, "d1");
+    tx.oncomplete = resolve;
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  await fill;
+
+  const tx = db.transaction("mixed", "readonly");
+  const index = tx.objectStore("mixed").index("by-v");
+  const keys = await awaitRequest(index.getAllKeys());
+  assert_array_equals(keys, ["n1", "d1", "s1"],
+    "derived entries sort mixed index keys as number < Date < DOMString");
+}, "getAllKeys() sorts mixed key types as number < Date < DOMString");
+</script>

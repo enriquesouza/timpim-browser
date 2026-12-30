@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>multiEntry index reads expand array values and skip invalid members</title>
+<link rel="help" href="https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-multientry">
+<meta name="assert" content="A multiEntry index read derives one entry per valid array member: invalid members (null, objects) are ignored, a non-array value contributes a single entry, records without the index property contribute none, and count/getAllKeys/getAll see exactly those entries.">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+"use strict";
+
+// Regression test for the fork commit 8ec111ec68d: extract_index_keys
+// (components/script/dom/indexeddb/key.rs) expands a multiEntry index key
+// path per array member on the read side, ignoring members that are not
+// valid keys, and compute_index_entries (components/script/dom/indexeddb/
+// idbindex.rs) drops records whose key path evaluation fails.
+//
+// The upstream suite (idbindex-multientry.any.js) covers getKey through
+// expanded members; the aggregate reads over mixed valid/invalid members -
+// count, getAllKeys and getAll seeing one entry per valid member - are not
+// covered upstream.
+
+function openDb(name, upgrade) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(name, 1);
+    open.onupgradeneeded = () => upgrade(open);
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+}
+
+function awaitTransaction(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+}
+
+function awaitRequest(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function deleteDb(name, db) {
+  if (db) db.close();
+  return new Promise((resolve) => {
+    const request = indexedDB.deleteDatabase(name);
+    request.onsuccess = request.onerror = request.onblocked = () => resolve();
+  });
+}
+
+// Shared fixture: record 1 has an array with three valid members ('x', 42,
+// 'y') plus one null and one object member that must be ignored; record 2 has
+// a non-array value (single entry); record 3 lacks the index property
+// entirely (no entries).
+function fillItems(db) {
+  const tx = db.transaction("items", "readwrite");
+  const store = tx.objectStore("items");
+  store.put({ tags: ["x", null, {}, 42, "y"], tag: "multi" }, 1);
+  store.put({ tags: "solo", tag: "solo" }, 2);
+  store.put({ other: "none", tag: "absent" }, 3);
+  return awaitTransaction(tx);
+}
+
+promise_test(async t => {
+  const name = "timpim-idb-multientry-count";
+  let db = null;
+  t.add_cleanup(() => deleteDb(name, db));
+
+  db = await openDb(name, (open) => {
+    const store = open.result.createObjectStore("items");
+    store.createIndex("tags", "tags", { multiEntry: true });
+  });
+  await fillItems(db);
+
+  const tx = db.transaction("items", "readonly");
+  const index = tx.objectStore("items").index("tags");
+  const total = await awaitRequest(index.count());
+  assert_equals(total, 4,
+    "count() sees one entry per valid member: 'x', 42 and 'y' from record 1 " +
+    "plus 'solo' from record 2, and nothing for the record without 'tags'");
+}, "count() counts expanded multiEntry entries, skipping invalid members");
+
+promise_test(async t => {
+  const name = "timpim-idb-multientry-keys";
+  let db = null;
+  t.add_cleanup(() => deleteDb(name, db));
+
+  db = await openDb(name, (open) => {
+    const store = open.result.createObjectStore("items");
+    store.createIndex("tags", "tags", { multiEntry: true });
+  });
+  await fillItems(db);
+
+  const tx = db.transaction("items", "readonly");
+  const index = tx.objectStore("items").index("tags");
+  const keys = await awaitRequest(index.getAllKeys());
+  // Entries sorted by index key: 42 (number) < "solo" < "x" < "y"; each
+  // carries the primary key of the record it was derived from.
+  assert_array_equals(keys, [1, 2, 1, 1],
+    "getAllKeys() returns one primary key per valid member, in index-key order");
+
+  const countInRange = await awaitRequest(index.count(IDBKeyRange.bound(40, 50)));
+  assert_equals(countInRange, 1,
+    "count() over a numeric range sees the expanded number member");
+}, "getAllKeys() walks the expanded entries and ranges apply to them");
+
+promise_test(async t => {
+  const name = "timpim-idb-multientry-values";
+  let db = null;
+  t.add_cleanup(() => deleteDb(name, db));
+
+  db = await openDb(name, (open) => {
+    const store = open.result.createObjectStore("items");
+    store.createIndex("tags", "tags", { multiEntry: true });
+  });
+  await fillItems(db);
+
+  const tx = db.transaction("items", "readonly");
+  const index = tx.objectStore("items").index("tags");
+  const values = await awaitRequest(index.getAll());
+  assert_array_equals(values.map((value) => value.tag),
+    ["multi", "solo", "multi", "multi"],
+    "getAll() returns the record once per expanded entry");
+
+  const forX = await awaitRequest(index.getAll(IDBKeyRange.only("x")));
+  assert_array_equals(forX.map((value) => value.tag), ["multi"],
+    "getAll() through an exact index key returns the record that contributed it");
+}, "getAll() returns one value per expanded entry");
+</script>

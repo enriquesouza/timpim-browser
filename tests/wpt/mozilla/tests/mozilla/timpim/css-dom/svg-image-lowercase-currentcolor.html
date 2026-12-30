@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<link rel="match" href="svg-image-lowercase-currentcolor-ref.html">
+<meta charset="utf-8">
+<title>A lower-case currentcolor in an SVG image resolves instead of falling back to black</title>
+<link rel="help" href="https://www.w3.org/TR/SVG2/color.html#CurrentColor">
+<meta name="assert" content="An SVG image whose rect uses the lower-case spelling currentcolor (as x.com's icon sprites do) paints with the color of the image's own <color>, not black.">
+<style>
+  body { margin: 0; }
+  img { display: block; }
+</style>
+<img width="40" height="40" src='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" color="red"><rect width="10" height="10" fill="currentcolor"/></svg>'>

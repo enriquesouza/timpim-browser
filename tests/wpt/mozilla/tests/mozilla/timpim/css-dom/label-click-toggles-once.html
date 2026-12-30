@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>A click on a control inside its label toggles it exactly once</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/forms.html#the-label-element">
+<meta name="assert" content="One click - on the label text or on the control itself - delivers exactly one click event and one change event to a control nested in its label.">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+"use strict";
+
+// Builds `<label>text <control></label>` fresh for each test, so no test sees
+// the state left behind by another.
+function makeLabelledControl(controlTag, labelText) {
+  const label = document.createElement("label");
+  const text = document.createElement("span");
+  text.textContent = labelText;
+  const control = document.createElement(controlTag);
+  if (controlTag === "input") {
+    control.type = "checkbox";
+  }
+  label.appendChild(text);
+  label.appendChild(control);
+  document.body.appendChild(label);
+  return { label, text, control };
+}
+
+function countEvents(control) {
+  const counts = { click: 0, change: 0 };
+  control.addEventListener("click", () => counts.click += 1);
+  control.addEventListener("change", () => counts.change += 1);
+  return counts;
+}
+
+// `<select>` is left out on purpose: activating one can open the shell's picker,
+// which is not deterministic under wptrunner.
+for (const controlTag of ["input", "button"]) {
+  test(() => {
+    const { label, control } = makeLabelledControl(controlTag, "label text");
+    const counts = countEvents(control);
+
+    label.click();
+
+    assert_equals(counts.click, 1, "one click on the label forwards exactly one click to the control");
+    if (controlTag === "input") {
+      assert_equals(counts.change, 1, "the checkbox toggled exactly once");
+      assert_true(control.checked, "the checkbox ends up checked after one click on the label text");
+    }
+  }, `one click on the label text of a nested ${controlTag} reaches the control once`);
+}
+
+test(() => {
+  const { control } = makeLabelledControl("input", "label text");
+  const counts = countEvents(control);
+
+  control.click();
+
+  assert_equals(counts.click, 1, "the label must not re-click its own control");
+  assert_equals(counts.change, 1, "the checkbox toggled exactly once");
+  assert_true(control.checked, "the checkbox inside its label ends up checked after one click on the control itself");
+}, "one click on the checkbox inside its label toggles it exactly once");
+
+test(() => {
+  const { label, control } = makeLabelledControl("input", "label text");
+  control.type = "radio";
+  control.name = "radio-in-label";
+  const counts = countEvents(control);
+
+  control.click();
+
+  assert_equals(counts.click, 1, "the label must not re-click its own radio");
+  assert_equals(counts.change, 1, "the radio changed exactly once");
+  assert_true(control.checked, "the radio inside its label ends up checked after one click on the control itself");
+}, "one click on the radio inside its label checks it exactly once");
+
+test(() => {
+  const { text, control } = makeLabelledControl("input", "label text");
+  const counts = countEvents(control);
+
+  text.click();
+
+  assert_equals(counts.click, 1, "a click on a descendant of the label (but not of the control) is forwarded once");
+  assert_equals(counts.change, 1, "the checkbox toggled exactly once");
+  assert_true(control.checked, "the checkbox ends up checked after one click on the span inside the label");
+}, "one click on a span inside the label text toggles the checkbox exactly once");
+
+test(() => {
+  const control = document.createElement("input");
+  control.type = "checkbox";
+  control.id = "checkbox-for-test";
+  const label = document.createElement("label");
+  label.htmlFor = control.id;
+  label.textContent = "label text";
+  document.body.appendChild(control);
+  document.body.appendChild(label);
+  const counts = countEvents(control);
+
+  label.click();
+
+  assert_equals(counts.click, 1, "the label with for= forwards exactly one click");
+  assert_equals(counts.change, 1, "the checkbox toggled exactly once");
+  assert_true(control.checked, "the checkbox associated through for= ends up checked");
+}, "one click on a label with for= toggles the checkbox exactly once");
+</script>

@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>-webkit-line-clamp parses in the servo engine and clamps layout to the line limit</title>
+<link rel="help" href="https://drafts.csswg.org/css-overflow-4/#webkit-line-clamp">
+<meta name="assert" content="The legacy -webkit-line-clamp shorthand parses, and lines past the limit are not laid out: the element is exactly line-limit lines tall.">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<style>
+  .clamp {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    font: 16px/32px monospace;
+    white-space: pre;
+    width: 400px;
+    padding: 0;
+    border: 0;
+    margin: 0;
+  }
+  .no-clamp {
+    overflow: hidden;
+    font: 16px/32px monospace;
+    white-space: pre;
+    width: 400px;
+    padding: 0;
+    border: 0;
+    margin: 0;
+  }
+</style>
+<div class="clamp" id="clamped">Line 1
+Line 2
+Line 3
+Line 4
+Line 5</div>
+<div class="no-clamp" id="unclamped">Line 1
+Line 2
+Line 3
+Line 4
+Line 5</div>
+<div id="log"></div>
+<script>
+"use strict";
+
+test(() => {
+  assert_true(CSS.supports("-webkit-line-clamp", "2"),
+    "-webkit-line-clamp must parse in the servo engine, not only in Gecko");
+}, "-webkit-line-clamp parses");
+
+test(() => {
+  const clamped = document.getElementById("clamped");
+  const unclamped = document.getElementById("unclamped");
+  const clampedHeight = clamped.getBoundingClientRect().height;
+  const unclampedHeight = unclamped.getBoundingClientRect().height;
+
+  // Five "Line N" rows at 32px each.
+  assert_equals(unclampedHeight, 160, "without clamping all five lines are laid out");
+  assert_equals(clampedHeight, 64, "with -webkit-line-clamp: 2 only two lines are laid out");
+}, "-webkit-line-clamp: 2 lays out exactly two lines of a five-line box");
+</script>

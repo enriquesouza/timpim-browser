@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>deleteDatabase() removes the records and the same schema and keys can be recreated</title>
+<link rel="help" href="https://www.w3.org/TR/IndexedDB-3/#dom-idbfactory-deletedatabase">
+<meta name="assert" content="Deleting a database removes its records from storage: the success event is an IDBVersionChangeEvent whose result is undefined and whose oldVersion is the deleted version, and reopening with the same schema succeeds without ConstraintError when the same keys are added again.">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+"use strict";
+
+// Regression test for the fork commit 912edf179b3 ("IndexedDB
+// deleteDatabase() also removes a database that is not open in this
+// process"): storage is now always asked to delete (components/storage/
+// indexeddb/mod.rs) and the registry treats a database it never created as
+// deleted (components/vedro/vedro/registry.rs), so an app that starts by
+// deleting its database can recreate the same schema and add() the same
+// keys without hitting ConstraintError.
+//
+// Honesty note: the exact bug this commit fixed only shows up when the
+// database exists on disk but is not in the manager's in-memory map - that
+// is, after an engine restart on a persistent profile, which a single WPT
+// run cannot reproduce. This test pins the end-to-end contract the commit
+// restored (delete resolves, storage is emptied, recreate with the same
+// keys works); the upstream suite (idbfactory_deleteDatabase.any.js) never
+// recreates a schema with the same keys after a delete.
+
+function openDb(name, version, upgrade) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(name, version);
+    open.onupgradeneeded = () => upgrade(open);
+    open.onsuccess = () => resolve(open.result);
+    open.onerror = () => reject(open.error);
+  });
+}
+
+function awaitTransaction(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+}
+
+function awaitRequest(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+// Resolves with the success event so the version-change semantics of the
+// delete request can be asserted.
+function deleteDbEvent(name, db) {
+  if (db) db.close();
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(name);
+    request.onsuccess = (event) => resolve(event);
+    request.onerror = () => reject(request.error);
+    request.onblocked = () => reject(new Error("deleteDatabase blocked"));
+  });
+}
+
+promise_test(async t => {
+  const name = "timpim-idb-delete-event";
+  let db = null;
+  t.add_cleanup(() => deleteDbEvent(name, db).then(() => {}));
+
+  db = await openDb(name, 1, (open) => {
+    open.result.createObjectStore("notes");
+  });
+  const fill = new Promise((resolve, reject) => {
+    const tx = db.transaction("notes", "readwrite");
+    tx.objectStore("notes").put("value", 1);
+    tx.oncomplete = resolve;
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  await fill;
+
+  const event = await deleteDbEvent(name, db);
+  assert_true(event instanceof IDBVersionChangeEvent,
+    "the delete request's success event is an IDBVersionChangeEvent");
+  assert_equals(event.target.result, undefined,
+    "the delete request's result is undefined");
+  assert_equals(event.oldVersion, 1,
+    "oldVersion is the version of the database that was deleted");
+  assert_equals(event.newVersion, null,
+    "newVersion is null: nothing replaces the deleted database");
+  db = null;
+}, "deleteDatabase() on an existing database resolves as a version change event");
+
+promise_test(async t => {
+  const name = "timpim-idb-recreate-keys";
+  let db = null;
+  t.add_cleanup(() => deleteDbEvent(name, db).then(() => {}));
+
+  const notes = [
+    { id: 1, title: "one" },
+    { id: 2, title: "two" },
+    { id: 3, title: "three" },
+  ];
+
+  const createSchema = (open) => {
+    const store = open.result.createObjectStore("notes", { keyPath: "id" });
+    store.createIndex("by-title", "title");
+  };
+
+  // First life of the database: schema + records, then close it.
+  db = await openDb(name, 1, createSchema);
+  const firstFill = new Promise((resolve, reject) => {
+    const tx = db.transaction("notes", "readwrite");
+    const store = tx.objectStore("notes");
+    for (const note of notes) store.add(note);
+    tx.oncomplete = resolve;
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  await firstFill;
+  db.close();
+  db = null;
+
+  // The app's startup flow: delete, then recreate the same schema and add()
+  // the same keys again. add() requires new keys, so any record that
+  // survived the delete raises ConstraintError here.
+  await deleteDbEvent(name);
+
+  db = await openDb(name, 2, createSchema);
+  const recreate = new Promise((resolve, reject) => {
+    const tx = db.transaction("notes", "readwrite");
+    const store = tx.objectStore("notes");
+    for (const note of notes) store.add(note);
+    tx.oncomplete = resolve;
+    tx.onabort = tx.onerror = () => reject(tx.error);
+  });
+  await recreate;
+
+  const read = new Promise((resolve, reject) => {
+    const tx = db.transaction("notes", "readonly");
+    const store = tx.objectStore("notes");
+    const storeCount = awaitRequest(store.count());
+    const byTitle = store.index("by-title");
+    const gotTwo = awaitRequest(byTitle.get("two"));
+    const keyThree = awaitRequest(byTitle.getKey("three"));
+    Promise.all([storeCount, gotTwo, keyThree])
+      .then(([count, two, three]) => resolve({ count, two, three }))
+      .catch(reject);
+  });
+  const { count, two, three } = await read;
+  assert_equals(count, 3,
+    "the recreated database holds exactly the new records");
+  assert_equals(two.id, 2,
+    "the recreated index resolves get('two') to the new record");
+  assert_equals(three, 3,
+    "the recreated index resolves getKey('three') to the new primary key");
+}, "after deleteDatabase() the same schema and keys can be recreated without ConstraintError");
+</script>
