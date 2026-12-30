@@ -101,6 +101,11 @@ pub enum ServiceWorkerManagerMsg {
         /// The script url origin.
         origin: ImmutableOrigin,
     },
+    /// <https://w3c.github.io/ServiceWorker/#claim-clients>
+    ClaimClients {
+        /// The registration whose active worker claims matching clients.
+        registration: ServiceWorkerRegistrationInfo,
+    },
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-updatefound-event>
     UpdateFound {
         /// The identity of the service worker registration.
@@ -320,6 +325,8 @@ pub struct SWManagerSenders {
     pub own_sender: GenericSender<ServiceWorkerMsg>,
     /// Receiver of messages from the constellation.
     pub receiver: GenericReceiver<ServiceWorkerMsg>,
+    /// Storage threads, used to persist service worker registrations.
+    pub storage_threads: StorageThreads,
 }
 
 /// Messages sent to Service Worker Manager thread
@@ -338,6 +345,10 @@ pub enum ServiceWorkerMsg {
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
     HandleAlgorithm(ServiceWorkerAlgorithm),
     FinishInstall(ServiceWorkerId),
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-skipwaiting>
+    SkipWaiting(ServiceWorkerId),
+    /// <https://w3c.github.io/ServiceWorker/#claim-clients>
+    ClaimClients(ServiceWorkerId),
     SetNetworkOnlineState(bool),
     ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
     /// Exit the service worker manager

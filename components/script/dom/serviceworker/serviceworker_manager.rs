@@ -8,6 +8,8 @@
 //! active_workers map
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -17,6 +19,7 @@ use fonts::{FontContext, SystemFontServiceProxy};
 use net_traits::image_cache::{ImageCache, ImageCacheFactory};
 use net_traits::{CoreResourceMsg, CustomResponseMediator};
 use paint_api::CrossProcessPaintApi;
+use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericCallback, GenericSender, RoutedReceiver};
 use servo_base::id::{PipelineNamespace, ServiceWorkerId, ServiceWorkerRegistrationId};
 use servo_config::pref;
@@ -26,6 +29,8 @@ use servo_constellation_traits::{
     ServiceWorkerManagerMsg, ServiceWorkerMsg, ServiceWorkerRegistrationInfo, ServiceWorkerState,
 };
 use servo_url::{ImmutableOrigin, ServoUrl};
+use storage_traits::StorageThreads;
+use storage_traits::client_storage::{StorageIdentifier, StorageType};
 
 use crate::dom::abstractworker::{MessageData, WorkerScriptMsg};
 use crate::dom::serviceworkerglobalscope::{
@@ -51,6 +56,8 @@ pub(crate) struct ServiceWorker {
     pub(crate) sender: Sender<ServiceWorkerScriptMsg>,
     /// <https://w3c.github.io/ServiceWorker/#dfn-state>
     pub(crate) state: ServiceWorkerState,
+    /// <https://w3c.github.io/ServiceWorker/#service-worker-skip-waiting-flag>
+    pub(crate) skip_waiting: bool,
 }
 
 impl ServiceWorker {
@@ -64,6 +71,7 @@ impl ServiceWorker {
             script_url,
             sender,
             state: ServiceWorkerState::Parsed,
+            skip_waiting: false,
         }
     }
 
@@ -158,6 +166,10 @@ struct ServiceWorkerRegistration {
     /// <https://w3c.github.io/ServiceWorker/#serviceworkercontainer-service-worker-client>
     /// The client of the container to which this registration belongs.
     client: GenericCallback<ServiceWorkerAlgorithmResult>,
+    /// The last script URL registered for this registration, persisted so
+    /// the registration can be restored (and reactivated by an update)
+    /// after a restart, before any worker exists again.
+    script_url: Option<ServoUrl>,
 }
 
 impl ServiceWorkerRegistration {
@@ -174,6 +186,7 @@ impl ServiceWorkerRegistration {
             context: None,
             closing: None,
             client,
+            script_url: None,
         }
     }
 
@@ -325,9 +338,62 @@ impl ServiceWorkerRegistration {
 }
 
 /// A structure managing all registrations and workers for a given origin.
+/// File holding an origin's persisted registrations inside the
+/// `serviceworkerregistration` database directory owned by the client
+/// storage registry.
+const REGISTRATIONS_FILE: &str = "registrations.postcard";
+const REGISTRATIONS_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
+struct StoredRegistrations {
+    version: u32,
+    /// (scope URL, script URL) pairs.
+    registrations: Vec<(String, String)>,
+}
+
+/// Load persisted (scope, script) pairs, if a readable snapshot exists.
+fn load_registrations(dir: &Path) -> Vec<(ServoUrl, ServoUrl)> {
+    let path = dir.join(REGISTRATIONS_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return Vec::new();
+    };
+    match postcard::from_bytes::<StoredRegistrations>(&bytes) {
+        Ok(stored) if stored.version == REGISTRATIONS_VERSION => stored
+            .registrations
+            .iter()
+            .filter_map(|(scope, script)| {
+                Some((ServoUrl::parse(scope).ok()?, ServoUrl::parse(script).ok()?))
+            })
+            .collect(),
+        Ok(_) => {
+            warn!("Ignoring service worker registrations with unknown version: {path:?}");
+            Vec::new()
+        },
+        Err(error) => {
+            warn!("Ignoring unreadable service worker registrations {path:?}: {error}");
+            Vec::new()
+        },
+    }
+}
+
+/// Persist (scope, script) pairs atomically (temp file, then rename).
+fn save_registrations(dir: &Path, registrations: &[(String, String)]) -> Result<(), String> {
+    let stored = StoredRegistrations {
+        version: REGISTRATIONS_VERSION,
+        registrations: registrations.to_vec(),
+    };
+    let bytes = postcard::to_stdvec(&stored).map_err(|error| error.to_string())?;
+    let temp_path = dir.join(".registrations.postcard.tmp");
+    fs::write(&temp_path, bytes).map_err(|error| error.to_string())?;
+    fs::rename(&temp_path, dir.join(REGISTRATIONS_FILE)).map_err(|error| error.to_string())
+}
+
 pub struct ServiceWorkerManager {
     /// <https://w3c.github.io/ServiceWorker/#dfn-scope-to-registration-map>
     registrations: HashMap<ServoUrl, ServiceWorkerRegistration>,
+    /// Directory holding this origin's persisted registrations, once the
+    /// client storage registry has provided it.
+    registrations_dir: Option<PathBuf>,
     // own sender to send messages here
     own_sender: GenericSender<ServiceWorkerMsg>,
     /// Sender of messages to the constellation.
@@ -359,6 +425,7 @@ impl ServiceWorkerManager {
 
         ServiceWorkerManager {
             registrations: HashMap::new(),
+            registrations_dir: None,
             own_sender,
             constellation_sender,
             own_port: from_constellation_receiver,
@@ -366,6 +433,74 @@ impl ServiceWorkerManager {
             font_context,
             paint_api,
             image_cache_factory,
+        }
+    }
+
+    /// Restore registrations persisted in a previous session for this
+    /// manager's origin. Restored registrations have no workers yet; the
+    /// next update job (e.g. from `register()`) spawns and installs one.
+    fn restore_registrations(
+        &mut self,
+        origin: &ImmutableOrigin,
+        storage_threads: &StorageThreads,
+    ) {
+        let handle = storage_threads.client_storage_handle();
+        let Ok(Ok(proxy_map)) = handle
+            .obtain_a_storage_bottle_map(
+                StorageType::Local,
+                None,
+                StorageIdentifier::ServiceWorkerRegistrations,
+                origin.clone(),
+            )
+            .recv()
+        else {
+            warn!("Failed to obtain service worker registrations storage for {origin:?}");
+            return;
+        };
+        let Ok(Ok((dir, _created))) = proxy_map
+            .handle
+            .create_database(proxy_map.bottle_id, "registrations".to_owned())
+            .recv()
+        else {
+            warn!("Failed to create service worker registrations database for {origin:?}");
+            return;
+        };
+        let Ok(client) = GenericCallback::new(|_| {}) else {
+            warn!("Failed to create callback for restored service worker registrations");
+            return;
+        };
+        for (scope, script_url) in load_registrations(&dir) {
+            if scope.origin() != *origin {
+                continue;
+            }
+            self.registrations.entry(scope).or_insert_with(|| {
+                let mut registration = ServiceWorkerRegistration::new(client.clone());
+                registration.script_url = Some(script_url);
+                registration
+            });
+        }
+        self.registrations_dir = Some(dir);
+    }
+
+    /// Persist the current registrations of this origin, if a storage
+    /// directory is available.
+    fn persist_registrations(&self) {
+        let Some(dir) = self.registrations_dir.as_deref() else {
+            return;
+        };
+        let registrations: Vec<(String, String)> = self
+            .registrations
+            .iter()
+            .filter_map(|(scope, registration)| {
+                let script_url = registration
+                    .get_newest_worker()
+                    .map(|worker| worker.script_url)
+                    .or_else(|| registration.script_url.clone())?;
+                Some((scope.as_str().to_owned(), script_url.as_str().to_owned()))
+            })
+            .collect();
+        if let Err(error) = save_registrations(dir, &registrations) {
+            warn!("Failed to persist service worker registrations in {dir:?}: {error}");
         }
     }
 
@@ -469,6 +604,60 @@ impl ServiceWorkerManager {
                     self.try_activate_registration(url);
                 }
             },
+            ServiceWorkerMsg::SkipWaiting(worker_id) => {
+                // <https://w3c.github.io/ServiceWorker/#skip-waiting>: set the
+                // worker's skip waiting flag and try to activate it.
+                let mut scope_url = None;
+                for (url, registration) in self.registrations.iter_mut() {
+                    for worker in [
+                        registration.installing_worker.as_mut(),
+                        registration.waiting_worker.as_mut(),
+                    ] {
+                        if let Some(worker) = worker &&
+                            worker.id == worker_id
+                        {
+                            worker.skip_waiting = true;
+                            scope_url = Some(url.clone());
+                        }
+                    }
+                }
+                if let Some(scope_url) = scope_url {
+                    self.try_activate_registration(scope_url);
+                }
+            },
+            ServiceWorkerMsg::ClaimClients(worker_id) => {
+                // <https://w3c.github.io/ServiceWorker/#claim-clients>: only the
+                // registration's active worker may claim clients.
+                let registration_info =
+                    self.registrations.iter().find_map(|(scope, registration)| {
+                        let active = registration.active_worker.as_ref()?;
+                        if active.id != worker_id {
+                            return None;
+                        }
+                        Some(ServiceWorkerRegistrationInfo {
+                            scope_url: scope.clone(),
+                            script_url: active.script_url.clone(),
+                            storage_key: scope.origin(),
+                            id: registration.id,
+                            installing_worker: registration
+                                .installing_worker
+                                .as_ref()
+                                .map(|worker| worker.id),
+                            waiting_worker: registration
+                                .waiting_worker
+                                .as_ref()
+                                .map(|worker| worker.id),
+                            active_worker: Some(active.id),
+                        })
+                    });
+                if let Some(registration) = registration_info &&
+                    self.constellation_sender
+                        .send(ServiceWorkerManagerMsg::ClaimClients { registration })
+                        .is_err()
+                {
+                    error!("Failed to send ClaimClients message to constellation.");
+                }
+            },
             ServiceWorkerMsg::ForwardWorkerMessage {
                 data,
                 url,
@@ -561,8 +750,12 @@ impl ServiceWorkerManager {
             // and no service worker client is using registration
             // or registration’s waiting worker’s skip waiting flag is set.
             // Note: Has No Pending Events is not implemented yet,
-            // for now only using the first condition.
-            if registration.active_worker.is_none() {
+            // for now using the first and third conditions.
+            let waiting_skip_waiting = registration
+                .waiting_worker
+                .as_ref()
+                .is_some_and(|worker| worker.skip_waiting);
+            if registration.active_worker.is_none() || waiting_skip_waiting {
                 registration.activate(self.constellation_sender.clone());
             }
         }
@@ -590,6 +783,7 @@ impl ServiceWorkerManager {
 
         // Step 3: Remove registration map[(registration’s storage key, job’s scope url)].
         // Note: done by removing the registration from the map above.
+        self.persist_registrations();
 
         // Step 4: Invoke Resolve Job Promise with job and true.
         if job
@@ -680,14 +874,16 @@ impl ServiceWorkerManager {
 
         // Step 9: Return the result of running Get Registration given storage key and matchingScope.
         let registration = self.registrations.get(&matching_scope);
-        let info = registration
-            .as_ref()
-            .map(|registration| ServiceWorkerRegistrationInfo {
+        let info = registration.as_ref().and_then(|registration| {
+            // A registration restored from disk has no worker yet; fall back
+            // to its persisted script URL.
+            let script_url = registration
+                .get_newest_worker()
+                .map(|worker| worker.script_url)
+                .or_else(|| registration.script_url.clone())?;
+            Some(ServiceWorkerRegistrationInfo {
                 scope_url: matching_scope,
-                script_url: registration
-                    .get_newest_worker()
-                    .expect("Registration should have a worker.")
-                    .script_url,
+                script_url,
                 storage_key,
                 id: registration.id,
                 installing_worker: registration
@@ -696,7 +892,8 @@ impl ServiceWorkerManager {
                     .map(|worker| worker.id),
                 waiting_worker: registration.waiting_worker.as_ref().map(|worker| worker.id),
                 active_worker: registration.active_worker.as_ref().map(|worker| worker.id),
-            });
+            })
+        });
         if result_handler
             .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(info))
             .is_err()
@@ -798,6 +995,10 @@ impl ServiceWorkerManager {
             self.registrations
                 .insert(job.scope_url.clone(), new_registration);
         }
+        if let Some(registration) = self.registrations.get_mut(&job.scope_url) {
+            registration.script_url = Some(job.script_url.clone());
+        }
+
         // Step 7: Invoke Update algorithm passing job as the argument.
         job.job_type = JobType::Update;
         self.handle_update_job(job);
@@ -889,6 +1090,11 @@ impl ServiceWorkerManager {
             error!("Failed to send UpdateFound message to constellation.");
         }
 
+        // The registration now exists with an installing worker: persist it
+        // so it can be restored (and reactivated by an update) after a
+        // restart.
+        self.persist_registrations();
+
         // Step 9. Let installingWorker be registration’s installing worker.
         //
         // That's set to new_worker instead.
@@ -942,6 +1148,7 @@ impl ServiceWorkerManager {
             // map[(registration’s storage key, serialized registration’s scope url)].
             if !newest_worker {
                 self.registrations.remove(&job.scope_url);
+                self.persist_registrations();
             }
 
             // Step 11.4. Invoke Finish Job with job and abort these steps.
@@ -1167,13 +1374,17 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
             receiver,
             system_font_service_sender,
             paint_api,
+            storage_threads,
         } = sw_senders;
 
         let from_constellation = receiver.route_preserving_errors();
         let resource_port = resource_port.route_preserving_errors();
         let _ = resource_threads
             .core_thread
-            .send(CoreResourceMsg::NetworkMediator(resource_chan, origin));
+            .send(CoreResourceMsg::NetworkMediator(
+                resource_chan,
+                origin.clone(),
+            ));
 
         let font_context = Arc::new(FontContext::new(
             SystemFontServiceProxy::new(&system_font_service_sender),
@@ -1182,7 +1393,7 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
         ));
 
         let swmanager_thread = move || {
-            ServiceWorkerManager::new(
+            let mut manager = ServiceWorkerManager::new(
                 own_sender,
                 constellation_sender,
                 from_constellation,
@@ -1190,8 +1401,9 @@ impl ServiceWorkerManagerFactory for ServiceWorkerManager {
                 font_context,
                 paint_api,
                 image_cache_factory,
-            )
-            .handle_message()
+            );
+            manager.restore_registrations(&origin, &storage_threads);
+            manager.handle_message();
         };
         if thread::Builder::new()
             .name("SvcWorkerManager".to_owned())

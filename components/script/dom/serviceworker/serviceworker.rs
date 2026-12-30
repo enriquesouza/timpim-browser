@@ -87,6 +87,14 @@ impl ServiceWorker {
         ServoUrl::parse(&self.script_url.borrow().clone()).unwrap()
     }
 
+    pub(crate) fn worker_id(&self) -> ServiceWorkerId {
+        self.worker_id
+    }
+
+    pub(crate) fn scope_url(&self) -> &ServoUrl {
+        &self.scope_url
+    }
+
     pub(crate) fn set_state(&self, state: ConstellationServiceWorkerState) {
         match state {
             ConstellationServiceWorkerState::Parsed => {

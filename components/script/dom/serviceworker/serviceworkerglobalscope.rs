@@ -4,6 +4,8 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::thread::{self, JoinHandle};
@@ -18,12 +20,13 @@ use js::context::{JSContext, RawJSContext};
 use js::jsapi::JS_AddInterruptCallback;
 use js::jsval::UndefinedValue;
 use js::realm::CurrentRealm;
-use net_traits::CustomResponseMediator;
+use js::rust::HandleValue;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::image_cache::ImageCache;
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer, RequestBuilder,
 };
+use net_traits::{CustomResponse, CustomResponseMediator};
 use rand::random;
 use script_bindings::interfaces::HasOrigin;
 use servo_base::generic_channel::{GenericReceiver, GenericSend, GenericSender, RoutedReceiver};
@@ -45,6 +48,7 @@ use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding;
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding::ServiceWorkerGlobalScopeMethods;
 use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
 use crate::dom::bindings::codegen::UnionTypes::ClientOrServiceWorkerOrMessagePort;
+use crate::dom::bindings::conversions::root_from_handlevalue;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
@@ -57,10 +61,14 @@ use crate::dom::csp::Violation;
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
 use crate::dom::dedicatedworkerglobalscope::AutoWorkerReset;
 use crate::dom::event::Event;
-use crate::dom::eventtarget::EventTarget;
 use crate::dom::extendableevent::ExtendableEvent;
 use crate::dom::extendablemessageevent::ExtendableMessageEvent;
+use crate::dom::fetch::request::Request;
+use crate::dom::fetch::response::Response;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
+use crate::dom::serviceworker::clients::Clients;
+use crate::dom::serviceworker::fetchevent::FetchEvent;
 use crate::dom::serviceworker::installevent::InstallEvent;
 use crate::dom::serviceworker::serviceworkerregistration::ServiceWorkerRegistration;
 #[cfg(feature = "webgpu")]
@@ -69,7 +77,7 @@ use crate::dom::worker::TrustedWorkerAddress;
 use crate::dom::workerglobalscope::{
     WorkerDebuggerGlobalScope, WorkerDevtoolsControlMsg, WorkerGlobalScope,
 };
-use crate::dom::{CookieStore, EventBubbles, EventCancelable};
+use crate::dom::{CookieStore, EventBubbles, EventCancelable, Promise, RootedPromise};
 use crate::fetch::fetch::{CspViolationsProcessor, load_whole_resource};
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
@@ -208,6 +216,9 @@ pub(crate) struct ServiceWorkerGlobalScope {
 
     /// <https://cookiestore.spec.whatwg.org/#globals>
     cookie_store: MutNullableDom<CookieStore>,
+
+    /// <https://w3c.github.io/ServiceWorker/#service-worker-global-scope-clients>
+    clients: MutNullableDom<Clients>,
 }
 
 impl WorkerEventLoopMethods for ServiceWorkerGlobalScope {
@@ -302,6 +313,7 @@ impl ServiceWorkerGlobalScope {
             registration_id,
             image_cache,
             cookie_store: Default::default(),
+            clients: Default::default(),
         }
     }
 
@@ -487,7 +499,7 @@ impl ServiceWorkerGlobalScope {
                     .unwrap_or_else(|| global_scope.get_referrer());
 
                 let request = RequestBuilder::new(
-                    None,
+                    Some(webview_id),
                     UrlWithBlobClaim::for_url(script_url)
                         .expect("blob URLs are rejected during registration"),
                     referrer,
@@ -502,13 +514,14 @@ impl ServiceWorkerGlobalScope {
                 .policy_container(global_scope.policy_container())
                 .origin(origin);
 
-                let (url, source) = match load_whole_resource(
+                let load_result = load_whole_resource(
                     request,
                     &resource_threads_sender,
                     service_worker_global_scope.upcast(),
                     &ServiceWorkerCspProcessor {},
                     cx,
-                ) {
+                );
+                let (url, source) = match load_result {
                     Err(_) => {
                         error!("error loading script {}", serialized_worker_url);
                         worker_global_scope.clear_js_runtime();
@@ -636,11 +649,7 @@ impl ServiceWorkerGlobalScope {
                 self.upcast::<WorkerGlobalScope>().process_event(msg, cx);
             },
             ServiceWorkerScriptMsg::Response(mediator) => {
-                // TODO XXXcreativcoder This will eventually use a FetchEvent interface to fire event
-                // when we have the Request and Response dom api's implemented
-                // https://w3c.github.io/ServiceWorker/#fetchevent-interface
-                self.upcast::<EventTarget>().fire_event(cx, atom!("fetch"));
-                let _ = mediator.response_chan.send(None);
+                self.handle_fetch_request(cx, mediator);
             },
             ServiceWorkerScriptMsg::WakeUp => {},
             ServiceWorkerScriptMsg::SetNetworkOnlineState(online) => {
@@ -684,6 +693,46 @@ impl ServiceWorkerGlobalScope {
         // TODO
     }
 
+    /// <https://w3c.github.io/ServiceWorker/#handle-fetch>: dispatch a
+    /// FetchEvent for a load offered by the networking layer, and reply
+    /// through the mediator with the worker-provided response, if any.
+    fn handle_fetch_request(&self, cx: &mut JSContext, mediator: CustomResponseMediator) {
+        let global = self.upcast::<GlobalScope>();
+        let Ok(url_claim) = UrlWithBlobClaim::for_url(mediator.load_url.clone()) else {
+            let _ = mediator.response_chan.send(None);
+            return;
+        };
+        let mut builder = RequestBuilder::new(global.webview_id(), url_claim, Referrer::NoReferrer);
+        builder.method = mediator.method.clone();
+        builder.headers = mediator.headers.clone();
+        let request = Request::from_net_request(cx, global, None, builder.build(), None);
+
+        let event = FetchEvent::new(cx, self, request);
+        event.set_accepting_respond_with(true);
+        event.upcast::<Event>().dispatch(cx, self.upcast(), false);
+        event.set_accepting_respond_with(false);
+
+        let Some(promise) = event.take_respond_with_promise() else {
+            // The worker did not call respondWith: fall through to network.
+            let _ = mediator.response_chan.send(None);
+            return;
+        };
+        let reject_mediator = mediator.clone();
+        let promise = promise.root(cx);
+        let handler = PromiseNativeHandler::new(
+            cx,
+            global,
+            Some(Box::new(FetchEventResolveHandler {
+                mediator: RefCell::new(Some(mediator)),
+            })),
+            Some(Box::new(FetchEventRejectHandler {
+                mediator: reject_mediator,
+            })),
+        );
+        let mut realm = enter_auto_realm(cx, global);
+        promise.append_native_handler(&mut realm.current_realm(), &handler);
+    }
+
     pub(crate) fn event_loop_sender(&self) -> ScriptEventLoopSender {
         ScriptEventLoopSender::ServiceWorker(self.own_sender.clone())
     }
@@ -714,10 +763,24 @@ unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
 
 impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlobalScope {
     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onmessage
+    event_handler!(fetch, GetOnfetch, SetOnfetch);
+
     event_handler!(message, GetOnmessage, SetOnmessage);
 
     // https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-onmessageerror
     event_handler!(messageerror, GetOnmessageerror, SetOnmessageerror);
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-clients>
+    fn Clients(&self, cx: &mut JSContext) -> DomRoot<Clients> {
+        self.clients.or_init(|| {
+            Clients::new(
+                cx,
+                self.upcast::<GlobalScope>(),
+                self.swmanager_sender.clone(),
+                self.worker_id,
+            )
+        })
+    }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-registration>
     fn Registration(&self, cx: &mut JSContext) -> DomRoot<ServiceWorkerRegistration> {
@@ -735,6 +798,26 @@ impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlob
             None,
             None,
         )
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerglobalscope-skipwaiting>
+    fn SkipWaiting(&self, cx: &mut JSContext) -> RootedPromise {
+        // Step 1: Let promise be a new promise.
+        let global = self.upcast::<GlobalScope>();
+        let promise = Promise::new(cx, global);
+        // Step 2: Run the following steps in parallel: set this service
+        // worker's skip waiting flag and invoke Try Activate (both handled
+        // by the service worker manager).
+        if self
+            .swmanager_sender
+            .send(ServiceWorkerMsg::SkipWaiting(self.worker_id))
+            .is_err()
+        {
+            warn!("Failed to send SkipWaiting to the service worker manager.");
+        }
+        // Step 3: Resolve promise with undefined.
+        promise.resolve_native(cx, &());
+        promise
     }
 
     /// <https://cookiestore.spec.whatwg.org/#ServiceWorkerGlobalScope>
@@ -756,5 +839,95 @@ impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlob
 impl HasOrigin for ServiceWorkerGlobalScope {
     fn origin(&self) -> MutableOrigin {
         self.upcast::<WorkerGlobalScope>().origin()
+    }
+}
+
+#[derive(MallocSizeOf)]
+struct PendingFetchResponse {
+    mediator: CustomResponseMediator,
+    headers: http::HeaderMap,
+    raw_status: (http::StatusCode, String),
+}
+
+impl PendingFetchResponse {
+    fn send(self, body: Vec<u8>) {
+        let _ = self.mediator.response_chan.send(Some(CustomResponse::new(
+            self.headers,
+            self.raw_status,
+            body,
+        )));
+    }
+
+    fn fail(self) {
+        let _ = self.mediator.response_chan.send(None);
+    }
+}
+
+/// Settles a `respondWith` promise into a [`CustomResponse`] for the
+/// networking layer, reading the response body to completion.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct FetchEventResolveHandler {
+    #[no_trace]
+    mediator: RefCell<Option<CustomResponseMediator>>,
+}
+
+impl Callback for FetchEventResolveHandler {
+    fn callback(&self, cx: &mut CurrentRealm, value: HandleValue) {
+        let mediator = self.mediator.take().expect("The handler runs once");
+        let Ok(response) = root_from_handlevalue::<Response>(cx, value) else {
+            let _ = mediator.response_chan.send(None);
+            return;
+        };
+        let Ok((snapshot, cloned_body, _opaque_body)) = response.for_cache(cx) else {
+            let _ = mediator.response_chan.send(None);
+            return;
+        };
+        let pending = PendingFetchResponse {
+            mediator,
+            headers: snapshot.headers,
+            raw_status: (
+                snapshot.status.code(),
+                String::from_utf8_lossy(snapshot.status.message()).into_owned(),
+            ),
+        };
+        let Some(stream) = cloned_body else {
+            pending.send(Vec::new());
+            return;
+        };
+        let Ok(reader) = stream.acquire_default_reader(cx) else {
+            pending.fail();
+            return;
+        };
+        let pending = Rc::new(Cell::new(Some(pending)));
+        let pending_on_error = Rc::clone(&pending);
+        reader.read_all_bytes(
+            cx,
+            Rc::new(move |_cx, bytes| {
+                if let Some(pending) = pending.take() {
+                    pending.send(bytes);
+                }
+            }),
+            Rc::new(move |_cx, _reason| {
+                if let Some(pending) = pending_on_error.take() {
+                    pending.fail();
+                }
+            }),
+        );
+    }
+}
+
+/// Reports a rejected `respondWith` promise as "not handled", so the load
+/// falls through to the network.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct FetchEventRejectHandler {
+    #[no_trace]
+    mediator: CustomResponseMediator,
+}
+
+impl Callback for FetchEventRejectHandler {
+    fn callback(&self, _cx: &mut CurrentRealm, _reason: HandleValue) {
+        let _ = self.mediator.response_chan.send(None);
     }
 }

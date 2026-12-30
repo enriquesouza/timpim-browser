@@ -76,9 +76,12 @@ pub const DOCUMENT_ACCEPT_HEADER_VALUE: HeaderValue =
     HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
 
 /// Fork: the `Accept` value Chrome sends for document navigations (adds
-/// `image/avif,image/webp` before the catch-all). Used for navigations when
+/// `image/webp` before the catch-all). Used for navigations when
 /// the `network_send_browser_realistic_headers` pref is enabled, so that the
 /// default header set matches what a real browser sends.
+///
+/// Fork (timpim): advertises `image/avif` like Chrome now that the pure-Rust
+/// AVIF decoder (`servo-avif`) has landed.
 pub const DOCUMENT_ACCEPT_HEADER_VALUE_CHROME: HeaderValue = HeaderValue::from_static(
     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
 );
@@ -131,6 +134,16 @@ impl CustomResponse {
 pub struct CustomResponseMediator {
     pub response_chan: GenericCallback<Option<CustomResponse>>,
     pub load_url: ServoUrl,
+    #[serde(
+        deserialize_with = "::hyper_serde::deserialize",
+        serialize_with = "::hyper_serde::serialize"
+    )]
+    pub method: http::Method,
+    #[serde(
+        deserialize_with = "::hyper_serde::deserialize",
+        serialize_with = "::hyper_serde::serialize"
+    )]
+    pub headers: HeaderMap,
 }
 
 /// [Policies](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-states)

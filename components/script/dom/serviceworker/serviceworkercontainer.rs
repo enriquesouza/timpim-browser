@@ -73,6 +73,38 @@ impl ServiceWorkerContainer {
         )
     }
 
+    /// The id of the current controller, if any.
+    pub(crate) fn controller_worker_id(&self) -> Option<servo_base::id::ServiceWorkerId> {
+        self.controller.get().map(|worker| worker.worker_id())
+    }
+
+    /// Set this client's controller, firing `controllerchange` if it changed.
+    ///
+    /// <https://w3c.github.io/ServiceWorker/#set-controller>
+    pub(crate) fn set_controller(&self, cx: &mut JSContext, worker: &ServiceWorker) {
+        if self.controller_worker_id() == Some(worker.worker_id()) {
+            return;
+        }
+        self.controller.set(Some(worker));
+        self.upcast::<EventTarget>()
+            .fire_event(cx, atom!("controllerchange"));
+    }
+
+    /// Clear the controller if it is the given worker, firing
+    /// `controllerchange`.
+    pub(crate) fn clear_controller(
+        &self,
+        cx: &mut JSContext,
+        worker_id: servo_base::id::ServiceWorkerId,
+    ) {
+        if self.controller_worker_id() != Some(worker_id) {
+            return;
+        }
+        self.controller.set(None);
+        self.upcast::<EventTarget>()
+            .fire_event(cx, atom!("controllerchange"));
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#reject-job-promise>
     /// <https://w3c.github.io/ServiceWorker/#resolve-job-promise>
     fn handle_job_result(&self, cx: &mut JSContext, result: JobResult, promise: &RootedPromise) {
@@ -463,7 +495,7 @@ impl ServiceWorkerContainer {
 impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContainer {
     /// <https://w3c.github.io/ServiceWorker/#service-worker-container-controller-attribute>
     fn GetController(&self) -> Option<DomRoot<ServiceWorker>> {
-        None
+        self.controller.get()
     }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-register>
@@ -584,6 +616,13 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
         // Step 9: Return promise.
         promise
     }
+
+    // <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-oncontrollerchange>
+    event_handler!(
+        controllerchange,
+        GetOncontrollerchange,
+        SetOncontrollerchange
+    );
 
     // <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-onmessage>
     event_handler!(message, GetOnmessage, SetOnmessage);

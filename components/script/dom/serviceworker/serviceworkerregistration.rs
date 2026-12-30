@@ -110,8 +110,45 @@ impl ServiceWorkerRegistration {
         self.active.get().is_some()
     }
 
-    pub(crate) fn set_installing(&self, worker: &ServiceWorker) {
-        self.installing.set(Some(worker));
+    pub(crate) fn set_active(&self, worker: &ServiceWorker) {
+        self.active.set(Some(worker));
+    }
+
+    /// Set the installing/waiting/active slots from a registration snapshot.
+    pub(crate) fn update_workers(
+        &self,
+        installing: Option<&ServiceWorker>,
+        waiting: Option<&ServiceWorker>,
+        active: Option<&ServiceWorker>,
+    ) {
+        self.installing.set(installing);
+        self.waiting.set(waiting);
+        self.active.set(active);
+    }
+
+    /// Clear any slot currently holding the given worker.
+    pub(crate) fn clear_worker(&self, worker_id: servo_base::id::ServiceWorkerId) {
+        if self
+            .installing
+            .get()
+            .is_some_and(|worker| worker.worker_id() == worker_id)
+        {
+            self.installing.set(None);
+        }
+        if self
+            .waiting
+            .get()
+            .is_some_and(|worker| worker.worker_id() == worker_id)
+        {
+            self.waiting.set(None);
+        }
+        if self
+            .active
+            .get()
+            .is_some_and(|worker| worker.worker_id() == worker_id)
+        {
+            self.active.set(None);
+        }
     }
 
     pub(crate) fn get_navigation_preload_header_value(&self) -> ByteString {
@@ -171,6 +208,39 @@ impl ServiceWorkerRegistration {
             worker_id,
             browsing_context_id,
             webview_id,
+        }
+    }
+
+    /// Reflect a worker state change in the installing/waiting/active slots.
+    pub(crate) fn note_worker_state(
+        &self,
+        worker: &ServiceWorker,
+        state: &servo_constellation_traits::ServiceWorkerState,
+    ) {
+        use servo_constellation_traits::ServiceWorkerState as State;
+        let is_worker = |slot: &MutNullableDom<ServiceWorker>| {
+            slot.get()
+                .is_some_and(|current| current.worker_id() == worker.worker_id())
+        };
+        match state {
+            State::Parsed => {},
+            State::Installing => self.installing.set(Some(worker)),
+            State::Installed => {
+                if is_worker(&self.installing) {
+                    self.installing.set(None);
+                }
+                self.waiting.set(Some(worker));
+            },
+            State::Activating | State::Activated => {
+                if is_worker(&self.installing) {
+                    self.installing.set(None);
+                }
+                if is_worker(&self.waiting) {
+                    self.waiting.set(None);
+                }
+                self.active.set(Some(worker));
+            },
+            State::Redundant => self.clear_worker(worker.worker_id()),
         }
     }
 

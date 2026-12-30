@@ -106,8 +106,8 @@ use servo_constellation_traits::{
 use servo_constellation_traits::{
     LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
     ScreenshotReadinessResponse, ScriptToConstellationChan, ScriptToConstellationMessage,
-    ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams,
-    WindowSizeType,
+    ScrollStateUpdate, ServiceWorkerRegistrationInfo, ServiceWorkerState, StructuredSerializedData,
+    TargetSnapshotParams, WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 use smallvec::SmallVec;
@@ -1802,6 +1802,30 @@ impl ScriptThread {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#install>
+    fn handle_set_service_worker_controller(
+        &self,
+        pipeline_id: PipelineId,
+        registration: ServiceWorkerRegistrationInfo,
+    ) {
+        let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
+            log::warn!(
+                "Received set service worker controller for unknown pipeline: {:?}",
+                pipeline_id
+            );
+            return;
+        };
+        let trusted_global = Trusted::new(&*global);
+        let task = task!(set_sw_controller: move |cx| {
+            trusted_global
+                .root()
+                .set_service_worker_controller(cx, &registration);
+        });
+        global
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task);
+    }
+
     fn handle_service_worker_update_found(
         &self,
         pipeline_id: PipelineId,
@@ -1843,6 +1867,12 @@ impl ScriptThread {
                 worker_id,
             } => {
                 self.handle_update_service_worker_state(pipeline_id, state, worker_id);
+            },
+            ScriptThreadMessage::SetServiceWorkerController {
+                pipeline_id,
+                registration,
+            } => {
+                self.handle_set_service_worker_controller(pipeline_id, registration);
             },
             ScriptThreadMessage::StopDelayingLoadEventsMode(pipeline_id) => {
                 self.handle_stop_delaying_load_events_mode(pipeline_id)

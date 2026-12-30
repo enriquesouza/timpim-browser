@@ -51,8 +51,8 @@ use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::prefs::PrefValue;
 use servo_constellation_traits::{
     KeyboardScroll, LoadData, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
-    ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData,
-    TargetSnapshotParams, WindowSizeType,
+    ScriptToConstellationSender, ScrollStateUpdate, ServiceWorkerRegistrationInfo,
+    ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams, WindowSizeType,
 };
 use servo_url::{ImmutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
@@ -163,6 +163,13 @@ pub enum ScriptThreadMessage {
     ServiceWorkerUpdateFound {
         /// The identity of the service worker registration.
         registration_id: ServiceWorkerRegistrationId,
+        /// The pipeline.
+        pipeline_id: PipelineId,
+    },
+    /// Set the service worker controlling this pipeline's client.
+    SetServiceWorkerController {
+        /// The registration whose active worker becomes the controller.
+        registration: ServiceWorkerRegistrationInfo,
         /// The pipeline.
         pipeline_id: PipelineId,
     },

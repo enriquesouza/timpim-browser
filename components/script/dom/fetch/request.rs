@@ -95,7 +95,7 @@ impl Request {
         )
     }
 
-    fn from_net_request(
+    pub(crate) fn from_net_request(
         cx: &mut JSContext,
         global: &GlobalScope,
         proto: Option<HandleObject>,

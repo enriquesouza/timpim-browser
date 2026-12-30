@@ -27,6 +27,7 @@ use crate::dom::bindings::codegen::Bindings::RequestBinding::RequestInit;
 use crate::dom::bindings::codegen::Bindings::ResponseBinding::ResponseMethods;
 use crate::dom::bindings::codegen::GenericBindings::CacheBinding::CacheQueryOptions;
 use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
+use crate::dom::bindings::conversions::root_from_handlevalue;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
@@ -38,6 +39,7 @@ use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::readablestream::ReadableStream;
 use crate::dom::{Promise, RootedPromise, TracedPromise};
 use crate::fetch::body::BodyMixin;
+use crate::fetch::fetch::Fetch;
 use crate::realms::enter_auto_realm;
 
 #[derive(MallocSizeOf)]
@@ -138,6 +140,72 @@ impl Callback for CachePutRejectionHandler {
     }
 }
 
+/// State threaded through the sequential fetch-then-put steps of
+/// <https://w3c.github.io/ServiceWorker/#cache-addAll>.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct CacheAddAllState {
+    cache: Dom<Cache>,
+    result: TracedPromise,
+    to_fetch: Vec<Dom<Request>>,
+    fetched_requests: Vec<Dom<Request>>,
+    fetched_responses: Vec<Dom<Response>>,
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct CacheAddAllFetchHandler {
+    state: RefCell<Option<CacheAddAllState>>,
+    request: Dom<Request>,
+}
+
+impl Callback for CacheAddAllFetchHandler {
+    fn callback(&self, cx: &mut CurrentRealm, value: HandleValue) {
+        let mut state = self
+            .state
+            .take()
+            .expect("The fulfillment handler runs once");
+        let response = match root_from_handlevalue::<Response>(cx, value) {
+            Ok(response) => response,
+            Err(()) => {
+                state.result.reject_error(
+                    cx,
+                    Error::Type(c"Cache.addAll fetch did not produce a Response".to_owned()),
+                );
+                return;
+            },
+        };
+        // <https://w3c.github.io/ServiceWorker/#cache-addAll>: if any response
+        // is not an ok status, reject with a TypeError and store nothing.
+        if !response.Ok() {
+            state.result.reject_error(
+                cx,
+                Error::Type(c"Cache.addAll received a response with a non-ok status".to_owned()),
+            );
+            return;
+        }
+        state.fetched_requests.push(self.request.clone());
+        state.fetched_responses.push(Dom::from_ref(&*response));
+        Cache::add_all_fetch_step(cx, state);
+    }
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct CacheAddAllPutHandler {
+    state: RefCell<Option<CacheAddAllState>>,
+}
+
+impl Callback for CacheAddAllPutHandler {
+    fn callback(&self, cx: &mut CurrentRealm, _: HandleValue) {
+        let state = self
+            .state
+            .take()
+            .expect("The fulfillment handler runs once");
+        Cache::add_all_put_step(cx, state);
+    }
+}
+
 /// <https://w3c.github.io/ServiceWorker/#cache>
 #[dom_struct]
 pub(crate) struct Cache {
@@ -163,6 +231,62 @@ impl Cache {
             }),
             global,
         )
+    }
+
+    /// Fetch the next pending request of an `addAll` operation, or start
+    /// storing the fetched responses once every fetch has succeeded.
+    fn add_all_fetch_step(cx: &mut CurrentRealm, mut state: CacheAddAllState) {
+        if state.to_fetch.is_empty() {
+            Self::add_all_put_step(cx, state);
+            return;
+        }
+        let request = state.to_fetch.remove(0);
+        let global = state.cache.global();
+        let result = state.result.clone();
+        let fetch_promise = Fetch(
+            &global,
+            RequestOrUSVString::Request(DomRoot::from_ref(&*request)),
+            &RequestInit::empty(),
+            cx,
+        );
+        let handler = PromiseNativeHandler::new(
+            cx,
+            &global,
+            Some(Box::new(CacheAddAllFetchHandler {
+                state: RefCell::new(Some(state)),
+                request,
+            })),
+            Some(Box::new(CachePutRejectionHandler(result))),
+        );
+        fetch_promise.append_native_handler(cx, &handler);
+    }
+
+    /// Store the next fetched response of an `addAll` operation, resolving
+    /// the overall promise once every response has been stored.
+    fn add_all_put_step(cx: &mut CurrentRealm, mut state: CacheAddAllState) {
+        if state.fetched_requests.is_empty() {
+            state.result.resolve_native(cx, &());
+            return;
+        }
+        let request = state.fetched_requests.remove(0);
+        let response = state.fetched_responses.remove(0);
+        let cache = DomRoot::from_ref(&*state.cache);
+        let global = cache.global();
+        let result = state.result.clone();
+        let put_promise = cache.Put(
+            cx,
+            RequestOrUSVString::Request(DomRoot::from_ref(&*request)),
+            &DomRoot::from_ref(&*response),
+        );
+        let handler = PromiseNativeHandler::new(
+            cx,
+            &global,
+            Some(Box::new(CacheAddAllPutHandler {
+                state: RefCell::new(Some(state)),
+            })),
+            Some(Box::new(CachePutRejectionHandler(result))),
+        );
+        put_promise.append_native_handler(cx, &handler);
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-interface>
@@ -421,6 +545,71 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
         options: &CacheQueryOptions,
     ) -> RootedPromise {
         self.match_all_for_request(cx, request, options, CacheMatchMode::All)
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#cache-add>
+    fn Add(&self, cx: &mut JSContext, request: RequestOrUSVString) -> RootedPromise {
+        // Step 1: Return the result of invoking addAll() with « request ».
+        self.AddAll(cx, vec![request])
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#cache-addAll>
+    fn AddAll(&self, cx: &mut JSContext, requests: Vec<RequestOrUSVString>) -> RootedPromise {
+        let global = self.global();
+        let promise = Promise::new(cx, &global);
+
+        // Steps 2-4: Convert each RequestInfo to a Request, rejecting if any
+        // of them is not an HTTP(S) GET request or duplicates another URL.
+        let mut to_fetch: Vec<Dom<Request>> = Vec::with_capacity(requests.len());
+        for input in requests {
+            let request = match input {
+                RequestOrUSVString::Request(request) => request,
+                input => match Request::constructor(
+                    cx,
+                    &global,
+                    None,
+                    input,
+                    &RequestInit::empty(),
+                    None,
+                ) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        promise.reject_error(cx, error);
+                        return promise;
+                    },
+                },
+            };
+            let inner = request.request();
+            if !matches!(inner.url().scheme(), "http" | "https") || inner.method != Method::GET {
+                promise.reject_error(
+                    cx,
+                    Error::Type(c"Cache.addAll requires HTTP(S) GET requests".to_owned()),
+                );
+                return promise;
+            }
+            if to_fetch
+                .iter()
+                .any(|pending| pending.request().url() == inner.url())
+            {
+                promise.reject_error(
+                    cx,
+                    Error::Type(c"Cache.addAll cannot store duplicate request URLs".to_owned()),
+                );
+                return promise;
+            }
+            to_fetch.push(Dom::from_ref(&*request));
+        }
+
+        let state = CacheAddAllState {
+            cache: Dom::from_ref(self),
+            result: promise.to_traced(),
+            to_fetch,
+            fetched_requests: Vec::new(),
+            fetched_responses: Vec::new(),
+        };
+        let mut realm = enter_auto_realm(cx, &*global);
+        Self::add_all_fetch_step(&mut realm.current_realm(), state);
+        promise
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-put>

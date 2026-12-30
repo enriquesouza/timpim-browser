@@ -178,6 +178,7 @@ fn new_fetch_context_with_cache(
         ignore_certificate_errors: false,
         preloaded_resources: Default::default(),
         in_flight_keep_alive_records: Default::default(),
+        sw_mediator_sender: None,
     }
 }
 impl FetchTaskTarget for FetchResponseCollector {

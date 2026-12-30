@@ -4,19 +4,21 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
+use std::{fs, thread};
 
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use http::Method;
 use indexmap::IndexMap;
-use log::error;
+use log::{error, warn};
 use net_traits::fetch::headers::{get_decode_and_split_header_name, get_value_from_header_list};
 use net_traits::fetch::{
     CrossOriginResourcePolicy, ForNavigation, cross_origin_resource_policy_check,
 };
 use net_traits::request::{Origin, RequestBuilder, RequestClient};
 use net_traits::response::{Response, ResponseType};
+use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender, RoutedReceiver};
 use servo_url::ImmutableOrigin;
 use storage_traits::cache_storage::{
@@ -64,6 +66,60 @@ trait CacheStorageEngine {
 struct RequestResponseList {
     /// A list of tuples consisting of a request (a request) and a response (a response)
     list: Vec<(RequestBuilder, CachedResponse)>,
+}
+
+/// File holding a cache's entries inside the per-database directory owned
+/// by the client storage registry. The directory's lifetime decides
+/// persistence: the public storage directory survives restarts, the
+/// private one is temporary.
+const SNAPSHOT_FILE: &str = "cache-data.postcard";
+const SNAPSHOT_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
+struct StoredCacheSnapshot {
+    version: u32,
+    entries: Vec<(RequestBuilder, CachedResponse)>,
+}
+
+/// Load a cache's persisted entries, if a readable snapshot exists.
+fn load_snapshot(dir: &Path) -> Vec<(RequestBuilder, CachedResponse)> {
+    let path = dir.join(SNAPSHOT_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return Vec::new();
+    };
+    match postcard::from_bytes::<StoredCacheSnapshot>(&bytes) {
+        Ok(snapshot) if snapshot.version == SNAPSHOT_VERSION => snapshot
+            .entries
+            .into_iter()
+            .map(|(mut request, response)| {
+                // Clients and request bodies are session-scoped and must not
+                // be revived from disk.
+                request.client = None;
+                request.body = None;
+                (request, response)
+            })
+            .collect(),
+        Ok(_) => {
+            warn!("Ignoring cache snapshot with unknown version: {path:?}");
+            Vec::new()
+        },
+        Err(error) => {
+            warn!("Ignoring unreadable cache snapshot {path:?}: {error}");
+            Vec::new()
+        },
+    }
+}
+
+/// Persist a cache's entries atomically (write to a temp file, then rename).
+fn save_snapshot(dir: &Path, list: &[(RequestBuilder, CachedResponse)]) -> Result<(), String> {
+    let snapshot = StoredCacheSnapshot {
+        version: SNAPSHOT_VERSION,
+        entries: list.to_vec(),
+    };
+    let bytes = postcard::to_stdvec(&snapshot).map_err(|error| error.to_string())?;
+    let temp_path = dir.join(".cache-data.postcard.tmp");
+    fs::write(&temp_path, bytes).map_err(|error| error.to_string())?;
+    fs::rename(&temp_path, dir.join(SNAPSHOT_FILE)).map_err(|error| error.to_string())
 }
 
 /// <https://w3c.github.io/ServiceWorker/#request-matches-cached-item-algorithm>
@@ -382,6 +438,8 @@ pub struct MemCacheStorageEngine {
     /// <https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map>
     caches_by_origin: HashMap<ImmutableOrigin, IndexMap<CacheName, Arc<CacheReference>>>,
     caches: HashMap<CacheId, RequestResponseList>,
+    /// The registry-owned directory holding each cache's snapshot.
+    cache_dirs: HashMap<CacheId, PathBuf>,
     next_cache_id: u64,
     events: Sender<CacheEvent>,
 }
@@ -393,12 +451,23 @@ impl CacheStorageEngine for MemCacheStorageEngine {
     fn handle_event(&mut self, mut event: CacheEvent) {
         match event {
             CacheEvent::Operation(id, ref mut operation) => {
+                let mutating = matches!(
+                    operation.as_ref(),
+                    Some(CacheOperation::Put { .. } | CacheOperation::Delete { .. })
+                );
                 if let Some(cache) = self.caches.get_mut(&id) {
                     cache.run(operation.take().unwrap());
+                    if mutating &&
+                        let Some(dir) = self.cache_dirs.get(&id) &&
+                        let Err(error) = save_snapshot(dir, &cache.list)
+                    {
+                        warn!("Failed to persist cache snapshot in {dir:?}: {error}");
+                    }
                 }
             },
             CacheEvent::Released(id) => {
                 self.caches.remove(&id);
+                self.cache_dirs.remove(&id);
             },
         }
     }
@@ -449,7 +518,6 @@ impl CacheStorageEngine for MemCacheStorageEngine {
             events: self.events.clone(),
         });
         let handle = cache.handle()?;
-        let list = RequestResponseList { list: Vec::new() };
 
         // Step 2.3: Set the relevant name to cache map[cacheName] to cache.
         // If this cache write operation failed due to exceeding the granted quota limit,
@@ -462,9 +530,14 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         else {
             return Err(CacheStorageError::Internal(()));
         };
-        if response.is_err() {
+        let Ok((dir, _created)) = response else {
             return Err(CacheStorageError::Internal(()));
-        }
+        };
+        // Restore entries persisted in a previous session, if any.
+        let list = RequestResponseList {
+            list: load_snapshot(&dir),
+        };
+        self.cache_dirs.insert(id, dir);
         self.caches.insert(id, list);
         self.caches_by_origin
             .entry(origin)
@@ -552,6 +625,7 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
                 let engine = MemCacheStorageEngine {
                     caches_by_origin: Default::default(),
                     caches: HashMap::new(),
+                    cache_dirs: HashMap::new(),
                     next_cache_id: 0,
                     events: events_sender,
                 };
@@ -686,5 +760,71 @@ where
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use http::{HeaderValue, header};
+    use net_traits::blob_url_store::UrlWithBlobClaim;
+    use net_traits::request::Referrer;
+    use net_traits::response::ResponseBody;
+    use net_traits::{ResourceFetchTiming, ResourceTimingType};
+    use servo_url::ServoUrl;
+
+    use super::{CachedResponse, RequestBuilder, Response, load_snapshot, save_snapshot};
+
+    #[test]
+    fn snapshot_round_trip() {
+        let url = ServoUrl::parse("https://example.com/asset.txt").unwrap();
+        let request = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::for_url(url.clone()).unwrap(),
+            Referrer::NoReferrer,
+        );
+        let mut response = Response::new(
+            url.clone(),
+            ResourceFetchTiming::new(ResourceTimingType::None),
+        );
+        response
+            .headers
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        *response.body.lock() = ResponseBody::Done(b"hello cache".to_vec());
+        let entries = vec![(
+            request,
+            CachedResponse {
+                response: Box::new(response),
+                opaque_body: None,
+            },
+        )];
+
+        let dir = tempfile::tempdir().unwrap();
+        save_snapshot(dir.path(), &entries).unwrap();
+        let loaded = load_snapshot(dir.path());
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0.url.url(), url);
+        assert_eq!(loaded[0].0.method, http::Method::GET);
+        match &*loaded[0].1.response.body.lock() {
+            ResponseBody::Done(bytes) => assert_eq!(bytes, b"hello cache"),
+            other => panic!("expected a completed body, got {other:?}"),
+        }
+        assert_eq!(
+            loaded[0]
+                .1
+                .response
+                .headers
+                .get(header::CONTENT_TYPE)
+                .unwrap(),
+            "text/plain"
+        );
+    }
+
+    #[test]
+    fn snapshot_missing_or_corrupt_loads_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_snapshot(dir.path()).is_empty());
+        std::fs::write(dir.path().join(super::SNAPSHOT_FILE), b"not a snapshot").unwrap();
+        assert!(load_snapshot(dir.path()).is_empty());
     }
 }

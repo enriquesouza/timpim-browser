@@ -918,6 +918,7 @@ impl CoreResourceManager {
         let ignore_certificate_errors = self.ignore_certificate_errors;
         let in_flight_keep_alive_records = self.in_flight_keep_alive_records.clone();
         let preloaded_resources = self.preloaded_resources.clone();
+        let sw_mediator_sender = self.sw_managers.get(&url.origin()).cloned();
         if let Some(ref preload_id) = request.preload_id {
             let mut preloaded_resources = self.preloaded_resources.lock().unwrap();
             let entry = PreloadEntry::new(request.integrity_metadata.clone());
@@ -945,6 +946,7 @@ impl CoreResourceManager {
                 ignore_certificate_errors,
                 preloaded_resources: preloaded_resources.clone(),
                 in_flight_keep_alive_records,
+                sw_mediator_sender,
             };
 
             match res_init_ {
@@ -1046,6 +1048,7 @@ impl CoreResourceManager {
                         ignore_certificate_errors,
                         preloaded_resources,
                         in_flight_keep_alive_records,
+                        sw_mediator_sender: None,
                     };
                     fetch(request, &mut event_sender, &context).await;
                 },

@@ -1387,6 +1387,35 @@ where
                     }
                 }
             },
+            ServiceWorkerManagerMsg::ClaimClients { registration } => {
+                // <https://w3c.github.io/ServiceWorker/#claim-clients>: for each
+                // matching client, set its active service worker to the
+                // registration's active worker (done in the script thread).
+                self.pipelines
+                    .values()
+                    .filter(|pipeline| {
+                        pipeline.url.origin() == registration.scope_url.origin() &&
+                            pipeline
+                                .url
+                                .path()
+                                .starts_with(registration.scope_url.path())
+                    })
+                    .for_each(|pipeline| {
+                        if pipeline
+                            .event_loop
+                            .send(ScriptThreadMessage::SetServiceWorkerController {
+                                pipeline_id: pipeline.id,
+                                registration: registration.clone(),
+                            })
+                            .is_err()
+                        {
+                            error!(
+                                "Failed to send SetServiceWorkerController to pipeline {}",
+                                pipeline.id
+                            );
+                        }
+                    });
+            },
             // Step 7 of <https://w3c.github.io/ServiceWorker/#install>
             ServiceWorkerManagerMsg::UpdateFound {
                 registration_id,
@@ -2984,6 +3013,7 @@ where
                     receiver,
                     paint_api: self.paint_proxy.cross_process_paint_api.clone(),
                     system_font_service_sender: self.system_font_service.to_sender(),
+                    storage_threads: self.public_storage_threads.clone(),
                 };
 
                 #[cfg(feature = "multiprocess")]

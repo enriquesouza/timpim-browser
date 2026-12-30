@@ -25,21 +25,21 @@ use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CredentialsMode, Destination, Initiator,
     InsecureRequestsPolicy, InternalRequest, Origin, ParserMetadata, RedirectMode, Referrer,
-    Request, RequestBody, RequestId, RequestMode, ResponseTainting, UpgradeInsecureNavigations,
-    is_cors_safelisted_method, is_cors_safelisted_request_header,
+    Request, RequestBody, RequestId, RequestMode, ResponseTainting, ServiceWorkersMode,
+    UpgradeInsecureNavigations, is_cors_safelisted_method, is_cors_safelisted_request_header,
 };
 use net_traits::response::{Response, ResponseBody, ResponseType, TerminationReason};
 use net_traits::{
-    FetchTaskTarget, NetworkError, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
-    ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, WebSocketDomAction,
-    WebSocketNetworkEvent, set_default_accept_language,
+    CustomResponseMediator, FetchTaskTarget, NetworkError, ReferrerPolicy, ResourceAttribute,
+    ResourceFetchTiming, ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
+    WebSocketDomAction, WebSocketNetworkEvent, set_default_accept_language,
 };
 use parking_lot::Mutex;
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use rustc_hash::FxHashMap;
 use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use servo_base::generic_channel::CallbackSetter;
+use servo_base::generic_channel::{CallbackSetter, GenericCallback, GenericSender};
 use servo_base::id::PipelineId;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use tokio::sync::futures::OwnedNotified;
@@ -116,6 +116,9 @@ pub struct FetchContext {
     pub ignore_certificate_errors: bool,
     pub preloaded_resources: SharedPreloadedResources,
     pub in_flight_keep_alive_records: SharedInflightKeepAliveRecords,
+    /// Sender to the service worker manager for this request's URL origin,
+    /// if a service worker manager exists for it.
+    pub sw_mediator_sender: Option<GenericSender<CustomResponseMediator>>,
 }
 
 pub type BackpressureListener = watch::Receiver<u64>;
@@ -422,6 +425,60 @@ fn should_response_be_blocked_by_csp(
 }
 
 /// [Main fetch](https://fetch.spec.whatwg.org/#concept-main-fetch)
+/// Offer `request` to the service worker manager of its URL's origin.
+///
+/// Returns the worker-provided response, or `None` when no worker handled
+/// the request (no manager, no active worker, the worker did not call
+/// `respondWith`, or it took too long), in which case fetching proceeds
+/// to the network as usual.
+async fn try_service_worker_response(
+    request: &Request,
+    context: &FetchContext,
+    timing_info: &ResourceFetchTimingContainer,
+) -> Option<Response> {
+    let sender = context.sw_mediator_sender.as_ref()?;
+    if request.service_workers_mode != ServiceWorkersMode::All ||
+        matches!(request.destination, Destination::ServiceWorker)
+    {
+        return None;
+    }
+    let url = request.current_url();
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    // Request bodies are not forwarded to service workers yet.
+    if !matches!(
+        request.method,
+        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+    ) {
+        return None;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = std::sync::Mutex::new(Some(tx));
+    let callback = GenericCallback::new(move |message| {
+        if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send(message);
+        }
+    })
+    .ok()?;
+    let mediator = CustomResponseMediator {
+        response_chan: callback,
+        load_url: url.clone(),
+        method: request.method.clone(),
+        headers: request.headers.clone(),
+    };
+    sender.send(mediator).ok()?;
+    let custom = match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+        Ok(Ok(Ok(Some(custom)))) => custom,
+        _ => return None,
+    };
+    let mut response = Response::new(url.clone(), timing_info.inner().clone());
+    response.headers = custom.headers;
+    response.status = HttpStatus::new(custom.raw_status.0, custom.raw_status.1.into_bytes());
+    *response.body.lock() = ResponseBody::Done(custom.body);
+    Some(response)
+}
+
 pub async fn main_fetch(
     fetch_params: &mut FetchParams,
     recursive_flag: bool,
@@ -571,13 +628,21 @@ pub async fn main_fetch(
     let current_url = request.current_url();
     let current_scheme = current_url.scheme();
 
+    // <https://w3c.github.io/ServiceWorker/#handle-fetch>: offer the request
+    // to the origin's active service worker, if any.
+    if response.is_none() {
+        response = try_service_worker_response(request, context, &fetch_params.timing_info).await;
+    }
+
     // Intercept the request and maybe override the response.
-    context
-        .request_interceptor
-        .lock()
-        .await
-        .intercept_request(request, &mut response, &fetch_params.timing_info)
-        .await;
+    if response.is_none() {
+        context
+            .request_interceptor
+            .lock()
+            .await
+            .intercept_request(request, &mut response, &fetch_params.timing_info)
+            .await;
+    }
 
     let mut response = match response {
         Some(response) => response,

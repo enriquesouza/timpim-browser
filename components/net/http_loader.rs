@@ -221,9 +221,9 @@ pub(crate) fn set_default_accept(request: &mut Request) {
             Destination::Document | Destination::Frame | Destination::IFrame => {
                 DOCUMENT_ACCEPT_HEADER_VALUE
             },
-            Destination::Image => {
-                HeaderValue::from_static("image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
-            },
+            Destination::Image => HeaderValue::from_static(
+                "image/png,image/svg+xml,image/avif,image/jxl,image/*;q=0.8,*/*;q=0.5",
+            ),
             Destination::Json => HeaderValue::from_static("application/json,*/*;q=0.5"),
             Destination::Style => HeaderValue::from_static("text/css,*/*;q=0.1"),
             Destination::Text => HeaderValue::from_static("text/plain,*/*;q=0.5"),

@@ -69,7 +69,7 @@ use servo_config::pref;
 use servo_constellation_traits::{
     BlobData, BlobImpl, BroadcastChannelMsg, ConstellationInterest, FileBlob, MessagePortImpl,
     PortMessageTask, ScriptToConstellationChan, ScriptToConstellationMessage,
-    ScriptToConstellationSender, ServiceWorkerState,
+    ScriptToConstellationSender, ServiceWorkerRegistrationInfo, ServiceWorkerState,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
@@ -93,6 +93,8 @@ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
 use crate::dom::bindings::codegen::Bindings::WebGPUBinding::GPUDeviceLostReason;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::Bindings::WorkerGlobalScopeBinding::WorkerGlobalScopeMethods;
+use crate::dom::bindings::codegen::GenericBindings::NavigatorBinding::NavigatorMethods;
+use crate::dom::bindings::codegen::GenericBindings::WorkerNavigatorBinding::WorkerNavigatorMethods;
 use crate::dom::bindings::conversions::{root_from_object, root_from_object_static};
 #[cfg(feature = "js_backtrace")]
 use crate::dom::bindings::error::LAST_EXCEPTION_BACKTRACE;
@@ -134,6 +136,7 @@ use crate::dom::performance::performanceentry::EntryType;
 use crate::dom::promise::RootedPromise;
 use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
 use crate::dom::serviceworker::ServiceWorker;
+use crate::dom::serviceworkercontainer::ServiceWorkerContainer;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
@@ -565,40 +568,41 @@ impl GlobalScope {
         scope: &ServoUrl,
         registration_id: ServiceWorkerRegistrationId,
         installing_worker: Option<ServiceWorkerId>,
-        _waiting_worker: Option<ServiceWorkerId>,
-        _active_worker: Option<ServiceWorkerId>,
+        waiting_worker: Option<ServiceWorkerId>,
+        active_worker: Option<ServiceWorkerId>,
     ) -> DomRoot<ServiceWorkerRegistration> {
         // Step 1
-        {
-            let registrations = self.registration_map.borrow_mut();
+        let registration = {
+            let registrations = self.registration_map.borrow();
+            registrations
+                .get(&registration_id)
+                .map(|registration| DomRoot::from_ref(&**registration))
+        };
+        let registration = match registration {
+            Some(registration) => registration,
+            None => {
+                // Step 2.1 -> 2.5
+                let new_registration =
+                    ServiceWorkerRegistration::new(cx, self, scope.clone(), registration_id);
+                // Step 2.9
+                self.registration_map
+                    .borrow_mut()
+                    .insert(registration_id, new_registration.as_traced());
+                new_registration
+            },
+        };
 
-            if let Some(registration) = registrations.get(&registration_id) {
-                // Step 3
-                return DomRoot::from_ref(&**registration);
-            }
-        }
-
-        // Step 2.1 -> 2.5
-        let new_registration =
-            ServiceWorkerRegistration::new(cx, self, scope.clone(), registration_id);
-
-        // Step 2.6
-        if let Some(worker_id) = installing_worker {
-            let worker = self.get_serviceworker(cx, script_url, scope, worker_id);
-            new_registration.set_installing(&worker);
-        }
-
-        // TODO: 2.7 (waiting worker)
-
-        // TODO: 2.8 (active worker)
-
-        // Step 2.9
-        self.registration_map
-            .borrow_mut()
-            .insert(registration_id, new_registration.as_traced());
+        // Steps 2.6-2.8: reflect the installing/waiting/active workers.
+        let installing = installing_worker
+            .map(|worker_id| self.get_serviceworker(cx, script_url, scope, worker_id));
+        let waiting = waiting_worker
+            .map(|worker_id| self.get_serviceworker(cx, script_url, scope, worker_id));
+        let active =
+            active_worker.map(|worker_id| self.get_serviceworker(cx, script_url, scope, worker_id));
+        registration.update_workers(installing.as_deref(), waiting.as_deref(), active.as_deref());
 
         // Step 3
-        new_registration
+        registration
     }
 
     fn send_service_worker_state_update_done(&self, worker_id: ServiceWorkerId) {
@@ -613,6 +617,48 @@ impl GlobalScope {
         }
     }
 
+    /// The `ServiceWorkerContainer` for this client, if it has one.
+    pub(crate) fn service_worker_container(
+        &self,
+        cx: &mut JSContext,
+    ) -> Option<DomRoot<ServiceWorkerContainer>> {
+        if let Some(window) = self.downcast::<Window>() {
+            Some(window.Navigator(cx).ServiceWorker(cx))
+        } else if let Some(worker) = self.downcast::<WorkerGlobalScope>() {
+            Some(worker.Navigator(cx).ServiceWorker(cx))
+        } else {
+            None
+        }
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#set-controller>: make the
+    /// registration's active worker this client's controller.
+    pub(crate) fn set_service_worker_controller(
+        &self,
+        cx: &mut JSContext,
+        info: &ServiceWorkerRegistrationInfo,
+    ) {
+        let Some(active_worker_id) = info.active_worker else {
+            return;
+        };
+        let registration = self.get_serviceworker_registration(
+            cx,
+            &info.script_url,
+            &info.scope_url,
+            info.id,
+            info.installing_worker,
+            info.waiting_worker,
+            info.active_worker,
+        );
+        let worker =
+            self.get_serviceworker(cx, &info.script_url, &info.scope_url, active_worker_id);
+        worker.set_state(ServiceWorkerState::Activated);
+        registration.set_active(&worker);
+        if let Some(container) = self.service_worker_container(cx) {
+            container.set_controller(cx, &worker);
+        }
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
     pub(crate) fn update_service_worker_state(
         &self,
@@ -621,20 +667,60 @@ impl GlobalScope {
         worker_id: ServiceWorkerId,
     ) {
         // Step 4.1: Let objectMap be settingsObject’s service worker object map.
-        let object_map = self.worker_map.borrow();
-
         // Step 4.3: Let workerObj be objectMap[worker].
-        let Some(worker) = object_map.get(&worker_id) else {
-            // Step 4.2: If objectMap[worker] does not exist, then abort these steps.
-            self.send_service_worker_state_update_done(worker_id);
-            return;
+        let worker = {
+            let object_map = self.worker_map.borrow();
+            let Some(worker) = object_map.get(&worker_id) else {
+                // Step 4.2: If objectMap[worker] does not exist, then abort these steps.
+                self.send_service_worker_state_update_done(worker_id);
+                return;
+            };
+            DomRoot::from_ref(&**worker)
         };
 
         // Step 4.4: Set workerObj’s state to state.
-        worker.set_state(state);
+        worker.set_state(state.clone());
+
+        // Reflect the change in matching registration objects.
+        let registrations: Vec<DomRoot<ServiceWorkerRegistration>> = self
+            .registration_map
+            .borrow()
+            .values()
+            .filter(|registration| registration.scope_url() == worker.scope_url())
+            .map(|registration| DomRoot::from_ref(&**registration))
+            .collect();
+        for registration in &registrations {
+            registration.note_worker_state(&worker, &state);
+        }
 
         // Step 4.5: Fire an event named statechange at workerObj.
         worker.upcast().fire_event(cx, atom!("statechange"));
+
+        // A newly activated worker succeeds the previous controller of the
+        // same scope; a redundant controller stops controlling this client.
+        match state {
+            ServiceWorkerState::Activated => {
+                if let Some(container) = self.service_worker_container(cx) &&
+                    let Some(current_id) = container.controller_worker_id() &&
+                    current_id != worker_id
+                {
+                    let current_scope = self
+                        .worker_map
+                        .borrow()
+                        .get(&current_id)
+                        .map(|current| current.scope_url().clone());
+                    if current_scope.as_ref() == Some(worker.scope_url()) {
+                        container.set_controller(cx, &worker);
+                    }
+                }
+            },
+            ServiceWorkerState::Redundant => {
+                if let Some(container) = self.service_worker_container(cx) {
+                    container.clear_controller(cx, worker_id);
+                }
+            },
+            _ => {},
+        }
 
         self.send_service_worker_state_update_done(worker_id);
     }

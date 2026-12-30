@@ -28,6 +28,18 @@ impl RequestInterceptor {
         response: &mut Option<Response>,
         timing_info: &ResourceFetchTimingContainer,
     ) {
+        // The service worker script fetch runs on a background thread with no
+        // webview activity to drive the embedder event loop; waiting for a
+        // delegate round-trip would stall worker installation indefinitely.
+        // The same applies to fetches initiated from within a service worker
+        // (their service-workers mode is "none"): they must be able to make
+        // progress while the page is idle, e.g. during cache prefetching.
+        if matches!(request.destination, Destination::ServiceWorker) ||
+            request.service_workers_mode == net_traits::request::ServiceWorkersMode::None
+        {
+            return;
+        }
+
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let is_for_main_frame = matches!(request.destination, Destination::Document);
         let web_resource_request = WebResourceRequest {
