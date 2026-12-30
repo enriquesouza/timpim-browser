@@ -50,6 +50,12 @@ pub(crate) struct ServiceWorkerContainer {
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
     pending_algorithm_results: DomRefCell<VecDeque<TracedPromise>>,
 
+    /// The container's associated ready promise, initially null. It is
+    /// never reset once created, so repeated accesses return the same
+    /// promise and it resolves at most once.
+    /// <https://w3c.github.io/ServiceWorker/#serviceworkercontainer-ready-promise>
+    ready_promise: DomRefCell<Option<TracedPromise>>,
+
     /// Handler of algorithm results.
     #[no_trace]
     callback: DomRefCell<Option<GenericCallback<ServiceWorkerAlgorithmResult>>>,
@@ -61,6 +67,7 @@ impl ServiceWorkerContainer {
             eventtarget: EventTarget::new_inherited(),
             controller: Default::default(),
             pending_algorithm_results: Default::default(),
+            ready_promise: Default::default(),
             callback: Default::default(),
         }
     }
@@ -207,6 +214,91 @@ impl ServiceWorkerContainer {
         promise.resolve_native(cx, &*registration);
     }
 
+    /// Continuation of the parallel steps of the `ready` getter. The
+    /// ready promise never rejects: without a matched registration that
+    /// has an active worker it simply stays pending.
+    fn handle_match_for_ready_result(
+        &self,
+        cx: &mut JSContext,
+        registration_info: Option<ServiceWorkerRegistrationInfo>,
+    ) {
+        let Some(info) = registration_info else {
+            return;
+        };
+        if info.active_worker.is_none() {
+            return;
+        }
+        // A worker that is already active is no longer installing.
+        let installing_worker = info
+            .installing_worker
+            .filter(|id| Some(*id) != info.active_worker);
+        let registration = self.global().get_serviceworker_registration(
+            cx,
+            &info.script_url,
+            &info.scope_url,
+            info.id,
+            installing_worker,
+            info.waiting_worker,
+            info.active_worker,
+        );
+        self.resolve_ready_promise(cx, &registration);
+    }
+
+    /// Whether a ready promise exists and is still pending.
+    pub(crate) fn has_pending_ready_promise(&self, cx: &mut JSContext) -> bool {
+        self.ready_promise
+            .borrow()
+            .as_ref()
+            .is_some_and(|promise| promise.root(cx).is_pending())
+    }
+
+    /// Resolve the ready promise if it exists and is still pending
+    /// (Activate step 7.2). A no-op otherwise, including when `.ready`
+    /// was never accessed.
+    pub(crate) fn resolve_ready_promise(
+        &self,
+        cx: &mut JSContext,
+        registration: &ServiceWorkerRegistration,
+    ) {
+        let promise = self
+            .ready_promise
+            .borrow()
+            .as_ref()
+            .map(|promise| promise.root(cx));
+        if let Some(promise) = promise && promise.is_pending() {
+            promise.resolve_native(cx, registration);
+        }
+    }
+
+    /// Run Match Service Worker Registration for this client, in
+    /// parallel, as the `ready` getter requires while its promise is
+    /// pending. Failures leave the promise pending (it never rejects).
+    fn request_match_for_ready(&self) {
+        let global = self.global();
+        let Some(storage_key) = global.obtain_storage_key() else {
+            return;
+        };
+        let mut client_url = global.creation_url();
+        client_url.set_fragment(None);
+        let result_handler = self.setup_callback();
+        if global
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+                ServiceWorkerAlgorithm::MatchServiceWorkerRegistrationForReady {
+                    client_url,
+                    storage_key,
+                    result_handler,
+                },
+            ))
+            .is_err()
+        {
+            debug_assert!(
+                false,
+                "Failed to send MatchServiceWorkerRegistrationForReady to the constellation."
+            );
+        }
+    }
+
     fn handle_algorithm_result(&self, cx: &mut JSContext, result: ServiceWorkerAlgorithmResult) {
         match result {
             ServiceWorkerAlgorithmResult::Job(job_result) => {
@@ -232,6 +324,9 @@ impl ServiceWorkerContainer {
                     return;
                 };
                 self.handle_match_registration_result(cx, registration_info, &promise);
+            },
+            ServiceWorkerAlgorithmResult::MatchForReady(registration_info) => {
+                self.handle_match_for_ready_result(cx, registration_info);
             },
             ServiceWorkerAlgorithmResult::MessageFromWorker {
                 message,
@@ -286,6 +381,13 @@ impl ServiceWorkerContainer {
         self.pending_algorithm_results
             .borrow_mut()
             .push_back(promise.to_traced());
+        self.setup_callback()
+    }
+
+    /// The shared result callback, without queueing a pending promise.
+    /// Used by the ready lookup, whose promise lives in `ready_promise`
+    /// and must not enter the FIFO consumed by job/match results.
+    fn setup_callback(&self) -> GenericCallback<ServiceWorkerAlgorithmResult> {
         if let Some(cb) = self.callback.borrow_mut().as_ref() {
             return cb.clone();
         }
@@ -506,6 +608,30 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
     /// <https://w3c.github.io/ServiceWorker/#service-worker-container-controller-attribute>
     fn GetController(&self) -> Option<DomRoot<ServiceWorker>> {
         self.controller.get()
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-ready>
+    fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
+        // Step 1: If this's ready promise is null, set it to a new promise.
+        let ready_promise_is_none = self.ready_promise.borrow().is_none();
+        if ready_promise_is_none {
+            let promise = Promise::new(cx, &self.global());
+            *self.ready_promise.borrow_mut() = Some(promise.to_traced());
+        }
+        // Step 2: Let readyPromise be this's ready promise.
+        let promise = self
+            .ready_promise
+            .borrow()
+            .as_ref()
+            .expect("ready promise was just created")
+            .root(cx);
+        // Step 3: If readyPromise is pending, run the match steps in
+        // parallel (continued in `handle_match_for_ready_result`).
+        if promise.is_pending() {
+            self.request_match_for_ready();
+        }
+        // Step 4: Return readyPromise.
+        promise
     }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-register>

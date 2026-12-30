@@ -1838,6 +1838,31 @@ impl ScriptThread {
             .queue(task);
     }
 
+    /// Steps 6-7 of <https://w3c.github.io/ServiceWorker/#activate>
+    fn handle_resolve_service_worker_ready(
+        &self,
+        pipeline_id: PipelineId,
+        registration: ServiceWorkerRegistrationInfo,
+    ) {
+        let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
+            log::warn!(
+                "Received resolve service worker ready for unknown pipeline: {:?}",
+                pipeline_id
+            );
+            return;
+        };
+        let trusted_global = Trusted::new(&*global);
+        let task = task!(resolve_sw_ready: move |cx| {
+            trusted_global
+                .root()
+                .resolve_service_worker_ready(cx, &registration);
+        });
+        global
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task);
+    }
+
     fn handle_service_worker_update_found(
         &self,
         pipeline_id: PipelineId,
@@ -1885,6 +1910,12 @@ impl ScriptThread {
                 registration,
             } => {
                 self.handle_set_service_worker_controller(pipeline_id, registration);
+            },
+            ScriptThreadMessage::ResolveServiceWorkerReady {
+                pipeline_id,
+                registration,
+            } => {
+                self.handle_resolve_service_worker_ready(pipeline_id, registration);
             },
             ScriptThreadMessage::StopDelayingLoadEventsMode(pipeline_id) => {
                 self.handle_stop_delaying_load_events_mode(pipeline_id)

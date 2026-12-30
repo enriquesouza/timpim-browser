@@ -844,6 +844,13 @@ impl ServiceWorkerManager {
                 } => {
                     self.handle_match_registration(storage_key, client_url, result_handler);
                 },
+                ServiceWorkerAlgorithm::MatchServiceWorkerRegistrationForReady {
+                    storage_key,
+                    client_url,
+                    result_handler,
+                } => {
+                    self.handle_match_for_ready(storage_key, client_url, result_handler);
+                },
             },
             ServiceWorkerMsg::StoreFetchedScript { scope_url, script } => {
                 // A worker scope fetched its script over the network:
@@ -895,6 +902,7 @@ impl ServiceWorkerManager {
 
     /// <https://w3c.github.io/ServiceWorker/#try-activate>
     fn try_activate_registration(&mut self, url: ServoUrl) {
+        let mut activated_info = None;
         if let Some(registration) = self.registrations.get_mut(&url) {
             // Step 1: If registration’s waiting worker is null, return.
             if registration.waiting_worker.is_none() {
@@ -921,7 +929,37 @@ impl ServiceWorkerManager {
                 .is_some_and(|worker| worker.skip_waiting);
             if registration.active_worker.is_none() || waiting_skip_waiting {
                 registration.activate(self.constellation_sender.clone());
+                // Steps 6-7 of Activate: matching clients with a pending
+                // ready promise resolve it with this registration. The
+                // constellation fans this out to candidate pipelines.
+                if let Some(active) = registration.active_worker.as_ref() {
+                    activated_info = Some(ServiceWorkerRegistrationInfo {
+                        scope_url: url.clone(),
+                        script_url: active.script_url.clone(),
+                        storage_key: url.origin(),
+                        id: registration.id,
+                        // The worker that just activated is no longer
+                        // installing; never report it in both slots.
+                        installing_worker: registration
+                            .installing_worker
+                            .as_ref()
+                            .map(|worker| worker.id)
+                            .filter(|id| *id != active.id),
+                        waiting_worker: registration
+                            .waiting_worker
+                            .as_ref()
+                            .map(|worker| worker.id),
+                        active_worker: Some(active.id),
+                    });
+                }
             }
+        }
+        if let Some(registration) = activated_info &&
+            self.constellation_sender
+                .send(ServiceWorkerManagerMsg::ResolveReady { registration })
+                .is_err()
+        {
+            error!("Failed to send ResolveReady message to constellation.");
         }
     }
 
@@ -968,21 +1006,12 @@ impl ServiceWorkerManager {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
-    fn handle_match_registration(
+    fn find_matching_registration(
         &self,
         storage_key: ImmutableOrigin,
         client_url: ServoUrl,
-        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
-    ) {
-        // Step 1: Run the following steps atomically.
-        // Note: done using the channel from which this message was received.
-        let info = self.match_registration_info(storage_key, &client_url);
-        if result_handler
-            .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(info))
-            .is_err()
-        {
-            warn!("Failed to send match registration result to script.");
-        }
+    ) -> Option<ServiceWorkerRegistrationInfo> {
+        self.match_registration_info(storage_key, &client_url)
     }
 
     /// Steps 2-9 of Match Service Worker Registration, shared by
@@ -1059,6 +1088,39 @@ impl ServiceWorkerManager {
             waiting_worker: registration.waiting_worker.as_ref().map(|worker| worker.id),
             active_worker: registration.active_worker.as_ref().map(|worker| worker.id),
         })
+    }
+
+    fn handle_match_registration(
+        &self,
+        storage_key: ImmutableOrigin,
+        client_url: ServoUrl,
+        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
+    ) {
+        let info = self.find_matching_registration(storage_key, client_url);
+        if result_handler
+            .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(info))
+            .is_err()
+        {
+            warn!("Failed to send match registration result to script.");
+        }
+    }
+
+    /// Parallel steps of the `ready` getter; same match as above, reported
+    /// on a distinct result variant so the container does not consume a
+    /// pending job/match promise.
+    fn handle_match_for_ready(
+        &self,
+        storage_key: ImmutableOrigin,
+        client_url: ServoUrl,
+        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
+    ) {
+        let info = self.find_matching_registration(storage_key, client_url);
+        if result_handler
+            .send(ServiceWorkerAlgorithmResult::MatchForReady(info))
+            .is_err()
+        {
+            warn!("Failed to send match-for-ready result to script.");
+        }
     }
 
     /// <https://w3c.github.io/ServiceWorker/#register-algorithm>

@@ -115,6 +115,12 @@ pub enum ServiceWorkerManagerMsg {
         /// The matched registration whose active worker controls it.
         registration: ServiceWorkerRegistrationInfo,
     },
+    /// Steps 6-7 of <https://w3c.github.io/ServiceWorker/#activate>:
+    /// resolve the ready promise of matching clients.
+    ResolveReady {
+        /// The registration that just gained an active worker.
+        registration: ServiceWorkerRegistrationInfo,
+    },
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-updatefound-event>
     UpdateFound {
         /// The identity of the service worker registration.
@@ -484,6 +490,16 @@ pub enum ServiceWorkerAlgorithm {
         client_url: ServoUrl,
         result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
     },
+    /// Parallel steps of the `ready` getter:
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkercontainer-ready>
+    /// Note: kept distinct from `MatchServiceWorkerRegistration` so a
+    /// long-pending ready lookup never disturbs the FIFO of job/match
+    /// promises in the container.
+    MatchServiceWorkerRegistrationForReady {
+        storage_key: ImmutableOrigin,
+        client_url: ServoUrl,
+        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
+    },
 }
 
 /// <https://w3c.github.io/ServiceWorker/#algorithms>
@@ -496,6 +512,10 @@ pub enum ServiceWorkerAlgorithmResult {
 
     /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
     MatchServiceWorkerRegistration(Option<ServiceWorkerRegistrationInfo>),
+
+    /// Result of the match run for the `ready` getter; only resolves the
+    /// ready promise when the registration has an active worker.
+    MatchForReady(Option<ServiceWorkerRegistrationInfo>),
 
     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
     /// Note: this is not algorithm; re-using algo channel for convenience.

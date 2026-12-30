@@ -166,6 +166,13 @@ pub enum ScriptThreadMessage {
         /// The pipeline.
         pipeline_id: PipelineId,
     },
+    /// Resolve this pipeline's `ServiceWorkerContainer.ready` promise.
+    ResolveServiceWorkerReady {
+        /// The registration that just gained an active worker.
+        registration: ServiceWorkerRegistrationInfo,
+        /// The pipeline.
+        pipeline_id: PipelineId,
+    },
     /// Set the service worker controlling this pipeline's client.
     SetServiceWorkerController {
         /// The registration whose active worker becomes the controller.

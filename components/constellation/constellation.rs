@@ -1480,6 +1480,36 @@ where
                     );
                 }
             },
+            ServiceWorkerManagerMsg::ResolveReady { registration } => {
+                // Steps 6-7 of <https://w3c.github.io/ServiceWorker/#activate>:
+                // notify matching clients so each can resolve its ready
+                // promise. The exact serialized-scope check happens in the
+                // script thread, since scopes may carry a query.
+                self.pipelines
+                    .values()
+                    .filter(|pipeline| {
+                        pipeline.url.origin() == registration.scope_url.origin() &&
+                            pipeline
+                                .url
+                                .path()
+                                .starts_with(registration.scope_url.path())
+                    })
+                    .for_each(|pipeline| {
+                        if pipeline
+                            .event_loop
+                            .send(ScriptThreadMessage::ResolveServiceWorkerReady {
+                                pipeline_id: pipeline.id,
+                                registration: registration.clone(),
+                            })
+                            .is_err()
+                        {
+                            error!(
+                                "Failed to send ResolveServiceWorkerReady to pipeline {}",
+                                pipeline.id
+                            );
+                        }
+                    });
+            },
             // Step 7 of <https://w3c.github.io/ServiceWorker/#install>
             ServiceWorkerManagerMsg::UpdateFound {
                 registration_id,
@@ -3052,6 +3082,9 @@ where
             ServiceWorkerAlgorithm::MatchServiceWorkerRegistration { storage_key, .. } => {
                 storage_key.clone()
             },
+            ServiceWorkerAlgorithm::MatchServiceWorkerRegistrationForReady {
+                storage_key, ..
+            } => storage_key.clone(),
         };
 
         if self

@@ -682,6 +682,51 @@ impl GlobalScope {
         }
     }
 
+    /// Steps 7.1-7.2 of <https://w3c.github.io/ServiceWorker/#activate>:
+    /// resolve this client's ready promise with the registration that
+    /// just gained an active worker, if this client matches it.
+    pub(crate) fn resolve_service_worker_ready(
+        &self,
+        cx: &mut JSContext,
+        info: &ServiceWorkerRegistrationInfo,
+    ) {
+        if info.active_worker.is_none() {
+            return;
+        }
+        // Step 6 match, on serialized URLs: the constellation only
+        // pre-filtered by origin and path, but scopes may carry a query.
+        if !self
+            .creation_url()
+            .as_str()
+            .starts_with(info.scope_url.as_str())
+        {
+            return;
+        }
+        let Some(container) = self.service_worker_container(cx) else {
+            return;
+        };
+        // Step 7.2: if the ready promise is pending, resolve it. When
+        // `.ready` was never accessed there is nothing to do; a later
+        // access resolves through the getter's own match instead.
+        if !container.has_pending_ready_promise(cx) {
+            return;
+        }
+        // A worker that is already active is no longer installing.
+        let installing_worker = info
+            .installing_worker
+            .filter(|id| Some(*id) != info.active_worker);
+        let registration = self.get_serviceworker_registration(
+            cx,
+            &info.script_url,
+            &info.scope_url,
+            info.id,
+            installing_worker,
+            info.waiting_worker,
+            info.active_worker,
+        );
+        container.resolve_ready_promise(cx, &registration);
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#update-state-algorithm>
     pub(crate) fn update_service_worker_state(
         &self,
