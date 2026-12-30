@@ -3390,6 +3390,14 @@ impl ScriptThread {
             }
 
             document.event_handler().clear_custom_cursors();
+
+            // The unload steps are not guaranteed to have run for a document
+            // that is being discarded outright (or for an iframe pipeline that
+            // exits on its own), so close its audio contexts here. Otherwise
+            // each leaked context keeps its media backend pipeline and the
+            // audio device alive forever.
+            document.close_audio_contexts_for_pipeline_exit(cx);
+
             let window = document.window();
 
             if !document.window_detached() {

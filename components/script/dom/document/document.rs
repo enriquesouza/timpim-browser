@@ -985,6 +985,19 @@ impl Document {
         }
     }
 
+    /// Close every audio context registered by this document.
+    ///
+    /// The unloading document cleanup steps are not guaranteed to run for a
+    /// document whose pipeline is torn down (for example when the document is
+    /// discarded without a browsing context, or when an iframe pipeline exits).
+    /// A leaked audio context keeps its media backend pipeline (and the audio
+    /// device) alive forever, so close them explicitly when the document is
+    /// going away. This is idempotent: `close_from_document_unload` ignores
+    /// contexts that are already closed.
+    pub(crate) fn close_audio_contexts_for_pipeline_exit(&self, cx: &mut JSContext) {
+        self.clean_up_audio_contexts(cx);
+    }
+
     fn document_element_changed(&self) {
         if self.GetDocumentElement().is_some() {
             // The document element was inserted or replaced. Schedule a restyle so
