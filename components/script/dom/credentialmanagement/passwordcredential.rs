@@ -26,6 +26,28 @@ pub(crate) struct PasswordCredential {
 }
 
 impl PasswordCredential {
+    /// The origin this credential was created for, as supplied by page script.
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin.0
+    }
+
+    /// The password this credential carries. Treat as a secret: never log it.
+    pub(crate) fn password(&self) -> &str {
+        &self.password.0
+    }
+
+    /// Create a credential object to hand back to page script, e.g. from
+    /// `navigator.credentials.get()`.
+    pub(crate) fn new(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        id: USVString,
+        origin: USVString,
+        password: USVString,
+    ) -> DomRoot<PasswordCredential> {
+        Self::new_with_proto(cx, global, None, id, origin, password)
+    }
+
     fn new_inherited(id: USVString, origin: USVString, password: USVString) -> PasswordCredential {
         PasswordCredential {
             credential: Credential::new_inherited(id, DOMString::from_static("password")),

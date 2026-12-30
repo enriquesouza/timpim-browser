@@ -1,5 +1,6 @@
 #!/bin/sh
-# Fork (timpim): assemble timpim.app from a release build.
+# Fork (timpim): assemble timpim.app from a `timpim`-profile build
+# (falling back to a plain release build when that is what exists).
 #
 # Usage: support/make-timpim-app.sh [destination-dir]      (default: ~/Applications)
 #
@@ -10,10 +11,13 @@ set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 dest="${1:-$HOME/Applications}"
 app="$dest/timpim.app"
-binary="$root/target/release/servoshell"
+binary="$root/target/timpim/servoshell"
+if [ ! -x "$binary" ]; then
+	binary="$root/target/release/servoshell"
+fi
 
 if [ ! -x "$binary" ]; then
-	echo "missing $binary — run ./mach build --release -- -p servoshell first" >&2
+	echo "missing $binary — run ./mach build --profile timpim -- -p servoshell first" >&2
 	exit 1
 fi
 
@@ -31,5 +35,23 @@ sed "s|<string>0.1.0</string>|<string>$version</string>|" \
 	"$root/support/timpim-app-Info.plist" >"$app/Contents/Info.plist"
 printf 'APPL????' >"$app/Contents/PkgInfo"
 touch "$app"
+
+# Sign with a stable identity when one is available. Ad-hoc signing keys the
+# signature to the binary's own hash, so every rebuild looked like a brand-new
+# application to the login Keychain and re-prompted for the password vault key;
+# a certificate-backed identity keeps "Always Allow" across rebuilds.
+identity="${TIMPIM_CODESIGN_IDENTITY:-}"
+if [ -z "$identity" ]; then
+	identity="$(security find-identity -v -p codesigning 2>/dev/null \
+		| sed -n 's/.*"\(Developer ID Application:.*\)"/\1/p' | head -n 1)"
+fi
+if [ -n "$identity" ]; then
+	codesign --force --deep --timestamp=none --identifier app.timpim.browser \
+		--sign "$identity" "$app"
+else
+	codesign --force --deep --identifier app.timpim.browser --sign - "$app"
+	identity="ad-hoc"
+fi
+echo "signed: $identity"
 
 echo "$app  ($version)"

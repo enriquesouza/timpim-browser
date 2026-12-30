@@ -120,7 +120,8 @@ use crate::site_data_manager::{CookieOperationResponse, SiteDataManager};
 use crate::webview::{MINIMUM_WEBVIEW_SIZE, WebView, WebViewInner};
 use crate::webview_delegate::{
     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, EmbedderControl,
-    FilePicker, NavigationRequest, PermissionRequest, ProtocolHandlerRegistration, WebResourceLoad,
+    FilePicker, NavigationRequest, PasswordCredentialRequest, PermissionRequest,
+    ProtocolHandlerRegistration, WebResourceLoad,
 };
 
 #[cfg(all(
@@ -702,6 +703,42 @@ impl ServoInner {
             EmbedderMsg::NotifyLoadStatusChanged(webview_id, load_status) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_load_status(load_status);
+                }
+            },
+            EmbedderMsg::NotifyLoginFormSubmitted(webview_id, submission) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .notify_login_form_submitted(webview, submission);
+                }
+            },
+            EmbedderMsg::StorePasswordCredential(webview_id, submission) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .notify_login_form_submitted(webview, submission);
+                }
+            },
+            EmbedderMsg::RequestPasswordCredential(webview_id, origin, mediation, callback) => {
+                // Dropping the request unanswered replies "no credential", which also
+                // covers a WebView that went away while the request was in flight.
+                let request = PasswordCredentialRequest::new(
+                    origin,
+                    mediation,
+                    callback,
+                    self.servo_errors.sender(),
+                );
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .request_password_credential(webview, request);
+                }
+            },
+            EmbedderMsg::PreventSilentCredentialAccess(webview_id, origin) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .prevent_silent_credential_access(webview, origin);
                 }
             },
             EmbedderMsg::NotifyFullscreenStateChanged(webview_id, fullscreen) => {

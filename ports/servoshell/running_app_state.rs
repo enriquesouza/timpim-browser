@@ -5,7 +5,7 @@
 //! Shared state and methods for desktop and EGL implementations.
 
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -30,13 +30,15 @@ use log::{error, info, warn};
 use servo::GamepadIndex;
 use servo::{
     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, CSSPixel,
-    ConsoleLogLevel, CreateNewWebViewRequest, Cursor, CursorId, DeviceIntPoint, DeviceIntSize,
-    EmbedderControl, EmbedderControlId, EventLoopWaker, GenericSender, InputEvent, InputEventId,
-    InputEventResult, JSValue, LoadStatus, PermissionRequest, PrefValue, Preferences,
+    ConsoleLogLevel, CreateNewWebViewRequest, CredentialMediationRequirement, Cursor, CursorId,
+    DeviceIntPoint, DeviceIntSize, EmbedderControl, EmbedderControlId, EventLoopWaker,
+    GenericSender, InputEvent, InputEventId, InputEventResult, JSValue, LoadStatus,
+    LoginFormSubmission, PasswordCredentialRequest, PermissionRequest, PrefValue, Preferences,
     ScreenshotCaptureError, Servo, ServoDelegate, ServoError, UserContentManager,
     WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatusMessage, WebDriverScriptCommand,
     WebDriverSenders, WebView, WebViewDelegate, WebViewId, pref,
 };
+use servo_passwords::PasswordVault;
 use url::Url;
 
 #[cfg(all(
@@ -239,6 +241,12 @@ pub(crate) enum UserInterfaceCommand {
     NewWebView,
     CloseWebView(WebViewId),
     NewWindow(TopLevelWebViewCreationRequest),
+    SavePendingPassword,
+    DismissPendingPassword,
+    ClosePasswordManager,
+    DeleteStoredPassword(String, String),
+    RevealStoredPassword(String, String),
+    HideRevealedPassword,
 }
 
 pub(crate) struct RunningAppState {
@@ -287,6 +295,37 @@ pub(crate) struct RunningAppState {
     /// When the allocator is next asked to give the pages of discarded WebViews back to the
     /// system. Discarding closes the pipelines asynchronously, so the purge waits for them.
     purge_after_discard: Cell<Option<Instant>>,
+
+    /// Fork (timpim): how many more times to ask the allocator for the pages
+    /// of discarded WebViews. Pipeline closing is asynchronous, so a single
+    /// purge can fire before a busy script thread has actually exited;
+    /// repeating it a few times catches those late exits.
+    purge_attempts_left: Cell<u8>,
+
+    /// The encrypted password vault, opened lazily on first use so startup never pays for it.
+    password_vault: RefCell<Option<PasswordVault>>,
+
+    /// Whether opening the password vault has been attempted; a failure is not retried
+    /// on every page load.
+    password_vault_tried: Cell<bool>,
+
+    /// A submitted login form waiting for the user to accept or dismiss the save prompt.
+    pub(crate) pending_password_save: RefCell<Option<LoginFormSubmission>>,
+
+    /// Origins whose pages called `navigator.credentials.preventSilentAccess()`; silent
+    /// credential requests from them are answered with no credential. Session-scoped.
+    silent_credential_access_prevented: RefCell<HashSet<String>>,
+
+    /// Whether the `about:passwords` manager window is open.
+    pub(crate) password_manager_open: Cell<bool>,
+
+    /// The `(origin, username)` pairs shown by the manager window, refreshed when it
+    /// opens and after a deletion, so drawing never queries the vault per frame.
+    pub(crate) password_manager_entries: RefCell<Vec<(String, String)>>,
+
+    /// The one password the user asked to reveal in the manager window:
+    /// `(origin, username, password)`. Cleared when the window closes.
+    pub(crate) revealed_password: RefCell<Option<(String, String, String)>>,
 
     /// The running storage SQL conformance check, joined before exiting.
     #[cfg(feature = "storage-sql-conformance")]
@@ -366,6 +405,14 @@ impl RunningAppState {
             achieved_stable_image: Default::default(),
             exit_scheduled: Default::default(),
             purge_after_discard: Default::default(),
+            purge_attempts_left: Default::default(),
+            password_vault: Default::default(),
+            password_vault_tried: Default::default(),
+            pending_password_save: Default::default(),
+            silent_credential_access_prevented: Default::default(),
+            password_manager_open: Default::default(),
+            password_manager_entries: Default::default(),
+            revealed_password: Default::default(),
             #[cfg(feature = "storage-sql-conformance")]
             storage_sql_check: Cell::new(storage_sql_check),
             user_content_manager,
@@ -492,6 +539,204 @@ impl RunningAppState {
         self.experimental_preferences_enabled.get()
     }
 
+    /// Run `f` with the password vault, opening it on first use. Returns `None` if the
+    /// vault could not be opened (the failure is logged once and not retried).
+    fn with_password_vault<R>(&self, f: impl FnOnce(&PasswordVault) -> R) -> Option<R> {
+        if !self.password_vault_tried.get() {
+            self.password_vault_tried.set(true);
+            *self.password_vault.borrow_mut() = Self::open_password_vault();
+        }
+        self.password_vault.borrow().as_ref().map(f)
+    }
+
+    fn password_vault_exists() -> bool {
+        Self::password_vault_path().is_some_and(|path| path.exists())
+    }
+
+    fn password_vault_path() -> Option<std::path::PathBuf> {
+        match std::env::var_os("TIMPIM_PASSWORD_VAULT_PATH") {
+            Some(path) => Some(std::path::PathBuf::from(path)),
+            None => crate::prefs::default_config_directory()
+                .map(|dir| dir.join("password-vault.sqlite3")),
+        }
+    }
+
+    fn open_password_vault() -> Option<PasswordVault> {
+        use servo_passwords::FileKeyProvider;
+
+        let vault_path = Self::password_vault_path()?;
+        let opened = if let Some(key_file) = std::env::var_os("TIMPIM_PASSWORD_VAULT_KEY_FILE") {
+            PasswordVault::open(&vault_path, &FileKeyProvider::new(key_file))
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                // Only the shipped .app may use the login Keychain. A loose dev or
+                // test binary has a fresh ad-hoc code hash on every rebuild, so
+                // every launch re-triggered the macOS Keychain access prompt; the
+                // .app is signed with a stable identity, so "Always Allow" holds.
+                let in_app_bundle = std::env::current_exe()
+                    .is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"));
+                if in_app_bundle {
+                    PasswordVault::open(
+                        &vault_path,
+                        &servo_passwords::KeychainKeyProvider::timpim_default(),
+                    )
+                } else {
+                    PasswordVault::open(
+                        &vault_path,
+                        &FileKeyProvider::new(vault_path.with_file_name("password-vault.key")),
+                    )
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                PasswordVault::open(
+                    &vault_path,
+                    &FileKeyProvider::new(vault_path.with_file_name("password-vault.key")),
+                )
+            }
+        };
+        match opened {
+            Ok(vault) => Some(vault),
+            Err(error) => {
+                warn!("Could not open the password vault: {error}");
+                None
+            },
+        }
+    }
+
+    fn store_credential(&self, submission: &LoginFormSubmission) {
+        let result = self.with_password_vault(|vault| {
+            vault.put(
+                &submission.origin,
+                &submission.username,
+                &submission.password,
+            )
+        });
+        match result {
+            Some(Ok(())) => info!("Saved password for {}", submission.origin),
+            Some(Err(error)) => warn!("Could not save the password: {error}"),
+            None => {},
+        }
+    }
+
+    /// Accept the pending save prompt: store the credential and clear the prompt.
+    pub(crate) fn save_pending_password(&self) {
+        if let Some(submission) = self.pending_password_save.borrow_mut().take() {
+            self.store_credential(&submission);
+        }
+    }
+
+    /// Dismiss the pending save prompt without storing anything.
+    pub(crate) fn dismiss_pending_password(&self) {
+        self.pending_password_save.borrow_mut().take();
+    }
+
+    /// Open or close the `about:passwords` manager window. Opening refreshes the
+    /// entry list; closing forgets any revealed password.
+    pub(crate) fn set_password_manager_open(&self, open: bool) {
+        self.password_manager_open.set(open);
+        if open {
+            self.refresh_password_manager_entries();
+        } else {
+            self.revealed_password.borrow_mut().take();
+        }
+    }
+
+    fn refresh_password_manager_entries(&self) {
+        let entries = if Self::password_vault_exists() {
+            self.with_password_vault(|vault| vault.list_stored().unwrap_or_default())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        *self.password_manager_entries.borrow_mut() = entries;
+    }
+
+    /// Delete one stored credential from the manager window and refresh the list.
+    pub(crate) fn delete_stored_password(&self, origin: &str, username: &str) {
+        let removed = self.with_password_vault(|vault| vault.remove(origin, username));
+        match removed {
+            Some(Ok(true)) => info!("Deleted saved password for {username} on {origin}"),
+            Some(Ok(false)) => {},
+            Some(Err(error)) => warn!("Could not delete the saved password: {error}"),
+            None => {},
+        }
+        if self.revealed_password.borrow().as_ref().is_some_and(
+            |(revealed_origin, revealed_username, _)| {
+                revealed_origin == origin && revealed_username == username
+            },
+        ) {
+            self.revealed_password.borrow_mut().take();
+        }
+        self.refresh_password_manager_entries();
+    }
+
+    /// Decrypt one stored password for display in the manager window.
+    pub(crate) fn reveal_stored_password(&self, origin: &str, username: &str) {
+        let password = self
+            .with_password_vault(|vault| vault.get(origin, username).unwrap_or_default())
+            .flatten();
+        *self.revealed_password.borrow_mut() =
+            password.map(|password| (origin.to_owned(), username.to_owned(), password));
+    }
+
+    /// Stop showing the revealed password in the manager window.
+    pub(crate) fn hide_revealed_password(&self) {
+        self.revealed_password.borrow_mut().take();
+    }
+
+    /// If the vault holds a credential for this page's origin, fill the first login form.
+    /// The values travel as JSON string literals, so quotes and control characters in a
+    /// stored password cannot break out of the injected script.
+    fn maybe_autofill_passwords(&self, webview: &WebView) {
+        if !pref!(password_manager_enabled) {
+            return;
+        }
+        let Some(url) = webview.url() else {
+            return;
+        };
+        // Nothing can be filled before the first save created the vault, so don't
+        // create (or unlock) one just because a page finished loading.
+        if !Self::password_vault_exists() {
+            return;
+        }
+        let origin = url.origin().ascii_serialization();
+        let credentials = self
+            .with_password_vault(|vault| vault.get_for_origin(&origin).unwrap_or_default())
+            .unwrap_or_default();
+        let Some(credential) = credentials.into_iter().next() else {
+            return;
+        };
+        let username =
+            serde_json::to_string(&credential.username).expect("Serializing a string cannot fail");
+        let password =
+            serde_json::to_string(&credential.password).expect("Serializing a string cannot fail");
+        let script = format!(
+            "(function() {{ \
+                var pw = document.querySelector('input[type=password]'); \
+                if (!pw || pw.value) return; \
+                function fill(el, value) {{ \
+                    if (!el || !value) return; \
+                    el.value = value; \
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }})); \
+                    el.dispatchEvent(new Event('change', {{ bubbles: true }})); \
+                }} \
+                var user = null; \
+                if (pw.form) {{ \
+                    var els = pw.form.querySelectorAll('input'); \
+                    for (var i = 0; i < els.length && els[i] !== pw; i++) {{ \
+                        var t = (els[i].type || 'text').toLowerCase(); \
+                        if (['text', 'email', 'tel', 'search'].indexOf(t) >= 0) user = els[i]; \
+                    }} \
+                }} \
+                fill(user, {username}); \
+                fill(pw, {password}); \
+            }})()"
+        );
+        webview.evaluate_javascript(script, |_| {});
+    }
+
     #[cfg_attr(target_env = "ohos", expect(dead_code))]
     pub(crate) fn set_experimental_preferences_enabled(&self, new_value: bool) {
         let old_value = self.experimental_preferences_enabled.replace(new_value);
@@ -553,7 +798,15 @@ impl RunningAppState {
                         "Could not ask the allocator for the pages of discarded WebViews: error {error}"
                     );
                 }
-                self.purge_after_discard.set(None);
+                let attempts_left = self.purge_attempts_left.get().saturating_sub(1);
+                self.purge_attempts_left.set(attempts_left);
+                if attempts_left > 0 {
+                    let next_purge = Instant::now() + PURGE_AFTER_DISCARD_DELAY;
+                    self.purge_after_discard.set(Some(next_purge));
+                    next_deadline = Some(next_purge);
+                } else {
+                    self.purge_after_discard.set(None);
+                }
             } else {
                 next_deadline = Some(due);
             }
@@ -582,6 +835,7 @@ impl RunningAppState {
                 webview.discard();
                 let purge_due = Instant::now() + PURGE_AFTER_DISCARD_DELAY;
                 self.purge_after_discard.set(Some(purge_due));
+                self.purge_attempts_left.set(3);
                 next_deadline = Some(next_deadline.map_or(purge_due, |d| d.min(purge_due)));
             }
         }
@@ -948,9 +1202,58 @@ impl WebViewDelegate for RunningAppState {
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
         self.window_for_webview(&webview).set_needs_update();
 
+        if matches!(status, LoadStatus::Complete) {
+            self.maybe_autofill_passwords(&webview);
+        }
         if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
             self.maybe_request_screenshot(webview);
         }
+    }
+
+    fn notify_login_form_submitted(&self, webview: WebView, submission: LoginFormSubmission) {
+        // Headless test hook: save without showing the prompt.
+        if std::env::var_os("TIMPIM_PASSWORD_AUTO_SAVE").is_some() {
+            self.store_credential(&submission);
+            return;
+        }
+        *self.pending_password_save.borrow_mut() = Some(submission);
+        self.window_for_webview(&webview).set_needs_update();
+    }
+
+    fn request_password_credential(&self, _webview: WebView, request: PasswordCredentialRequest) {
+        let credential = if matches!(
+            request.mediation(),
+            CredentialMediationRequirement::Required | CredentialMediationRequirement::Conditional
+        ) {
+            // There is no credential chooser yet, so mediated requests get nothing.
+            None
+        } else if self
+            .silent_credential_access_prevented
+            .borrow()
+            .contains(request.origin()) ||
+            !Self::password_vault_exists()
+        {
+            None
+        } else {
+            self.with_password_vault(|vault| {
+                vault.get_for_origin(request.origin()).unwrap_or_default()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .map(|credential| LoginFormSubmission {
+                origin: credential.origin,
+                username: credential.username,
+                password: credential.password,
+            })
+        };
+        request.answer(credential);
+    }
+
+    fn prevent_silent_credential_access(&self, _webview: WebView, origin: String) {
+        self.silent_credential_access_prevented
+            .borrow_mut()
+            .insert(origin);
     }
 
     fn notify_fullscreen_state_changed(&self, webview: WebView, fullscreen_state: bool) {

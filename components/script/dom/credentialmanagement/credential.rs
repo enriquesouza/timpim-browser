@@ -23,6 +23,11 @@ pub(crate) struct Credential {
 }
 
 impl Credential {
+    /// The credential's identifier (the username, for password credentials).
+    pub(crate) fn id(&self) -> &str {
+        &self.id.0
+    }
+
     pub(crate) fn new_inherited(id: USVString, credential_type: DOMString) -> Credential {
         Credential {
             reflector_: Reflector::new(),

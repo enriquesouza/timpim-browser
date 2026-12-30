@@ -124,8 +124,8 @@ pub use crate::webview::{Cursor, WebView, WebViewBuilder};
 pub use crate::webview_delegate::{
     AlertDialog, AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest,
     ColorPicker, ConfirmDialog, ContextMenu, CreateNewWebViewRequest, EmbedderControl, FilePicker,
-    InputMethodControl, NavigationRequest, PermissionRequest, PromptDialog, SelectElement,
-    SimpleDialog, TooltipControl, WebResourceLoad, WebViewDelegate,
+    InputMethodControl, NavigationRequest, PasswordCredentialRequest, PermissionRequest,
+    PromptDialog, SelectElement, SimpleDialog, TooltipControl, WebResourceLoad, WebViewDelegate,
 };
 
 #[cfg(feature = "webxr")]

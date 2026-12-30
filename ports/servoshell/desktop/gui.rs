@@ -18,7 +18,7 @@ use std::fs;
 ))]
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
@@ -224,6 +224,21 @@ fn configure_fonts() -> FontDefinitions {
     ])
 }
 
+/// Fork (timpim): the CJK fallback fonts are whole system font collections
+/// (about 53 MiB each on macOS). Loading them once per process instead of
+/// once per window keeps extra windows from each holding their own copy;
+/// cloning `FontDefinitions` only clones the `Arc`s to the font bytes.
+#[cfg(any(
+    target_os = "windows",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "macos"
+))]
+fn configure_fonts_once() -> FontDefinitions {
+    static FONT_DEFINITIONS: OnceLock<FontDefinitions> = OnceLock::new();
+    FONT_DEFINITIONS.get_or_init(configure_fonts).clone()
+}
+
 impl Drop for Gui {
     fn drop(&mut self) {
         self.rendering_context
@@ -253,7 +268,7 @@ impl Gui {
             false,
         );
 
-        let font_definitions = configure_fonts();
+        let font_definitions = configure_fonts_once();
         context.egui_ctx.set_fonts(font_definitions);
 
         context
@@ -439,6 +454,87 @@ impl Gui {
         let winit_window = headed_window.winit_window();
         context.run(winit_window, |ctx| {
             load_pending_favicons(ctx, window, favicon_textures);
+
+            // Password manager: offer to save a credential from a submitted login form.
+            let pending_password = state
+                .pending_password_save
+                .borrow()
+                .as_ref()
+                .map(|submission| (submission.origin.clone(), submission.username.clone()));
+            if let Some((origin, username)) = pending_password {
+                egui::Window::new("Save password?")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        if username.is_empty() {
+                            ui.label(format!("Save the password for {origin}?"));
+                        } else {
+                            ui.label(format!("Save the password for {username} on {origin}?"));
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Save").clicked() {
+                                window.queue_user_interface_command(
+                                    UserInterfaceCommand::SavePendingPassword,
+                                );
+                            }
+                            if ui.button("Not now").clicked() {
+                                window.queue_user_interface_command(
+                                    UserInterfaceCommand::DismissPendingPassword,
+                                );
+                            }
+                        });
+                    });
+            }
+
+            // Password manager: the about:passwords window (list, reveal, delete).
+            if state.password_manager_open.get() {
+                let entries = state.password_manager_entries.borrow().clone();
+                let revealed = state.revealed_password.borrow().clone();
+                let mut open = true;
+                egui::Window::new("Saved passwords")
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        if entries.is_empty() {
+                            ui.label("No saved passwords yet.");
+                        }
+                        for (origin, username) in &entries {
+                            let row_revealed = revealed.as_ref().and_then(|(o, u, password)| {
+                                (o == origin && u == username).then_some(password)
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{username} — {origin}"));
+                                if row_revealed.is_some() {
+                                    if ui.button("Hide").clicked() {
+                                        window.queue_user_interface_command(
+                                            UserInterfaceCommand::HideRevealedPassword,
+                                        );
+                                    }
+                                } else if ui.button("Reveal").clicked() {
+                                    window.queue_user_interface_command(
+                                        UserInterfaceCommand::RevealStoredPassword(
+                                            origin.clone(),
+                                            username.clone(),
+                                        ),
+                                    );
+                                }
+                                if ui.button("Delete").clicked() {
+                                    window.queue_user_interface_command(
+                                        UserInterfaceCommand::DeleteStoredPassword(
+                                            origin.clone(),
+                                            username.clone(),
+                                        ),
+                                    );
+                                }
+                            });
+                            if let Some(password) = row_revealed {
+                                ui.monospace(password);
+                            }
+                        }
+                    });
+                if !open {
+                    window.queue_user_interface_command(UserInterfaceCommand::ClosePasswordManager);
+                }
+            }
 
             // TODO: While in fullscreen add some way to mitigate the increased phishing risk
             // when not displaying the URL bar: https://github.com/servo/servo/issues/32443

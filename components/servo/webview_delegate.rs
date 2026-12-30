@@ -8,11 +8,12 @@ use std::rc::Rc;
 use embedder_traits::{
     AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
-    ContextMenuItem, EmbedderControlId, EmbedderControlResponse, FilePickerRequest, FilterPattern,
-    InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
-    NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
-    SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
-    WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
+    ContextMenuItem, CredentialMediationRequirement, EmbedderControlId, EmbedderControlResponse,
+    FilePickerRequest, FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus,
+    LoginFormSubmission, MediaSessionEvent, NewWebViewDetails, Notification, PermissionFeature,
+    PromptResponse, RgbColor, ScreenGeometry, SelectElementOptionOrOptgroup, SelectElementRequest,
+    SimpleDialogRequest, TraversalId, WebResourceRequest, WebResourceResponse,
+    WebResourceResponseMsg,
 };
 use paint_api::rendering_context::RenderingContext;
 use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
@@ -136,6 +137,51 @@ impl AllowOrDenyRequest {
     pub fn deny(mut self) {
         if let Err(error) = self.0.send(AllowOrDeny::Deny) {
             self.1.raise_response_send_error(error);
+        }
+    }
+}
+
+/// A request for a saved password credential, made by page content via
+/// `navigator.credentials.get({password: true})`. Answer it with the credential to hand
+/// back to the page, or with `None` (also the automatic answer when the request is
+/// dropped unanswered). The credential's password is a secret: never log it.
+pub struct PasswordCredentialRequest {
+    origin: String,
+    mediation: CredentialMediationRequirement,
+    responder: AutomaticResponder<Option<LoginFormSubmission>>,
+    error_sender: ServoErrorSender,
+}
+
+impl PasswordCredentialRequest {
+    pub(crate) fn new(
+        origin: String,
+        mediation: CredentialMediationRequirement,
+        callback: GenericCallback<Option<LoginFormSubmission>>,
+        error_sender: ServoErrorSender,
+    ) -> Self {
+        Self {
+            origin,
+            mediation,
+            responder: AutomaticResponder::new_same_process(Box::new(callback), None),
+            error_sender,
+        }
+    }
+
+    /// The ASCII serialization of the origin asking for a credential.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// How much user mediation the page asked for. Embedders without a credential
+    /// chooser should answer `None` for `Required` and `Conditional`.
+    pub fn mediation(&self) -> CredentialMediationRequirement {
+        self.mediation
+    }
+
+    /// Answer the request. `None` tells the page that no credential is available.
+    pub fn answer(mut self, credential: Option<LoginFormSubmission>) {
+        if let Err(error) = self.responder.send(credential) {
+            self.error_sender.raise_response_send_error(error);
         }
     }
 }
@@ -953,6 +999,18 @@ pub trait WebViewDelegate {
     /// The `LoadStatus` of the currently loading or loaded page in this [`WebView`] has changed. The new
     /// status can accessed via [`WebView::load_status`].
     fn notify_load_status_changed(&self, _webview: WebView, _status: LoadStatus) {}
+    /// A form containing a password field was submitted in this [`WebView`]. Embedders with
+    /// a password manager can offer to save the credential in `submission`; the password is
+    /// a secret and must never be logged.
+    fn notify_login_form_submitted(&self, _webview: WebView, _submission: LoginFormSubmission) {}
+    /// Page content in this [`WebView`] asked for a saved password credential via
+    /// `navigator.credentials.get({password: true})`. The default implementation answers
+    /// that no credential is available.
+    fn request_password_credential(&self, _webview: WebView, _request: PasswordCredentialRequest) {}
+    /// Page content called `navigator.credentials.preventSilentAccess()` for `origin`.
+    /// Embedders should remember this and stop answering silent credential requests for
+    /// that origin with a credential.
+    fn prevent_silent_credential_access(&self, _webview: WebView, _origin: String) {}
     /// The [`Cursor`] of the currently loaded page in this [`WebView`] has changed. The new
     /// cursor can be accessed via [`WebView::cursor`].
     fn notify_cursor_changed(&self, _webview: WebView, _cursor: Cursor) {}

@@ -478,6 +478,29 @@ impl From<ConsoleLogLevel> for log::Level {
     }
 }
 
+/// A login form that was submitted with a non-empty password field, sent to the embedder
+/// so it can offer to save the credential in its password manager. `origin` is the ASCII
+/// serialization of the document URL's origin (e.g. <https://example.com>).
+#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
+pub struct LoginFormSubmission {
+    /// ASCII serialization of the submitting document's origin.
+    pub origin: String,
+    /// Best-guess username: the last non-empty text-like field before the password field.
+    pub username: String,
+    /// The submitted password. Treat as a secret: never log it.
+    pub password: String,
+}
+
+/// How much user mediation a `navigator.credentials.get()` call asks for.
+/// <https://www.w3.org/TR/credential-management-1/#enumdef-credentialmediationrequirement>
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Serialize, MallocSizeOf, PartialEq)]
+pub enum CredentialMediationRequirement {
+    Silent,
+    Optional,
+    Conditional,
+    Required,
+}
+
 /// Information about a single Bluetooth device.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct BluetoothDeviceDescription {
@@ -541,6 +564,23 @@ pub enum EmbedderMsg {
     NotifyFullscreenStateChanged(WebViewId, bool),
     /// The [`LoadStatus`] of the Given `WebView` has changed.
     NotifyLoadStatusChanged(WebViewId, LoadStatus),
+    /// A form containing a password field was submitted in this `WebView`; the embedder
+    /// may offer to save the credential in its password manager.
+    NotifyLoginFormSubmitted(WebViewId, LoginFormSubmission),
+    /// Page script called `navigator.credentials.store()` with a `PasswordCredential`;
+    /// the embedder may offer to save it in its password manager.
+    StorePasswordCredential(WebViewId, LoginFormSubmission),
+    /// Page script called `navigator.credentials.get({password: true})`. The callback is
+    /// invoked exactly once, with the credential to hand back or `None` for "no credential".
+    RequestPasswordCredential(
+        WebViewId,
+        String,
+        CredentialMediationRequirement,
+        GenericCallback<Option<LoginFormSubmission>>,
+    ),
+    /// Page script called `navigator.credentials.preventSilentAccess()` for the given
+    /// origin; later silent credential requests for it must not return a credential.
+    PreventSilentCredentialAccess(WebViewId, String),
     /// Open dialog to select bluetooth device.
     GetSelectedBluetoothDevice(
         WebViewId,

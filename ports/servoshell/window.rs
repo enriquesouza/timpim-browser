@@ -353,6 +353,11 @@ impl ServoShellWindow {
             match event {
                 UserInterfaceCommand::Go(location) => {
                     self.set_needs_update();
+                    // The password manager is a chrome window, not a web page.
+                    if location.trim() == "about:passwords" {
+                        state.set_password_manager_open(true);
+                        continue;
+                    }
                     let Some(url) = location_bar_input_to_url(
                         &location.clone(),
                         &state.servoshell_preferences.searchpage,
@@ -392,6 +397,24 @@ impl ServoShellWindow {
                     if let Some(active_webview) = self.active_webview() {
                         active_webview.stop();
                     }
+                },
+                UserInterfaceCommand::SavePendingPassword => {
+                    state.save_pending_password();
+                },
+                UserInterfaceCommand::DismissPendingPassword => {
+                    state.dismiss_pending_password();
+                },
+                UserInterfaceCommand::ClosePasswordManager => {
+                    state.set_password_manager_open(false);
+                },
+                UserInterfaceCommand::DeleteStoredPassword(origin, username) => {
+                    state.delete_stored_password(&origin, &username);
+                },
+                UserInterfaceCommand::RevealStoredPassword(origin, username) => {
+                    state.reveal_stored_password(&origin, &username);
+                },
+                UserInterfaceCommand::HideRevealedPassword => {
+                    state.hide_revealed_password();
                 },
                 UserInterfaceCommand::NewWebView => {
                     self.set_needs_update();

@@ -253,6 +253,55 @@ impl HTMLFormElement {
             input.update_default_state(is_default_button, no_gc);
         }
     }
+
+    /// If this form contains a password input with a non-empty value, tell the embedder so
+    /// its password manager can offer to save the credential. The username guess is the
+    /// last non-empty text-like field before the password field, matching how other
+    /// browsers pick the account name on simple login forms.
+    fn notify_login_form_submitted(&self) {
+        use embedder_traits::{EmbedderMsg, LoginFormSubmission};
+        use servo_config::pref;
+
+        if !pref!(password_manager_enabled) {
+            return;
+        }
+        let mut username = String::new();
+        let mut password: Option<String> = None;
+        for control in self.controls.borrow().iter() {
+            let Some(input) = control.downcast::<HTMLInputElement>() else {
+                continue;
+            };
+            let value = String::from(input.Value());
+            match *input.input_type() {
+                InputType::Password(_) if password.is_none() && !value.is_empty() => {
+                    password = Some(value);
+                },
+                InputType::Text(_) |
+                InputType::Email(_) |
+                InputType::Search(_) |
+                InputType::Tel(_) |
+                InputType::Url(_)
+                    if password.is_none() && !value.is_empty() =>
+                {
+                    username = value;
+                },
+                _ => {},
+            }
+        }
+        let Some(password) = password else {
+            return;
+        };
+        let document = self.owner_document();
+        let origin = document.url().origin().ascii_serialization().into_owned();
+        document.send_to_embedder(EmbedderMsg::NotifyLoginFormSubmitted(
+            document.webview_id(),
+            LoginFormSubmission {
+                origin,
+                username,
+                password,
+            },
+        ));
+    }
 }
 
 impl HTMLFormElementMethods<crate::DomTypeHolder> for HTMLFormElement {
@@ -853,6 +902,10 @@ impl HTMLFormElement {
                 return;
             }
         }
+
+        // Password manager: this submission was not prevented, so let the embedder
+        // offer to save the credential if the form holds a non-empty password field.
+        self.notify_login_form_submitted();
 
         // Step 6. Let encoding be the result of picking an encoding for the form.
         let encoding = self.pick_encoding();
