@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>timpim video probe</title>
+<video id="v" width="1920" height="1080" muted autoplay playsinline></video>
+<pre id="result">RUNNING</pre>
+<script>
+// Query: ?src=clip-h264.mp4 (runner supplies H.264 / VP9 / VP8 control clips).
+const src = new URLSearchParams(location.search).get("src") || "clip-h264.mp4";
+const v = document.getElementById("v");
+const out = { probe: "video", src, events: [], ua: navigator.userAgent };
+const t0 = performance.now();
+for (const e of ["loadedmetadata", "canplay", "playing", "seeked", "ended", "error", "stalled"])
+  v.addEventListener(e, () => out.events.push({ e, t_ms: +(performance.now() - t0).toFixed(1) }));
+function finish(reason) {
+  out.reason = reason;
+  out.duration_s = v.duration || null;
+  out.current_time_s = +v.currentTime.toFixed(2);
+  out.video_w = v.videoWidth || null; out.video_h = v.videoHeight || null;
+  try { const q = v.getVideoPlaybackQuality(); out.total_frames = q.totalVideoFrames; out.dropped_frames = q.droppedVideoFrames; }
+  catch { out.total_frames = null; out.dropped_frames = null; }
+  out.wall_ms = +(performance.now() - t0).toFixed(1);
+  document.getElementById("result").textContent = JSON.stringify(out);
+  document.title = "DONE";
+  fetch("/report", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(out) }).catch(() => {});
+}
+v.addEventListener("canplay", () => { if (v.duration > 0) v.currentTime = v.duration / 2; }, { once: true });
+v.addEventListener("ended", () => finish("ended"));
+v.addEventListener("error", () => finish("error"));
+setTimeout(() => finish("timeout-30s"), 30000); // headless preroll-stall guard (roadmap caveat)
+v.src = src;
+</script>
