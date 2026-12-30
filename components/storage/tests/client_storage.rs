@@ -134,6 +134,88 @@ fn test_workflow() {
 }
 
 #[test]
+fn test_list_databases_in_creation_order_and_after_restart() {
+    install_test_namespace();
+    let storage_directory = DataDirectory::temporary_with_fallback(None);
+    let origin = ServoUrl::parse("https://example.com").unwrap().origin();
+
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
+    let proxy = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        None,
+        StorageIdentifier::Caches,
+        origin.clone(),
+    );
+    let other_proxy = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        None,
+        StorageIdentifier::IndexedDB,
+        origin.clone(),
+    );
+    assert_eq!(
+        handle.list_databases(proxy.bottle_id).recv().unwrap().unwrap(),
+        Vec::<String>::new()
+    );
+    handle
+        .create_database(proxy.bottle_id, "test1".to_string())
+        .recv()
+        .unwrap()
+        .unwrap();
+    handle
+        .create_database(proxy.bottle_id, "test2".to_string())
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        handle.list_databases(proxy.bottle_id).recv().unwrap().unwrap(),
+        ["test1".to_string(), "test2".to_string()]
+    );
+    // Bottles are listed independently.
+    assert_eq!(
+        handle
+            .list_databases(other_proxy.bottle_id)
+            .recv()
+            .unwrap()
+            .unwrap(),
+        Vec::<String>::new()
+    );
+    handle
+        .delete_database(proxy.bottle_id, "test1".to_string())
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        handle.list_databases(proxy.bottle_id).recv().unwrap().unwrap(),
+        ["test2".to_string()]
+    );
+
+    let bottle_id = proxy.bottle_id;
+
+    // Restart the thread on the same directory: persisted names survive.
+    let (sender, receiver) = generic_channel::channel().unwrap();
+    handle
+        .send(ClientStorageThreadMessage::Exit(sender))
+        .unwrap();
+    receiver.recv().unwrap();
+
+    let handle: ClientStorageThreadHandle = ClientStorageThreadFactory::new(&storage_directory);
+    let proxy = obtain_bottle_map(
+        &handle,
+        StorageType::Local,
+        None,
+        StorageIdentifier::Caches,
+        origin,
+    );
+    assert_eq!(proxy.bottle_id, bottle_id);
+    assert_eq!(
+        handle.list_databases(proxy.bottle_id).recv().unwrap().unwrap(),
+        ["test2".to_string()]
+    );
+}
+
+#[test]
 fn test_repeated_local_obtain_reuses_same_logical_rows() {
     install_test_namespace();
     let storage_directory = DataDirectory::temporary_with_fallback(None);

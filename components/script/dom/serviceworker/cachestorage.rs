@@ -370,14 +370,21 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
         let promise = Promise::new(cx, &global);
 
         // Step 2: Run the following substeps in parallel:
-        let Some(origin) = global.obtain_storage_key() else {
-            promise.reject_error(cx, Error::Security(Some(STORAGE_KEY_ERROR.to_owned())));
-            return promise;
+        let (origin, proxy_map) = match relevant_name_to_cache_map(&global) {
+            Ok(result) => result,
+            Err(err) => {
+                promise.reject_error(cx, err);
+                return promise;
+            },
         };
         let callback = self.get_or_setup_callback();
         if global
             .storage_threads()
-            .send(CacheStorageThreadMessage::CacheNames { origin, callback })
+            .send(CacheStorageThreadMessage::CacheNames {
+                origin,
+                callback,
+                proxy: proxy_map,
+            })
             .is_err()
         {
             promise.reject_error(

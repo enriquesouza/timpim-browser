@@ -164,6 +164,7 @@ pub enum CacheStorageThreadMessage {
     CacheNames {
         origin: ImmutableOrigin,
         callback: GenericCallback<CacheStorageThreadResponse>,
+        proxy: StorageProxyMap,
     },
     Exit(GenericSender<()>),
 }

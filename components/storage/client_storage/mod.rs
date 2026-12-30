@@ -227,6 +227,13 @@ where
                     let result = self.engine.delete_database(bottle_id, name);
                     let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
                 },
+                ClientStorageThreadMessage::ListDatabases {
+                    bottle_id,
+                    sender,
+                } => {
+                    let result = self.engine.list_databases(bottle_id);
+                    let _ = sender.send(result.map_err(|e| format!("{:?}", e)));
+                },
                 ClientStorageThreadMessage::NewConnection {
                     storage_key,
                     client,

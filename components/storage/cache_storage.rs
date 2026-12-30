@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +34,16 @@ trait CacheStorageEngine {
 
     /// Runs a queued operation or releases a cache after its last reference is dropped.
     fn handle_event(&mut self, event: CacheEvent);
+
+    /// Load persisted caches for `origin` before its first operation in this
+    /// session, so has/keys/delete see caches created before a restart.
+    /// Default keeps the previous in-memory-only behaviour.
+    fn ensure_persisted_loaded(
+        &mut self,
+        _origin: &ImmutableOrigin,
+        _proxy_map: &StorageProxyMap,
+    ) {
+    }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
     fn has_cache(
@@ -433,6 +443,23 @@ fn cache_database_name(cache_name: &[u16]) -> String {
     name
 }
 
+/// Inverse of [`cache_database_name`]; `None` for malformed `utf16:` rows.
+fn cache_name_from_database_name(name: &str) -> Option<CacheName> {
+    const PREFIX: &str = "utf16:";
+    if let Some(hex) = name.strip_prefix(PREFIX) {
+        if hex.len() % 4 != 0 {
+            return None;
+        }
+        let mut units = Vec::with_capacity(hex.len() / 4);
+        for chunk in hex.as_bytes().chunks(4) {
+            let chunk = std::str::from_utf8(chunk).ok()?;
+            units.push(u16::from_str_radix(chunk, 16).ok()?);
+        }
+        return Some(units.into());
+    }
+    Some(name.encode_utf16().collect::<Vec<_>>().into())
+}
+
 pub struct MemCacheStorageEngine {
     /// “A name to cache map is an ordered map”
     /// <https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map>
@@ -442,6 +469,46 @@ pub struct MemCacheStorageEngine {
     cache_dirs: HashMap<CacheId, PathBuf>,
     next_cache_id: u64,
     events: Sender<CacheEvent>,
+    /// Origins whose persisted caches were already loaded this session.
+    loaded_origins: HashSet<ImmutableOrigin>,
+}
+
+impl MemCacheStorageEngine {
+    /// Create (or reopen) the registry database for a cache, restore its
+    /// snapshot and insert it into the name-to-cache map.
+    fn create_cache_entry(
+        &mut self,
+        origin: &ImmutableOrigin,
+        cache_name: CacheName,
+        proxy_map: &StorageProxyMap,
+    ) -> Result<Arc<CacheReference>, CacheStorageError<()>> {
+        let id = CacheId(self.next_cache_id);
+        self.next_cache_id += 1;
+        let cache = Arc::new(CacheReference {
+            id,
+            events: self.events.clone(),
+        });
+        let Ok(response) = proxy_map
+            .handle
+            .create_database(proxy_map.bottle_id, cache_database_name(&cache_name))
+            .recv()
+        else {
+            return Err(CacheStorageError::Internal(()));
+        };
+        let Ok((dir, _created)) = response else {
+            return Err(CacheStorageError::Internal(()));
+        };
+        let list = RequestResponseList {
+            list: load_snapshot(&dir),
+        };
+        self.cache_dirs.insert(id, dir);
+        self.caches.insert(id, list);
+        self.caches_by_origin
+            .entry(origin.clone())
+            .or_default()
+            .insert(cache_name, Arc::clone(&cache));
+        Ok(cache)
+    }
 }
 
 impl CacheStorageEngine for MemCacheStorageEngine {
@@ -470,6 +537,42 @@ impl CacheStorageEngine for MemCacheStorageEngine {
                 self.cache_dirs.remove(&id);
             },
         }
+    }
+
+    fn ensure_persisted_loaded(
+        &mut self,
+        origin: &ImmutableOrigin,
+        proxy_map: &StorageProxyMap,
+    ) {
+        if self.loaded_origins.contains(origin) {
+            return;
+        }
+        // On any failure keep the in-memory behaviour and retry next call.
+        let Ok(Ok(names)) = proxy_map.handle.list_databases(proxy_map.bottle_id).recv() else {
+            warn!("Failed to list persisted caches for {origin:?}");
+            return;
+        };
+        for database_name in names {
+            let Some(cache_name) = cache_name_from_database_name(&database_name) else {
+                warn!("Skipping malformed persisted cache name {database_name:?}");
+                continue;
+            };
+            if self
+                .caches_by_origin
+                .get(origin)
+                .is_some_and(|caches| caches.contains_key(&cache_name))
+            {
+                continue;
+            }
+            if self
+                .create_cache_entry(origin, cache_name, proxy_map)
+                .is_err()
+            {
+                warn!("Failed to load persisted cache {database_name:?} for {origin:?}");
+                return;
+            }
+        }
+        self.loaded_origins.insert(origin.clone());
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
@@ -511,42 +614,16 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         }
 
         // Step 2.2: Let cache be a new request response list.
-        let id = CacheId(self.next_cache_id);
-        self.next_cache_id += 1;
-        let cache = Arc::new(CacheReference {
-            id,
-            events: self.events.clone(),
-        });
-        let handle = cache.handle()?;
-
         // Step 2.3: Set the relevant name to cache map[cacheName] to cache.
         // If this cache write operation failed due to exceeding the granted quota limit,
         // reject promise with a QuotaExceededError and abort these steps.
         // Note: there are no quota checks storage side at this point.
-        let Ok(response) = proxy_map
-            .handle
-            .create_database(proxy_map.bottle_id, cache_database_name(&cache_name))
-            .recv()
-        else {
-            return Err(CacheStorageError::Internal(()));
-        };
-        let Ok((dir, _created)) = response else {
-            return Err(CacheStorageError::Internal(()));
-        };
-        // Restore entries persisted in a previous session, if any.
-        let list = RequestResponseList {
-            list: load_snapshot(&dir),
-        };
-        self.cache_dirs.insert(id, dir);
-        self.caches.insert(id, list);
-        self.caches_by_origin
-            .entry(origin)
-            .or_default()
-            .insert(cache_name, cache);
+        // Restores entries persisted in a previous session, if any.
+        let cache = self.create_cache_entry(&origin, cache_name, proxy_map)?;
 
         // Step 2.4: Resolve promise with a new Cache object that represents cache.
         // Note: promise resolved in script.
-        Ok(handle)
+        cache.handle()
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
@@ -628,6 +705,7 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
                     cache_dirs: HashMap::new(),
                     next_cache_id: 0,
                     events: events_sender,
+                    loaded_origins: Default::default(),
                 };
                 let mut cache_storage_thread = CacheStorageThread::new(
                     sender_clone,
@@ -690,11 +768,12 @@ where
                 CacheStorageThreadMessage::HasCache {
                     cache_name,
                     callback,
-                    proxy: _,
+                    proxy,
                     origin,
                 } => {
                     // <https://w3c.github.io/ServiceWorker/#cache-storage-has>
                     // Step 2: Run the following substeps in parallel:
+                    self.engine.ensure_persisted_loaded(&origin, &proxy);
                     let result = self.engine.has_cache(&origin, &cache_name);
                     if callback
                         .send(CacheStorageThreadResponse::HasCacheResult(
@@ -713,6 +792,7 @@ where
                 } => {
                     // <https://w3c.github.io/ServiceWorker/#cache-storage-open>
                     // Step 2: Run the following substeps in parallel:
+                    self.engine.ensure_persisted_loaded(&origin, &proxy);
                     let result = self.engine.open_cache(origin, cache_name, &proxy);
                     if callback
                         .send(CacheStorageThreadResponse::OpenCacheResult(
@@ -723,9 +803,14 @@ where
                         error!("Failed to send response to script for OpenCache message.");
                     }
                 },
-                CacheStorageThreadMessage::CacheNames { origin, callback } => {
+                CacheStorageThreadMessage::CacheNames {
+                    origin,
+                    callback,
+                    proxy,
+                } => {
                     // <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
                     // Step 2: Run the following substeps in parallel:
+                    self.engine.ensure_persisted_loaded(&origin, &proxy);
                     let names = self.engine.cache_names(&origin);
                     if callback
                         .send(CacheStorageThreadResponse::CacheNames(names))
@@ -742,6 +827,7 @@ where
                 } => {
                     // <https://w3c.github.io/ServiceWorker/#cache-storage-delete>
                     // Step 2.3: Run the following substeps in parallel:
+                    self.engine.ensure_persisted_loaded(&origin, &proxy);
                     let result = self
                         .engine
                         .delete_cache(origin.clone(), &cache_name, &proxy);
@@ -772,7 +858,10 @@ mod tests {
     use net_traits::{ResourceFetchTiming, ResourceTimingType};
     use servo_url::ServoUrl;
 
-    use super::{CachedResponse, RequestBuilder, Response, load_snapshot, save_snapshot};
+    use super::{
+        CachedResponse, RequestBuilder, Response, cache_database_name,
+        cache_name_from_database_name, load_snapshot, save_snapshot,
+    };
 
     #[test]
     fn snapshot_round_trip() {
@@ -818,6 +907,24 @@ mod tests {
                 .unwrap(),
             "text/plain"
         );
+    }
+
+    #[test]
+    fn database_name_round_trip() {
+        let cases: Vec<Vec<u16>> = vec![
+            Vec::new(),
+            "example".encode_utf16().collect(),
+            "utf16:literal".encode_utf16().collect(),
+            vec![0xd800],
+            vec![0x0061, 0xdc00, 0x0062],
+        ];
+        for units in cases {
+            let database_name = cache_database_name(&units);
+            let decoded = cache_name_from_database_name(&database_name).unwrap();
+            assert_eq!(&*decoded, &units[..], "database name: {database_name}");
+        }
+        assert!(cache_name_from_database_name("utf16:xyz").is_none());
+        assert!(cache_name_from_database_name("utf16:abc").is_none());
     }
 
     #[test]

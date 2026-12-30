@@ -34,6 +34,11 @@ pub trait RegistryEngine {
         bottle_id: i64,
         name: String,
     ) -> Result<(), ClientStorageError<Self::Error>>;
+    /// List database names in a bottle, in creation order (`databases.id`).
+    fn list_databases(
+        &mut self,
+        bottle_id: i64,
+    ) -> Result<Vec<String>, ClientStorageError<Self::Error>>;
     /// Returns the id of the storage bottle; the caller selects the shed and wraps the
     /// bottle in a storage proxy map.
     fn obtain_a_storage_bottle_map(
@@ -536,6 +541,26 @@ impl RegistryEngine for SqliteEngine {
         std::fs::remove_dir_all(&path).map_err(|_| ClientStorageError::DirectoryDeletionFailed)?;
 
         Ok(())
+    }
+
+    fn list_databases(
+        &mut self,
+        bottle_id: i64,
+    ) -> Result<Vec<String>, ClientStorageError<Self::Error>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT name FROM databases WHERE bottle_id = ?1 ORDER BY id;",
+            )
+            .map_err(ClientStorageError::Internal)?;
+        let rows = stmt
+            .query_map([bottle_id], |row| row.get::<_, String>(0))
+            .map_err(ClientStorageError::Internal)?;
+        let mut names = Vec::new();
+        for name in rows {
+            names.push(name.map_err(ClientStorageError::Internal)?);
+        }
+        Ok(names)
     }
 
     /// <https://storage.spec.whatwg.org/#obtain-a-storage-bottle-map>

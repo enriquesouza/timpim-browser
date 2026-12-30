@@ -84,6 +84,19 @@ impl ClientStorageThreadHandle {
         receiver
     }
 
+    pub fn list_databases(
+        &self,
+        bottle_id: i64,
+    ) -> GenericReceiver<Result<Vec<String>, String>> {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let message = ClientStorageThreadMessage::ListDatabases {
+            bottle_id,
+            sender,
+        };
+        self.sender.send(message).unwrap();
+        receiver
+    }
+
     pub fn delete_database(
         &self,
         bottle_id: i64,
@@ -191,6 +204,10 @@ pub enum ClientStorageThreadMessage {
         bottle_id: i64,
         name: String,
         sender: GenericSender<Result<(), String>>,
+    },
+    ListDatabases {
+        bottle_id: i64,
+        sender: GenericSender<Result<Vec<String>, String>>,
     },
     /// Sent after an authority, such as the constellation, approves
     /// `storage_key` for a new connection. Tests may send this directly.
