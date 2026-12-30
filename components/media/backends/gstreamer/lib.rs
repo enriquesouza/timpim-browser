@@ -9,6 +9,7 @@ pub mod audio_sink_cpal;
 pub mod audio_stream_reader;
 mod datachannel;
 mod device_monitor;
+mod device_monitor_rust;
 pub mod media_capture;
 pub mod media_stream;
 mod media_stream_source;
@@ -330,7 +331,14 @@ impl Backend for GStreamerBackend {
     }
 
     fn get_device_monitor(&self) -> Box<dyn MediaDeviceMonitor> {
-        Box::new(GStreamerDeviceMonitor::new())
+        // Fork (timpim): the Rust-first device monitor (cpal audio,
+        // OS video), with runtime fallback to the GStreamer monitor
+        // inside it for whatever the Rust path cannot enumerate.
+        if servo_config::pref!(media_rust_device_monitor_enabled) {
+            Box::new(device_monitor_rust::RustDeviceMonitor::new())
+        } else {
+            Box::new(GStreamerDeviceMonitor::new())
+        }
     }
 }
 

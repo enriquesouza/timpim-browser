@@ -442,6 +442,12 @@ pub struct Preferences {
     /// GStreamer sink at runtime; `MediaStreamDestinationNode` always
     /// uses GStreamer. Default off until measured against GStreamer.
     pub media_rust_audio_sink_enabled: bool,
+    /// Fork (timpim): enumerate media devices in Rust first (audio via
+    /// cpal) instead of GStreamer's device monitor. Whatever the Rust
+    /// path cannot enumerate on this platform is unioned from the
+    /// GStreamer monitor at runtime. Default off until measured
+    /// against GStreamer on real hardware.
+    pub media_rust_device_monitor_enabled: bool,
     /// Enable a non-standard event handler for verifying behavior of media elements during tests.
     pub media_testing_enabled: bool,
     /// The default timeout set for establishing a network connection in seconds. This amount
@@ -752,6 +758,7 @@ impl Preferences {
             media_hardware_video_decoding_enabled: true,
             media_rust_audio_decoder_enabled: true,
             media_rust_audio_sink_enabled: false,
+            media_rust_device_monitor_enabled: false,
             media_testing_enabled: false,
             network_connection_timeout: 15,
             // Fork default-on (secure by default): block web content from connecting to
