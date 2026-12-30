@@ -12,7 +12,9 @@ use script_bindings::codegen::GenericBindings::NavigatorBinding::NavigatorMethod
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::id::{ServiceWorkerRegistrationId, WorkerId};
-use servo_constellation_traits::{ScopeThings, WorkerScriptLoadOrigin};
+use servo_constellation_traits::{
+    ScopeThings, ServiceWorkerScriptSource, WorkerScriptLoadOrigin,
+};
 use servo_url::ServoUrl;
 use uuid::Uuid;
 
@@ -208,6 +210,10 @@ impl ServiceWorkerRegistration {
             worker_id,
             browsing_context_id,
             webview_id,
+            // The manager may upgrade this to `FromStored` when it holds a
+            // persisted copy for a restored registration; fetching stays
+            // the default so current behaviour is unchanged.
+            script_source: ServiceWorkerScriptSource::Fetch,
         }
     }
 

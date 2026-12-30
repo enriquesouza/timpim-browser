@@ -279,6 +279,35 @@ pub enum NavigationHistoryBehavior {
     Replace,
 }
 
+/// A persisted copy of a service worker script, as last fetched.
+/// Stored next to the persisted registrations so a worker can be
+/// respawned (e.g. after a restart) without refetching its script.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub struct StoredWorkerScript {
+    /// <https://w3c.github.io/ServiceWorker/#dfn-script-url>
+    pub script_url: ServoUrl,
+    /// Final URL after redirects of the fetch that produced `bytes`.
+    pub final_url: ServoUrl,
+    /// Raw script bytes, exactly as fetched (not the lossy decoded text).
+    pub bytes: Vec<u8>,
+    /// Response headers as flat (name, value) pairs.
+    pub headers: Vec<(String, String)>,
+    /// HTTP status code of the response, if it had one.
+    pub status_code: Option<u16>,
+    /// Value of the response `Content-Type` header, if present.
+    pub content_type: Option<String>,
+}
+
+/// Where a service worker scope gets its script source from.
+#[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, Serialize)]
+pub enum ServiceWorkerScriptSource {
+    /// Fetch the script over the network (the pre-existing behaviour).
+    #[default]
+    Fetch,
+    /// Evaluate a previously persisted copy, skipping the network fetch.
+    FromStored(StoredWorkerScript),
+}
+
 /// Entities required to spawn service workers
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ScopeThings {
@@ -298,6 +327,10 @@ pub struct ScopeThings {
     pub browsing_context_id: BrowsingContextId,
     /// the webview id of the page that registered the service worker
     pub webview_id: WebViewId,
+    /// Script source for this spawn; `Fetch` preserves the historical
+    /// always-fetch behaviour, `FromStored` evaluates persisted bytes.
+    #[serde(default)]
+    pub script_source: ServiceWorkerScriptSource,
 }
 
 /// Message that gets passed to service worker scope on postMessage
@@ -351,6 +384,12 @@ pub enum ServiceWorkerMsg {
     ClaimClients(ServiceWorkerId),
     SetNetworkOnlineState(bool),
     ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
+    /// A worker scope fetched its script; persist the bytes and response
+    /// metadata so later spawns can reuse them without refetching.
+    StoreFetchedScript {
+        scope_url: ServoUrl,
+        script: StoredWorkerScript,
+    },
     /// Exit the service worker manager
     Exit,
 }

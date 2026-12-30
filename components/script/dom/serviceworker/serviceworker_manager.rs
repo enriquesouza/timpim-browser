@@ -26,7 +26,8 @@ use servo_config::pref;
 use servo_constellation_traits::{
     DOMMessage, Job, JobError, JobResult, JobResultValue, JobType, SWManagerSenders, ScopeThings,
     ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerManagerFactory,
-    ServiceWorkerManagerMsg, ServiceWorkerMsg, ServiceWorkerRegistrationInfo, ServiceWorkerState,
+    ServiceWorkerManagerMsg, ServiceWorkerMsg, ServiceWorkerRegistrationInfo,
+    ServiceWorkerScriptSource, ServiceWorkerState, StoredWorkerScript,
 };
 use servo_url::{ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
@@ -170,6 +171,11 @@ struct ServiceWorkerRegistration {
     /// the registration can be restored (and reactivated by an update)
     /// after a restart, before any worker exists again.
     script_url: Option<ServoUrl>,
+    /// The last fetched script (bytes plus response metadata), persisted
+    /// alongside the registration so a restored registration can spawn
+    /// its worker without refetching. `None` until a fetch completes;
+    /// spawns then fall back to fetching, as before.
+    stored_script: Option<StoredWorkerScript>,
 }
 
 impl ServiceWorkerRegistration {
@@ -187,6 +193,7 @@ impl ServiceWorkerRegistration {
             closing: None,
             client,
             script_url: None,
+            stored_script: None,
         }
     }
 
@@ -388,6 +395,81 @@ fn save_registrations(dir: &Path, registrations: &[(String, String)]) -> Result<
     fs::rename(&temp_path, dir.join(REGISTRATIONS_FILE)).map_err(|error| error.to_string())
 }
 
+/// Sibling of [`REGISTRATIONS_FILE`] holding the fetched script bytes and
+/// response metadata per (scope, script URL), in the same registry-owned
+/// directory, so restored registrations can spawn without refetching.
+const SCRIPTS_FILE: &str = "scripts.postcard";
+const SCRIPTS_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
+struct StoredScriptRecord {
+    scope_url: String,
+    script_url: String,
+    final_url: String,
+    bytes: Vec<u8>,
+    headers: Vec<(String, String)>,
+    status_code: Option<u16>,
+    content_type: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredScripts {
+    version: u32,
+    scripts: Vec<StoredScriptRecord>,
+}
+
+/// Load persisted (scope, script) pairs, if a readable snapshot exists.
+/// A missing, corrupt or unknown-version file yields an empty list and
+/// spawns fall back to fetching, exactly like [`load_registrations`].
+fn load_scripts(dir: &Path) -> Vec<(ServoUrl, StoredWorkerScript)> {
+    let path = dir.join(SCRIPTS_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return Vec::new();
+    };
+    match postcard::from_bytes::<StoredScripts>(&bytes) {
+        Ok(stored) if stored.version == SCRIPTS_VERSION => stored
+            .scripts
+            .into_iter()
+            .filter_map(|record| {
+                let scope = ServoUrl::parse(&record.scope_url).ok()?;
+                let script_url = ServoUrl::parse(&record.script_url).ok()?;
+                let final_url = ServoUrl::parse(&record.final_url).ok()?;
+                Some((
+                    scope,
+                    StoredWorkerScript {
+                        script_url,
+                        final_url,
+                        bytes: record.bytes,
+                        headers: record.headers,
+                        status_code: record.status_code,
+                        content_type: record.content_type,
+                    },
+                ))
+            })
+            .collect(),
+        Ok(_) => {
+            warn!("Ignoring service worker scripts with unknown version: {path:?}");
+            Vec::new()
+        },
+        Err(error) => {
+            warn!("Ignoring unreadable service worker scripts {path:?}: {error}");
+            Vec::new()
+        },
+    }
+}
+
+/// Persist stored scripts atomically (temp file, then rename).
+fn save_scripts(dir: &Path, scripts: Vec<StoredScriptRecord>) -> Result<(), String> {
+    let stored = StoredScripts {
+        version: SCRIPTS_VERSION,
+        scripts,
+    };
+    let bytes = postcard::to_stdvec(&stored).map_err(|error| error.to_string())?;
+    let temp_path = dir.join(".scripts.postcard.tmp");
+    fs::write(&temp_path, bytes).map_err(|error| error.to_string())?;
+    fs::rename(&temp_path, dir.join(SCRIPTS_FILE)).map_err(|error| error.to_string())
+}
+
 pub struct ServiceWorkerManager {
     /// <https://w3c.github.io/ServiceWorker/#dfn-scope-to-registration-map>
     registrations: HashMap<ServoUrl, ServiceWorkerRegistration>,
@@ -469,13 +551,23 @@ impl ServiceWorkerManager {
             warn!("Failed to create callback for restored service worker registrations");
             return;
         };
+        let mut stored_scripts: HashMap<(ServoUrl, ServoUrl), StoredWorkerScript> =
+            load_scripts(&dir)
+                .into_iter()
+                .map(|(scope, script)| ((scope, script.script_url.clone()), script))
+                .collect();
         for (scope, script_url) in load_registrations(&dir) {
             if scope.origin() != *origin {
                 continue;
             }
+            // Attach the persisted script copy for this exact (scope,
+            // script URL) pair, if one was stored; without it the next
+            // spawn fetches as before.
+            let stored_script = stored_scripts.remove(&(scope.clone(), script_url.clone()));
             self.registrations.entry(scope).or_insert_with(|| {
                 let mut registration = ServiceWorkerRegistration::new(client.clone());
                 registration.script_url = Some(script_url);
+                registration.stored_script = stored_script;
                 registration
             });
         }
@@ -501,6 +593,29 @@ impl ServiceWorkerManager {
             .collect();
         if let Err(error) = save_registrations(dir, &registrations) {
             warn!("Failed to persist service worker registrations in {dir:?}: {error}");
+        }
+        // Persist the fetched script copies in the same directory, keyed
+        // by the same (scope, script URL) pairs. Registrations removed
+        // from the map (e.g. by `unregister`) drop their stored script
+        // here automatically.
+        let scripts: Vec<StoredScriptRecord> = self
+            .registrations
+            .iter()
+            .filter_map(|(scope, registration)| {
+                let stored = registration.stored_script.as_ref()?;
+                Some(StoredScriptRecord {
+                    scope_url: scope.as_str().to_owned(),
+                    script_url: stored.script_url.as_str().to_owned(),
+                    final_url: stored.final_url.as_str().to_owned(),
+                    bytes: stored.bytes.clone(),
+                    headers: stored.headers.clone(),
+                    status_code: stored.status_code,
+                    content_type: stored.content_type.clone(),
+                })
+            })
+            .collect();
+        if let Err(error) = save_scripts(dir, scripts) {
+            warn!("Failed to persist service worker scripts in {dir:?}: {error}");
         }
     }
 
@@ -706,6 +821,30 @@ impl ServiceWorkerManager {
                 } => {
                     self.handle_match_registration(storage_key, client_url, result_handler);
                 },
+            },
+            ServiceWorkerMsg::StoreFetchedScript { scope_url, script } => {
+                // A worker scope fetched its script over the network:
+                // keep the bytes and response metadata so the next spawn
+                // of a restored registration can skip the fetch. Unknown
+                // scopes and mismatched script URLs are ignored, leaving
+                // the fetch-on-spawn fallback untouched.
+                let Some(registration) = self.registrations.get_mut(&scope_url) else {
+                    warn!("No registration found for scope URL when storing fetched script.");
+                    return true;
+                };
+                let expected_script_url = registration
+                    .get_newest_worker()
+                    .map(|worker| worker.script_url)
+                    .or_else(|| registration.script_url.clone());
+                if expected_script_url.as_ref() != Some(&script.script_url) {
+                    warn!("Ignoring fetched script for unexpected script URL.");
+                    return true;
+                }
+                // Byte-identical refetches simply refresh the stored
+                // headers/status; the install flow that already ran for
+                // this spawn is deliberately left unchanged.
+                registration.stored_script = Some(script);
+                self.persist_registrations();
             },
             ServiceWorkerMsg::Exit => return false,
             ServiceWorkerMsg::SetNetworkOnlineState(online) => {
@@ -1203,10 +1342,24 @@ impl ServiceWorkerManager {
                     return;
                 }
 
-                let scope_things = job
+                let mut scope_things = job
                     .scope_things
                     .clone()
                     .expect("Update job should have scope things.");
+
+                // A restored registration with no live worker yet and a
+                // persisted script copy for this exact script URL spawns
+                // from the stored bytes, skipping the refetch that every
+                // post-restart spawn used to make. Every other case keeps
+                // `Fetch`, so first registrations and in-session updates
+                // behave exactly as before (and refresh the stored copy).
+                if registration.get_newest_worker().is_none() &&
+                    let Some(stored) = registration.stored_script.clone() &&
+                    stored.script_url == job.script_url
+                {
+                    scope_things.script_source =
+                        ServiceWorkerScriptSource::FromStored(stored);
+                }
 
                 let image_cache = self.image_cache_factory.create(
                     scope_things.webview_id,

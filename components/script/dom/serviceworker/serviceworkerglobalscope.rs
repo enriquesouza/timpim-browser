@@ -36,7 +36,8 @@ use servo_base::id::{
 };
 use servo_config::pref;
 use servo_constellation_traits::{
-    ScopeThings, ServiceWorkerMsg, WorkerGlobalScopeInit, WorkerScriptLoadOrigin,
+    ScopeThings, ServiceWorkerMsg, ServiceWorkerScriptSource, StoredWorkerScript,
+    WorkerGlobalScopeInit, WorkerScriptLoadOrigin,
 };
 use servo_url::{MutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
@@ -395,6 +396,7 @@ impl ServiceWorkerGlobalScope {
             worker_load_origin,
             browsing_context_id,
             webview_id,
+            script_source,
             ..
         } = scope_things;
 
@@ -459,6 +461,10 @@ impl ServiceWorkerGlobalScope {
                 let resource_threads_sender = init.resource_threads.sender();
                 #[cfg(feature = "devtools")]
                 let devtools_enabled = init.to_devtools_sender.is_some();
+                // Kept aside so a successful script fetch below can report
+                // its bytes back to the manager for persistence.
+                let swmanager_sender_for_store = swmanager_sender.clone();
+                let scope_url_for_store = scope_url.clone();
                 let service_worker_global_scope = ServiceWorkerGlobalScope::new(
                     init,
                     registration_id,
@@ -498,36 +504,97 @@ impl ServiceWorkerGlobalScope {
                     .map(Referrer::ReferrerUrl)
                     .unwrap_or_else(|| global_scope.get_referrer());
 
-                let request = RequestBuilder::new(
-                    Some(webview_id),
-                    UrlWithBlobClaim::for_url(script_url)
-                        .expect("blob URLs are rejected during registration"),
-                    referrer,
-                )
-                .destination(Destination::ServiceWorker)
-                .credentials_mode(CredentialsMode::Include)
-                .parser_metadata(ParserMetadata::NotParserInserted)
-                .use_url_credentials(true)
-                .pipeline_id(Some(pipeline_id))
-                .referrer_policy(referrer_policy)
-                // TODO: Use policy container from ScopeThings
-                .policy_container(global_scope.policy_container())
-                .origin(origin);
-
-                let load_result = load_whole_resource(
-                    request,
-                    &resource_threads_sender,
-                    service_worker_global_scope.upcast(),
-                    &ServiceWorkerCspProcessor {},
-                    cx,
-                );
-                let (url, source) = match load_result {
-                    Err(_) => {
-                        error!("error loading script {}", serialized_worker_url);
-                        worker_global_scope.clear_js_runtime();
-                        return;
+                // A persisted copy for this exact script URL is evaluated
+                // directly, without any network fetch. Anything else
+                // (no copy, or a copy for a different script URL) takes
+                // the pre-existing fetch path below, unchanged.
+                let (url, source) = match script_source {
+                    ServiceWorkerScriptSource::FromStored(stored)
+                        if stored.script_url == script_url =>
+                    {
+                        (stored.final_url, stored.bytes)
                     },
-                    Ok((metadata, bytes, _)) => (metadata.final_url, bytes),
+                    _ => {
+                        let request = RequestBuilder::new(
+                            Some(webview_id),
+                            UrlWithBlobClaim::for_url(script_url.clone())
+                                .expect("blob URLs are rejected during registration"),
+                            referrer,
+                        )
+                        .destination(Destination::ServiceWorker)
+                        .credentials_mode(CredentialsMode::Include)
+                        .parser_metadata(ParserMetadata::NotParserInserted)
+                        .use_url_credentials(true)
+                        .pipeline_id(Some(pipeline_id))
+                        .referrer_policy(referrer_policy)
+                        // TODO: Use policy container from ScopeThings
+                        .policy_container(global_scope.policy_container())
+                        .origin(origin);
+
+                        let load_result = load_whole_resource(
+                            request,
+                            &resource_threads_sender,
+                            service_worker_global_scope.upcast(),
+                            &ServiceWorkerCspProcessor {},
+                            cx,
+                        );
+                        match load_result {
+                            Err(_) => {
+                                error!("error loading script {}", serialized_worker_url);
+                                worker_global_scope.clear_js_runtime();
+                                return;
+                            },
+                            Ok((metadata, bytes, _)) => {
+                                // Report the raw bytes plus the response
+                                // metadata that used to be discarded here,
+                                // so the manager can persist them for
+                                // later no-refetch spawns.
+                                let headers: Vec<(String, String)> = metadata
+                                    .headers
+                                    .as_deref()
+                                    .map(|headers| {
+                                        headers
+                                            .iter()
+                                            .map(|(name, value)| {
+                                                (
+                                                    name.as_str().to_owned(),
+                                                    value
+                                                        .to_str()
+                                                        .unwrap_or_default()
+                                                        .to_owned(),
+                                                )
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let content_type = headers
+                                    .iter()
+                                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                                    .map(|(_, value)| value.clone());
+                                let raw_status = metadata.status.raw_code();
+                                let stored = StoredWorkerScript {
+                                    script_url: script_url.clone(),
+                                    final_url: metadata.final_url.clone(),
+                                    bytes: bytes.clone(),
+                                    headers,
+                                    status_code: (raw_status != 0).then_some(raw_status),
+                                    content_type,
+                                };
+                                if swmanager_sender_for_store
+                                    .send(ServiceWorkerMsg::StoreFetchedScript {
+                                        scope_url: scope_url_for_store,
+                                        script: stored,
+                                    })
+                                    .is_err()
+                                {
+                                    warn!(
+                                        "Failed to send fetched script to the service worker manager."
+                                    );
+                                }
+                                (metadata.final_url, bytes)
+                            },
+                        }
+                    },
                 };
 
                 unsafe {
