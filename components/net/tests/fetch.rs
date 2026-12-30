@@ -46,7 +46,7 @@ use net_traits::{
     FetchTaskTarget, IncludeSubdomains, NetworkError, ReferrerPolicy, get_current_locale,
 };
 use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
 
@@ -544,6 +544,30 @@ fn test_fetch_public_page_cannot_reach_a_local_server() {
     let _ = server.close();
 
     assert!(fetch_response.is_network_error());
+}
+
+#[test]
+fn test_navigation_to_a_local_server_loads() {
+    static MESSAGE: &'static [u8] = b"local page";
+    let handler =
+        move |_: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            *response.body_mut() = make_body(MESSAGE.to_vec());
+        };
+    let (server, url) = make_server(handler);
+
+    // The address bar, a bookmark and WebDriver navigate with an opaque origin, which
+    // must not be taken for a public page reaching into the local network.
+    let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url, Referrer::NoReferrer)
+        .mode(RequestMode::Navigate)
+        .policy_container(Default::default())
+        .origin(ImmutableOrigin::new_opaque())
+        .build();
+    let fetch_response = fetch(request, None);
+    let _ = server.close();
+
+    assert!(!fetch_response.is_network_error());
+    assert_eq!(fetch_response.response_type, ResponseType::Basic);
 }
 
 #[test]

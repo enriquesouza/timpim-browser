@@ -11,7 +11,7 @@
 //! administration page. A public page stays cut off from the local network,
 //! which is what the Local Network Access rules of other browsers do.
 
-use net_traits::request::{Origin, Request};
+use net_traits::request::{Origin, Request, RequestMode};
 use servo_url::{Host, ImmutableOrigin};
 
 use crate::connector::IpFilter;
@@ -19,9 +19,21 @@ use crate::connector::IpFilter;
 /// Whether the request comes from somewhere that is allowed to connect to a
 /// local address.
 pub fn may_reach_local_network(request: &Request) -> bool {
-    match &request.origin {
-        // No origin at all: a navigation the user asked for, or a context that
-        // has no script global of its own.
+    origin_may_reach_local_network(&request.mode, &request.origin)
+}
+
+/// A navigation is never held back: it is not a local network request. What it
+/// loads is shown to the user rather than read by the page that asked for it,
+/// and every browser lets a public page link to a development server, or send
+/// a sign-in back to one. The address bar, a bookmark and WebDriver navigate
+/// with an opaque origin, which origin alone cannot tell from a `data:`
+/// document.
+fn origin_may_reach_local_network(mode: &RequestMode, origin: &Origin) -> bool {
+    if *mode == RequestMode::Navigate {
+        return true;
+    }
+    match origin {
+        // No origin at all: a context that has no script global of its own.
         Origin::Client => true,
         Origin::Origin(immutable_origin @ ImmutableOrigin::Opaque(_)) => {
             // An opaque origin is a local file as often as a sandboxed frame or a
@@ -48,7 +60,14 @@ fn is_local_host(host: &Host<String>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_local_host;
+    use net_traits::request::{Origin, RequestMode};
+    use servo_url::{Host, ImmutableOrigin, ServoUrl};
+
+    use super::{is_local_host, origin_may_reach_local_network};
+
+    fn origin(url: &str) -> Origin {
+        Origin::Origin(ServoUrl::parse(url).unwrap().origin())
+    }
 
     #[test]
     fn names_reserved_for_local_use() {
@@ -74,5 +93,45 @@ mod tests {
         assert!(!is_local_host(
             &Host::parse("[2606:2800:220:1:248:1893:25c8:1946]").unwrap()
         ));
+    }
+
+    #[test]
+    fn a_navigation_is_never_a_local_network_request() {
+        // The address bar, a bookmark and WebDriver all navigate with this origin.
+        let opaque = Origin::Origin(ImmutableOrigin::new_opaque());
+        assert!(origin_may_reach_local_network(
+            &RequestMode::Navigate,
+            &opaque
+        ));
+        // A public page may link to a development server, or send a sign-in back to one.
+        assert!(origin_may_reach_local_network(
+            &RequestMode::Navigate,
+            &origin("http://servo.org")
+        ));
+        assert!(origin_may_reach_local_network(
+            &RequestMode::Navigate,
+            &Origin::Client
+        ));
+    }
+
+    #[test]
+    fn only_local_pages_fetch_from_local_addresses() {
+        let opaque = Origin::Origin(ImmutableOrigin::new_opaque());
+        for mode in [
+            RequestMode::SameOrigin,
+            RequestMode::NoCors,
+            RequestMode::CorsMode,
+        ] {
+            assert!(!origin_may_reach_local_network(&mode, &opaque));
+            assert!(!origin_may_reach_local_network(
+                &mode,
+                &origin("http://servo.org")
+            ));
+            assert!(origin_may_reach_local_network(
+                &mode,
+                &origin("http://localhost:3000")
+            ));
+            assert!(origin_may_reach_local_network(&mode, &Origin::Client));
+        }
     }
 }
