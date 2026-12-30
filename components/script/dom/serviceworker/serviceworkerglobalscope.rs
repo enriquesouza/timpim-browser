@@ -783,6 +783,12 @@ impl ServiceWorkerGlobalScope {
         builder.method = mediator.method.clone();
         builder.headers = mediator.headers.clone();
         let request = Request::from_net_request(cx, global, None, builder.build(), None);
+        if let Some(body) = mediator.body.clone() {
+            if request.set_body_bytes(cx, body).is_err() {
+                let _ = mediator.response_chan.send(None);
+                return;
+            }
+        }
 
         let event = FetchEvent::new(cx, self, request);
         event.set_accepting_respond_with(true);

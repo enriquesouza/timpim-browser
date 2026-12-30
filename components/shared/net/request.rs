@@ -1355,7 +1355,15 @@ pub fn convert_header_names_to_sorted_lowercase_set(
 }
 
 pub fn create_request_body_with_content(content: String) -> RequestBody {
-    let content_bytes = GenericSharedMemory::from_vec(content.into_bytes());
+    create_request_body_with_bytes(content.into_bytes())
+}
+
+/// A replayable in-memory request body holding `bytes`: every `Connect`
+/// re-sends the same bytes followed by `Done`, so the body can be
+/// transmitted more than once (e.g. offered to a service worker first,
+/// then sent to the network if the worker does not handle it).
+pub fn create_request_body_with_bytes(bytes: Vec<u8>) -> RequestBody {
+    let content_bytes = GenericSharedMemory::from_vec(bytes);
     let content_len = content_bytes.len();
 
     let (chunk_request_sender, chunk_request_receiver) = ipc::channel().unwrap();

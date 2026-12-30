@@ -15,6 +15,7 @@ use headers::{AccessControlExposeHeaders, ContentType, HeaderMapExt};
 use http::header::{self, HeaderMap, HeaderName, RANGE};
 use http::{HeaderValue, Method, StatusCode};
 use ipc_channel::ipc;
+use ipc_channel::router::ROUTER;
 use log::{debug, trace, warn};
 use malloc_size_of_derive::MallocSizeOf;
 use mime::{self, Mime};
@@ -26,7 +27,8 @@ use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CredentialsMode, Destination, Initiator,
     InsecureRequestsPolicy, InternalRequest, Origin, ParserMetadata, RedirectMode, Referrer,
     Request, RequestBody, RequestId, RequestMode, ResponseTainting, ServiceWorkersMode,
-    UpgradeInsecureNavigations, is_cors_safelisted_method, is_cors_safelisted_request_header,
+    UpgradeInsecureNavigations, create_request_body_with_bytes, is_cors_safelisted_method,
+    is_cors_safelisted_request_header,
 };
 use net_traits::response::{Response, ResponseBody, ResponseType, TerminationReason};
 use net_traits::{
@@ -424,6 +426,58 @@ fn should_response_be_blocked_by_csp(
         .unwrap_or((csp::CheckResult::Allowed, Vec::new()))
 }
 
+/// Drain a request body into memory using the same pull protocol as
+/// `obtain_response_setup_router_callback` in `http_loader`, but with a
+/// `Vec<u8>` sink instead of the network. Returns `None` if the body
+/// stream is closed, errors, or does not finish in time.
+async fn buffer_request_body(body: &RequestBody) -> Option<Vec<u8>> {
+    let chunk_requester = body.clone_stream();
+    let (body_chan, body_port) = ipc::channel().ok()?;
+    {
+        let mut lock = chunk_requester.lock();
+        let chunk_requester = lock.as_mut()?;
+        chunk_requester
+            .send(BodyChunkRequest::Connect(body_chan))
+            .ok()?;
+        chunk_requester.send(BodyChunkRequest::Chunk).ok()?;
+    }
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Option<Vec<u8>>>();
+    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+    let buffered = Arc::new(Mutex::new(Vec::new()));
+    ROUTER.add_typed_route(
+        body_port,
+        Box::new(move |message| {
+            let finish = |result: Option<Vec<u8>>| {
+                if let Some(done_tx) = done_tx.lock().take() {
+                    let _ = done_tx.send(result);
+                }
+            };
+            let bytes = match message {
+                Ok(BodyChunkResponse::Chunk(bytes)) => bytes,
+                Ok(BodyChunkResponse::Done) => {
+                    let bytes = mem::take(&mut *buffered.lock());
+                    finish(Some(bytes));
+                    return;
+                },
+                Ok(BodyChunkResponse::Error) | Err(_) => {
+                    finish(None);
+                    return;
+                },
+            };
+            buffered.lock().extend_from_slice(&bytes);
+            let mut lock = chunk_requester.lock();
+            match lock.as_mut() {
+                Some(chunk_requester) if chunk_requester.send(BodyChunkRequest::Chunk).is_ok() => {},
+                _ => finish(None),
+            }
+        }),
+    );
+    match tokio::time::timeout(std::time::Duration::from_secs(30), done_rx).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => None,
+    }
+}
+
 /// [Main fetch](https://fetch.spec.whatwg.org/#concept-main-fetch)
 /// Offer `request` to the service worker manager of its URL's origin.
 ///
@@ -432,7 +486,7 @@ fn should_response_be_blocked_by_csp(
 /// `respondWith`, or it took too long), in which case fetching proceeds
 /// to the network as usual.
 async fn try_service_worker_response(
-    request: &Request,
+    request: &mut Request,
     context: &FetchContext,
     timing_info: &ResourceFetchTimingContainer,
 ) -> Option<Response> {
@@ -446,13 +500,35 @@ async fn try_service_worker_response(
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    // Request bodies are not forwarded to service workers yet.
-    if !matches!(
-        request.method,
-        http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
-    ) {
-        return None;
-    }
+    // Buffer the request body, if any, so it can be forwarded to the
+    // worker. Streaming bodies (a `ReadableStream` source) are not
+    // buffered: the request keeps today's behaviour and goes straight
+    // to the network without being offered to a worker. The same applies
+    // to navigation bodies kept alive for a later manual-redirect replay,
+    // whose original body stream must not be replaced.
+    let buffered_body = if let Some(body) = request.body.as_ref() {
+        if body.source_is_null() ||
+            (request.mode == RequestMode::Navigate &&
+                request.redirect_mode == RedirectMode::Manual)
+        {
+            return None;
+        }
+        Some(buffer_request_body(body).await?)
+    } else {
+        None
+    };
+    let body = match buffered_body {
+        Some(bytes) => {
+            // Draining consumed the original body. Replace it with a
+            // replayable copy of the same bytes, so that falling through
+            // to the network (no `respondWith`, rejection, or timeout)
+            // still sends the identical body. A drained empty body stays
+            // `Some(vec![])`, distinct from a request without a body.
+            request.body = Some(create_request_body_with_bytes(bytes.clone()));
+            Some(bytes)
+        },
+        None => None,
+    };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let tx = std::sync::Mutex::new(Some(tx));
     let callback = GenericCallback::new(move |message| {
@@ -466,6 +542,7 @@ async fn try_service_worker_response(
         load_url: url.clone(),
         method: request.method.clone(),
         headers: request.headers.clone(),
+        body,
     };
     sender.send(mediator).ok()?;
     let custom = match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {

@@ -144,6 +144,10 @@ pub struct CustomResponseMediator {
         serialize_with = "::hyper_serde::serialize"
     )]
     pub headers: HeaderMap,
+    /// The request body, buffered by the networking layer before the
+    /// request is offered to a service worker. `None` means the request
+    /// has no body; `Some(vec![])` is an explicitly empty body.
+    pub body: Option<Vec<u8>>,
 }
 
 /// [Policies](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-states)

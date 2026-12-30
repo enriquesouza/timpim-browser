@@ -107,6 +107,21 @@ impl Request {
         request
     }
 
+    /// Attach buffered body bytes delivered by the networking layer
+    /// (e.g. a service worker `FetchEvent` request), mirroring the
+    /// constructor's body handling: the bytes become both the readable
+    /// `body_stream` for `text()`/`formData()` etc. and the net body
+    /// transmitted by a later `fetch(event.request)`.
+    pub(crate) fn set_body_bytes(&self, cx: &mut JSContext, bytes: Vec<u8>) -> Fallible<()> {
+        let global = self.global();
+        let (net_body, stream) = bytes
+            .extract(cx, &global, false)?
+            .into_net_request_body(cx);
+        self.body_stream.set(Some(&*stream));
+        self.request.borrow_mut().body = Some(net_body);
+        Ok(())
+    }
+
     /// <https://fetch.spec.whatwg.org/#dom-request>
     pub(crate) fn constructor(
         cx: &mut js::context::JSContext,
