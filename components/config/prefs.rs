@@ -91,6 +91,18 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_webkit_text_fill_color_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.text-overflow.enabled",
+        preferences.layout_css_text_overflow_enabled
+    );
+    stylo_static_prefs::set_pref!(
+        "layout.css.line-clamp.enabled",
+        preferences.layout_css_line_clamp_enabled
+    );
+    stylo_static_prefs::set_pref!(
+        "layout.css.display-webkit-box.enabled",
+        preferences.layout_css_display_webkit_box_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.text-combine-upright.enabled",
         preferences.layout_css_writing_mode_enabled
     );
@@ -365,6 +377,12 @@ pub struct Preferences {
     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
     pub layout_css_font_variations_enabled: bool,
     pub layout_css_webkit_text_fill_color_enabled: bool,
+    // feature: text-overflow | Web/CSS/text-overflow
+    pub layout_css_text_overflow_enabled: bool,
+    // feature: line-clamp | Web/CSS/-webkit-line-clamp (the legacy shorthand feeds the same engine)
+    pub layout_css_line_clamp_enabled: bool,
+    // feature: display: -webkit-box | Web/CSS/display (laid out as a block container)
+    pub layout_css_display_webkit_box_enabled: bool,
     // feature: CSS writing modes | #2560 | Web/CSS/Guides/Writing_modes
     pub layout_css_writing_mode_enabled: bool,
     pub layout_style_sharing_cache_enabled: bool,
@@ -455,6 +473,11 @@ pub struct Preferences {
     /// `session_history_max_length` steps in the past will be discarded. Navigating forward
     /// or backward to that entry will cause the entire page to be reloaded.
     pub session_history_max_length: i64,
+    /// Whether to discard a `WebView` after it has been hidden for a while, destroying all
+    /// of its pipelines while keeping its session history intact. This frees the memory of
+    /// inactive tabs; activating the tab again loads its current session history entry
+    /// afresh.
+    pub webview_discard_on_hide: bool,
     /// The background color of shell's viewport. This will be used by OpenGL's `glClearColor`.
     pub shell_background_color_rgba: [f64; 4],
     /// <https://storage.spec.whatwg.org/#obtain-a-storage-key>
@@ -525,7 +548,7 @@ impl Preferences {
             dom_fontface_enabled: true,
             dom_fullscreen_test: false,
             dom_gamepad_enabled: true,
-            dom_geolocation_enabled: false,
+            dom_geolocation_enabled: true,
             dom_geolocation_test_position_enabled: false,
             dom_geolocation_test_accuracy: 0.0,
             dom_geolocation_test_heading: 0.0,
@@ -674,6 +697,15 @@ impl Preferences {
             layout_css_font_variations_enabled: true,
             // Fork default-on: the display list paints it (icon fonts rely on it).
             layout_css_webkit_text_fill_color_enabled: true,
+            // Fork default-on: `text-overflow: ellipsis` is implemented in the layout
+            // engine and used by almost every site for truncated titles.
+            layout_css_text_overflow_enabled: true,
+            // Fork default-on: line-clamp truncation is implemented in the layout engine;
+            // Stylo only gates parsing and computing of the property behind this pref.
+            layout_css_line_clamp_enabled: true,
+            // Fork default-on: `display: -webkit-box` is laid out as a regular block
+            // container, which is what `-webkit-line-clamp` sites expect.
+            layout_css_display_webkit_box_enabled: true,
             layout_css_writing_mode_enabled: false,
             layout_style_sharing_cache_enabled: true,
             // TODO(mrobinson): This should likely be based on the number of processors.
@@ -708,6 +740,7 @@ impl Preferences {
             network_send_browser_realistic_headers: true,
             perf_thread_boost_enabled: true,
             session_history_max_length: 20,
+            webview_discard_on_hide: true,
             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],
             storage_enabled: true,
             log_filter: String::new(),
