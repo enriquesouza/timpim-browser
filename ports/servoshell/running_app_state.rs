@@ -65,6 +65,10 @@ unsafe extern "C" {
 /// while discarding it after the delay frees the memory of tabs the user left behind.
 const WEBVIEW_DISCARD_DELAY: Duration = Duration::from_secs(60);
 
+/// Fork (alugue-main): how long after asking for a discard the allocator is asked to give
+/// the freed pages back. Closing the pipelines of a large page takes a moment.
+const PURGE_AFTER_DISCARD_DELAY: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
 pub struct WebViewCollection {
     /// List of top-level browsing contexts.
@@ -280,6 +284,10 @@ pub(crate) struct RunningAppState {
     /// will be destroyed and shutdown will start at the end of the current event loop.
     exit_scheduled: Cell<bool>,
 
+    /// When the allocator is next asked to give the pages of discarded WebViews back to the
+    /// system. Discarding closes the pipelines asynchronously, so the purge waits for them.
+    purge_after_discard: Cell<Option<Instant>>,
+
     /// The running storage SQL conformance check, joined before exiting.
     #[cfg(feature = "storage-sql-conformance")]
     storage_sql_check: Cell<Option<std::thread::JoinHandle<()>>>,
@@ -357,6 +365,7 @@ impl RunningAppState {
             servo,
             achieved_stable_image: Default::default(),
             exit_scheduled: Default::default(),
+            purge_after_discard: Default::default(),
             #[cfg(feature = "storage-sql-conformance")]
             storage_sql_check: Cell::new(storage_sql_check),
             user_content_manager,
@@ -533,14 +542,30 @@ impl RunningAppState {
     /// Returns the next instant at which a hidden [`WebView`] should be discarded, so that
     /// the embedder can wake up for the next check, or `None` when there is nothing pending.
     pub(crate) fn maybe_discard_hidden_webviews(self: &Rc<Self>) -> Option<Instant> {
+        // Fork (alugue-main): the memory a discarded WebView held stays with the allocator
+        // until it is purged (see `servo_allocator::purge_freed_pages`).
+        let mut next_deadline: Option<Instant> = None;
+        if let Some(due) = self.purge_after_discard.get() {
+            if Instant::now() >= due {
+                let error = servo_allocator::purge_freed_pages();
+                if error != 0 {
+                    warn!(
+                        "Could not ask the allocator for the pages of discarded WebViews: error {error}"
+                    );
+                }
+                self.purge_after_discard.set(None);
+            } else {
+                next_deadline = Some(due);
+            }
+        }
+
         if !pref!(webview_discard_on_hide) {
-            return None;
+            return next_deadline;
         }
 
         // Clone the window list here to avoid a double borrow, since the
         // `WebViewCollection` of each window is borrowed mutably below.
         let windows: Vec<_> = self.windows.borrow().iter().cloned().collect();
-        let mut next_deadline: Option<Instant> = None;
         for window in windows {
             let webviews_to_discard = window.webview_collection_mut().take_webviews_to_discard();
             let deadline = window.webview_collection_mut().next_discard_deadline();
@@ -555,6 +580,9 @@ impl RunningAppState {
                     webview.id()
                 );
                 webview.discard();
+                let purge_due = Instant::now() + PURGE_AFTER_DISCARD_DELAY;
+                self.purge_after_discard.set(Some(purge_due));
+                next_deadline = Some(next_deadline.map_or(purge_due, |d| d.min(purge_due)));
             }
         }
         next_deadline

@@ -40,6 +40,17 @@ pub struct HeapReport {
 
 pub use crate::platform::*;
 
+/// Returns to the operating system the pages the allocator keeps for reuse, on the
+/// platforms whose allocator keeps any. Returns the allocator's error code, or 0.
+///
+/// jemalloc keeps freed pages in the arena of the thread that allocated them and gives them
+/// back only while that arena is in use again, so the arenas of a thread that has exited -
+/// a tab that was discarded - hold on to their pages for good. Callers ask for a purge
+/// once the memory of a closed page has actually been released.
+pub fn purge_freed_pages() -> i32 {
+    crate::platform::purge_freed_pages()
+}
+
 type EnclosingSizeFn = unsafe extern "C" fn(*const c_void) -> usize;
 
 /// # Safety
@@ -134,6 +145,21 @@ mod platform {
         Some(value)
     }
 
+    /// Purges every arena: `arena.<i>.purge` with `MALLOCX_ARENA_ALL` (4096) as the index.
+    /// Returns the allocator's error code, or 0.
+    pub fn purge_freed_pages() -> i32 {
+        // SAFETY: purge takes no input and produces no output.
+        unsafe {
+            mallctl(
+                c"arena.4096.purge".as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+            )
+        }
+    }
+
     /// Get the size of a heap block.
     ///
     /// # Safety
@@ -187,6 +213,11 @@ mod platform {
     pub fn heap_reports() -> Vec<crate::HeapReport> {
         Vec::new()
     }
+
+    /// The system allocator has nothing to purge.
+    pub fn purge_freed_pages() -> i32 {
+        0
+    }
 }
 
 #[cfg(windows)]
@@ -219,5 +250,10 @@ mod platform {
 
     pub fn heap_reports() -> Vec<crate::HeapReport> {
         Vec::new()
+    }
+
+    /// The system allocator has nothing to purge.
+    pub fn purge_freed_pages() -> i32 {
+        0
     }
 }
