@@ -23,8 +23,10 @@ use style_traits::ParsingMode;
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
+use crate::dom::bindings::codegen::Bindings::CSSStylePropertiesBinding::CSSStylePropertiesMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, LayoutDom};
@@ -39,6 +41,19 @@ use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+
+/// Whether a computed value is the one the image renderer starts from anyway, in which case
+/// writing it would only enlarge the serialized SVG. `color` is always written: the
+/// renderer's own initial color is black, whatever this document inherited from outside.
+/// `display` is never copied: the layout engine reports `none` for the elements inside an
+/// `<svg>`, as it draws the whole subtree as one image.
+fn is_the_initial_value(name: &str, value: &str) -> bool {
+    match name {
+        "color" => false,
+        "visibility" => value == "visible",
+        _ => value == "1",
+    }
+}
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -101,6 +116,9 @@ impl SVGSVGElement {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
             return;
         }
+
+        // The clone is drawn as an image, which leaves the style sheets of this document out.
+        self.copy_computed_style_to_clone(cx, self.upcast(), &cloned_node);
 
         self.process_use_elements(cx, &cloned_node);
 
@@ -168,7 +186,71 @@ impl SVGSVGElement {
             CloneChildrenFlag::CloneChildren,
             None,
         );
+        self.copy_computed_style_to_clone(cx, referenced_node, &cloned_node);
         let _ = root_node.AppendChild(cx, &cloned_node);
+    }
+
+    /// Copies what the style sheets of this document say about each element of an SVG subtree
+    /// to its clone, as presentation attributes. The clone is drawn as an image (see
+    /// [`LayoutDom::data`]), which knows nothing of this document: neither its style sheets nor
+    /// anything inherited from outside the `<svg>` reach it. `color` is written on every
+    /// element, because it is what `currentColor` resolves to - icons written as
+    /// `fill="currentColor"` are the commonest SVG on the web - a `fill` or `stroke` that
+    /// comes from a style sheet is written where the element does not paint itself, and
+    /// `visibility` and `opacity` are written only where they hide or fade the element.
+    fn copy_computed_style_to_clone(&self, cx: &mut JSContext, original: &Node, clone: &Node) {
+        let window = self.owner_window();
+        for (original, clone) in original
+            .traverse_preorder(ShadowIncluding::No)
+            .zip(clone.traverse_preorder(ShadowIncluding::No))
+        {
+            let (Some(original), Some(clone)) =
+                (original.downcast::<Element>(), clone.downcast::<Element>())
+            else {
+                continue;
+            };
+            let style = window.GetComputedStyle(cx, &original, None);
+            let values = [
+                ("color", style.Color(cx)),
+                ("visibility", style.Visibility(cx)),
+                ("opacity", style.Opacity(cx)),
+            ];
+            for (name, value) in values {
+                if value.is_empty() || is_the_initial_value(name, &value.str()) {
+                    continue;
+                }
+                clone.set_attribute(
+                    cx,
+                    &LocalName::from(name),
+                    AttrValue::String(value.to_string()),
+                );
+            }
+
+            // A paint that comes from a style sheet of this document reaches the image only
+            // if it is written out. Elements that paint themselves, through an attribute or
+            // an inline style, are left alone: their paint server may be a reference that
+            // would not survive the round trip through a computed value.
+            if clone.get_string_attribute(&local_name!("style")).is_empty() {
+                for (name, value, initial) in [
+                    ("fill", style.Fill(cx), "rgb(0, 0, 0)"),
+                    ("stroke", style.Stroke(cx), "none"),
+                ] {
+                    if value.is_empty() ||
+                        value.str() == initial ||
+                        !clone
+                            .get_string_attribute(&LocalName::from(name))
+                            .is_empty()
+                    {
+                        continue;
+                    }
+                    clone.set_attribute(
+                        cx,
+                        &LocalName::from(name),
+                        AttrValue::String(value.to_string()),
+                    );
+                }
+            }
+        }
     }
 
     fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
