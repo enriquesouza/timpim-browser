@@ -118,9 +118,14 @@ fn negotiate_config(
     sample_rate: f32,
 ) -> Result<cpal::StreamConfig, AudioSinkError> {
     let want = cpal::SampleRate(sample_rate as u32);
-    let ranges = device
+    let mut ranges: Vec<_> = device
         .supported_output_configs()
-        .map_err(|e| AudioSinkError::Backend(format!("cpal output configs failed: {e}")))?;
+        .map_err(|e| AudioSinkError::Backend(format!("cpal output configs failed: {e}")))?
+        .collect();
+    // Prefer what the device itself considers its default config
+    // (channel layout included) instead of whichever range the host
+    // happens to enumerate first.
+    ranges.sort_by(|a, b| a.cmp_default_heuristics(b));
     for range in ranges {
         if range.sample_format() != cpal::SampleFormat::F32 {
             continue;
@@ -129,7 +134,9 @@ fn negotiate_config(
             continue;
         }
         let mut config = range.with_sample_rate(want).config();
-        if let cpal::SupportedBufferSize::Range { min, max } = range.buffer_size() {
+        // `buffer_size()` borrows; the enum is `Copy`, so deref to own
+        // the range bounds before comparing against `u32`.
+        if let cpal::SupportedBufferSize::Range { min, max } = *range.buffer_size() {
             if min <= BUFFER_FRAMES && BUFFER_FRAMES <= max {
                 config.buffer_size = cpal::BufferSize::Fixed(BUFFER_FRAMES);
             }
