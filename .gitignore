@@ -85,3 +85,11 @@ tests/wpt/meta/MANIFEST.json
 tests/wpt/webgpu/meta/MANIFEST.json
 tests/wpt/webgl/meta/MANIFEST.json
 tests/wpt/mozilla/meta/MANIFEST.json
+
+# Fuzzing and proofs of this fork: their targets are built in workspaces of
+# their own, and the corpus and the mutants are not source.
+/fuzz/target
+/fuzz/artifacts
+/fuzz/corpus
+/proofs/kani/target
+/proofs/lean/.lake

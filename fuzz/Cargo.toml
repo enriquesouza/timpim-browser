@@ -1,0 +1,46 @@
+# Fork (timpim). Fuzz targets for the rules of the Local Network Access guard.
+#
+# A workspace of its own, with its own lockfile and its own nightly build, so
+# that `cargo fuzz` has nothing else to resolve or instrument. The crate under
+# test is reached by path. From the root of the repository:
+#
+#     cargo +nightly fuzz run address   -- -max_total_time=120
+#     cargo +nightly fuzz run host      -- -max_total_time=120
+#     cargo +nightly fuzz run decision  -- -max_total_time=120
+
+[workspace]
+members = ["."]
+
+[package]
+name = "lan-guard-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lan_guard = { package = "servo-lan-guard", path = "../components/lan_guard", features = ["rules-table"] }
+
+[[bin]]
+name = "address"
+path = "fuzz_targets/address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "host"
+path = "fuzz_targets/host.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decision"
+path = "fuzz_targets/decision.rs"
+test = false
+doc = false
+bench = false
