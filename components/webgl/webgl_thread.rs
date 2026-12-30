@@ -330,25 +330,29 @@ impl WebGLThread {
     /// FIXME(nox): Should probably be done by surfman.
     /// FIXME(sagudev): Do we even need to do this?
     fn ensure_point_sprite_and_program_point_size_enabled(gl_context_data: &GLContextData) {
-        // Points sprites are enabled by default in OpenGL 3.2 core
-        // and in GLES.
-        if gl_context_data.gl.version().is_embedded {
-            return;
+        let version = gl_context_data.gl.version();
+
+        // GL_POINT_SPRITE was removed from the core profile in OpenGL 3.2 and does
+        // not exist in GLES; there, point sprites are always enabled and enabling
+        // the removed enum only raises GL_INVALID_ENUM (1280). It is only
+        // meaningful on legacy desktop OpenGL.
+        if !version.is_embedded && (version.major, version.minor) < (3, 2) {
+            const GL_POINT_SPRITE: u32 = 0x8861;
+            unsafe { gl_context_data.gl.enable(GL_POINT_SPRITE) };
+            let error = unsafe { gl_context_data.gl.get_error() };
+            if error != 0 {
+                warn!("Error enabling GL point sprites: {error}");
+            }
         }
 
-        // Rather than doing version detection, it does not hurt to enable GL_POINT_SPRITE and
-        // PROGRAM_POINT_SIZE always.
-        const GL_POINT_SPRITE: u32 = 0x8861;
-        unsafe { gl_context_data.gl.enable(GL_POINT_SPRITE) };
-        let error = unsafe { gl_context_data.gl.get_error() };
-        if error != 0 {
-            warn!("Error enabling GL point sprites: {error}");
-        }
-
-        unsafe { gl_context_data.gl.enable(gl::PROGRAM_POINT_SIZE) };
-        let error = unsafe { gl_context_data.gl.get_error() };
-        if error != 0 {
-            warn!("Error enabling GL program point size: {error}");
+        // GL_PROGRAM_POINT_SIZE only exists on desktop OpenGL; in GLES the point
+        // size written by the shader is honored without any enable.
+        if !version.is_embedded {
+            unsafe { gl_context_data.gl.enable(gl::PROGRAM_POINT_SIZE) };
+            let error = unsafe { gl_context_data.gl.get_error() };
+            if error != 0 {
+                warn!("Error enabling GL program point size: {error}");
+            }
         }
     }
 
@@ -649,14 +653,21 @@ impl WebGLThread {
 
         let limits = GLLimits::detect(&gl, webgl_version);
 
-        let size = clamp_viewport(&gl, requested_size);
+        let mut size = clamp_viewport(&gl, requested_size);
         debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
 
         if safe_size != size {
             debug!("Resizing swap chain from {:?} to {:?}", safe_size, size);
-            swap_chain
-                .resize(&device, &mut ctx, size.to_i32())
-                .map_err(|err| format!("Failed to resize swap chain: {:?}", err))?;
+            if let Err(err) = swap_chain.resize(&device, &mut ctx, size.to_i32()) {
+                // Surface creation can fail under memory pressure on macOS (see
+                // `SurfaceCreationFailed` in the CGL backend). Keep the safe
+                // initial surface instead of failing the whole context; a later
+                // canvas resize will retry at the full size.
+                warn!(
+                    "Failed to resize swap chain during context creation, keeping safe size: {err:?}"
+                );
+                size = safe_size;
+            }
         }
 
         let has_alpha = requested_flags.contains(ContextAttributeFlags::ALPHA);
@@ -734,13 +745,21 @@ impl WebGLThread {
         self.make_current_if_needed(context_id);
 
         let Some(data) = self.contexts.get_mut(&context_id) else {
+            // Reply with a size anyway so the script thread does not block
+            // forever waiting for the resize reply channel.
+            let _ = size_returner.send(requested_size);
             return Err("Missing WebGL context!".into());
         };
 
         let size = clamp_viewport(&data.gl, requested_size);
         debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
 
-        let _ = size_returner.send(size);
+        // Remember the size the swap chain currently has, so that if the resize
+        // fails we can report the real drawing buffer size to the script thread.
+        let old_size = self
+            .webrender_swap_chains
+            .get(context_id)
+            .map(|swap_chain| swap_chain.size());
 
         // Check to see if any of the current framebuffer bindings are the surface we're about to
         // throw out. If so, we'll have to reset them after destroying the surface.
@@ -754,15 +773,35 @@ impl WebGLThread {
                 .requested_flags
                 .contains(ContextAttributeFlags::ALPHA);
             let clear_color = [0.0, 0.0, 0.0, !alpha as i32 as f32];
-            swap_chain
-                .resize(&data.device, &mut data.ctx, size.to_i32())
-                .map_err(|err| format!("Failed to resize swap chain: {:?}", err))?;
-            swap_chain
-                .clear_surface(&data.device, &mut data.ctx, &data.gl, clear_color)
-                .map_err(|err| format!("Failed to clear resized swap chain: {:?}", err))?;
+            if let Err(err) = swap_chain.resize(&data.device, &mut data.ctx, size.to_i32()) {
+                // `SwapChainData::resize` creates the new back buffer before
+                // mutating any state, so on failure the old surface is still
+                // attached and the context remains usable at its old size.
+                // Report the old size to the script thread so that
+                // drawingBufferWidth/Height stay in sync with the real surface
+                // instead of advertising a resize that never happened.
+                warn!("Failed to resize WebGL swap chain, keeping old size: {err:?}");
+                let old_size = old_size.unwrap_or(size.to_i32());
+                let _ = size_returner.send(Size2D::new(
+                    old_size.width.max(0) as u32,
+                    old_size.height.max(0) as u32,
+                ));
+                return Err(format!("Failed to resize swap chain: {:?}", err));
+            }
+            if let Err(err) =
+                swap_chain.clear_surface(&data.device, &mut data.ctx, &data.gl, clear_color)
+            {
+                // The resize itself already succeeded, so the size to report is
+                // the new one. Always reply with a size so the script thread
+                // never blocks waiting for the channel.
+                let _ = size_returner.send(size);
+                return Err(format!("Failed to clear resized swap chain: {:?}", err));
+            }
         } else {
             error!("Failed to find swap chain");
         }
+
+        let _ = size_returner.send(size);
 
         // Reset framebuffer bindings as appropriate.
         framebuffer_rebinding_info.apply(&data.device, &data.ctx, &data.gl);
