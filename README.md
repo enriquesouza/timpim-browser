@@ -1,93 +1,85 @@
-# The Servo Parallel Browser Engine Project
+# timpim
 
-Servo is a prototype web browser engine written in the
-[Rust](https://github.com/rust-lang/rust) language. It is currently developed on
-64-bit macOS, 64-bit Linux, 64-bit Windows, 64-bit OpenHarmony, and Android.
+**timpim** is a web browser built on the [Servo engine](https://servo.org).
+It is an independent fork of [servo/servo](https://github.com/servo/servo),
+kept by Enrique Souza, and it is the browser he uses every day. It is a work
+in progress: a great many sites work, others do not, and the gaps are listed
+below.
 
-Servo welcomes contribution from everyone. Check out:
+- [What it changes](#what-it-changes)
+- [What is missing](#what-is-missing)
+- [Building](#building)
+- [Tests](#tests)
+- [Relationship with Servo](#relationship-with-servo)
 
-- The [Servo Book](https://book.servo.org) for documentation
-- [servo.org](https://servo.org/) for news and guides
+## What it changes
 
-**Servo has a strict "No AI" policy**: https://book.servo.org/policy/ai-usage.html
+- **A guard for the local network.** A page on the public web cannot connect
+  to a local, private or reserved address: not over HTTP, not over a WebSocket,
+  and not through the HTTP cache. The user's own navigation and pages that are
+  themselves local can. The rules live in `components/lan_guard`, stated twice
+  and checked one against the other, with fuzz targets under `fuzz/` and proofs
+  with Kani and Lean 4 under `proofs/`.
+- **IndexedDB.** Indexes answer `get`, `getKey`, `getAll`, `getAllKeys` and
+  `count`; a string key is ordered by its UTF-16 code units, as the
+  specification says; a database can be deleted and created again with the
+  same keys.
+- **CSS.** `-webkit-line-clamp` clamps, `text-overflow: ellipsis` shows its
+  ellipsis, and an inline SVG takes the page's `color`, `visibility` and
+  `opacity`. Stylo is vendored under `third_party/stylo` for the first.
+- **Tabs.** A tab hidden for a minute is discarded and its memory given back
+  to the system; it loads again when it is shown.
+- **Media.** Media Source Extensions play and seek, and audio reaches the
+  speakers on macOS.
+- **WebGL** keeps its context across resizes.
+- **On macOS**, `system-ui` is San Francisco.
 
-Coordination of Servo development happens:
-- Here in the Github Issues
-- On the [Servo Zulip](https://servo.zulipchat.com/)
-- In video calls advertised in the [Servo Project](https://github.com/servo/project/issues) repo.
+The product calls itself `timpim` (`app.timpim.browser`) and keeps its profile
+apart from Servo's. Its home page is <https://enriquesouza.github.io/timpim/>.
 
-## Getting started
+## What is missing
 
-For more detailed build instructions, see the Servo Book under [Getting the Code] and [Building Servo].
+The author holds the browser to the most demanding sites, and it is not there
+yet. Known gaps, among others:
 
-[Getting the Code]: https://book.servo.org/building/getting-the-code.html
-[Building Servo]: https://book.servo.org/building/building.html
+- no Service Worker, no Cache API, no Web Animations beyond a shell;
+- CSS that the layout does not implement yet: counters, multiple columns,
+  container queries, `mask-image`;
+- one process for every tab; the multiprocess mode of Servo exists but is off;
+- built and tried on macOS on Apple Silicon only.
 
-### macOS
+## Building
 
-- Download and install [Xcode](https://developer.apple.com/xcode/) and [`brew`](https://brew.sh/).
-- Install `uv`: `curl -LsSf https://astral.sh/uv/install.sh | sh` 
-- Install `rustup`: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
-- Restart your shell to make sure `cargo` is available
-- Install the other dependencies: `./mach bootstrap`
-- Build servoshell: `./mach build`
+The prerequisites are Servo's: see [Getting the Code][getting] and
+[Building Servo][building] in the Servo Book. Then:
 
-### Linux
+```sh
+./mach build --release -- -p servoshell   # the engine; the binary is target/release/servoshell
+support/make-timpim-app.sh                # assembles timpim.app under ~/Applications
+```
 
-- Install `curl`:
-  - Arch: `sudo pacman -S --needed curl`
-  - Debian, Ubuntu: `sudo apt install curl`
-  - Fedora: `sudo dnf install curl`
-  - Gentoo: `sudo emerge net-misc/curl`
-- Install `uv`: `curl -LsSf https://astral.sh/uv/install.sh | sh` 
-- Install `rustup`: `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
-- Restart your shell to make sure `cargo` is available
-- Install the other dependencies: `./mach bootstrap`
-- Build servoshell: `./mach build`
+## Tests
 
-### Windows
+```sh
+./mach test-unit
+./mach test-wpt --release tests/wpt/mozilla/tests/mozilla/timpim   # the fork's own tests
 
-- Download [`uv`](https://docs.astral.sh/uv/getting-started/installation/#standalone-installer), and [`rustup`](https://win.rustup.rs/)
-  - Be sure to select *Quick install via the Visual Studio Community installer*
-- Ensure that [`winget`](https://learn.microsoft.com/en-us/windows/package-manager/winget/) is available. It should be preinstalled on Windows 10 1809+ and Windows 11, otherwise can be [`manually installed`](https://github.com/microsoft/winget-cli#installing-the-client).
-- In the Visual Studio Installer, ensure the following components are installed:
-  - **Windows 10/11 SDK (anything >= 10.0.19041.0)** (`Microsoft.VisualStudio.Component.Windows{10, 11}SDK.{>=19041}`)
-  - **MSVC v143 - VS 2022 C++ x64/x86 build tools (Latest)** (`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`)
-  - **C++ ATL for latest v143 build tools (x86 & x64)** (`Microsoft.VisualStudio.Component.VC.ATL`)
-- Restart your shell to make sure `cargo` is available
-- Install the other dependencies: `.\mach bootstrap`
-- Build servoshell: `.\mach build`
+cd fuzz && cargo +nightly fuzz run address -- -max_total_time=120  # likewise host and decision
+cd proofs/kani && cargo kani && cargo kani --features names
+cd proofs/lean && lake build
+```
 
-### Android
+## Relationship with Servo
 
-- Ensure that the following environment variables are set:
-  - `ANDROID_SDK_ROOT`
-  - `ANDROID_NDK_ROOT`: `$ANDROID_SDK_ROOT/ndk/28.2.13676358/`
- `ANDROID_SDK_ROOT` can be any directory (such as `~/android-sdk`).
-  All of the Android build dependencies will be installed there.
-- Install the latest version of the [Android command-line
-  tools](https://developer.android.com/studio#command-tools) to
-  `$ANDROID_SDK_ROOT/cmdline-tools/latest`.
-- Run the following command to install the necessary components:
-  ```shell
-  sudo $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --install \
-   "build-tools;36.0.0" \
-   "emulator" \
-   "ndk;29.0.14206865" \
-   "platform-tools" \
-   "platforms;android-37.2" \
-   "system-images;android-37;google_apis;x86_64"
-  ```
-- Follow the instructions above for the platform you are building on
+timpim is not affiliated with the Servo project, nor endorsed by it. It is a
+fork: every file keeps its license notice, and the whole is under the
+Mozilla Public License 2.0, as Servo is.
 
-### OpenHarmony
+The code of this fork was written with the help of AI tools. The Servo
+project does not accept such contributions, and nothing from here is submitted
+to it.
 
-- Follow the instructions above for the platform you are building on to prepare the environment.
-- Depending on the target distribution (e.g. `HarmonyOS NEXT` vs pure `OpenHarmony`) the build configuration will differ slightly.
-- Ensure that the following environment variables are set
-  - `DEVECO_SDK_HOME` (Required when targeting `HarmonyOS NEXT`)
-  - `OHOS_BASE_SDK_HOME` (Required when targeting `OpenHarmony`)
-  - `OHOS_SDK_NATIVE` (e.g. `${DEVECO_SDK_HOME}/default/openharmony/native` or `${OHOS_BASE_SDK_HOME}/${API_VERSION}/native`)
-  - `SERVO_OHOS_SIGNING_CONFIG`: Path to json file containing a valid signing configuration for the demo app.
-- Review the detailed instructions at [Building for OpenHarmony].
-- The target distribution can be modified by passing `--flavor=<default|harmonyos>` to `mach <build|package|install>`.
+The line of development is the branch `alugue-main`; `main` is Servo's.
+
+[getting]: https://book.servo.org/building/getting-the-code.html
+[building]: https://book.servo.org/building/building.html
