@@ -127,7 +127,15 @@ fn enumerate_audio_with_host() -> Option<Vec<MediaDeviceInfo>> {
         return None;
     }
     let mut devices = Vec::new();
-    let mut collect = |iterated: Option<cpal::Devices>, kind: MediaDeviceKind| {
+    // cpal's device iterators are filtered views, not `cpal::Devices`
+    // itself; accept any iterator of devices.
+    fn collect(
+        iterated: Option<impl Iterator<Item = cpal::Device>>,
+        kind: MediaDeviceKind,
+        devices: &mut Vec<MediaDeviceInfo>,
+    ) {
+        use cpal::traits::DeviceTrait;
+
         if let Some(iterated) = iterated {
             for device in iterated {
                 match device.name() {
@@ -138,9 +146,9 @@ fn enumerate_audio_with_host() -> Option<Vec<MediaDeviceInfo>> {
                 }
             }
         }
-    };
-    collect(inputs.ok(), MediaDeviceKind::AudioInput);
-    collect(outputs.ok(), MediaDeviceKind::AudioOutput);
+    }
+    collect(inputs.ok(), MediaDeviceKind::AudioInput, &mut devices);
+    collect(outputs.ok(), MediaDeviceKind::AudioOutput, &mut devices);
     Some(devices)
 }
 
