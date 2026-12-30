@@ -398,7 +398,15 @@ fn the_decision_follows_the_table() {
 
 #[test]
 fn every_ipv4_range_starts_and_ends_where_both_statements_say() {
-    for address in table::ipv4_boundaries() {
+    // Fourteen ranges, five addresses each: the one before, the first, one in
+    // the middle, the last and the one after.
+    let boundaries: Vec<Ipv4Addr> = table::ipv4_boundaries().collect();
+    assert_eq!(boundaries.len(), 70);
+    assert!(boundaries.contains(&Ipv4Addr::new(9, 255, 255, 255)));
+    assert!(boundaries.contains(&Ipv4Addr::new(10, 127, 255, 255)));
+    assert!(boundaries.contains(&Ipv4Addr::new(11, 0, 0, 0)));
+
+    for address in boundaries {
         assert_eq!(
             is_blocked_address(IpAddr::V4(address)),
             table::ipv4(address.octets()),
