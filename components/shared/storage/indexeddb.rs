@@ -139,8 +139,16 @@ impl PartialOrd for IndexedDBKeyType {
             // Step 11 skipped
             // TODO: Likely a tiny bit wrong (use js number comparison)
             (IndexedDBKeyType::Number(a), IndexedDBKeyType::Number(b)) => a.partial_cmp(b),
-            // TODO: Likely a tiny bit wrong (use js string comparison)
-            (IndexedDBKeyType::String(a), IndexedDBKeyType::String(b)) => a.partial_cmp(b),
+            // A JavaScript string is a row of UTF-16 code units, and string keys
+            // are ordered by that row. It is not the order of the UTF-8 bytes of
+            // a Rust string: a character beyond the Basic Multilingual Plane is
+            // written with a high surrogate, D800..DBFF, which comes before
+            // E000..FFFF, while its UTF-8 bytes start with F0..F4 and come after
+            // those of EE and EF. So U+10000 sorts before U+E000, and comparing
+            // the bytes says the opposite.
+            (IndexedDBKeyType::String(a), IndexedDBKeyType::String(b)) => {
+                Some(a.encode_utf16().cmp(b.encode_utf16()))
+            },
             // TODO: Likely a little wrong (use js binary comparison)
             (IndexedDBKeyType::Binary(a), IndexedDBKeyType::Binary(b)) => a.partial_cmp(b),
             (IndexedDBKeyType::Date(a), IndexedDBKeyType::Date(b)) => a.partial_cmp(b),

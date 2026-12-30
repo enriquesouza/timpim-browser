@@ -24,5 +24,8 @@ servo-url = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
 vedro-types = { workspace = true, features = ["serde"] }
 
+[dev-dependencies]
+quickcheck = { workspace = true }
+
 [lints]
 workspace = true

@@ -17,6 +17,9 @@ pub mod connection;
 pub mod indexeddb;
 pub mod webstorage_thread;
 
+#[cfg(test)]
+mod indexeddb_key_properties;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct StorageThreads {
     client_storage_thread: GenericSender<ClientStorageThreadMessage>,
