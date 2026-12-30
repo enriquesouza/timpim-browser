@@ -201,6 +201,7 @@ class MachCommands(CommandBase):
             "servo-devtools",
             "servo-fonts",
             "servo-hyper-serde",
+            "servo-lan-guard",
             "servo-layout",
             "servo-layout-api",
             "servo",

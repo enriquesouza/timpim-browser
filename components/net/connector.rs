@@ -7,7 +7,6 @@ use std::cell::RefCell;
 use std::collections::hash_map::HashMap;
 use std::convert::TryFrom;
 use std::error::Error;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -26,6 +25,7 @@ use hyper_util::client::legacy::connect::{
     Connected, Connection, HttpConnector as HyperHttpConnector,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
+use lan_guard::is_blocked_address;
 use log::warn;
 use net_traits::ConnectionTimingInfo;
 use parking_lot::Mutex;
@@ -49,90 +49,16 @@ pub const ALPN_H2: &str = "h2";
 
 const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 64 * 1024;
 
-/// Fork: post-DNS SSRF / Local Network Access guard — a port of Lightpanda's
-/// `network::IpFilter` (see `lightpanda-browser/src/network/IpFilter.zig`).
-///
-/// Applied in [`ServoHttpConnector::call`] at the TCP connection point, after DNS
-/// resolution and before the TLS handshake, so that web content cannot connect to
-/// loopback, private, link-local, unique-local, multicast, and other reserved IP
-/// ranges (where routers, intranet services, or cloud metadata endpoints live).
-pub struct IpFilter;
-
-impl IpFilter {
-    /// Check whether the given address falls into a local, private, or reserved
-    /// range that web content must not connect to.
-    pub fn is_blocked(addr: IpAddr) -> bool {
-        match addr {
-            IpAddr::V4(v4_addr) => Self::is_blocked_v4(v4_addr),
-            IpAddr::V6(v6_addr) => {
-                // Classify IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) by their
-                // embedded IPv4 address, so they cannot bypass the IPv4 rules.
-                if let Some(v4_addr) = v6_addr.to_ipv4_mapped() {
-                    return Self::is_blocked_v4(v4_addr);
-                }
-                Self::is_blocked_v6(v6_addr)
-            },
-        }
-    }
-
-    fn is_blocked_v4(addr: Ipv4Addr) -> bool {
-        let octets = addr.octets();
-        addr.is_loopback() ||
-            // RFC 1918 private ranges: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16.
-            addr.is_private() ||
-            // 169.254.0.0/16, where cloud metadata endpoints also live.
-            addr.is_link_local() ||
-            // 0.0.0.0/8 "this network", including the unspecified address.
-            octets[0] == 0 ||
-            // Shared address space (RFC 6598, CGNAT): 100.64.0.0/10.
-            (octets[0] == 100 && (octets[1] & 0xC0) == 64) ||
-            // IETF protocol assignments (RFC 6890): 192.0.0.0/24.
-            (octets[0] == 192 && octets[1] == 0 && octets[2] == 0) ||
-            // Benchmarking (RFC 2544): 198.18.0.0/15.
-            (octets[0] == 198 && (octets[1] & 0xFE) == 18) ||
-            // Multicast: 224.0.0.0/4.
-            addr.is_multicast() ||
-            // Reserved, including 255.255.255.255 broadcast: 240.0.0.0/4.
-            // (std `is_reserved` is unstable; manual bit test is stable.)
-            (octets[0] & 0xF0) == 240 ||
-            // Documentation ranges (RFC 5737): TEST-NET-1/2/3.
-            addr.is_documentation()
-    }
-
-    fn is_blocked_v6(addr: Ipv6Addr) -> bool {
-        let segments = addr.segments();
-        addr.is_unspecified() ||
-            // ::1 loopback.
-            addr.is_loopback() ||
-            // Link-local: fe80::/10. (std `is_unicast_link_local` is unstable;
-            // manual bit test is stable.)
-            (segments[0] & 0xffc0) == 0xfe80 ||
-            // Multicast: ff00::/8.
-            addr.is_multicast() ||
-            // Unique-local addresses (RFC 4193): fc00::/7.
-            (segments[0] & 0xfe) == 0xfc ||
-            // Site-local addresses (deprecated by RFC 3879): fec0::/10.
-            (segments[0] & 0xffc0) == 0xfec0 ||
-            // Documentation range (RFC 3849): 2001:db8::/32.
-            (segments[0] == 0x2001 && segments[1] == 0x0db8) ||
-            // Local-use NAT64 (RFC 8215): 64:ff9b:1::/48. Blocked entirely, since the
-            // offset of the embedded IPv4 address depends on the network's prefix
-            // length (RFC 6052).
-            (segments[0] == 0x0064 && segments[1] == 0xff9b && segments[2] == 0x0001) ||
-            // Well-known NAT64 prefix (RFC 6052): 64:ff9b::/96. Traffic is delivered
-            // to the embedded IPv4 address, so classify by that address.
-            (segments[0] == 0x0064 &&
-                segments[1] == 0xff9b &&
-                segments[2] == 0 &&
-                segments[3] == 0 &&
-                Self::is_blocked_v4(Ipv4Addr::new(
-                    (segments[4] >> 8) as u8,
-                    segments[4] as u8,
-                    (segments[5] >> 8) as u8,
-                    segments[5] as u8,
-                )))
-    }
-}
+// Fork (LNA/SSRF guard): the address rules — which addresses count as local,
+// private or reserved — live in the `lan_guard` crate, together with the
+// decision of who may reach them. They are kept free of the rest of the engine
+// so that they can be tested with generated inputs, fuzzed, mutated and proven.
+// A port of Lightpanda's `network::IpFilter`
+// (see `lightpanda-browser/src/network/IpFilter.zig`). Applied in
+// [`ServoHttpConnector::call`] at the TCP connection point, after DNS resolution
+// and before the TLS handshake, so that web content cannot connect to loopback,
+// private, link-local, unique-local, multicast, and other reserved IP ranges
+// (where routers, intranet services, or cloud metadata endpoints live).
 
 #[derive(Clone)]
 pub struct ServoHttpConnector {
@@ -224,7 +150,8 @@ impl Service<Destination> for ServoHttpConnector {
 }
 
 /// Fork (LNA/SSRF guard): verify that the address of an established TCP stream is
-/// not a local, private, or reserved address (see [`IpFilter`]). Fails closed: an
+/// not a local, private, or reserved address (`lan_guard::is_blocked_address`).
+/// Fails closed: an
 /// undeterminable peer address is treated as blocked, mirroring Lightpanda's
 /// handling of unknown socket families.
 fn verify_peer_address_is_public(stream: &TcpStream) -> Result<(), BoxError> {
@@ -242,7 +169,7 @@ fn verify_peer_address_is_public(stream: &TcpStream) -> Result<(), BoxError> {
         },
     };
 
-    if IpFilter::is_blocked(peer_addr.ip()) {
+    if is_blocked_address(peer_addr.ip()) {
         warn!(
             "(LNA/SSRF guard) Blocking connection to local, private, or reserved address: {peer_addr}"
         );
@@ -899,92 +826,4 @@ pub fn create_http_client_with_local_access(
         // without bound.
         .pool_max_idle_per_host(6)
         .build(InstrumentedConnector::from(connector))
-}
-
-#[cfg(test)]
-mod ip_filter_tests {
-    use std::net::IpAddr;
-
-    use super::IpFilter;
-
-    fn blocked(addr: &str) -> bool {
-        IpFilter::is_blocked(addr.parse::<IpAddr>().expect("test address should parse"))
-    }
-
-    #[test]
-    fn ipv4_blocked_ranges() {
-        // Loopback.
-        assert!(blocked("127.0.0.1"));
-        assert!(blocked("127.255.255.255"));
-        assert!(!blocked("128.0.0.1"));
-        // "This network" (including the unspecified address).
-        assert!(blocked("0.0.0.0"));
-        assert!(blocked("0.1.2.3"));
-        // RFC 1918.
-        assert!(blocked("10.0.0.1"));
-        // 172.16.0.0/12 boundary.
-        assert!(!blocked("172.15.255.255"));
-        assert!(blocked("172.16.0.0"));
-        assert!(blocked("172.31.255.255"));
-        assert!(!blocked("172.32.0.0"));
-        assert!(blocked("192.168.1.1"));
-        assert!(!blocked("192.169.0.0"));
-        // Link-local, which includes cloud metadata endpoints.
-        assert!(blocked("169.254.1.1"));
-        assert!(blocked("169.254.169.254"));
-        assert!(!blocked("169.255.0.0"));
-        // Shared address space (RFC 6598).
-        assert!(!blocked("100.63.255.255"));
-        assert!(blocked("100.64.0.0"));
-        assert!(blocked("100.127.255.255"));
-        assert!(!blocked("100.128.0.0"));
-        // IETF protocol assignments and benchmarking.
-        assert!(blocked("192.0.0.170"));
-        assert!(!blocked("192.0.1.0"));
-        assert!(blocked("198.18.0.0"));
-        assert!(blocked("198.19.255.255"));
-        assert!(!blocked("198.20.0.0"));
-        // Multicast and reserved, including broadcast.
-        assert!(blocked("224.0.0.1"));
-        assert!(blocked("255.255.255.255"));
-        assert!(!blocked("223.255.255.255"));
-        // Documentation ranges (TEST-NET-1/2/3).
-        assert!(blocked("192.0.2.1"));
-        assert!(blocked("198.51.100.1"));
-        assert!(blocked("203.0.113.1"));
-        // Public addresses must not be blocked.
-        assert!(!blocked("8.8.8.8"));
-        assert!(!blocked("1.1.1.1"));
-    }
-
-    #[test]
-    fn ipv6_blocked_ranges() {
-        assert!(blocked("::")); // Unspecified.
-        assert!(blocked("::1")); // Loopback.
-        assert!(blocked("fe80::1")); // Link-local.
-        assert!(blocked("febf::1")); // Link-local upper boundary.
-        assert!(!blocked("fb00::1"));
-        assert!(!blocked("fe00::1")); // Not link-local (fe80::/10 only).
-        assert!(blocked("fec0::1")); // Site-local (deprecated).
-        assert!(blocked("fc00::1")); // Unique-local.
-        assert!(blocked("fd00::1")); // Unique-local (fc00::/7).
-        assert!(blocked("ff01::1")); // Multicast.
-        assert!(blocked("2001:db8::1")); // Documentation.
-        assert!(blocked("64:ff9b:1::1")); // Local-use NAT64.
-        assert!(!blocked("64:ff9b:2::1"));
-        // Well-known NAT64 carrying a private IPv4 address.
-        assert!(blocked("64:ff9b::a00:1")); // 10.0.0.1.
-        assert!(!blocked("64:ff9b::808:808")); // 8.8.8.8.
-        // Public addresses must not be blocked.
-        assert!(!blocked("2606:4700::1111"));
-        assert!(!blocked("2620:0:ccc::2"));
-    }
-
-    #[test]
-    fn ipv4_mapped_ipv6_cannot_bypass() {
-        assert!(blocked("::ffff:127.0.0.1")); // Loopback.
-        assert!(blocked("::ffff:10.0.0.1")); // RFC 1918.
-        assert!(blocked("::ffff:169.254.169.254")); // Cloud metadata.
-        assert!(!blocked("::ffff:8.8.8.8")); // Public.
-    }
 }

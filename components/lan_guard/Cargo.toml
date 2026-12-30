@@ -1,0 +1,26 @@
+[package]
+name = "servo-lan-guard"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description.workspace = true
+
+[lib]
+name = "lan_guard"
+
+[features]
+# The crate's rules stated a second time, as ranges of bytes, for the fuzz
+# targets and the Kani harnesses, which live outside this workspace.
+rules-table = []
+
+# The crate itself depends on nothing but `std`; the properties that compare it
+# against its own second statement are tests.
+[dev-dependencies]
+quickcheck = { workspace = true }
+
+[lints]
+workspace = true

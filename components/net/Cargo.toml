@@ -51,6 +51,7 @@ imsz = { workspace = true }
 ipc-channel = { workspace = true }
 itertools = { workspace = true }
 jiff = { workspace = true }
+lan_guard = { workspace = true }
 log = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
