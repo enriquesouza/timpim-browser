@@ -759,7 +759,9 @@ impl Preferences {
             layout_parallelism_job_count_minimum: 4,
             layout_parallelism_job_size_minimum: 16,
             mathml_core_enabled: false,
-            media_avfoundation_capture_enabled: true,
+            // Off until the AVFoundation path is compile- and
+            // device-verified on a Mac; flip the pref to try it.
+            media_avfoundation_capture_enabled: false,
             media_glvideo_enabled: false,
             media_hardware_video_decoding_enabled: true,
             media_rust_audio_decoder_enabled: true,
