@@ -12,7 +12,10 @@ members = [
     "tests/unit/*",
 ]
 default-members = ["ports/servoshell"]
-exclude = [".cargo", "support/crown"]
+# Fork (alugue-main): `third_party/stylo` is excluded because it is a workspace
+# of its own (its crates inherit from their own `[workspace.dependencies]`), and
+# a package inside this directory would otherwise inherit from this manifest.
+exclude = [".cargo", "support/crown", "third_party/stylo"]
 
 [workspace.package]
 version = "0.9.0"
@@ -533,3 +536,18 @@ usvg = { path = "third_party/usvg" }
 #
 # [patch."https://github.com/servo/<repository>"]
 # <crate> = { path = "/path/to/local/checkout" }
+
+# Fork (alugue-main): Stylo at the revision pinned above (6eb34ea), vendored
+# under third_party/stylo. One change so far: the `-webkit-line-clamp` shorthand
+# is offered to the servo engine too, behind the same preference as the
+# `line-clamp` longhand (style/properties/shorthands.toml). Every crate of that
+# repository that Servo uses is patched, so that all of them come from one copy.
+[patch."https://github.com/servo/stylo"]
+selectors = { path = "third_party/stylo/selectors" }
+servo_arc = { path = "third_party/stylo/servo_arc" }
+stylo = { path = "third_party/stylo/style" }
+stylo_atoms = { path = "third_party/stylo/stylo_atoms" }
+stylo_dom = { path = "third_party/stylo/stylo_dom" }
+stylo_malloc_size_of = { path = "third_party/stylo/malloc_size_of" }
+stylo_static_prefs = { path = "third_party/stylo/stylo_static_prefs" }
+stylo_traits = { path = "third_party/stylo/style_traits" }
