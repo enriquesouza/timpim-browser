@@ -83,4 +83,4 @@ fn count_running_threads() -> Option<u32> {
 
 #[unsafe(link_section = "__TEXT,__info_plist")]
 #[unsafe(no_mangle)]
-pub static INFO_PLIST: [u8; 1184] = *include_bytes!("Info.plist");
+pub static INFO_PLIST: [u8; 1456] = *include_bytes!("Info.plist");

@@ -81,7 +81,7 @@ const AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
 #[link(name = "CoreFoundation", kind = "framework")]
 #[link(name = "CoreMedia", kind = "framework")]
 #[link(name = "CoreVideo", kind = "framework")]
-extern "C" {}
+unsafe extern "C" {}
 
 /// `CMTime` (`CoreMedia/CMTime.h`).
 #[repr(C)]
@@ -142,7 +142,7 @@ struct AudioStreamBasicDescription {
     reserved: u32,
 }
 
-extern "C" {
+unsafe extern "C" {
     // CoreMedia `CMSampleBuffer` accessors. The sample buffer is an
     // opaque `CFType`; it is only valid for the duration of the
     // delegate callback, which is why every buffer is copied out.
