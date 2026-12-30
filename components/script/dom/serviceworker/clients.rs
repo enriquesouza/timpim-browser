@@ -10,12 +10,14 @@ use script_bindings::str::USVString;
 use servo_base::generic_channel::{GenericCallback, GenericSend, GenericSender};
 use servo_base::id::ServiceWorkerId;
 use servo_constellation_traits::{
-    OpenWindowResult, ServiceWorkerClientFrameType, ServiceWorkerClientInfo, ServiceWorkerMsg,
+    OpenWindowResult, ServiceWorkerClientFrameType, ServiceWorkerClientInfo,
+    ServiceWorkerClientType, ServiceWorkerMsg,
 };
 use servo_url::ServoUrl;
 
-use crate::dom::bindings::codegen::Bindings::ClientBinding::FrameType;
+use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientType, FrameType};
 use crate::dom::bindings::codegen::Bindings::ClientsBinding::ClientsMethods;
+use crate::dom::bindings::codegen::GenericBindings::ClientsBinding::ClientQueryOptions;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
@@ -65,6 +67,48 @@ impl Clients {
         )
     }
 
+    /// Create the `Client` (or `WindowClient`) object for one
+    /// enumerated client snapshot. The object returned is a new
+    /// instance on every call. Window clients get a `WindowClient`;
+    /// worker clients are the only ones whose frame type is "none"
+    /// (<https://w3c.github.io/ServiceWorker/#get-frame-type>).
+    /// Note: `visibilityState` and `focused` are not in this base's
+    /// WebIDL or in `ServiceWorkerClientInfo` yet.
+    fn make_client(
+        &self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        info: ServiceWorkerClientInfo,
+    ) -> DomRoot<Client> {
+        let frame_type = match info.frame_type {
+            ServiceWorkerClientFrameType::Auxiliary => FrameType::Auxiliary,
+            ServiceWorkerClientFrameType::TopLevel => FrameType::Top_level,
+            ServiceWorkerClientFrameType::Nested => FrameType::Nested,
+            ServiceWorkerClientFrameType::None => FrameType::None,
+        };
+        match frame_type {
+            FrameType::None => Client::new(
+                cx,
+                global,
+                self.swmanager_sender.clone(),
+                info.url,
+                frame_type,
+                self.worker_id,
+                info.id.into(),
+                ClientType::Worker,
+            ),
+            _ => DomRoot::upcast(WindowClient::new(
+                cx,
+                global,
+                self.swmanager_sender.clone(),
+                info.url,
+                frame_type,
+                self.worker_id,
+                info.id.into(),
+            )),
+        }
+    }
+
     /// Continuation of the parallel steps of
     /// <https://w3c.github.io/ServiceWorker/#clients-get>, resolving the
     /// promise of the one `get()` call this response belongs to.
@@ -87,45 +131,31 @@ impl Clients {
         let global = promise.global();
         let mut realm = enter_auto_realm(cx, &*global);
         let cx = &mut realm.current_realm();
-        let frame_type = match info.frame_type {
-            ServiceWorkerClientFrameType::Auxiliary => FrameType::Auxiliary,
-            ServiceWorkerClientFrameType::TopLevel => FrameType::Top_level,
-            ServiceWorkerClientFrameType::Nested => FrameType::Nested,
-            ServiceWorkerClientFrameType::None => FrameType::None,
-        };
-        // The object returned is a new instance on every call. Per
-        // Resolve Get Client Promise, window clients resolve with a
-        // `WindowClient`; worker clients are the only ones whose frame
-        // type is "none" (<https://w3c.github.io/ServiceWorker/#get-frame-type>),
-        // which is what `ServiceWorkerClientInfo` already carries.
-        // Note: `visibilityState`, `focused` and `type` are not in this
-        // base's WebIDL or in `ServiceWorkerClientInfo` yet.
-        match frame_type {
-            FrameType::None => {
-                let client = Client::new(
-                    cx,
-                    &global,
-                    self.swmanager_sender.clone(),
-                    info.url,
-                    frame_type,
-                    self.worker_id,
-                    info.id.into(),
-                );
-                promise.resolve_native(cx, &*client);
-            },
-            _ => {
-                let client = WindowClient::new(
-                    cx,
-                    &global,
-                    self.swmanager_sender.clone(),
-                    info.url,
-                    frame_type,
-                    self.worker_id,
-                    info.id.into(),
-                );
-                promise.resolve_native(cx, &*client);
-            },
-        }
+        let client = self.make_client(cx, &global, info);
+        promise.resolve_native(cx, &*client);
+    }
+
+    /// Continuation of the parallel steps of
+    /// <https://w3c.github.io/ServiceWorker/#dom-clients-matchall>,
+    /// resolving the promise of the one `matchAll()` call this response
+    /// belongs to with the enumerated clients.
+    fn resolve_match_all_promise(
+        &self,
+        cx: &mut JSContext,
+        promise: RootedPromise,
+        client_infos: Vec<ServiceWorkerClientInfo>,
+    ) {
+        let global = promise.global();
+        let mut realm = enter_auto_realm(cx, &*global);
+        let cx = &mut realm.current_realm();
+        // Note: the spec orders window clients by most-recent focus;
+        // the constellation does not track focus order, so clients are
+        // resolved in pipeline enumeration order.
+        let clients: Vec<DomRoot<Client>> = client_infos
+            .into_iter()
+            .map(|info| self.make_client(cx, &global, info))
+            .collect();
+        promise.resolve_native(cx, &clients);
     }
 }
 
@@ -185,6 +215,67 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
         {
             warn!("Failed to send GetClient to the service worker manager.");
             promise.resolve_native(cx, &());
+            return promise;
+        }
+        // Step 3: Return promise.
+        promise
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-clients-matchall>
+    fn MatchAll(&self, cx: &mut JSContext, options: &ClientQueryOptions) -> RootedPromise {
+        // Step 1: Let promise be a new promise.
+        let global = self.global();
+        let promise = Promise::new(cx, &global);
+        // Step 2: Run the following steps in parallel: invoke Get the
+        // Clients with this service worker's registration and options
+        // (performed by the service worker manager and constellation).
+        // The per-request callback captures this call's own promise, as
+        // in `Get`, so out-of-order replies cannot resolve each other.
+        let mut trusted_promise: Option<TrustedPromise> = Some(TrustedPromise::new(&promise));
+        let response_listener = Trusted::new(self);
+        let task_source = global
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        let callback = GenericCallback::new(move |message| {
+            let Some(trusted_promise) = trusted_promise.take() else {
+                return error!("Callback for Clients.matchAll called twice.");
+            };
+            let response_listener = response_listener.clone();
+            // A callback failure resolves with the empty list: the
+            // worker simply appears to have no clients.
+            let client_infos = match message {
+                Ok(inner) => inner,
+                Err(err) => {
+                    error!("Error in Clients.matchAll callback {:?}.", err);
+                    Vec::new()
+                },
+            };
+            task_source.queue(task!(resolve_match_all_clients_promise: move |cx| {
+                let promise = trusted_promise.root(cx);
+                let clients = response_listener.root();
+                clients.resolve_match_all_promise(cx, promise, client_infos)
+            }));
+        })
+        .expect("Could not create Clients.matchAll callback");
+        let client_type = match options.type_ {
+            ClientType::Window => ServiceWorkerClientType::Window,
+            ClientType::Worker => ServiceWorkerClientType::Worker,
+            ClientType::Sharedworker => ServiceWorkerClientType::SharedWorker,
+            ClientType::All => ServiceWorkerClientType::All,
+        };
+        if self
+            .swmanager_sender
+            .send(ServiceWorkerMsg::MatchAllClients {
+                worker_id: self.worker_id,
+                include_uncontrolled: options.includeUncontrolled,
+                client_type,
+                callback,
+            })
+            .is_err()
+        {
+            warn!("Failed to send MatchAllClients to the service worker manager.");
+            promise.resolve_native(cx, &Vec::<DomRoot<Client>>::new());
             return promise;
         }
         // Step 3: Return promise.

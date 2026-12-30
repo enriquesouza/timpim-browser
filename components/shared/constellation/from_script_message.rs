@@ -160,6 +160,20 @@ pub enum ServiceWorkerManagerMsg {
         /// Where to send the matching client, if any.
         callback: GenericCallback<Option<ServiceWorkerClientInfo>>,
     },
+    /// <https://w3c.github.io/ServiceWorker/#get-the-clients>
+    MatchAllClients {
+        /// The registration of the requesting service worker; only
+        /// its clients (plus same-origin uncontrolled ones when
+        /// requested) may be returned.
+        registration: ServiceWorkerRegistrationInfo,
+        /// Whether clients not controlled by the requesting worker
+        /// are included.
+        include_uncontrolled: bool,
+        /// The kind of clients to include.
+        client_type: ServiceWorkerClientType,
+        /// Where to send the matching clients.
+        callback: GenericCallback<Vec<ServiceWorkerClientInfo>>,
+    },
 }
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-state>
@@ -469,6 +483,18 @@ pub enum ServiceWorkerMsg {
         /// Where to send the matching client, if any.
         callback: GenericCallback<Option<ServiceWorkerClientInfo>>,
     },
+    /// <https://w3c.github.io/ServiceWorker/#get-the-clients>
+    MatchAllClients {
+        /// The identity of the service worker asking for its clients.
+        worker_id: ServiceWorkerId,
+        /// Whether clients not controlled by the requesting worker
+        /// are included.
+        include_uncontrolled: bool,
+        /// The kind of clients to include.
+        client_type: ServiceWorkerClientType,
+        /// Where to send the matching clients.
+        callback: GenericCallback<Vec<ServiceWorkerClientInfo>>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
@@ -540,8 +566,21 @@ pub enum ServiceWorkerClientFrameType {
     None,
 }
 
-/// A snapshot of a service worker client, as returned to a
-/// `Clients.get()` request by the constellation.
+/// <https://w3c.github.io/ServiceWorker/#dom-clientqueryoptions-type>
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum ServiceWorkerClientType {
+    /// "window".
+    Window,
+    /// "worker".
+    Worker,
+    /// "sharedworker".
+    SharedWorker,
+    /// "all".
+    All,
+}
+
+/// A snapshot of a service worker client, as returned to `Clients`
+/// requests by the constellation.
 /// <https://w3c.github.io/ServiceWorker/#service-worker-client>
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ServiceWorkerClientInfo {

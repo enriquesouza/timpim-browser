@@ -832,6 +832,66 @@ impl ServiceWorkerManager {
                     warn!("Failed to send GetClient result to service worker.");
                 }
             },
+            ServiceWorkerMsg::MatchAllClients {
+                worker_id,
+                include_uncontrolled,
+                client_type,
+                callback,
+            } => {
+                // <https://w3c.github.io/ServiceWorker/#get-the-clients>:
+                // any worker of the registration (installing, waiting or
+                // active) may enumerate its clients, as in `OpenWindow`
+                // below; anything else resolves with the empty list
+                // instead of hanging.
+                let registration_info =
+                    self.registrations.iter().find_map(|(scope, registration)| {
+                        let requesting = [
+                            registration.installing_worker.as_ref(),
+                            registration.waiting_worker.as_ref(),
+                            registration.active_worker.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find(|worker| worker.id == worker_id)?;
+                        Some(ServiceWorkerRegistrationInfo {
+                            scope_url: scope.clone(),
+                            script_url: requesting.script_url.clone(),
+                            storage_key: scope.origin(),
+                            id: registration.id,
+                            installing_worker: registration
+                                .installing_worker
+                                .as_ref()
+                                .map(|worker| worker.id),
+                            waiting_worker: registration
+                                .waiting_worker
+                                .as_ref()
+                                .map(|worker| worker.id),
+                            active_worker: registration
+                                .active_worker
+                                .as_ref()
+                                .map(|worker| worker.id),
+                        })
+                    });
+                if let Some(registration) = registration_info {
+                    if self
+                        .constellation_sender
+                        .send(ServiceWorkerManagerMsg::MatchAllClients {
+                            registration,
+                            include_uncontrolled,
+                            client_type,
+                            callback: callback.clone(),
+                        })
+                        .is_err()
+                    {
+                        error!("Failed to send MatchAllClients message to constellation.");
+                        if callback.send(Vec::new()).is_err() {
+                            warn!("Failed to send MatchAllClients result to service worker.");
+                        }
+                    }
+                } else if callback.send(Vec::new()).is_err() {
+                    warn!("Failed to send MatchAllClients result to service worker.");
+                }
+            },
             ServiceWorkerMsg::OpenWindow {
                 worker_id,
                 url,

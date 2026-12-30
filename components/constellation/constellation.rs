@@ -171,6 +171,7 @@ use servo_constellation_traits::{
     PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
     ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
     ServiceWorkerAlgorithm, ServiceWorkerClientFrameType, ServiceWorkerClientInfo,
+    ServiceWorkerClientType,
     ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
     SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
@@ -1363,6 +1364,25 @@ where
         warn!("Component hang alert: {:?}", message);
     }
 
+    /// Snapshot one pipeline as a service worker client.
+    /// <https://w3c.github.io/ServiceWorker/#get-frame-type>
+    fn service_worker_client_info(&self, pipeline: &Pipeline) -> ServiceWorkerClientInfo {
+        let frame_type = if self.pipelines.values().any(|parent| {
+            parent.children.contains(&pipeline.browsing_context_id)
+        }) {
+            ServiceWorkerClientFrameType::Nested
+        } else if pipeline.opener.is_some() {
+            ServiceWorkerClientFrameType::Auxiliary
+        } else {
+            ServiceWorkerClientFrameType::TopLevel
+        };
+        ServiceWorkerClientInfo {
+            id: format!("{}", pipeline.id),
+            url: pipeline.url.clone(),
+            frame_type,
+        }
+    }
+
     fn handle_request_from_service_worker_manager(&mut self, message: ServiceWorkerManagerMsg) {
         match message {
             ServiceWorkerManagerMsg::UpdateWorkerState {
@@ -1531,25 +1551,47 @@ where
                         pipeline.url.origin() == storage_key &&
                             format!("{}", pipeline.id) == id
                     })
-                    .map(|pipeline| {
-                        // <https://w3c.github.io/ServiceWorker/#get-frame-type>
-                        let frame_type = if self.pipelines.values().any(|parent| {
-                            parent.children.contains(&pipeline.browsing_context_id)
-                        }) {
-                            ServiceWorkerClientFrameType::Nested
-                        } else if pipeline.opener.is_some() {
-                            ServiceWorkerClientFrameType::Auxiliary
-                        } else {
-                            ServiceWorkerClientFrameType::TopLevel
-                        };
-                        ServiceWorkerClientInfo {
-                            id: format!("{}", pipeline.id),
-                            url: pipeline.url.clone(),
-                            frame_type,
-                        }
-                    });
+                    .map(|pipeline| self.service_worker_client_info(pipeline));
                 if callback.send(client_info).is_err() {
                     warn!("Failed to send GetClient result to service worker.");
+                }
+            },
+            ServiceWorkerManagerMsg::MatchAllClients {
+                registration,
+                include_uncontrolled,
+                client_type,
+                callback,
+            } => {
+                // <https://w3c.github.io/ServiceWorker/#get-the-clients>:
+                // enumerate clients of the requesting worker's
+                // registration. Only window clients exist as pipelines;
+                // worker and sharedworker clients are not modelled yet,
+                // so those types honestly match nothing. "Controlled"
+                // is approximated by the scope origin + path-prefix
+                // filter used by `ClaimClients` and `GetClient`, since
+                // the constellation does not record which registration
+                // controls each pipeline.
+                let clients = if matches!(
+                    client_type,
+                    ServiceWorkerClientType::Worker | ServiceWorkerClientType::SharedWorker
+                ) {
+                    Vec::new()
+                } else {
+                    self.pipelines
+                        .values()
+                        .filter(|pipeline| {
+                            pipeline.url.origin() == registration.scope_url.origin() &&
+                                (include_uncontrolled ||
+                                    pipeline
+                                        .url
+                                        .path()
+                                        .starts_with(registration.scope_url.path()))
+                        })
+                        .map(|pipeline| self.service_worker_client_info(pipeline))
+                        .collect()
+                };
+                if callback.send(clients).is_err() {
+                    warn!("Failed to send MatchAllClients result to service worker.");
                 }
             },
             ServiceWorkerManagerMsg::OpenWindow {

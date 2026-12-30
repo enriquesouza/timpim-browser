@@ -13,7 +13,7 @@ use servo_base::id::ServiceWorkerId;
 use servo_constellation_traits::ServiceWorkerMsg;
 use servo_url::ServoUrl;
 
-use crate::dom::bindings::codegen::Bindings::ClientBinding::FrameType;
+use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientType, FrameType};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::client::Client;
@@ -34,7 +34,14 @@ impl WindowClient {
         id: DOMString,
     ) -> WindowClient {
         WindowClient {
-            client: Client::new_inherited(swmanager_sender, url, frame_type, worker_id, id),
+            client: Client::new_inherited(
+                swmanager_sender,
+                url,
+                frame_type,
+                worker_id,
+                id,
+                ClientType::Window,
+            ),
         }
     }
 

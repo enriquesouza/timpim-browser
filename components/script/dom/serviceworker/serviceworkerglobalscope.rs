@@ -44,7 +44,7 @@ use style::thread_state::{self, ThreadState};
 
 use crate::dom::abstractworker::WorkerScriptMsg;
 use crate::dom::abstractworkerglobalscope::{WorkerEventLoopMethods, run_worker_event_loop};
-use crate::dom::bindings::codegen::Bindings::ClientBinding::FrameType;
+use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientType, FrameType};
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding;
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding::ServiceWorkerGlobalScopeMethods;
 use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
@@ -707,6 +707,9 @@ impl ServiceWorkerGlobalScope {
                     FrameType::None,
                     self.worker_id,
                     format!("{}", msg.pipeline_id).into(),
+                    // The source of a message to a service worker is a
+                    // window client in every case modelled today.
+                    ClientType::Window,
                 );
                 if let Ok(ports) =
                     structuredclone::read(cx, scope.upcast(), *msg.data, message.handle_mut())

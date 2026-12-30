@@ -9,6 +9,7 @@ interface Client {
   readonly attribute USVString url;
   readonly attribute FrameType frameType;
   readonly attribute DOMString id;
+  readonly attribute ClientType type;
   [Throws] undefined postMessage(any message, sequence<object> transfer);
   [Throws] undefined postMessage(any message, optional StructuredSerializeOptions options = {});
 };
@@ -18,4 +19,11 @@ enum FrameType {
   "top-level",
   "nested",
   "none"
+};
+
+enum ClientType {
+  "window",
+  "worker",
+  "sharedworker",
+  "all"
 };

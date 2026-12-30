@@ -14,7 +14,7 @@ use servo_base::id::ServiceWorkerId;
 use servo_constellation_traits::ServiceWorkerMsg;
 use servo_url::ServoUrl;
 
-use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientMethods, FrameType};
+use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientMethods, ClientType, FrameType};
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::reflector::DomGlobal;
@@ -44,6 +44,9 @@ pub(crate) struct Client {
     /// The client's own opaque id (the `Display` form of its `PipelineId`),
     /// not the id of the service worker that obtained this object.
     id: DOMString,
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-client-type>
+    client_type: ClientType,
 }
 
 impl Client {
@@ -53,6 +56,7 @@ impl Client {
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
         id: DOMString,
+        client_type: ClientType,
     ) -> Client {
         Client {
             reflector_: Reflector::new(),
@@ -61,6 +65,7 @@ impl Client {
             frame_type,
             worker_id,
             id,
+            client_type,
         }
     }
 
@@ -72,6 +77,7 @@ impl Client {
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
         id: DOMString,
+        client_type: ClientType,
     ) -> DomRoot<Client> {
         reflect_dom_object(
             cx,
@@ -81,6 +87,7 @@ impl Client {
                 frame_type,
                 worker_id,
                 id,
+                client_type,
             )),
             global,
         )
@@ -157,5 +164,10 @@ impl ClientMethods<crate::DomTypeHolder> for Client {
     /// <https://w3c.github.io/ServiceWorker/#client-id>
     fn Id(&self) -> DOMString {
         self.id.clone()
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-client-type>
+    fn Type(&self) -> ClientType {
+        self.client_type
     }
 }
