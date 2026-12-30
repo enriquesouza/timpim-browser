@@ -11,6 +11,8 @@ mod datachannel;
 mod device_monitor;
 mod device_monitor_rust;
 pub mod media_capture;
+#[cfg(target_os = "macos")]
+pub mod media_capture_avfoundation;
 pub mod media_stream;
 mod media_stream_source;
 mod mse;
@@ -279,6 +281,18 @@ impl Backend for GStreamerBackend {
             // XXXManishearth we should caps filter this
             return Some(self.create_audiostream());
         }
+        // Fork (timpim): try AVFoundation first on macOS; it ignores
+        // constraints in v1 and returns `None` on any failure, in
+        // which case the GStreamer path below runs with `set` intact
+        // and capture behaves exactly as before.
+        #[cfg(target_os = "macos")]
+        if servo_config::pref!(media_avfoundation_capture_enabled) {
+            if let Some(id) =
+                media_capture_avfoundation::create_audioinput_stream_unconstrained()
+            {
+                return Some(id);
+            }
+        }
         media_capture::create_audioinput_stream(set)
     }
 
@@ -286,6 +300,16 @@ impl Backend for GStreamerBackend {
         if self.capture_mocking.load(Ordering::Acquire) {
             // XXXManishearth we should caps filter this
             return Some(self.create_videostream());
+        }
+        // Fork (timpim): AVFoundation first on macOS, GStreamer
+        // fallback with `set` intact; see `create_audioinput_stream`.
+        #[cfg(target_os = "macos")]
+        if servo_config::pref!(media_avfoundation_capture_enabled) {
+            if let Some(id) =
+                media_capture_avfoundation::create_videoinput_stream_unconstrained()
+            {
+                return Some(id);
+            }
         }
         media_capture::create_videoinput_stream(set)
     }

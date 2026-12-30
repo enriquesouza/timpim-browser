@@ -427,6 +427,11 @@ pub struct Preferences {
     pub layout_parallelism_job_size_minimum: u64,
     /// feature: MathML | #49078 | Web/MathML
     pub mathml_core_enabled: bool,
+    /// Fork (timpim): capture camera/microphone through AVFoundation on
+    /// macOS instead of GStreamer's device monitor. Any AVFoundation
+    /// failure (no permission, no device, unsupported format) falls back
+    /// to the GStreamer capture path at runtime, so nothing is lost.
+    pub media_avfoundation_capture_enabled: bool,
     /// Enable hardware acceleration for video playback.
     pub media_glvideo_enabled: bool,
     /// Prefer hardware video decoders (VideoToolbox on macOS) over software
@@ -754,6 +759,7 @@ impl Preferences {
             layout_parallelism_job_count_minimum: 4,
             layout_parallelism_job_size_minimum: 16,
             mathml_core_enabled: false,
+            media_avfoundation_capture_enabled: true,
             media_glvideo_enabled: false,
             media_hardware_video_decoding_enabled: true,
             media_rust_audio_decoder_enabled: true,

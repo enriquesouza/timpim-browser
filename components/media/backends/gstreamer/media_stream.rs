@@ -35,6 +35,10 @@ pub struct GStreamerMediaStream {
     type_: MediaStreamType,
     elements: Vec<gstreamer::Element>,
     pipeline: Option<gstreamer::Pipeline>,
+    // Keeps an external capture session (e.g. an AVFoundation session
+    // feeding the source element through `appsrc`) alive for exactly as
+    // long as the stream. Dropped last, after the elements above.
+    keepalive: Option<Box<dyn Any + Send>>,
 }
 
 impl MediaStream for GStreamerMediaStream {
@@ -57,11 +61,20 @@ impl MediaStream for GStreamerMediaStream {
 
 impl GStreamerMediaStream {
     pub fn new(type_: MediaStreamType, elements: Vec<gstreamer::Element>) -> Self {
+        Self::new_with_keepalive(type_, elements, None)
+    }
+
+    pub fn new_with_keepalive(
+        type_: MediaStreamType,
+        elements: Vec<gstreamer::Element>,
+        keepalive: Option<Box<dyn Any + Send>>,
+    ) -> Self {
         Self {
             id: None,
             type_,
             elements,
             pipeline: None,
+            keepalive,
         }
     }
 
@@ -178,15 +191,25 @@ impl GStreamerMediaStream {
     }
 
     pub fn create_video_from(source: gstreamer::Element) -> MediaStreamId {
+        Self::create_video_from_with_keepalive(source, None)
+    }
+
+    pub fn create_video_from_with_keepalive(
+        source: gstreamer::Element,
+        keepalive: Option<Box<dyn Any + Send>>,
+    ) -> MediaStreamId {
         let videoconvert = gstreamer::ElementFactory::make("videoconvert")
             .build()
             .unwrap();
         let queue = gstreamer::ElementFactory::make("queue").build().unwrap();
 
-        register_stream(Arc::new(Mutex::new(GStreamerMediaStream::new(
-            MediaStreamType::Video,
-            vec![source, videoconvert, queue],
-        ))))
+        register_stream(Arc::new(Mutex::new(
+            GStreamerMediaStream::new_with_keepalive(
+                MediaStreamType::Video,
+                vec![source, videoconvert, queue],
+                keepalive,
+            ),
+        )))
     }
 
     pub fn create_audio() -> MediaStreamId {
@@ -200,6 +223,13 @@ impl GStreamerMediaStream {
     }
 
     pub fn create_audio_from(source: gstreamer::Element) -> MediaStreamId {
+        Self::create_audio_from_with_keepalive(source, None)
+    }
+
+    pub fn create_audio_from_with_keepalive(
+        source: gstreamer::Element,
+        keepalive: Option<Box<dyn Any + Send>>,
+    ) -> MediaStreamId {
         let queue = gstreamer::ElementFactory::make("queue").build().unwrap();
         let audioconvert = gstreamer::ElementFactory::make("audioconvert")
             .build()
@@ -209,10 +239,13 @@ impl GStreamerMediaStream {
             .unwrap();
         let queue2 = gstreamer::ElementFactory::make("queue").build().unwrap();
 
-        register_stream(Arc::new(Mutex::new(GStreamerMediaStream::new(
-            MediaStreamType::Audio,
-            vec![source, queue, audioconvert, audioresample, queue2],
-        ))))
+        register_stream(Arc::new(Mutex::new(
+            GStreamerMediaStream::new_with_keepalive(
+                MediaStreamType::Audio,
+                vec![source, queue, audioconvert, audioresample, queue2],
+                keepalive,
+            ),
+        )))
     }
 
     pub fn create_proxy(ty: MediaStreamType) -> (MediaStreamId, GstreamerMediaSocket) {
