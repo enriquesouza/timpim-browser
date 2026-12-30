@@ -638,6 +638,25 @@ impl GlobalScope {
         cx: &mut JSContext,
         info: &ServiceWorkerRegistrationInfo,
     ) {
+        self.set_service_worker_controller_inner(cx, info, true);
+    }
+
+    /// Like `set_service_worker_controller`, but for a client being
+    /// born controlled at navigation time: no `controllerchange`.
+    pub(crate) fn set_initial_service_worker_controller(
+        &self,
+        cx: &mut JSContext,
+        info: &ServiceWorkerRegistrationInfo,
+    ) {
+        self.set_service_worker_controller_inner(cx, info, false);
+    }
+
+    fn set_service_worker_controller_inner(
+        &self,
+        cx: &mut JSContext,
+        info: &ServiceWorkerRegistrationInfo,
+        fire_event: bool,
+    ) {
         let Some(active_worker_id) = info.active_worker else {
             return;
         };
@@ -655,7 +674,11 @@ impl GlobalScope {
         worker.set_state(ServiceWorkerState::Activated);
         registration.set_active(&worker);
         if let Some(container) = self.service_worker_container(cx) {
-            container.set_controller(cx, &worker);
+            if fire_event {
+                container.set_controller(cx, &worker);
+            } else {
+                container.set_controller_silently(&worker);
+            }
         }
     }
 

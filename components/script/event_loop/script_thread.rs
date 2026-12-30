@@ -3905,7 +3905,7 @@ impl ScriptThread {
         {
             window
                 .as_global_scope()
-                .set_service_worker_controller(cx, info);
+                .set_initial_service_worker_controller(cx, info);
         }
 
         let window_proxy = window.window_proxy();

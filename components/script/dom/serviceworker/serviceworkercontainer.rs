@@ -90,6 +90,16 @@ impl ServiceWorkerContainer {
             .fire_event(cx, atom!("controllerchange"));
     }
 
+    /// Set the controller without firing `controllerchange`: a client
+    /// that is born controlled has no previous controller to change
+    /// from, so its initial controller is not an event. Only the
+    /// navigation-time application of a buffered controller uses this.
+    pub(crate) fn set_controller_silently(&self, worker: &ServiceWorker) {
+        if self.controller_worker_id() != Some(worker.worker_id()) {
+            self.controller.set(Some(worker));
+        }
+    }
+
     /// Clear the controller if it is the given worker, firing
     /// `controllerchange`.
     pub(crate) fn clear_controller(
