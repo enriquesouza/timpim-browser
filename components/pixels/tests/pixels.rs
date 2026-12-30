@@ -73,6 +73,34 @@ fn encode_png(pixels: &[u8], width: u32, color_type: ExtendedColorType) -> Vec<u
 }
 
 #[test]
+fn test_decode_jpeg_xl_lossless_matches_png() {
+    // WPT keeps a lossless JPEG XL and the PNG it was made from side by side;
+    // decoding both must produce the same pixels.
+    let jxl = include_bytes!("../../../tests/wpt/tests/jpegxl/resources/3x3_srgb_lossless.jxl");
+    let png = include_bytes!("../../../tests/wpt/tests/jpegxl/resources/3x3_srgb_lossless.png");
+    let codec = DefaultImageCodec::default();
+    let decoded_jxl = load_from_memory(&codec, jxl, CorsStatus::Safe).expect("JPEG XL decodes");
+    let decoded_png = load_from_memory(&codec, png, CorsStatus::Safe).expect("PNG decodes");
+    assert_eq!(decoded_jxl.metadata.width, 3);
+    assert_eq!(decoded_jxl.metadata.height, 3);
+    assert_eq!(decoded_jxl.bytes, decoded_png.bytes);
+}
+
+#[test]
+fn test_decode_avif() {
+    let codec = DefaultImageCodec::default();
+    let avif = include_bytes!(
+        "../../../tests/wpt/tests/webcodecs/four-colors-limited-range-420-8bpc.avif"
+    );
+    let decoded = load_from_memory(&codec, avif, CorsStatus::Safe).expect("AVIF decodes");
+    assert_eq!(decoded.metadata.width, 320);
+    assert_eq!(decoded.metadata.height, 240);
+    // Top-right quadrant is red.
+    let index = (60 * 320 + 240) * 4;
+    assert_eq!(&decoded.bytes[index..index + 4], &[254, 0, 0, 255]);
+}
+
+#[test]
 fn test_decoded_image_premultiplication() {
     let rgb = encode_png(&[10, 20, 30, 40, 50, 60], 2, ExtendedColorType::Rgb8);
     let codec = DefaultImageCodec::default();

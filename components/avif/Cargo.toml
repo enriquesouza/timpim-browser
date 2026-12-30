@@ -1,0 +1,23 @@
+[package]
+name = "servo-avif"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Pure-Rust AVIF still-image decoding: ISOBMFF demuxing, AV1 decoding via rav1d, and YUV-to-RGB conversion."
+
+[lib]
+name = "servo_avif"
+path = "lib.rs"
+doctest = false
+
+[dependencies]
+libc = { workspace = true }
+log = { workspace = true }
+rav1d = { workspace = true }
+
+[lints]
+workspace = true

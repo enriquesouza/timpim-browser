@@ -625,6 +625,10 @@ fn detect_image_format(buffer: &[u8]) -> Result<ImageFormat, &str> {
         Ok(ImageFormat::Ico)
     } else if is_cur(buffer) {
         Ok(ImageFormat::Cur)
+    } else if is_jxl(buffer) {
+        Ok(ImageFormat::JpegXl)
+    } else if servo_avif::is_avif(buffer) {
+        Ok(ImageFormat::Avif)
     } else {
         Err("Image Format Not Supported")
     }
@@ -714,6 +718,15 @@ pub fn generic_transform_inplace<
             rgba[3] = u8::MAX;
         }
     }
+}
+
+fn is_jxl(buffer: &[u8]) -> bool {
+    // JPEG XL codestream signature, or the ISOBMFF container signature box
+    // (`....JXL ` followed by CR LF 0x87 LF).
+    buffer.starts_with(&[0xff, 0x0a]) ||
+        buffer.starts_with(&[
+            0x00, 0x00, 0x00, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a,
+        ])
 }
 
 fn is_gif(buffer: &[u8]) -> bool {

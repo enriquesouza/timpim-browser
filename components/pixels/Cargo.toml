@@ -17,10 +17,12 @@ path = "lib.rs"
 euclid = { workspace = true }
 ico = { workspace = true }
 image = { workspace = true }
+jxl-oxide = { workspace = true }
 log = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+servo-avif = { workspace = true }
 servo-base = { workspace = true }
 webrender_api = { workspace = true }
 

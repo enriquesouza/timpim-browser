@@ -7,8 +7,10 @@ use std::time::Duration;
 use std::{cmp, fmt};
 
 use image::codecs::{bmp, gif, ico, jpeg, png, webp};
-use image::metadata::LoopCount;
+use image::error::{DecodingError, ImageFormatHint};
+use image::metadata::{LoopCount, Orientation};
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageResult, Limits};
+use jxl_oxide::integration::JxlDecoder;
 use log::debug;
 
 use crate::cur_decoder::RustIcoDecoder;
@@ -27,6 +29,8 @@ pub enum ImageFormat {
     Bmp,
     Ico,
     Cur,
+    JpegXl,
+    Avif,
 }
 
 impl fmt::Display for ImageFormat {
@@ -44,6 +48,8 @@ enum GenericImageDecoder<'a> {
     Bmp(Box<bmp::BmpDecoder<Cursor<&'a [u8]>>>),
     Ico(Box<ico::IcoDecoder<Cursor<&'a [u8]>>>),
     Cur(Box<RustIcoDecoder>),
+    JpegXl(Box<JxlDecoder<Cursor<&'a [u8]>>>),
+    Avif(Box<AvifDecoder>),
 }
 
 impl<'a> std::fmt::Debug for GenericImageDecoder<'a> {
@@ -57,6 +63,8 @@ impl<'a> std::fmt::Debug for GenericImageDecoder<'a> {
             Self::Bmp(_) => f.debug_tuple("Bmp").finish(),
             Self::Ico(_) => f.debug_tuple("Ico").finish(),
             Self::Cur(_) => f.debug_tuple("Cur").finish(),
+            Self::JpegXl(_) => f.debug_tuple("JpegXl").finish(),
+            Self::Avif(_) => f.debug_tuple("Avif").finish(),
         }
     }
 }
@@ -74,10 +82,14 @@ impl<'a> GenericImageDecoder<'a> {
         match &self {
             GenericImageDecoder::Apng(_) | GenericImageDecoder::Gif(_) => true,
             GenericImageDecoder::Webp(decoder) => decoder.has_animation(),
+            // Animated JPEG XL is not supported yet: the first frame is decoded
+            // as a static image.
             GenericImageDecoder::Png(_) |
             GenericImageDecoder::Jpeg(_) |
             GenericImageDecoder::Bmp(_) |
             GenericImageDecoder::Cur(_) |
+            GenericImageDecoder::Avif(_) |
+            GenericImageDecoder::JpegXl(_) |
             GenericImageDecoder::Ico(_) => false,
         }
     }
@@ -98,6 +110,8 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Bmp(d) => d.dimensions(),
             GenericImageDecoder::Ico(d) => d.dimensions(),
             GenericImageDecoder::Cur(d) => d.dimensions(),
+            GenericImageDecoder::JpegXl(d) => d.dimensions(),
+            GenericImageDecoder::Avif(d) => d.dimensions(),
         }
     }
 
@@ -113,6 +127,8 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Bmp(d) => d.color_type(),
             GenericImageDecoder::Ico(d) => d.color_type(),
             GenericImageDecoder::Cur(d) => d.color_type(),
+            GenericImageDecoder::JpegXl(d) => d.color_type(),
+            GenericImageDecoder::Avif(d) => d.color_type(),
         }
     }
 
@@ -131,6 +147,8 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Bmp(d) => d.read_image(buf),
             GenericImageDecoder::Ico(d) => d.read_image(buf),
             GenericImageDecoder::Cur(d) => d.read_image(buf),
+            GenericImageDecoder::JpegXl(d) => d.read_image(buf),
+            GenericImageDecoder::Avif(d) => d.read_image(buf),
         }
     }
 
@@ -146,6 +164,8 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Bmp(d) => d.read_image_boxed(buf),
             GenericImageDecoder::Ico(d) => d.read_image_boxed(buf),
             GenericImageDecoder::Cur(d) => d.read_image_boxed(buf),
+            GenericImageDecoder::JpegXl(d) => d.read_image_boxed(buf),
+            GenericImageDecoder::Avif(d) => d.read_image_boxed(buf),
         }
     }
 
@@ -161,6 +181,8 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Bmp(d) => d.icc_profile(),
             GenericImageDecoder::Ico(d) => d.icc_profile(),
             GenericImageDecoder::Cur(d) => d.icc_profile(),
+            GenericImageDecoder::JpegXl(d) => d.icc_profile(),
+            GenericImageDecoder::Avif(d) => d.icc_profile(),
         }
     }
 
@@ -176,6 +198,8 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Bmp(d) => d.exif_metadata(),
             GenericImageDecoder::Ico(d) => d.exif_metadata(),
             GenericImageDecoder::Cur(d) => d.exif_metadata(),
+            GenericImageDecoder::JpegXl(d) => d.exif_metadata(),
+            GenericImageDecoder::Avif(d) => d.exif_metadata(),
         }
     }
 
@@ -191,6 +215,8 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Bmp(d) => d.xmp_metadata(),
             GenericImageDecoder::Ico(d) => d.xmp_metadata(),
             GenericImageDecoder::Cur(d) => d.xmp_metadata(),
+            GenericImageDecoder::JpegXl(d) => d.xmp_metadata(),
+            GenericImageDecoder::Avif(d) => d.xmp_metadata(),
         }
     }
 
@@ -206,6 +232,8 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Bmp(d) => d.iptc_metadata(),
             GenericImageDecoder::Ico(d) => d.iptc_metadata(),
             GenericImageDecoder::Cur(d) => d.iptc_metadata(),
+            GenericImageDecoder::JpegXl(d) => d.iptc_metadata(),
+            GenericImageDecoder::Avif(d) => d.iptc_metadata(),
         }
     }
 }
@@ -379,6 +407,8 @@ impl DefaultImageCodec {
             ImageFormat::Bmp => GenericImageDecoder::Bmp(Box::new(bmp::BmpDecoder::new(reader)?)),
             ImageFormat::Ico => GenericImageDecoder::Ico(Box::new(ico::IcoDecoder::new(reader)?)),
             ImageFormat::Cur => GenericImageDecoder::Cur(Box::new(RustIcoDecoder::new(reader)?)),
+            ImageFormat::JpegXl => GenericImageDecoder::JpegXl(Box::new(JxlDecoder::new(reader)?)),
+            ImageFormat::Avif => GenericImageDecoder::Avif(Box::new(AvifDecoder::new(buffer)?)),
         };
         Ok(decoder)
     }
@@ -414,5 +444,59 @@ impl ImageCodec for DefaultImageCodec {
                 image
             },
         }
+    }
+}
+
+/// An `image`-crate decoder over the pure-Rust AVIF decoder in
+/// `servo-avif`. Decoding happens eagerly; the trait calls below just
+/// hand out the finished pixels.
+struct AvifDecoder {
+    image: servo_avif::DecodedImage,
+}
+
+impl AvifDecoder {
+    fn new(bytes: &[u8]) -> ImageResult<Self> {
+        servo_avif::decode(bytes)
+            .map(|image| Self { image })
+            .map_err(|error| {
+                image::ImageError::Decoding(DecodingError::new(ImageFormatHint::Unknown, error))
+            })
+    }
+}
+
+impl ImageDecoder for AvifDecoder {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.image.width, self.image.height)
+    }
+
+    fn color_type(&self) -> image::ColorType {
+        image::ColorType::Rgba8
+    }
+
+    fn read_image(self, buf: &mut [u8]) -> ImageResult<()> {
+        buf[..self.image.rgba.len()].copy_from_slice(&self.image.rgba);
+        Ok(())
+    }
+
+    fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
+        (*self).read_image(buf)
+    }
+
+    fn orientation(&mut self) -> ImageResult<Orientation> {
+        Ok(
+            match (self.image.quarter_turns_clockwise, self.image.mirrored) {
+                (0, None) => Orientation::NoTransforms,
+                (1, None) => Orientation::Rotate90,
+                (2, None) => Orientation::Rotate180,
+                (3, None) => Orientation::Rotate270,
+                (0, Some(true)) => Orientation::FlipHorizontal,
+                (0, Some(false)) => Orientation::FlipVertical,
+                (2, Some(true)) => Orientation::FlipVertical,
+                (2, Some(false)) => Orientation::FlipHorizontal,
+                (1, Some(true)) | (3, Some(false)) => Orientation::Rotate90FlipH,
+                (3, Some(true)) | (1, Some(false)) => Orientation::Rotate270FlipH,
+                _ => Orientation::NoTransforms,
+            },
+        )
     }
 }
