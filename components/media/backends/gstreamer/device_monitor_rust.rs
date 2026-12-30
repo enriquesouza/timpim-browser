@@ -4,13 +4,14 @@
 
 //! Fork (timpim): a Rust-first `MediaDeviceMonitor`.
 //!
-//! Audio devices are enumerated with cpal's default host and video
-//! devices with the operating system's own device nodes/APIs (Linux:
-//! video4linux sysfs + `/dev/video*`). Anything this piece cannot do
-//! on the current platform — no cpal host, an enumeration error, or a
-//! platform without an OS video backend yet (macOS/Windows) — is
-//! handed to the existing `GStreamerDeviceMonitor`, so flipping this
-//! piece on can never report fewer devices than today for that part.
+//! Audio devices are enumerated with cpal's default host. There is
+//! no Rust video enumeration yet: sysfs cannot tell capture nodes
+//! from metadata/output nodes of the same camera, so video always
+//! comes from the existing `GStreamerDeviceMonitor` for now. The
+//! GStreamer list also fills, per kind, anything the Rust path
+//! could not enumerate (host error in one direction, an empty
+//! result), so flipping this piece on never reports fewer kinds of
+//! devices than today.
 //!
 //! Parity with the GStreamer monitor is deliberate: `device_id` and
 //! `label` are both the device display name (capture selection never
@@ -53,23 +54,38 @@ fn info(name: String, kind: MediaDeviceKind) -> MediaDeviceInfo {
     }
 }
 
-/// Merge cpal audio with OS video when available; otherwise take only
-/// the `VideoInput` entries from the GStreamer fallback list.
-fn merge(
-    mut audio: Vec<MediaDeviceInfo>,
-    os_video: Option<Vec<MediaDeviceInfo>>,
+fn has_kind(devices: &[MediaDeviceInfo], kind: &MediaDeviceKind) -> bool {
+    devices
+        .iter()
+        .any(|device| std::mem::discriminant(&device.kind) == std::mem::discriminant(kind))
+}
+
+/// Fill each kind the Rust enumeration missed from the GStreamer
+/// fallback. Kinds the Rust path did enumerate keep only its
+/// entries, so the same physical device is not listed twice under
+/// two providers' names.
+fn union_missing_kinds(
+    mut devices: Vec<MediaDeviceInfo>,
     fallback: &[MediaDeviceInfo],
 ) -> Vec<MediaDeviceInfo> {
-    match os_video {
-        Some(video) => audio.extend(video),
-        None => audio.extend(
+    for kind in [
+        MediaDeviceKind::AudioInput,
+        MediaDeviceKind::AudioOutput,
+        MediaDeviceKind::VideoInput,
+    ] {
+        if has_kind(&devices, &kind) {
+            continue;
+        }
+        devices.extend(
             fallback
                 .iter()
-                .filter(|device| matches!(device.kind, MediaDeviceKind::VideoInput))
+                .filter(|device| {
+                    std::mem::discriminant(&device.kind) == std::mem::discriminant(&kind)
+                })
                 .cloned(),
-        ),
+        );
     }
-    audio
+    devices
 }
 
 /// Enumerate audio inputs/outputs through cpal. Returns `None` only
@@ -84,6 +100,23 @@ fn merge(
     target_os = "ios"
 ))]
 fn enumerate_audio() -> Option<Vec<MediaDeviceInfo>> {
+    // Host creation can panic on some backends (e.g. missing audio
+    // server); on the GStreamer path that situation is an empty
+    // list, so treat a panic as "host enumerated neither direction".
+    std::panic::catch_unwind(enumerate_audio_with_host).unwrap_or_else(|_| {
+        log::debug!("cpal host enumeration panicked; using GStreamer fallback");
+        None
+    })
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+fn enumerate_audio_with_host() -> Option<Vec<MediaDeviceInfo>> {
     use cpal::traits::{DeviceTrait, HostTrait};
 
     let host = cpal::default_host();
@@ -122,44 +155,12 @@ fn enumerate_audio() -> Option<Vec<MediaDeviceInfo>> {
     None
 }
 
-/// Enumerate cameras through video4linux: one `VideoInput` per
-/// `/dev/videoN` node that sysfs knows, labelled with the kernel's
-/// device name. Sorted by node index for a stable order.
-#[cfg(target_os = "linux")]
-fn enumerate_video() -> Option<Vec<MediaDeviceInfo>> {
-    let mut nodes: Vec<(u32, String)> = Vec::new();
-    let entries = std::fs::read_dir("/sys/class/video4linux").ok()?;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(index) = file_name
-            .to_str()
-            .and_then(|name| name.strip_prefix("video"))
-            .and_then(|digits| digits.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if !std::path::Path::new(&format!("/dev/video{index}")).exists() {
-            continue;
-        }
-        let name = std::fs::read_to_string(entry.path().join("name"))
-            .map(|name| name.trim().to_owned())
-            .unwrap_or_else(|_| format!("Video device {index}"));
-        nodes.push((index, name));
-    }
-    nodes.sort_by_key(|(index, _)| *index);
-    Some(
-        nodes
-            .into_iter()
-            .map(|(_, name)| info(name, MediaDeviceKind::VideoInput))
-            .collect(),
-    )
-}
-
-/// No OS video backend yet off Linux: `None` makes the caller merge
-/// the GStreamer monitor's `VideoInput` entries, exactly as today.
-/// (macOS AVCaptureDevice / Windows MediaFoundation are the planned
-/// ports; neither binding crate is in the tree yet.)
-#[cfg(not(target_os = "linux"))]
+/// No Rust video enumeration yet. On Linux, sysfs knows node names
+/// but not capabilities, so counting `/dev/video*` would list one
+/// camera's metadata/output nodes as extra cameras; a v4l2
+/// capability query (or AVCaptureDevice / MediaFoundation ports)
+/// is needed first. `None` makes the caller union the GStreamer
+/// monitor's `VideoInput` entries, exactly as today.
 fn enumerate_video() -> Option<Vec<MediaDeviceInfo>> {
     None
 }
@@ -169,29 +170,29 @@ impl MediaDeviceMonitor for RustDeviceMonitor {
         let Some(audio) = enumerate_audio() else {
             return self.fallback.enumerate_devices();
         };
-        let merged = match enumerate_video() {
-            Some(video) if !video.is_empty() => merge(audio, Some(video), &[]),
-            _ => {
-                let fallback = self.fallback.enumerate_devices().unwrap_or_default();
-                merge(audio, None, &fallback)
-            },
-        };
-        // Never report "no devices at all" when GStreamer still sees
-        // some (headless host, cpal backend hiccup): today wins.
-        if merged.is_empty() {
+        let mut devices = audio;
+        if let Some(video) = enumerate_video() {
+            devices.extend(video);
+        }
+        let missing_any = [
+            MediaDeviceKind::AudioInput,
+            MediaDeviceKind::AudioOutput,
+            MediaDeviceKind::VideoInput,
+        ]
+        .iter()
+        .any(|kind| !has_kind(&devices, kind));
+        if missing_any {
             if let Some(fallback) = self.fallback.enumerate_devices() {
-                if !fallback.is_empty() {
-                    return Some(fallback);
-                }
+                devices = union_missing_kinds(devices, &fallback);
             }
         }
-        Some(merged)
+        Some(devices)
     }
 }
 
 #[cfg(test)]
 mod test {
-    use super::{info, merge};
+    use super::{info, union_missing_kinds};
     use servo_media_streams::device_monitor::MediaDeviceKind;
 
     #[test]
@@ -203,24 +204,43 @@ mod test {
     }
 
     #[test]
-    fn merge_prefers_os_video() {
-        let audio = vec![info("Mic".to_owned(), MediaDeviceKind::AudioInput)];
-        let video = vec![info("Cam".to_owned(), MediaDeviceKind::VideoInput)];
-        let fallback = vec![info("Gst Cam".to_owned(), MediaDeviceKind::VideoInput)];
-        let merged = merge(audio, Some(video), &fallback);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[1].label, "Cam");
-    }
-
-    #[test]
-    fn merge_without_os_video_takes_only_fallback_video() {
-        let audio = vec![info("Mic".to_owned(), MediaDeviceKind::AudioInput)];
+    fn union_fills_missing_video_from_fallback() {
+        let devices = vec![info("Mic".to_owned(), MediaDeviceKind::AudioInput)];
         let fallback = vec![
             info("Gst Mic".to_owned(), MediaDeviceKind::AudioInput),
             info("Gst Cam".to_owned(), MediaDeviceKind::VideoInput),
         ];
-        let merged = merge(audio, None, &fallback);
+        let merged = union_missing_kinds(devices, &fallback);
         assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].label, "Mic");
         assert_eq!(merged[1].label, "Gst Cam");
+    }
+
+    #[test]
+    fn union_fills_a_failed_audio_direction() {
+        // cpal errored on outputs: only inputs came back.
+        let devices = vec![info("Mic".to_owned(), MediaDeviceKind::AudioInput)];
+        let fallback = vec![
+            info("Gst Mic".to_owned(), MediaDeviceKind::AudioInput),
+            info("Gst Speakers".to_owned(), MediaDeviceKind::AudioOutput),
+        ];
+        let merged = union_missing_kinds(devices, &fallback);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1].label, "Gst Speakers");
+    }
+
+    #[test]
+    fn union_keeps_rust_entries_without_duplicates() {
+        let devices = vec![
+            info("Mic".to_owned(), MediaDeviceKind::AudioInput),
+            info("Speakers".to_owned(), MediaDeviceKind::AudioOutput),
+            info("Cam".to_owned(), MediaDeviceKind::VideoInput),
+        ];
+        let fallback = vec![
+            info("Gst Mic".to_owned(), MediaDeviceKind::AudioInput),
+            info("Gst Cam".to_owned(), MediaDeviceKind::VideoInput),
+        ];
+        let merged = union_missing_kinds(devices, &fallback);
+        assert_eq!(merged.len(), 3);
     }
 }

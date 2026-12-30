@@ -58,10 +58,5 @@ servo-media-gstreamer-render-unix = { workspace = true, features = [
 [target.'cfg(target_os = "android")'.dependencies]
 servo-media-gstreamer-render-android = { workspace = true }
 
-# Fork (timpim): cpal backs the Rust-first device monitor's audio
-# enumeration; other targets keep the GStreamer monitor unchanged.
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios"))'.dependencies]
-cpal = { workspace = true }
-
 [lints]
 workspace = true
