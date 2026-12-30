@@ -499,11 +499,18 @@ impl RegistryEngine for SqliteEngine {
     ) -> Result<(), ClientStorageError<Self::Error>> {
         let tx = self.connection.transaction()?;
 
-        let database_id: i64 = tx.query_row(
-            "SELECT id FROM databases WHERE bottle_id = ?1 AND name = ?2;",
-            (bottle_id, name.clone()),
-            |row| row.get(0),
-        )?;
+        let database_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM databases WHERE bottle_id = ?1 AND name = ?2;",
+                (bottle_id, name.clone()),
+                |row| row.get(0),
+            )
+            .optional()?;
+        // Deleting a database that was never created succeeds: IndexedDB resolves
+        // `deleteDatabase()` with version 0 in that case.
+        let Some(database_id) = database_id else {
+            return Ok(());
+        };
 
         let path: String = tx.query_row(
             "SELECT path FROM directories WHERE database_id = ?1;",

@@ -2090,45 +2090,54 @@ impl IndexedDBManager {
         };
 
         // Step 4: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
-        let version = if let Some(db) = self.databases.remove(&key) {
-            // Step 5: Let openConnections be the set of all connections associated with db.
-            // Step6: For each entry of openConnections that does not have its close pending flag set to true,
-            // queue a database task to fire a version change event named versionchange
-            // at entry with db’s version and null.
-            // Step 7: Wait for all of the events to be fired.
-            // Step 8: If any of the connections in openConnections are still not closed,
-            // queue a database task to fire a version change event
-            // named blocked at request with db’s version and null.
-            // Step 9: Wait until all connections in openConnections are closed.
-            // TODO: implement connections.
+        let version = match self.databases.remove(&key) {
+            Some(db) => {
+                // Step 5: Let openConnections be the set of all connections associated with db.
+                // Step6: For each entry of openConnections that does not have its close pending flag set to true,
+                // queue a database task to fire a version change event named versionchange
+                // at entry with db’s version and null.
+                // Step 7: Wait for all of the events to be fired.
+                // Step 8: If any of the connections in openConnections are still not closed,
+                // queue a database task to fire a version change event
+                // named blocked at request with db’s version and null.
+                // Step 9: Wait until all connections in openConnections are closed.
+                // TODO: implement connections.
 
-            // Step 10: Let version be db’s version.
-            let res = db.version();
-            let Ok(version) = res else {
-                *processed = true;
-                if sender
-                    .send(BackendResult::Err(BackendError::DbErr(
-                        res.unwrap_err().to_string(),
-                    )))
-                    .is_err()
-                {
-                    debug!("Script went away during pending database delete.");
-                }
-                return;
-            };
+                // Step 10: Let version be db’s version.
+                let res = db.version();
+                let Ok(version) = res else {
+                    *processed = true;
+                    if sender
+                        .send(BackendResult::Err(BackendError::DbErr(
+                            res.unwrap_err().to_string(),
+                        )))
+                        .is_err()
+                    {
+                        debug!("Script went away during pending database delete.");
+                    }
+                    return;
+                };
 
-            // Note: ensure db is dropped before deleting directory,
-            // to get around windows file locks.
-            drop(db);
+                // Note: ensure db is dropped before deleting directory,
+                // to get around windows file locks.
+                drop(db);
+                version
+            },
+            // A database that is not open in this process is still in storage:
+            // after a restart that is every database there is.
+            None => 0,
+        };
 
-            // Step 11: Delete db.
-            // If this fails for any reason,
-            // return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
-            let Ok(response) = proxy_map
-                .handle
-                .delete_database(proxy_map.bottle_id, db_name.clone())
-                .recv()
-            else {
+        // Step 11: Delete db.
+        // If this fails for any reason,
+        // return an appropriate error (e.g. a QuotaExceededError, or an "UnknownError" DOMException).
+        let response = proxy_map
+            .handle
+            .delete_database(proxy_map.bottle_id, db_name.clone())
+            .recv();
+        let deleted = match response {
+            Ok(deleted) => deleted,
+            Err(_) => {
                 if sender
                     .send(BackendResult::Err(BackendError::DbErr(
                         "Failed to communicate with client storage.".to_string(),
@@ -2138,22 +2147,19 @@ impl IndexedDBManager {
                     debug!("Script went away during pending database delete.");
                 }
                 return;
-            };
-            if let Err(err) = response {
-                if sender
-                    .send(BackendResult::Err(BackendError::DbErr(format!(
-                        "Client storage error: {err:?}"
-                    ))))
-                    .is_err()
-                {
-                    debug!("Script went away during pending database delete.");
-                }
-                return;
-            }
-            version
-        } else {
-            0
+            },
         };
+        if let Err(err) = deleted {
+            if sender
+                .send(BackendResult::Err(BackendError::DbErr(format!(
+                    "Client storage error: {err:?}"
+                ))))
+                .is_err()
+            {
+                debug!("Script went away during pending database delete.");
+            }
+            return;
+        }
 
         // step 12: Return version.
         if sender.send(BackendResult::Ok(version)).is_err() {
