@@ -1810,6 +1810,22 @@ async fn http_network_or_cache_fetch(
     }
 
     // TODO(#33616) Step 8.22 If there’s a proxy-authentication entry, use it as appropriate.
+
+    // Fork (LNA/SSRF guard): the HTTP cache is keyed by URL alone. A response
+    // that a navigation or a local page got from a local server would be handed
+    // to a public page out of the cache, without a connection being made, which
+    // is the one thing the guard cannot see. A request that may not reach the
+    // local network does not use the cache for a local URL at all: it neither
+    // reads from it nor writes to it.
+    if !local_network_access::may_reach_local_network(http_request) &&
+        http_request
+            .url()
+            .host()
+            .is_some_and(|host| local_network_access::is_local_host(&host))
+    {
+        http_request.cache_mode = CacheMode::NoStore;
+    }
+
     let should_wait = {
         // Enter critical section on cache entry.
         let mut cache_guard = block_for_cache_ready(
@@ -2299,6 +2315,13 @@ async fn http_network_fetch(
         } => {
             // https://fetch.spec.whatwg.org/#websocket-opening-handshake
 
+            // Fork (LNA/SSRF guard): the user's own navigation and pages that are
+            // themselves local may reach the local network; a public page may not
+            // (see `local_network_access`). A WebSocket does not go through the
+            // HTTP connector, so the address of the connection is checked where
+            // the connection is made, in `start_websocket`.
+            let allow_local = local_network_access::may_reach_local_network(request);
+
             let (resource_event_sender, dom_action_receiver) = {
                 let mut websocket_chan = context.websocket_chan.as_ref().unwrap().lock();
                 (
@@ -2319,6 +2342,7 @@ async fn http_network_fetch(
                 resource_event_sender,
                 protocols,
                 request,
+                allow_local,
                 tls_config,
                 dom_action_receiver,
             )

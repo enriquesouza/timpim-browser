@@ -134,10 +134,9 @@ impl Service<Destination> for ServoHttpConnector {
             // resolves). Note this also covers proxy tunnels: the check then applies
             // to the proxy address that we actually dial, while the tunnel target is
             // resolved by the proxy itself.
-            if pref!(network_enforce_local_access_rules) && !is_host_table_mapping && !allow_local {
-                if let Err(error) = verify_peer_address_is_public(stream.inner()) {
-                    return Err(ConnectionError::HttpError(error));
-                }
+            if guard_applies(allow_local, is_host_table_mapping) {
+                verify_peer_address_is_public(stream.inner())
+                    .map_err(|error| ConnectionError::HttpError(error.into()))?;
             }
 
             Ok(stream)
@@ -149,12 +148,25 @@ impl Service<Destination> for ServoHttpConnector {
     }
 }
 
+/// Fork (LNA/SSRF guard): whether the address of a connection has to be checked
+/// at all. The rules are switched off by preference; a host mapped through
+/// Servo's local host table is a trusted machine-local mapping, which the WPT
+/// harness relies on; and a request allowed to reach the local network is not
+/// checked. Every connection the engine makes goes through this, the HTTP
+/// connector and the WebSocket loader alike.
+pub(crate) fn guard_applies(allow_local: bool, is_host_table_mapping: bool) -> bool {
+    pref!(network_enforce_local_access_rules) && !is_host_table_mapping && !allow_local
+}
+
 /// Fork (LNA/SSRF guard): verify that the address of an established TCP stream is
 /// not a local, private, or reserved address (`lan_guard::is_blocked_address`).
-/// Fails closed: an
-/// undeterminable peer address is treated as blocked, mirroring Lightpanda's
-/// handling of unknown socket families.
-fn verify_peer_address_is_public(stream: &TcpStream) -> Result<(), BoxError> {
+/// Fails closed: an undeterminable peer address is treated as blocked, mirroring
+/// Lightpanda's handling of unknown socket families.
+///
+/// It runs after DNS resolution, so a name that resolves to a local address is
+/// caught as well, and before anything is said to the peer. The address is kept
+/// to the log and out of the error, which a page can read.
+pub(crate) fn verify_peer_address_is_public(stream: &TcpStream) -> io::Result<()> {
     let peer_addr = match stream.peer_addr() {
         Ok(peer_addr) => peer_addr,
         Err(error) => {
@@ -164,8 +176,7 @@ fn verify_peer_address_is_public(stream: &TcpStream) -> Result<(), BoxError> {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "connection blocked: could not determine peer address",
-            )
-            .into());
+            ));
         },
     };
 
@@ -175,11 +186,8 @@ fn verify_peer_address_is_public(stream: &TcpStream) -> Result<(), BoxError> {
         );
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!(
-                "connection blocked: refusing to connect to local or reserved address {peer_addr}"
-            ),
-        )
-        .into());
+            "connection blocked: refusing to connect to a local or reserved address",
+        ));
     }
 
     Ok(())

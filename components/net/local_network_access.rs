@@ -38,12 +38,12 @@ pub fn origin_may_reach_local_network(mode: &RequestMode, origin: &Origin) -> bo
     lan_guard::may_reach_local_network(request_mode(mode), &request_origin(origin))
 }
 
-/// Whether the host of an origin is itself local, judged by name for the names
-/// reserved for that purpose and by address otherwise, with the same ranges
-/// the connector's guard refuses to public pages.
-pub fn is_local_host(host: &Host<String>) -> bool {
+/// Whether a host is itself local, judged by name for the names reserved for
+/// that purpose and by address otherwise, with the same ranges the connector's
+/// guard refuses to public pages. It is the host of an origin or of a URL.
+pub fn is_local_host<T: AsRef<str>>(host: &Host<T>) -> bool {
     match host {
-        Host::Domain(name) => lan_guard::is_local_host(&GuardHost::Domain(name)),
+        Host::Domain(name) => lan_guard::is_local_domain(name.as_ref()),
         Host::Ipv4(address) => lan_guard::is_local_host(&GuardHost::Ipv4(*address)),
         Host::Ipv6(address) => lan_guard::is_local_host(&GuardHost::Ipv6(*address)),
     }

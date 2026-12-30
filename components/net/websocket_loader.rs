@@ -308,11 +308,16 @@ async fn run_ws_loop(
 /// Initiate a new async WS connection. Returns an error if the connection fails
 /// for any reason, or if the response isn't valid. Otherwise, the endless WS
 /// listening loop will be started.
+///
+/// `allow_local` tells whether the request comes from somewhere that may reach
+/// the local network (see `local_network_access`); otherwise the address of the
+/// connection is checked before anything is said to the peer.
 pub(crate) async fn start_websocket(
     http_state: Arc<HttpState>,
     resource_event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
     protocols: &[String],
     client: &net_traits::request::Request,
+    allow_local: bool,
     tls_config: TlsConfig,
     dom_action_receiver: CallbackSetter<WebSocketDomAction>,
 ) -> Result<Response, Error> {
@@ -323,6 +328,9 @@ pub(crate) async fn start_websocket(
 
     let url = client.url();
     let host = replace_host(url.host_str().expect("URL has no host"));
+    // `replace_host` only returns an owned string when the host table contained a
+    // mapping for this host, which the guard then leaves alone as it does for HTTP.
+    let is_host_table_mapping = matches!(host, std::borrow::Cow::Owned(_));
     let mut net_url = client.url().into_url();
     net_url
         .set_host(Some(&host))
@@ -340,6 +348,15 @@ pub(crate) async fn start_websocket(
     let connection = async {
         let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
         let socket = try_socket.map_err(Error::Io)?;
+
+        // Fork (LNA/SSRF guard): a WebSocket does not go through the HTTP
+        // connector, so the check on the address actually connected to is made
+        // here, after the TCP connection and before anything is said to the
+        // peer: neither the TLS handshake nor the opening handshake.
+        if crate::connector::guard_applies(allow_local, is_host_table_mapping) {
+            crate::connector::verify_peer_address_is_public(&socket).map_err(Error::Io)?;
+        }
+
         let connector = TlsConnector::from(Arc::new(tls_config));
 
         // TODO(pylbrecht): move request conversion to a separate function

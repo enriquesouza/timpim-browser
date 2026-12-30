@@ -547,6 +547,49 @@ fn test_fetch_public_page_cannot_reach_a_local_server() {
 }
 
 #[test]
+fn test_fetch_public_page_cannot_read_a_local_server_from_the_cache() {
+    static MESSAGE: &'static [u8] = b"local data";
+    let handler =
+        move |_: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            response
+                .headers_mut()
+                .typed_insert(CacheControl::new().with_max_age(Duration::from_secs(604800)));
+            response
+                .headers_mut()
+                .typed_insert(AccessControlAllowOrigin::ANY);
+            *response.body_mut() = make_body(MESSAGE.to_vec());
+        };
+    let (server, url) = make_server(handler);
+    let mut context = new_fetch_context(None, None, None);
+
+    // A page that is itself local fetches from the local server, and the
+    // response, which any page is allowed to read, is stored in the cache.
+    let local_request =
+        RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
+            .policy_container(Default::default())
+            .origin(ServoUrl::parse("http://localhost:3000").unwrap().origin())
+            .mode(RequestMode::CorsMode)
+            .build();
+    let local_response = fetch_with_context(local_request, &mut context);
+    assert!(!local_response.is_network_error());
+
+    // A public page asking for the same URL must not be handed that response out
+    // of the cache: the cache is keyed by URL alone, and no connection would be
+    // made for it, so the guard would never see it (`local_network_access`).
+    let public_request =
+        RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
+            .policy_container(Default::default())
+            .origin(ServoUrl::parse("http://servo.org").unwrap().origin())
+            .mode(RequestMode::CorsMode)
+            .build();
+    let public_response = fetch_with_context(public_request, &mut context);
+    let _ = server.close();
+
+    assert!(public_response.is_network_error());
+}
+
+#[test]
 fn test_navigation_to_a_local_server_loads() {
     static MESSAGE: &'static [u8] = b"local page";
     let handler =
