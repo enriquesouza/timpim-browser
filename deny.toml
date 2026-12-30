@@ -109,6 +109,32 @@ skip = [
     # Duplicated by ndk and ndk-sys that are still on 0.3.1
     "jni-sys",
 
+    # jxl-oxide (JPEG XL decoding) pins brotli-decompressor 5, while the
+    # workspace brotli 9 uses brotli-decompressor 6.
+    "alloc-no-stdlib",
+    "alloc-stdlib",
+    "brotli-decompressor",
+
+    # rav1d (AV1 decoding for AVIF) uses strum 0.28 and zerocopy 0.8,
+    # while the rest of the tree is on strum 0.26 and zerocopy 0.7.
+    "strum",
+    "strum_macros",
+    "zerocopy",
+    "zerocopy-derive",
+
+    # Servo's WebGPU implementation uses wgpu-core 31, while vello 0.12
+    # (GPU canvas) uses wgpu 30.
+    "bit-set",
+    "bit-vec",
+    "naga",
+    "naga-types",
+    "wgpu-core",
+    "wgpu-core-deps-apple",
+    "wgpu-core-deps-emscripten",
+    "wgpu-hal",
+    "wgpu-naga-bridge",
+    "wgpu-types",
+
     # Duplicated by egui
     "foldhash",
     "harfrust",

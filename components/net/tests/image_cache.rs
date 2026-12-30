@@ -556,6 +556,71 @@ fn test_cached_image_reuse() {
     }
 }
 
+/// Fork (timpim): with a 1-byte image cache budget, completing a second
+/// image evicts the first one (it can be requested again), while the most
+/// recent image stays cached.
+#[test]
+fn test_image_cache_budget_evicts_oldest() {
+    servo_config::prefs::set(servo_config::prefs::Preferences {
+        network_image_cache_max_bytes: 1,
+        ..Default::default()
+    });
+
+    let (cache, key_receiver) = create_test_image_cache();
+    let origin = mock_origin();
+
+    let load_and_wait = |url: &ServoUrl| {
+        let id = match cache.get_cached_image_status(url.clone(), &origin, None) {
+            ImageCacheResult::ReadyForRequest(id) => id,
+            _ => panic!("Expected ReadyForRequest for {url}"),
+        };
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponse(create_request_id(), Ok(create_test_metadata(None))),
+        );
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponseChunk(create_request_id(), jpeg_image_bytes().into()),
+        );
+        cache.notify_pending_response(
+            id,
+            FetchResponseMsg::ProcessResponseEOF(create_request_id(), Ok(()), create_timing()),
+        );
+        loop {
+            handle_pending_key_requests(&cache, &key_receiver);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if matches!(
+                cache.get_cached_image_status(url.clone(), &origin, None),
+                ImageCacheResult::Available(_)
+            ) {
+                break;
+            }
+        }
+    };
+
+    let first = ServoUrl::parse("http://example.com/first.jpeg").unwrap();
+    let second = ServoUrl::parse("http://example.com/second.jpeg").unwrap();
+    load_and_wait(&first);
+    load_and_wait(&second);
+
+    assert!(
+        matches!(
+            cache.get_cached_image_status(first, &origin, None),
+            ImageCacheResult::ReadyForRequest(_)
+        ),
+        "oldest image should have been evicted over the 1-byte budget"
+    );
+    assert!(
+        matches!(
+            cache.get_cached_image_status(second, &origin, None),
+            ImageCacheResult::Available(_)
+        ),
+        "most recent image should stay cached"
+    );
+
+    servo_config::prefs::set(servo_config::prefs::Preferences::default());
+}
+
 #[test]
 fn test_svg_rasterization() {
     let (cache, key_receiver) = create_test_image_cache();

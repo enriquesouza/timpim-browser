@@ -54,7 +54,7 @@ The prerequisites are Servo's: see [Getting the Code][getting] and
 [Building Servo][building] in the Servo Book. Then:
 
 ```sh
-./mach build --release -- -p servoshell   # the engine; the binary is target/release/servoshell
+./mach build --profile timpim -- -p servoshell   # the engine, speed profile (thin LTO, stripped)
 support/make-timpim-app.sh                # assembles timpim.app under ~/Applications
 ```
 

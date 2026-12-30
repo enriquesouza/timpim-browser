@@ -44,7 +44,6 @@ malloc_size_of_derive = { workspace = true }
 memmap2 = { workspace = true }
 net_traits = { workspace = true }
 num-traits = { workspace = true }
-ohos-deviceinfo = { workspace = true }
 paint_api = { workspace = true }
 parking_lot = { workspace = true }
 postcard = { workspace = true }
@@ -87,6 +86,11 @@ xml = { workspace = true }
 [target.'cfg(any(target_os = "android",target_env = "ohos"))'.dependencies]
 # Always bundle freetype on android and openharmony
 freetype-sys = { workspace = true, features = ["bundled"] }
+
+# Fork (timpim): only used by the OpenHarmony font list (and its Linux
+# `ohos_mock` test configuration); keep it out of other targets' graphs.
+[target.'cfg(any(target_env = "ohos", target_os = "linux"))'.dependencies]
+ohos-deviceinfo = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 dwrote = { workspace = true }

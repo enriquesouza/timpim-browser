@@ -259,11 +259,23 @@ enum CacheResult<'a> {
 struct CompletedLoad {
     image_response: ImageResponse,
     id: PendingImageId,
+    /// Fork (timpim): decoded byte size charged against the image cache
+    /// budget (`network_image_cache_max_bytes`). Vector images charge 0
+    /// here because their parsed tree lives in `vector_images` instead.
+    byte_size: u64,
 }
 
 impl CompletedLoad {
     fn new(image_response: ImageResponse, id: PendingImageId) -> CompletedLoad {
-        CompletedLoad { image_response, id }
+        let byte_size = match &image_response {
+            ImageResponse::Loaded(Image::Raster(image), _) => image.bytes.len() as u64,
+            _ => 0,
+        };
+        CompletedLoad {
+            image_response,
+            id,
+            byte_size,
+        }
     }
 }
 
@@ -521,6 +533,13 @@ struct ImageCacheStore {
     /// Images that have finished loading (successful or not)
     completed_loads: HashMap<ImageKey, CompletedLoad>,
 
+    /// Fork (timpim): insertion order of `completed_loads`, used to evict
+    /// oldest-first once `completed_loads_bytes` passes the budget.
+    completed_loads_order: VecDeque<ImageKey>,
+
+    /// Fork (timpim): sum of `CompletedLoad::byte_size` over `completed_loads`.
+    completed_loads_bytes: u64,
+
     /// Vector (e.g. SVG) images that have been sucessfully loaded and parsed
     /// but are yet to be rasterized. Since the same SVG data can be used for
     /// rasterizing at different sizes, we use this hasmap to share the data.
@@ -728,7 +747,7 @@ impl ImageCacheStore {
         };
 
         let completed_load = CompletedLoad::new(image_response.clone(), key);
-        self.completed_loads.insert(
+        self.insert_completed_load(
             (
                 pending_load.url,
                 pending_load.load_origin,
@@ -742,15 +761,67 @@ impl ImageCacheStore {
         }
     }
 
+    /// Fork (timpim): insert a completed load, charge its decoded bytes to
+    /// the cache budget, and evict oldest completed loads until the cache is
+    /// back under `network_image_cache_max_bytes` (0 disables the budget).
+    /// Evicted images are simply re-fetched if a page asks for them again;
+    /// no functionality is lost, only unbounded growth.
+    fn insert_completed_load(&mut self, key: ImageKey, completed_load: CompletedLoad) {
+        self.completed_loads_bytes += completed_load.byte_size;
+        if let Some(replaced) = self.completed_loads.insert(key.clone(), completed_load) {
+            self.completed_loads_bytes = self
+                .completed_loads_bytes
+                .saturating_sub(replaced.byte_size);
+            self.completed_loads_order.retain(|k| k != &key);
+        }
+        self.completed_loads_order.push_back(key.clone());
+        self.evict_completed_loads_over_budget(&key);
+    }
+
+    fn evict_completed_loads_over_budget(&mut self, keep: &ImageKey) {
+        let max_bytes = servo_config::pref!(network_image_cache_max_bytes);
+        if max_bytes == 0 {
+            return;
+        }
+        while self.completed_loads_bytes > max_bytes {
+            let Some(oldest) = self.completed_loads_order.front().cloned() else {
+                break;
+            };
+            // Keep a single oversized image rather than evicting the load
+            // that was just completed (and possibly looping forever).
+            if &oldest == keep {
+                break;
+            }
+            self.completed_loads_order.pop_front();
+            if let Some(evicted) = self.completed_loads.remove(&oldest) {
+                self.completed_loads_bytes =
+                    self.completed_loads_bytes.saturating_sub(evicted.byte_size);
+                if let ImageResponse::Loaded(Image::Raster(image), _) = evicted.image_response &&
+                    let Some(id) = image.id
+                {
+                    self.paint_api.update_images(
+                        self.webview_id.into(),
+                        vec![ImageUpdate::DeleteImage(id)].into(),
+                    );
+                }
+            }
+        }
+    }
+
     fn remove_loaded_image(
         &mut self,
         url: &ServoUrl,
         origin: &ImmutableOrigin,
         cors_setting: &Option<CorsSettings>,
     ) {
-        if let Some(loaded_image) =
-            self.completed_loads
-                .remove(&(url.clone(), origin.clone(), *cors_setting)) &&
+        let removed_key = (url.clone(), origin.clone(), *cors_setting);
+        let removed = self.completed_loads.remove(&removed_key);
+        if let Some(removed) = &removed {
+            self.completed_loads_bytes =
+                self.completed_loads_bytes.saturating_sub(removed.byte_size);
+            self.completed_loads_order.retain(|k| k != &removed_key);
+        }
+        if let Some(loaded_image) = removed &&
             let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
             let Some(id) = image.id
         {
@@ -868,6 +939,8 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
             store: Arc::new(Mutex::new(ImageCacheStore {
                 pending_loads: AllPendingLoads::new(),
                 completed_loads: HashMap::new(),
+                completed_loads_order: VecDeque::new(),
+                completed_loads_bytes: 0,
                 vector_images: FxHashMap::default(),
                 rasterized_vector_images: FxHashMap::default(),
                 broken_image_icon_image: OnceCell::new(),
@@ -1465,6 +1538,8 @@ impl ImageCacheStore {
         // explicitly on pipeline close, and again on Drop (as a safeguard,
         // since we could forget to explicitly clear).
         self.completed_loads = Default::default();
+        self.completed_loads_order = Default::default();
+        self.completed_loads_bytes = 0;
         self.vector_images = Default::default();
         self.rasterized_vector_images = Default::default();
         self.svg_rasterization_task_store = Default::default();

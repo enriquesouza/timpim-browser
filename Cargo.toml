@@ -1,7 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    "components/avif",
     "components/media/examples",
+    "components/passwords",
     "components/svg",
     "components/vedro/backends/sqlite",
     "components/vedro/sql",
@@ -103,6 +105,7 @@ futures = { version = "0.3", default-features = false }
 futures-core = { version = "0.3", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 gaol = "0.2.1"
+getrandom = "0.3"
 gilrs = "0.11.1"
 gleam = "0.15"
 glib = "0.22"
@@ -150,6 +153,7 @@ itertools = "0.16"
 jiff = "1.0.0"
 jni = "0.22"
 js = { package = "mozjs", version = "=0.29.2", default-features = false, features = ["intl", "libz-sys"] }
+jxl-oxide = { version = "0.12", features = ["image"] }
 k12 = "0.5"
 keccak = "0.2"
 keyboard-types = { version = "0.8.3", features = ["serde", "webdriver"] }
@@ -208,6 +212,7 @@ phf = { version = "0.14", features = ["macros"] }
 phf_codegen = "0.14"
 phf_shared = "0.14"
 pkcs8 = "0.11"
+pollster = "1"
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
 precis-profiles = "0.2.0"
 prettyplease = "0.2.32"
@@ -216,6 +221,10 @@ quick_cache = { version = "0.7.0", default-features = false, features = ["custom
 quickcheck = "1"
 quote = "1"
 rand = "0.10"
+# `asm` is left off: its build script's generated-header step fails in
+# this build environment, and the pure-Rust paths are fast enough for
+# still images.
+rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 raw-window-handle = "0.6"
 rayon = "1"
 read-fonts = "0.46"
@@ -231,6 +240,7 @@ rustls = { version = "0.23", default-features = false, features = ["logging", "s
 rustls-pki-types = "1.14"
 rustls-platform-verifier = "0.7.0"
 sea-query = { version = "1.0.1", default-features = false, features = ["backend-sqlite", "derive"] }
+security-framework = "3.7"
 selectors = { git = "https://github.com/servo/stylo", rev = "6eb34ea2550e30902a2f8d321a7523d59853caf0" }
 serde = "1.0.228"
 serde_bytes = "0.11"
@@ -257,6 +267,11 @@ stylo_static_prefs = { git = "https://github.com/servo/stylo", rev = "6eb34ea255
 stylo_traits = { git = "https://github.com/servo/stylo", rev = "6eb34ea2550e30902a2f8d321a7523d59853caf0" }
 surfman = "0.14.0"
 svgtypes = "0.16"
+symphonia = { version = "0.6", default-features = false, features = [
+    "all-codecs",
+    "all-formats",
+    "opt-simd",
+] }
 swapper = "0.1"
 syn = { version = "2", default-features = false, features = ["clone-impls", "derive", "parsing"] }
 synstructure = "0.13"
@@ -285,6 +300,7 @@ unicode_categories = "0.1.1"
 url = "2.5"
 urlpattern = "0.6"
 uuid = { version = "1.23.3", features = ["v4", "v5"] }
+vello = "0.12"
 vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "multithreading", "text", "u8_pipeline"] }
 walkdir = "2.5"
 warp = "0.4.2"
@@ -375,6 +391,8 @@ servo-media-gstreamer-render-android = { version = "=0.9.0", path = "components/
 servo-media-gstreamer-render-unix = { version = "=0.9.0", path = "components/media/backends/gstreamer/render-unix" }
 servo-media-ohos = { version = "=0.9.0", path = "components/media/backends/ohos" }
 servo-media-player = { version = "=0.9.0", path = "components/media/player" }
+servo-avif = { version = "=0.9.0", path = "components/avif" }
+servo-passwords = { version = "=0.9.0", path = "components/passwords" }
 servo-media-streams = { version = "=0.9.0", path = "components/media/streams" }
 servo-media-traits = { version = "=0.9.0", path = "components/media/traits" }
 servo-media-webrtc = { version = "=0.9.0", path = "components/media/webrtc" }
@@ -475,6 +493,20 @@ debug-assertions = false
 debug = true
 lto = "thin"
 codegen-units = 1
+
+# Fork (timpim): the profile the shipped browser is built with.
+# Like `production`, but optimized for speed instead of size (`opt-level`
+# stays at the release default of 3 rather than "s") and with thin LTO,
+# which keeps most of fat LTO's runtime gain at a fraction of the link
+# time and memory for a binary of this size. Symbols are stripped;
+# keep a `profiling` build around when backtraces are needed.
+# Build with: ./mach build --profile timpim -- -p servoshell
+[profile.timpim]
+inherits = "release"
+debug-assertions = false
+lto = "thin"
+codegen-units = 1
+strip = true
 
 [patch.crates-io]
 # If you need to temporarily test Servo with a local fork of some upstream

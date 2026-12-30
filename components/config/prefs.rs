@@ -194,8 +194,10 @@ pub struct Preferences {
     pub dom_canvas_text_enabled: bool,
     /// Selects the canvas backend.
     ///
-    /// The only implemented backend is `vello_cpu`; empty and unknown values
-    /// also select it, to make it easier to add backends in future.
+    /// Implemented backends are `vello_gpu` (the default; GPU rasterization
+    /// via wgpu, falling back to `vello_cpu` when no GPU device is
+    /// available) and `vello_cpu`; empty and unknown values also select
+    /// `vello_cpu`, to make it easier to add backends in future.
     pub dom_canvas_backend: String,
     /// Maximum number of buffered canvas commands before an automatic flush is triggered.
     ///
@@ -427,6 +429,13 @@ pub struct Preferences {
     pub mathml_core_enabled: bool,
     /// Enable hardware acceleration for video playback.
     pub media_glvideo_enabled: bool,
+    /// Prefer hardware video decoders (VideoToolbox on macOS) over software
+    /// ones. Streams the hardware cannot decode still fall back to software.
+    pub media_hardware_video_decoding_enabled: bool,
+    /// Fork (timpim): decode `decodeAudioData` with the pure-Rust Symphonia
+    /// decoder instead of GStreamer. Formats Symphonia cannot handle fall
+    /// back to the GStreamer decoder at runtime, so nothing is lost.
+    pub media_rust_audio_decoder_enabled: bool,
     /// Enable a non-standard event handler for verifying behavior of media elements during tests.
     pub media_testing_enabled: bool,
     /// The default timeout set for establishing a network connection in seconds. This amount
@@ -460,6 +469,13 @@ pub struct Preferences {
     /// The weight of the http memory cache
     /// Notice that this is not equal to the number of different urls in the cache.
     pub network_http_cache_size: u64,
+    /// Fork (timpim): maximum decoded bytes held by one WebView's image cache.
+    /// Older completed images are evicted (and re-fetched if needed again)
+    /// once the cache grows past this budget. 0 disables the budget.
+    pub network_image_cache_max_bytes: u64,
+    /// Detect submitted login forms and notify the embedder so its password manager can
+    /// offer to save the credential. Disabling this turns off both save offers and autofill.
+    pub password_manager_enabled: bool,
     pub network_local_directory_listing_enabled: bool,
     /// Force the use of `rust-webpki` verification for CA roots. If this is false (the
     /// default), then `rustls-platform-verifier` will be used, except on Android where
@@ -549,7 +565,7 @@ impl Preferences {
             dom_canvas_backend: String::new(),
             dom_canvas_msg_buffer_size: 16,
             dom_composition_event_enabled: false,
-            dom_credential_management_enabled: false,
+            dom_credential_management_enabled: true,
             dom_crypto_subtle_enabled: true,
             dom_document_dblclick_dist: 1,
             dom_document_dblclick_timeout: 300,
@@ -727,6 +743,8 @@ impl Preferences {
             layout_parallelism_job_size_minimum: 16,
             mathml_core_enabled: false,
             media_glvideo_enabled: false,
+            media_hardware_video_decoding_enabled: true,
+            media_rust_audio_decoder_enabled: true,
             media_testing_enabled: false,
             network_connection_timeout: 15,
             // Fork default-on (secure by default): block web content from connecting to
@@ -744,6 +762,8 @@ impl Preferences {
             network_https_proxy_uri: String::new(),
             network_http_no_proxy: String::new(),
             network_http_cache_size: 5000,
+            network_image_cache_max_bytes: 128 * 1024 * 1024,
+            password_manager_enabled: true,
             network_local_directory_listing_enabled: true,
             network_use_webpki_roots: false,
             network_max_content_length: 5 * 1024 * 1024,
@@ -787,6 +807,10 @@ impl Default for Preferences {
     fn default() -> Self {
         let mut preferences = Self::const_default();
         preferences.user_agent = UserAgentPlatform::default().to_user_agent_string();
+        // Fork (timpim): GPU canvas by default to keep the CPU free; the
+        // measured light-scene delta is <2 ms and heavy scenes win. The
+        // backend falls back to `vello_cpu` when no GPU device is available.
+        preferences.dom_canvas_backend = "vello_gpu".to_owned();
         if let Ok(proxy_uri) = std::env::var("http_proxy").or_else(|_| std::env::var("HTTP_PROXY"))
         {
             preferences.network_http_proxy_uri = proxy_uri;
@@ -798,6 +822,13 @@ impl Default for Preferences {
         }
         if let Ok(no_proxy) = std::env::var("no_proxy").or_else(|_| std::env::var("NO_PROXY")) {
             preferences.network_http_no_proxy = no_proxy
+        }
+
+        // Fork (timpim): Stylo caps its thread pool at 6 (STYLO_MAX_THREADS)
+        // and its own heuristic is cores * 3/4; the historical Servo default
+        // of 3 underuses wide machines. Mirror that heuristic here.
+        if let Ok(parallelism) = std::thread::available_parallelism() {
+            preferences.layout_threads = ((parallelism.get() as u64 * 3) / 4).clamp(1, 6);
         }
 
         preferences.embedder_name = "unknown-servo-embedder".into();
