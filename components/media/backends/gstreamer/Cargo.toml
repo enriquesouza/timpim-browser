@@ -20,6 +20,7 @@ v1_28 = ["gstreamer/v1_28"]
 
 [dependencies]
 byte-slice-cast = { workspace = true }
+cpal = { workspace = true }
 data-url = { workspace = true }
 glib = { workspace = true }
 glib-sys = { workspace = true }

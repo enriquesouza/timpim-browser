@@ -436,6 +436,12 @@ pub struct Preferences {
     /// decoder instead of GStreamer. Formats Symphonia cannot handle fall
     /// back to the GStreamer decoder at runtime, so nothing is lost.
     pub media_rust_audio_decoder_enabled: bool,
+    /// Fork (timpim): play WebAudio realtime output through the pure-Rust
+    /// cpal sink instead of GStreamer's `autoaudiosink`. Any cpal failure
+    /// (no device, no F32 config at the context rate) falls back to the
+    /// GStreamer sink at runtime; `MediaStreamDestinationNode` always
+    /// uses GStreamer. Default off until measured against GStreamer.
+    pub media_rust_audio_sink_enabled: bool,
     /// Enable a non-standard event handler for verifying behavior of media elements during tests.
     pub media_testing_enabled: bool,
     /// The default timeout set for establishing a network connection in seconds. This amount
@@ -745,6 +751,7 @@ impl Preferences {
             media_glvideo_enabled: false,
             media_hardware_video_decoding_enabled: true,
             media_rust_audio_decoder_enabled: true,
+            media_rust_audio_sink_enabled: false,
             media_testing_enabled: false,
             network_connection_timeout: 15,
             // Fork default-on (secure by default): block web content from connecting to

@@ -5,6 +5,7 @@
 pub mod audio_decoder;
 pub mod audio_decoder_symphonia;
 pub mod audio_sink;
+pub mod audio_sink_cpal;
 pub mod audio_stream_reader;
 mod datachannel;
 mod device_monitor;
@@ -334,7 +335,9 @@ impl Backend for GStreamerBackend {
 }
 
 impl AudioBackend for GStreamerBackend {
-    type Sink = audio_sink::GStreamerAudioSink;
+    // Fork (timpim): cpal realtime output behind this wrapper, with the
+    // GStreamer sink as runtime fallback (see audio_sink_cpal.rs).
+    type Sink = audio_sink_cpal::SelectedAudioSink;
     fn make_decoder() -> Box<dyn AudioDecoder> {
         // Fork (timpim): piece 1 of the GStreamer retirement — the
         // pure-Rust Symphonia decoder, with runtime fallback to
@@ -346,7 +349,7 @@ impl AudioBackend for GStreamerBackend {
         }
     }
     fn make_sink() -> Result<Self::Sink, AudioSinkError> {
-        audio_sink::GStreamerAudioSink::new()
+        audio_sink_cpal::SelectedAudioSink::new()
     }
 
     fn make_streamreader(
