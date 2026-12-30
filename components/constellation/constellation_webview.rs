@@ -7,7 +7,10 @@ use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
-use embedder_traits::{InputEvent, LoadStatus, MouseLeftViewportEvent, Theme, ViewportDetails};
+use embedder_traits::{
+    InputEvent, LoadStatus, MediaSessionEvent, MediaSessionPlaybackState, MouseLeftViewportEvent,
+    Theme, ViewportDetails,
+};
 use euclid::Size2D;
 use log::{debug, warn};
 use paint_api::{PaintMessage, PaintProxy};
@@ -15,7 +18,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use script_traits::{ConstellationInputEvent, ScriptThreadMessage, WebViewState};
 use servo_base::Epoch;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
-use servo_constellation_traits::{ScreenshotReadinessResponse, SessionHistoryTraversalRequest};
+use servo_constellation_traits::{
+    LoadData, ScreenshotReadinessResponse, SessionHistoryTraversalRequest,
+};
 
 use crate::browsingcontext::{BrowsingContext, FullyActiveBrowsingContextsIterator};
 use crate::constellation::BrowsingContextGroup;
@@ -107,6 +112,17 @@ pub(crate) struct ConstellationWebView {
     /// ready to take place, at which point the Constellation informs the renderer that it
     /// can start the process of taking the screenshot.
     screenshot_readiness_requests: Vec<ScreenshotReadinessRequest>,
+
+    /// The current top-level session history entry of this `WebView`, if the `WebView` was
+    /// discarded: the pipeline that was current when the `WebView` was discarded, along with
+    /// the `LoadData` needed to recreate its document. When the `WebView` becomes visible
+    /// again, this entry is loaded afresh.
+    discarded_current_entry: Option<(PipelineId, LoadData)>,
+
+    /// The pipeline of this `WebView` that last reported a playing media session, if any.
+    /// `WebView`s with a playing media session are never discarded, since that would stop
+    /// audio or video that the user is listening to in a background tab.
+    playing_media_session_pipeline: Option<PipelineId>,
 }
 
 impl ConstellationWebView {
@@ -135,6 +151,8 @@ impl ConstellationWebView {
             has_system_focus: true,
             accessibility_active: false,
             screenshot_readiness_requests: Default::default(),
+            discarded_current_entry: None,
+            playing_media_session_pipeline: None,
         }
     }
 
@@ -188,6 +206,71 @@ impl ConstellationWebView {
     pub(crate) fn set_has_system_focus(&mut self, has_system_focus: bool) -> bool {
         let old_has_system_focus = std::mem::replace(&mut self.has_system_focus, has_system_focus);
         old_has_system_focus != self.has_system_focus
+    }
+
+    /// Whether or not this [`ConstellationWebView`] has system focus.
+    pub(crate) fn has_system_focus(&self) -> bool {
+        self.has_system_focus
+    }
+
+    /// Record that the current top-level session history entry of this [`ConstellationWebView`]
+    /// was discarded, storing the pipeline that was current and the load data needed to reload
+    /// it when the [`WebView`] is activated again.
+    pub(crate) fn set_discarded_current_entry(
+        &mut self,
+        pipeline_id: PipelineId,
+        load_data: LoadData,
+    ) {
+        self.discarded_current_entry = Some((pipeline_id, load_data));
+    }
+
+    /// The discarded current session history entry of this [`ConstellationWebView`], if any.
+    /// This returns `Some` only when the [`WebView`] was discarded.
+    pub(crate) fn discarded_current_entry(&self) -> Option<&(PipelineId, LoadData)> {
+        self.discarded_current_entry.as_ref()
+    }
+
+    /// Take the discarded current session history entry of this [`ConstellationWebView`], if
+    /// any, marking the [`WebView`] as no longer discarded.
+    pub(crate) fn take_discarded_current_entry(&mut self) -> Option<(PipelineId, LoadData)> {
+        self.discarded_current_entry.take()
+    }
+
+    /// The pipeline of this [`ConstellationWebView`] that last reported a playing media
+    /// session, if any.
+    pub(crate) fn playing_media_session_pipeline(&self) -> Option<PipelineId> {
+        self.playing_media_session_pipeline
+    }
+
+    /// Note a media session event coming from the given pipeline, tracking whether this
+    /// [`ConstellationWebView`] has a playing media session right now. This is used to avoid
+    /// discarding `WebView`s that are playing audio or video.
+    pub(crate) fn note_media_session_event(
+        &mut self,
+        pipeline_id: PipelineId,
+        event: &MediaSessionEvent,
+    ) {
+        match event {
+            MediaSessionEvent::PlaybackStateChange(MediaSessionPlaybackState::Playing) => {
+                self.playing_media_session_pipeline = Some(pipeline_id);
+            },
+            MediaSessionEvent::PlaybackStateChange(MediaSessionPlaybackState::Paused) => {
+                // A paused session only clears the playing state if it is the session that
+                // is currently being tracked.
+                if self.playing_media_session_pipeline == Some(pipeline_id) {
+                    self.playing_media_session_pipeline = None;
+                }
+            },
+            _ => {},
+        }
+    }
+
+    /// Clear the playing media session of this [`ConstellationWebView`] if it belongs to the
+    /// given pipeline, which has exited.
+    pub(crate) fn clear_playing_media_session_if_pipeline(&mut self, pipeline_id: PipelineId) {
+        if self.playing_media_session_pipeline == Some(pipeline_id) {
+            self.playing_media_session_pipeline = None;
+        }
     }
 
     fn target_pipeline_id_for_input_event(

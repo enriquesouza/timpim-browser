@@ -162,6 +162,15 @@ impl App {
             return false;
         };
 
+        // Discard hidden WebViews whose timeout has elapsed. This runs here as well as in
+        // `about_to_wait`, so that headless mode (which does not dispatch winit callbacks)
+        // discards hidden WebViews too.
+        if let Some(deadline) = state.maybe_discard_hidden_webviews() &&
+            let Some(event_loop) = active_event_loop
+        {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        }
+
         let create_platform_window = |url: Url| self.create_platform_window(url, active_event_loop);
         if !state.spin_event_loop(Some(&create_platform_window)) {
             self.state = AppState::Teardown(state.clone());
@@ -254,6 +263,19 @@ impl ApplicationHandler<AppEvent> for App {
 
         // Block until the window gets an event
         event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // This callback runs both after processing each batch of events and when a
+        // `WaitUntil` deadline expires, which is what drives the hidden WebView discard
+        // timer: the check below runs even when the user is not interacting with the app.
+        let AppState::Running(state) = &self.state else {
+            return;
+        };
+        match state.maybe_discard_hidden_webviews() {
+            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {

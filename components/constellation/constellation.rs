@@ -1621,6 +1621,9 @@ where
             EmbedderToConstellationMessage::ClearSessionHistory(webview_id) => {
                 self.handle_clear_session_history(webview_id);
             },
+            EmbedderToConstellationMessage::DiscardWebView(webview_id) => {
+                self.handle_discard_webview(webview_id);
+            },
             EmbedderToConstellationMessage::SetNetworkOnlineState(online) => {
                 self.handle_set_network_online_state(online);
             },
@@ -2161,6 +2164,11 @@ where
                     return;
                 };
                 self.active_media_session = Some(pipeline_id);
+                // Track which WebView has a playing media session, so that we never discard
+                // a WebView that is playing audio or video in the background.
+                if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                    webview.note_media_session_event(pipeline_id, &event);
+                }
                 self.constellation_to_embedder_proxy.send(
                     ConstellationToEmbedderMsg::MediaSessionEvent(webview_id, event),
                 );
@@ -3417,6 +3425,12 @@ where
             return;
         };
 
+        // If this pipeline owned the playing media session of its WebView, clear that state,
+        // since the session is gone with the pipeline.
+        if let Some(webview) = self.webviews.get_mut(&pipeline.webview_id) {
+            webview.clear_playing_media_session_if_pipeline(pipeline_id);
+        }
+
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
 
         // Let the embedding layer release resources it is holding on this pipeline's behalf.
@@ -3728,6 +3742,143 @@ where
         webview.session_history.future.clear();
         webview.session_history.past.clear();
         self.notify_history_changed(webview_id);
+    }
+
+    /// Discard the given `WebView`: destroy every pipeline it owns, keeping its session
+    /// history entries (URLs, titles) intact, so that activating the `WebView` again loads
+    /// its current entry afresh. This is what frees the memory of an inactive tab.
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_discard_webview(&mut self, webview_id: WebViewId) {
+        let Some(webview) = self.webviews.get(&webview_id) else {
+            return warn!("Not discarding non-existent WebView ({webview_id:?}).");
+        };
+
+        // Refuse to discard a WebView that is loading, traversing its session history,
+        // playing media, or has system focus. The embedder should never ask to discard such
+        // a WebView, but the constellation is the last line of defense here.
+        if webview.has_pending_change() ||
+            webview.ongoing_history_traversal_request.is_some() ||
+            !webview.session_history_traversal_request_queue.is_empty() ||
+            webview.playing_media_session_pipeline().is_some() ||
+            webview.has_system_focus()
+        {
+            return warn!("{webview_id:?}: Refusing to discard a busy WebView");
+        }
+
+        let top_level_browsing_context_id = BrowsingContextId::from(webview_id);
+        let current_pipeline_id = self
+            .browsing_contexts
+            .get(&top_level_browsing_context_id)
+            .map(|browsing_context| browsing_context.pipeline_id);
+
+        // Collect the pipelines to discard up front, so that closing pipelines does not
+        // fight with the iteration over the pipeline map.
+        let mut pipeline_ids: Vec<PipelineId> = self
+            .pipelines
+            .values()
+            .filter(|pipeline| pipeline.webview_id == webview_id)
+            .map(|pipeline| pipeline.id)
+            .collect();
+        // Close pipelines whose document lives in the top-level browsing context first:
+        // `close_pipeline` closes descendant browsing contexts recursively, so pipelines in
+        // `iframe` documents are usually closed as a side effect of closing their ancestors.
+        let is_top_level = |browsing_context_id: BrowsingContextId| {
+            browsing_context_id == top_level_browsing_context_id
+        };
+        pipeline_ids.sort_by_key(|pipeline_id| {
+            self.pipelines
+                .get(pipeline_id)
+                .is_none_or(|pipeline| !is_top_level(pipeline.browsing_context_id))
+        });
+
+        // Mark every session history entry that references these pipelines as needing a
+        // reload, keeping the entries themselves (URLs, titles) intact. This is the same
+        // bookkeeping `trim_history` does for entries evicted past the history length limit.
+        for pipeline_id in &pipeline_ids {
+            let Some(load_data) = self.refresh_load_data(*pipeline_id) else {
+                continue;
+            };
+            let Some(webview) = self.webviews.get_mut(&webview_id) else {
+                return;
+            };
+            webview.session_history.replace_reloader(
+                NeedsToReload::No(*pipeline_id),
+                NeedsToReload::Yes(*pipeline_id, load_data),
+            );
+        }
+
+        // Remember the current top-level entry, so that activating this WebView again can
+        // load it afresh. `replace_reloader` above does not store the current entry when
+        // the session history is empty, so the load data is kept here explicitly.
+        if let Some(current_pipeline_id) = current_pipeline_id &&
+            let Some(load_data) = self.refresh_load_data(current_pipeline_id) &&
+            let Some(webview) = self.webviews.get_mut(&webview_id)
+        {
+            webview.set_discarded_current_entry(current_pipeline_id, load_data);
+        }
+
+        // Close all the pipelines of this WebView. Some of them may already be on their way
+        // out, either because closing an ancestor pipeline closed their browsing context or
+        // because they exited on their own; skip those.
+        for pipeline_id in &pipeline_ids {
+            let Some(pipeline) = self.pipelines.get(pipeline_id) else {
+                continue;
+            };
+            if !self
+                .browsing_contexts
+                .contains_key(&pipeline.browsing_context_id)
+            {
+                continue;
+            }
+            self.close_pipeline(*pipeline_id, DiscardBrowsingContext::No);
+        }
+
+        info!("{webview_id:?}: Discarded all pipelines");
+    }
+
+    /// Load the current session history entry of a discarded `WebView` that just became
+    /// visible again. Does nothing if the `WebView` was not discarded, or if its session
+    /// history moved on while it was discarded.
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_webview_reactivated_after_discard(&mut self, webview_id: WebViewId) {
+        let Some(webview) = self.webviews.get(&webview_id) else {
+            return;
+        };
+        // Peek at the discarded entry first: it is only consumed once every check below
+        // passes, so that a discarded WebView is never left dead with no way to reload.
+        let Some((pipeline_id, load_data)) = webview.discarded_current_entry() else {
+            return;
+        };
+        let (pipeline_id, load_data) = (*pipeline_id, load_data.clone());
+
+        // If a traversal or embedder-initiated load made another entry current while the
+        // WebView was discarded, do not override it with the discarded entry.
+        if webview.has_pending_change() ||
+            webview.ongoing_history_traversal_request.is_some() ||
+            !webview.session_history_traversal_request_queue.is_empty()
+        {
+            return;
+        }
+
+        let top_level_browsing_context_id = BrowsingContextId::from(webview_id);
+        let is_still_current = self
+            .browsing_contexts
+            .get(&top_level_browsing_context_id)
+            .is_some_and(|browsing_context| browsing_context.pipeline_id == pipeline_id);
+        if !is_still_current {
+            return;
+        }
+
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
+        webview.take_discarded_current_entry();
+
+        debug!("{webview_id:?}: Loading discarded entry after activation");
+        self.activate_history_entry_in_browsing_context(
+            top_level_browsing_context_id,
+            NeedsToReload::Yes(pipeline_id, load_data),
+        );
     }
 
     fn forward_input_event(
@@ -5872,6 +6023,13 @@ where
             if pipeline.webview_id == webview_id {
                 pipeline.send_throttle_messages(hidden);
             }
+        }
+
+        // A discarded WebView owns no pipelines: they were all destroyed when the WebView
+        // was discarded. When it becomes visible again, load its current session history
+        // entry afresh to bring it back to life.
+        if !hidden {
+            self.handle_webview_reactivated_after_discard(webview_id);
         }
     }
 

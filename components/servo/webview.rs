@@ -1150,6 +1150,17 @@ impl WebView {
             EmbedderToConstellationMessage::ClearSessionHistory(self.id()),
         );
     }
+
+    /// Discard this [`WebView`]: ask the Constellation to destroy every pipeline it owns
+    /// (its current document and the documents of all its session history entries) while
+    /// keeping the session history entries themselves. Activating the [`WebView`] again
+    /// loads its current session history entry afresh, which frees the memory an inactive
+    /// tab would otherwise keep holding.
+    pub fn discard(&self) {
+        self.servo()
+            .constellation_proxy()
+            .send(EmbedderToConstellationMessage::DiscardWebView(self.id()));
+    }
 }
 
 /// A structure used to expose a view of the [`WebView`] to the Servo

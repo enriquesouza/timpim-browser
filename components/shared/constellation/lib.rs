@@ -98,6 +98,12 @@ pub enum EmbedderToConstellationMessage {
     /// which means they use less resources, by stopping animations and running timers at a
     /// heavily limited rate.
     SetWebViewHidden(WebViewId, bool),
+    /// Discard the given `WebView`: destroy every pipeline it owns (its current document as
+    /// well as the documents of all its session history entries) while keeping the session
+    /// history entries themselves. When the `WebView` is activated again, its current session
+    /// history entry is loaded afresh. This mirrors what Chrome does to free the memory of
+    /// inactive tabs.
+    DiscardWebView(WebViewId),
     /// The Servo renderer scrolled and is updating the scroll states of the nodes in the
     /// given pipeline via the constellation.
     SetScrollStates(PipelineId, ScrollStateUpdate),

@@ -7,6 +7,7 @@
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use euclid::Rect;
@@ -34,7 +35,7 @@ use servo::{
     InputEventResult, JSValue, LoadStatus, PermissionRequest, PrefValue, Preferences,
     ScreenshotCaptureError, Servo, ServoDelegate, ServoError, UserContentManager,
     WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatusMessage, WebDriverScriptCommand,
-    WebDriverSenders, WebView, WebViewDelegate, WebViewId,
+    WebDriverSenders, WebView, WebViewDelegate, WebViewId, pref,
 };
 use url::Url;
 
@@ -58,6 +59,12 @@ unsafe extern "C" {
     fn __llvm_profile_write_file();
 }
 
+/// How long a [`WebView`] stays alive after it was hidden, before the embedder asks the
+/// constellation to discard it. Chrome uses a similar delay for discarding inactive tabs:
+/// keeping the document alive for a while makes quickly switching back to the tab cheap,
+/// while discarding it after the delay frees the memory of tabs the user left behind.
+const WEBVIEW_DISCARD_DELAY: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 pub struct WebViewCollection {
     /// List of top-level browsing contexts.
@@ -74,6 +81,11 @@ pub struct WebViewCollection {
 
     /// Whether or not the active WebView in this collection has system focus.
     has_system_focus: bool,
+
+    /// When each hidden [`WebView`] was hidden. A [`WebView`] that has been hidden for at
+    /// least [`WEBVIEW_DISCARD_DELAY`] is a candidate for being discarded, which frees its
+    /// memory while keeping its session history intact.
+    hidden_since: HashMap<WebViewId, Instant>,
 }
 
 impl WebViewCollection {
@@ -87,6 +99,7 @@ impl WebViewCollection {
     /// [`WebView`] then the next newest [`WebView`] will be activated.
     pub fn remove(&mut self, id: WebViewId) -> Option<WebView> {
         self.creation_order.retain(|&webview_id| webview_id != id);
+        self.hidden_since.remove(&id);
         let removed_webview = self.webviews.remove(&id);
 
         if self.active_webview_id == Some(id) {
@@ -138,7 +151,14 @@ impl WebViewCollection {
         assert!(self.creation_order.contains(&id_to_activate));
 
         self.active_webview_id = Some(id_to_activate);
-        for (webview_id, webview) in self.all_in_creation_order() {
+        self.hidden_since.remove(&id_to_activate);
+        // Clone the identifiers to avoid borrowing `self` while updating `hidden_since`
+        // in the loop below.
+        let webview_ids: Vec<WebViewId> = self.creation_order.clone();
+        for webview_id in webview_ids {
+            let Some(webview) = self.webviews.get(&webview_id).cloned() else {
+                continue;
+            };
             if id_to_activate == webview_id {
                 if self.has_system_focus {
                     webview.set_focused(true);
@@ -149,8 +169,41 @@ impl WebViewCollection {
                     webview.set_focused(false);
                 }
                 webview.hide();
+                // Track when this WebView was hidden, so that it can be discarded once it
+                // has been hidden for [`WEBVIEW_DISCARD_DELAY`]. Already hidden WebViews
+                // keep their original timestamp.
+                self.hidden_since
+                    .entry(webview_id)
+                    .or_insert_with(Instant::now);
             }
         }
+    }
+
+    /// Removes the [`WebView`]s that have been hidden for at least [`WEBVIEW_DISCARD_DELAY`]
+    /// from the hidden tracking and returns them, so that the caller can ask the
+    /// constellation to discard them.
+    pub(crate) fn take_webviews_to_discard(&mut self) -> Vec<WebView> {
+        let mut webview_ids_to_discard = Vec::new();
+        self.hidden_since.retain(|webview_id, hidden_since| {
+            if hidden_since.elapsed() >= WEBVIEW_DISCARD_DELAY {
+                webview_ids_to_discard.push(*webview_id);
+                return false;
+            }
+            true
+        });
+        webview_ids_to_discard
+            .into_iter()
+            .filter_map(|webview_id| self.webviews.get(&webview_id).cloned())
+            .collect()
+    }
+
+    /// The earliest instant at which one of the hidden [`WebView`]s will be discarded, if
+    /// any. The embedder can wake up at this instant to run the discard check.
+    pub(crate) fn next_discard_deadline(&self) -> Option<Instant> {
+        self.hidden_since
+            .values()
+            .map(|hidden_since| *hidden_since + WEBVIEW_DISCARD_DELAY)
+            .min()
     }
 
     pub(crate) fn activate_webview_by_index(&mut self, index: usize) {
@@ -470,6 +523,41 @@ impl RunningAppState {
         {
             self.set_window_has_focus(newly_focused_window, true);
         }
+    }
+
+    /// Discards every [`WebView`] that has been hidden for at least [`WEBVIEW_DISCARD_DELAY`],
+    /// if the `webview_discard_on_hide` preference is enabled. Discarding a hidden [`WebView`]
+    /// destroys its pipelines in the constellation, freeing its memory while keeping the
+    /// session history intact, so that activating the tab again reloads it.
+    ///
+    /// Returns the next instant at which a hidden [`WebView`] should be discarded, so that
+    /// the embedder can wake up for the next check, or `None` when there is nothing pending.
+    pub(crate) fn maybe_discard_hidden_webviews(self: &Rc<Self>) -> Option<Instant> {
+        if !pref!(webview_discard_on_hide) {
+            return None;
+        }
+
+        // Clone the window list here to avoid a double borrow, since the
+        // `WebViewCollection` of each window is borrowed mutably below.
+        let windows: Vec<_> = self.windows.borrow().iter().cloned().collect();
+        let mut next_deadline: Option<Instant> = None;
+        for window in windows {
+            let webviews_to_discard = window.webview_collection_mut().take_webviews_to_discard();
+            let deadline = window.webview_collection_mut().next_discard_deadline();
+            next_deadline = match (next_deadline, deadline) {
+                (Some(existing), Some(new)) => Some(existing.min(new)),
+                (Some(existing), None) => Some(existing),
+                (None, new) => new,
+            };
+            for webview in webviews_to_discard {
+                info!(
+                    "Discarding WebView {:?} after being hidden for a while",
+                    webview.id()
+                );
+                webview.discard();
+            }
+        }
+        next_deadline
     }
 
     /// Spins the internal application event loop.

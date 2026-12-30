@@ -415,6 +415,10 @@ impl App {
     /// everytime wakeup is called or when embedder wants Servo
     /// to act on its pending events.
     pub fn spin_event_loop(&self) {
+        // Discard hidden WebViews whose timeout has elapsed, freeing their memory while
+        // keeping their session history intact.
+        self.state.maybe_discard_hidden_webviews();
+
         if !self
             .state
             .spin_event_loop(None /* create_platform_window */)
