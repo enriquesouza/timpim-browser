@@ -89,6 +89,18 @@ pub enum LoadOrigin {
     Script(OriginSnapshot),
 }
 
+/// Details of the window opened for
+/// <https://w3c.github.io/ServiceWorker/#clients-openwindow>, used to
+/// create the `WindowClient` that the promise resolves with.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct OpenWindowResult {
+    /// The URL the new top-level browsing context was navigated to.
+    pub url: ServoUrl,
+    /// The pipeline created for the new browsing context; this is the
+    /// identity (`Client.id`) of the resulting service worker client.
+    pub pipeline_id: PipelineId,
+}
+
 /// Messages sent from the service worker manager to the constellation.
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ServiceWorkerManagerMsg {
@@ -123,13 +135,13 @@ pub enum ServiceWorkerManagerMsg {
     },
     /// <https://w3c.github.io/ServiceWorker/#clients-openwindow>
     OpenWindow {
-        /// The registration whose active worker requested the window.
+        /// The registration whose worker requested the window.
         registration: ServiceWorkerRegistrationInfo,
         /// The already parsed URL to open.
         url: ServoUrl,
-        /// Sender for the constellation's response: the opened URL on
-        /// success, or `None` when no window was opened.
-        response_sender: GenericSender<Option<ServoUrl>>,
+        /// Callback for the constellation's response: details of the
+        /// opened window on success, or `None` when no window was opened.
+        response_callback: GenericCallback<Option<OpenWindowResult>>,
     },
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-updatefound-event>
     UpdateFound {
@@ -434,9 +446,9 @@ pub enum ServiceWorkerMsg {
         worker_id: ServiceWorkerId,
         /// The already parsed URL to open.
         url: ServoUrl,
-        /// Sender for the response: the opened URL on success, or
-        /// `None` when no window was opened.
-        response_sender: GenericSender<Option<ServoUrl>>,
+        /// Callback for the response: details of the opened window on
+        /// success, or `None` when no window was opened.
+        response_callback: GenericCallback<Option<OpenWindowResult>>,
     },
     SetNetworkOnlineState(bool),
     ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),

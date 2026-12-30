@@ -166,7 +166,8 @@ use servo_config::{opts, pref};
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
-    IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, PaintMetricEvent,
+    IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, OpenWindowResult,
+    PaintMetricEvent,
     PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
     ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
     ServiceWorkerAlgorithm, ServiceWorkerClientFrameType, ServiceWorkerClientInfo,
@@ -1554,7 +1555,7 @@ where
             ServiceWorkerManagerMsg::OpenWindow {
                 registration,
                 url,
-                response_sender,
+                response_callback,
             } => {
                 // <https://w3c.github.io/ServiceWorker/#clients-openwindow>
                 // step 7: create a new top-level browsing context and
@@ -1581,17 +1582,17 @@ where
                     // constellation until the embedder responds.
                     receiver.recv().ok().flatten()
                 });
-                let opened_url = match new_webview_details {
+                let opened = match new_webview_details {
                     Some(new_webview_details) => {
-                        self.handle_new_top_level_browsing_context(
+                        let pipeline_id = self.handle_new_top_level_browsing_context(
                             url.clone(),
                             new_webview_details,
                         );
-                        Some(url)
+                        Some(OpenWindowResult { url, pipeline_id })
                     },
                     None => None,
                 };
-                let _ = response_sender.send(opened_url);
+                let _ = response_callback.send(opened);
             },
             // Step 7 of <https://w3c.github.io/ServiceWorker/#install>
             ServiceWorkerManagerMsg::UpdateFound {
@@ -4155,7 +4156,7 @@ where
             viewport_details,
             user_content_manager_id,
         }: NewWebViewDetails,
-    ) {
+    ) -> PipelineId {
         let pipeline_id = PipelineId::new();
         let browsing_context_id = BrowsingContextId::from(webview_id);
         let load_data = LoadData::new_for_new_unrelated_webview(url);
@@ -4200,6 +4201,8 @@ where
 
         self.system_font_service
             .prefetch_font_keys_for_painter(PainterId::from(webview_id));
+
+        pipeline_id
     }
 
     #[servo_tracing::instrument(skip_all)]

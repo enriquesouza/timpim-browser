@@ -835,20 +835,25 @@ impl ServiceWorkerManager {
             ServiceWorkerMsg::OpenWindow {
                 worker_id,
                 url,
-                response_sender,
+                response_callback,
             } => {
                 // <https://w3c.github.io/ServiceWorker/#clients-openwindow>:
-                // only the registration's active worker may open a
-                // window, mirroring the ClaimClients validation above.
+                // any worker of the registration (installing, waiting or
+                // active) may open a window; unlike ClaimClients above,
+                // there is no active-worker requirement.
                 let registration_info =
                     self.registrations.iter().find_map(|(scope, registration)| {
-                        let active = registration.active_worker.as_ref()?;
-                        if active.id != worker_id {
-                            return None;
-                        }
+                        let requesting = [
+                            registration.installing_worker.as_ref(),
+                            registration.waiting_worker.as_ref(),
+                            registration.active_worker.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find(|worker| worker.id == worker_id)?;
                         Some(ServiceWorkerRegistrationInfo {
                             scope_url: scope.clone(),
-                            script_url: active.script_url.clone(),
+                            script_url: requesting.script_url.clone(),
                             storage_key: scope.origin(),
                             id: registration.id,
                             installing_worker: registration
@@ -859,7 +864,10 @@ impl ServiceWorkerManager {
                                 .waiting_worker
                                 .as_ref()
                                 .map(|worker| worker.id),
-                            active_worker: Some(active.id),
+                            active_worker: registration
+                                .active_worker
+                                .as_ref()
+                                .map(|worker| worker.id),
                         })
                     });
                 let forwarded = registration_info.is_some_and(|registration| {
@@ -867,14 +875,14 @@ impl ServiceWorkerManager {
                         .send(ServiceWorkerManagerMsg::OpenWindow {
                             registration,
                             url,
-                            response_sender: response_sender.clone(),
+                            response_callback: response_callback.clone(),
                         })
                         .is_ok()
                 });
                 if !forwarded {
                     // No window will be opened; answer the worker so
                     // its promise can resolve with null.
-                    let _ = response_sender.send(None);
+                    let _ = response_callback.send(None);
                 }
             },
             ServiceWorkerMsg::ForwardWorkerMessage {

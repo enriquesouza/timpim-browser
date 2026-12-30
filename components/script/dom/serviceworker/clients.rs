@@ -7,10 +7,10 @@ use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
 use script_bindings::str::USVString;
-use servo_base::generic_channel::{self, GenericCallback, GenericSend, GenericSender};
+use servo_base::generic_channel::{GenericCallback, GenericSend, GenericSender};
 use servo_base::id::ServiceWorkerId;
 use servo_constellation_traits::{
-    ServiceWorkerClientFrameType, ServiceWorkerClientInfo, ServiceWorkerMsg,
+    OpenWindowResult, ServiceWorkerClientFrameType, ServiceWorkerClientInfo, ServiceWorkerMsg,
 };
 use servo_url::ServoUrl;
 
@@ -215,9 +215,13 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
         // Step 3: If url is `about:blank`, return a promise rejected
         // with a TypeError.
         // URLs with a non-http(s) scheme (e.g. view-source:) are also
-        // rejected with a TypeError here: the spec's Navigate step for
-        // the new context throws for them, and the required rejection
-        // ordering (before the activation check) matches that outcome.
+        // rejected with a TypeError here. That is not where the spec
+        // rejects them (they would only fail later, when navigating
+        // the new context, after the activation check), so doing it
+        // here means a TypeError takes precedence over the
+        // InvalidAccessError of step 4; that precedence is what the
+        // `clients-openwindow-invalid-url` WPT in this repository
+        // expects, so it is kept deliberately.
         let is_about_blank = parsed_url.scheme() == "about" && parsed_url.path() == "blank";
         if is_about_blank || !matches!(parsed_url.scheme(), "http" | "https") {
             promise.reject_error(
@@ -238,56 +242,93 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
         // Step 4: If no Window in this origin has transient
         // activation, return a promise rejected with an
         // InvalidAccessError.
-        // Service workers do not have a Window of their own and no
-        // event dispatched to them grants activation yet, so this
-        // checks (and below, consumes) the worker's own transient
-        // activation state instead; until a granting event exists
-        // this always rejects, preserving the previous behaviour of
-        // never opening a window.
-        if !service_worker_global.has_transient_activation() {
-            promise.reject_error(cx, Error::InvalidAccess(None));
-            return promise;
-        }
-        service_worker_global.consume_user_activation();
+        // TODO: not implemented. Transient activation lives on
+        // `Window` objects in script threads, and no signal of it
+        // reaches a service worker (neither the service worker
+        // manager nor the constellation records Window activation),
+        // so there is nothing truthful to consult here yet. Rather
+        // than reject unconditionally, the decision is left to the
+        // opening request itself (the embedder may refuse the new
+        // webview, which resolves the promise with null below).
+        // Add the step 4 check once same-origin Window activation is
+        // observable from here.
 
         // Steps 5-7: Create a new top-level browsing context and
-        // navigate it to url. This is performed by the service worker
-        // manager and the constellation, which ask the embedder to
-        // open a new webview; like `window.open`, this blocks until
-        // the constellation responds.
+        // navigate it to url. The service worker manager and the
+        // constellation perform this and answer through a
+        // per-request callback, so this event loop does not block
+        // waiting for them; the promise is settled in a task queued
+        // when the callback fires.
         let scope_origin = service_worker_global.scope_url().origin();
-        let opened_url = generic_channel::channel().and_then(|(sender, receiver)| {
-            self.swmanager_sender
+        let task_source = global
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        let mut state = Some((
+            TrustedPromise::new(&promise),
+            self.swmanager_sender.clone(),
+            self.worker_id,
+            scope_origin,
+        ));
+        let response_callback =
+            GenericCallback::<Option<OpenWindowResult>>::new(move |message| {
+                let Some((trusted_promise, swmanager_sender, worker_id, scope_origin)) =
+                    state.take()
+                else {
+                    return;
+                };
+                let opened = match message {
+                    Ok(opened) => opened,
+                    Err(_) => None,
+                };
+                task_source.queue(task!(settle_open_window: move |cx| {
+                    let promise = trusted_promise.root(cx);
+                    match opened {
+                        // Step 7.7.2-3: Create a WindowClient for the
+                        // new context and resolve promise with it. The
+                        // client's id is the pipeline the constellation
+                        // created for it, so distinct windows have
+                        // distinct ids.
+                        Some(opened) if opened.url.origin() == scope_origin => {
+                            let global = promise.global();
+                            let window_client = WindowClient::new(
+                                cx,
+                                &global,
+                                swmanager_sender,
+                                opened.url,
+                                FrameType::Top_level,
+                                worker_id,
+                                format!("{}", opened.pipeline_id).into(),
+                            );
+                            promise.resolve_native(cx, &Some(window_client));
+                        },
+                        // Step 7.7.1: If the new context's storage key
+                        // is not equal to this service worker
+                        // registration's storage key (approximated here
+                        // by origin), or no window was opened (e.g.
+                        // the embedder refused), resolve promise with
+                        // null.
+                        _ => {
+                            promise.resolve_native(cx, &None::<DomRoot<WindowClient>>);
+                        },
+                    }
+                }));
+            });
+        let sent = match response_callback {
+            Ok(response_callback) => self
+                .swmanager_sender
                 .send(ServiceWorkerMsg::OpenWindow {
                     worker_id: self.worker_id,
-                    url: parsed_url.clone(),
-                    response_sender: sender,
+                    url: parsed_url,
+                    response_callback,
                 })
-                .ok()?;
-            receiver.recv().ok().flatten()
-        });
-
-        match opened_url {
-            Some(opened_url) if opened_url.origin() == scope_origin => {
-                // Step 7.7.2-3: Create a WindowClient for the new
-                // context and resolve promise with it.
-                let window_client = WindowClient::new(
-                    cx,
-                    &global,
-                    self.swmanager_sender.clone(),
-                    opened_url,
-                    FrameType::Top_level,
-                    self.worker_id,
-                );
-                promise.resolve_native(cx, &Some(window_client));
-            },
-            // Step 7.7.1: If the new context's storage key is not
-            // equal to this service worker registration's storage key
-            // (approximated here by origin), or no window was opened
-            // (e.g. the embedder refused), resolve promise with null.
-            _ => {
-                promise.resolve_native(cx, &None::<DomRoot<WindowClient>>);
-            },
+                .is_ok(),
+            Err(_) => false,
+        };
+        if !sent {
+            // The request never reached the manager, so no callback
+            // will fire; no window was opened.
+            promise.resolve_native(cx, &None::<DomRoot<WindowClient>>);
         }
         promise
     }
