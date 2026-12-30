@@ -31,8 +31,15 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 ditto "$binary" "$app/Contents/MacOS/timpim"
 ditto "$root/resources" "$app/Contents/Resources"
-sed "s|<string>0.1.0</string>|<string>$version</string>|" \
-	"$root/support/timpim-app-Info.plist" >"$app/Contents/Info.plist"
+# The version comes from the binary (read above), so the bundle and `--version`
+# cannot disagree whatever number the source plist carries.
+awk -v version="$version" '
+	/<key>CFBundleShortVersionString<\/key>/ { short = 1 }
+	short && /<string>/ { sub(/<string>[^<]*<\/string>/, "<string>" version "</string>"); short = 0 }
+	/<key>CFBundleGetInfoString<\/key>/ { info = 1 }
+	info && /<string>timpim / { sub(/timpim [0-9][0-9.]*/, "timpim " version); info = 0 }
+	{ print }
+' "$root/support/timpim-app-Info.plist" >"$app/Contents/Info.plist"
 printf 'APPL????' >"$app/Contents/PkgInfo"
 touch "$app"
 
