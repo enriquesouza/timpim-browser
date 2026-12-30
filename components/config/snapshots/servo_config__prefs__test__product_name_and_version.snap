@@ -1,0 +1,5 @@
+---
+source: components/config/prefs.rs
+expression: "format!(\"{PRODUCT_NAME}/{PRODUCT_VERSION}\")"
+---
+timpim/0.1.0

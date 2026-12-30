@@ -1,0 +1,5 @@
+---
+source: components/config/prefs.rs
+expression: "UserAgentPlatform::desktop_user_agent_string(&format!(\"{USER_AGENT_OS_LINUX} {ARCH}\"))"
+---
+Mozilla/5.0 (X11; Linux aarch64; rv:153.0) timpim/0.1.0 Firefox/153.0

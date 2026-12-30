@@ -1,0 +1,5 @@
+---
+source: components/config/prefs.rs
+expression: PRODUCT_ID
+---
+app.timpim.browser

@@ -813,6 +813,14 @@ pub enum UserAgentPlatform {
     Ios,
 }
 
+/// Fork (timpim): OS descriptors for the desktop user agents, ie the part that goes
+/// between the parentheses before the `rv:` token. Shared between
+/// [`UserAgentPlatform::to_user_agent_string`] and the snapshot tests so that the
+/// production strings and the pinned snapshots cannot silently drift apart.
+const USER_AGENT_OS_WINDOWS: &str = "Windows NT 10.0; Win64";
+const USER_AGENT_OS_MACOS: &str = "Macintosh; Intel Mac OS X 10.15";
+const USER_AGENT_OS_LINUX: &str = "X11; Linux";
+
 impl UserAgentPlatform {
     /// Return the default `UserAgentPlatform` for this platform. This is
     /// not an implementation of `Default` so that it can be `const`.
@@ -838,17 +846,13 @@ impl UserAgentPlatform {
             UserAgentPlatform::Desktop
                 if cfg!(all(target_os = "windows", target_arch = "x86_64")) =>
             {
-                format!(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; {ARCH}; rv:153.0) {product} Firefox/153.0"
-                )
+                Self::desktop_user_agent_string(&format!("{USER_AGENT_OS_WINDOWS}; {ARCH}"))
             },
             UserAgentPlatform::Desktop if cfg!(target_os = "macos") => {
-                format!(
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) {product} Firefox/153.0"
-                )
+                Self::desktop_user_agent_string(USER_AGENT_OS_MACOS)
             },
             UserAgentPlatform::Desktop => {
-                format!("Mozilla/5.0 (X11; Linux {ARCH}; rv:153.0) {product} Firefox/153.0")
+                Self::desktop_user_agent_string(&format!("{USER_AGENT_OS_LINUX} {ARCH}"))
             },
             UserAgentPlatform::Android => {
                 format!("Mozilla/5.0 (Android 10; Mobile; rv:153.0) {product} Firefox/153.0")
@@ -860,5 +864,85 @@ impl UserAgentPlatform {
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X; rv:153.0) {product} Firefox/153.0"
             ),
         }
+    }
+
+    /// Fork (timpim): assembles a desktop user agent from the OS descriptor, ie the part
+    /// that goes between the parentheses before the `rv:` token. A pure function of that
+    /// descriptor so that the snapshot tests can pin every desktop variant;
+    /// [`Self::to_user_agent_string`] picks the descriptor with compile-time `cfg!`
+    /// branches, which leave only the host variant reachable from a test binary.
+    fn desktop_user_agent_string(os_description: &str) -> String {
+        format!(
+            "Mozilla/5.0 ({os_description}; rv:153.0) {PRODUCT_NAME}/{PRODUCT_VERSION} Firefox/153.0"
+        )
+    }
+}
+
+/// Fork (timpim): snapshot tests pinning the strings sites and the system see — the
+/// user agents (all platform variants), the product identity and the home page. If one
+/// of these tests fails, a user-visible string changed by accident: update the snapshot
+/// only after confirming the new string is what the product intends to send.
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn user_agent_desktop_windows() {
+        insta::assert_snapshot!(UserAgentPlatform::desktop_user_agent_string(&format!(
+            "{USER_AGENT_OS_WINDOWS}; {ARCH}"
+        )));
+    }
+
+    #[test]
+    fn user_agent_desktop_macos() {
+        insta::assert_snapshot!(UserAgentPlatform::desktop_user_agent_string(
+            USER_AGENT_OS_MACOS
+        ));
+    }
+
+    #[test]
+    fn user_agent_desktop_linux() {
+        insta::assert_snapshot!(UserAgentPlatform::desktop_user_agent_string(&format!(
+            "{USER_AGENT_OS_LINUX} {ARCH}"
+        )));
+    }
+
+    #[test]
+    fn user_agent_android() {
+        insta::assert_snapshot!(UserAgentPlatform::Android.to_user_agent_string());
+    }
+
+    #[test]
+    fn user_agent_openharmony() {
+        insta::assert_snapshot!(UserAgentPlatform::OpenHarmony.to_user_agent_string());
+    }
+
+    #[test]
+    fn user_agent_ios() {
+        insta::assert_snapshot!(UserAgentPlatform::Ios.to_user_agent_string());
+    }
+
+    /// Pins what the running host actually gets as its default UA. The `cfg!` branches
+    /// resolve at compile time, so this snapshot only holds the macOS descriptor; on any
+    /// other host this test fails, which is intended: the default UA for that host would
+    /// have changed and deserves a fresh look at its snapshot.
+    #[test]
+    fn user_agent_host_default() {
+        insta::assert_snapshot!(UserAgentPlatform::default().to_user_agent_string());
+    }
+
+    #[test]
+    fn product_name_and_version() {
+        insta::assert_snapshot!(format!("{PRODUCT_NAME}/{PRODUCT_VERSION}"));
+    }
+
+    #[test]
+    fn product_id() {
+        insta::assert_snapshot!(PRODUCT_ID);
+    }
+
+    #[test]
+    fn product_home() {
+        insta::assert_snapshot!(PRODUCT_HOME);
     }
 }

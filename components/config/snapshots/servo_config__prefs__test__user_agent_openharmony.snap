@@ -1,0 +1,5 @@
+---
+source: components/config/prefs.rs
+expression: "UserAgentPlatform::OpenHarmony.to_user_agent_string()"
+---
+Mozilla/5.0 (OpenHarmony; Mobile; rv:153.0) timpim/0.1.0 Firefox/153.0
