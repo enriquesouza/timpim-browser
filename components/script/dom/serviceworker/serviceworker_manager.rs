@@ -110,38 +110,43 @@ enum RegistrationUpdateTarget {
     Active,
 }
 
+/// Shutdown state for one spawned service worker thread. A registration
+/// accumulates one entry per update (the initial register and every
+/// subsequent `update()` each spawn a fresh thread), so all of them are
+/// kept until the registration is dropped.
+struct WorkerThread {
+    /// A channel to send control messages to the worker.
+    control_sender: Sender<ServiceWorkerControlMsg>,
+    /// A handle to join on the worker thread.
+    join_handle: JoinHandle<()>,
+    /// A context to request an interrupt.
+    context: ThreadSafeJSContext,
+    /// The closing flag for the worker.
+    closing: Arc<AtomicBool>,
+}
+
 impl Drop for ServiceWorkerRegistration {
     /// <https://html.spec.whatwg.org/multipage/#terminate-a-worker>
     fn drop(&mut self) {
-        // Drop the channel to signal shutdown.
-        if self
-            .control_sender
-            .take()
-            .expect("No control sender to worker thread.")
-            .send(ServiceWorkerControlMsg::Exit)
-            .is_err()
-        {
-            warn!("Failed to send exit message to service worker scope.");
-        }
+        // Signal every spawned thread to shut down, then join them all.
+        // A registration restored from disk has no thread yet, in which
+        // case there is nothing to shut down.
+        for thread in self.worker_threads.drain(..) {
+            if thread
+                .control_sender
+                .send(ServiceWorkerControlMsg::Exit)
+                .is_err()
+            {
+                warn!("Failed to send exit message to service worker scope.");
+            }
 
-        self.closing
-            .take()
-            .expect("No close flag for worker")
-            .store(true, Ordering::SeqCst);
-        self.context
-            .take()
-            .expect("No context to request interrupt.")
-            .request_interrupt_callback();
+            thread.closing.store(true, Ordering::SeqCst);
+            thread.context.request_interrupt_callback();
 
-        // TODO: Step 1, 2 and 3.
-        if self
-            .join_handle
-            .take()
-            .expect("No handle to join on worker.")
-            .join()
-            .is_err()
-        {
-            warn!("Failed to join on service worker thread.");
+            // TODO: Step 1, 2 and 3.
+            if thread.join_handle.join().is_err() {
+                warn!("Failed to join on service worker thread.");
+            }
         }
     }
 }
@@ -156,14 +161,9 @@ struct ServiceWorkerRegistration {
     waiting_worker: Option<ServiceWorker>,
     /// <https://w3c.github.io/ServiceWorker/#dfn-installing-worker>
     installing_worker: Option<ServiceWorker>,
-    /// A channel to send control message to the worker
-    control_sender: Option<Sender<ServiceWorkerControlMsg>>,
-    /// A handle to join on the worker thread.
-    join_handle: Option<JoinHandle<()>>,
-    /// A context to request an interrupt.
-    context: Option<ThreadSafeJSContext>,
-    /// The closing flag for the worker.
-    closing: Option<Arc<AtomicBool>>,
+    /// Shutdown state of every worker thread spawned for this
+    /// registration (one per register/update).
+    worker_threads: Vec<WorkerThread>,
     /// <https://w3c.github.io/ServiceWorker/#serviceworkercontainer-service-worker-client>
     /// The client of the container to which this registration belongs.
     client: GenericCallback<ServiceWorkerAlgorithmResult>,
@@ -187,10 +187,7 @@ impl ServiceWorkerRegistration {
             active_worker: None,
             waiting_worker: None,
             installing_worker: None,
-            join_handle: None,
-            control_sender: None,
-            context: None,
-            closing: None,
+            worker_threads: Vec::new(),
             client,
             script_url: None,
             stored_script: None,
@@ -204,17 +201,12 @@ impl ServiceWorkerRegistration {
         context: ThreadSafeJSContext,
         closing: Arc<AtomicBool>,
     ) {
-        assert!(self.join_handle.is_none());
-        self.join_handle = Some(join_handle);
-
-        assert!(self.control_sender.is_none());
-        self.control_sender = Some(control_sender);
-
-        assert!(self.context.is_none());
-        self.context = Some(context);
-
-        assert!(self.closing.is_none());
-        self.closing = Some(closing);
+        self.worker_threads.push(WorkerThread {
+            control_sender,
+            join_handle,
+            context,
+            closing,
+        });
     }
 
     /// <https://w3c.github.io/ServiceWorker/#get-newest-worker>
@@ -676,16 +668,18 @@ impl ServiceWorkerManager {
             },
             ServiceWorkerMsg::ServiceWorkerUpdateFound(registration_id) => {
                 for registration in self.registrations.values() {
-                    if let Some(ref control_sender) = registration.control_sender
-                        && control_sender
+                    for thread in &registration.worker_threads {
+                        if thread
+                            .control_sender
                             .send(ServiceWorkerControlMsg::ServiceWorkerUpdateFound(
                                 registration_id,
                             ))
                             .is_err()
-                    {
-                        warn!(
-                            "Failed to forward service worker update found from script to worker."
-                        );
+                        {
+                            warn!(
+                                "Failed to forward service worker update found from script to worker."
+                            );
+                        }
                     }
                 }
             },
@@ -836,6 +830,9 @@ impl ServiceWorkerManager {
                 },
                 ServiceWorkerAlgorithm::Unregister(job) => {
                     self.handle_unregister_job(job);
+                },
+                ServiceWorkerAlgorithm::Update(job) => {
+                    self.handle_update_job(job);
                 },
                 ServiceWorkerAlgorithm::MatchServiceWorkerRegistration {
                     storage_key,

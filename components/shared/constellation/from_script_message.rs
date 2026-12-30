@@ -484,6 +484,8 @@ pub enum ServiceWorkerAlgorithm {
     StartRegister(Job),
     /// <https://w3c.github.io/ServiceWorker/#unregister>
     Unregister(Job),
+    /// <https://w3c.github.io/ServiceWorker/#update-algorithm>
+    Update(Job),
     /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
     MatchServiceWorkerRegistration {
         storage_key: ImmutableOrigin,

@@ -582,8 +582,13 @@ impl GlobalScope {
             Some(registration) => registration,
             None => {
                 // Step 2.1 -> 2.5
-                let new_registration =
-                    ServiceWorkerRegistration::new(cx, self, scope.clone(), registration_id);
+                let new_registration = ServiceWorkerRegistration::new(
+                    cx,
+                    self,
+                    scope.clone(),
+                    script_url.clone(),
+                    registration_id,
+                );
                 // Step 2.9
                 self.registration_map
                     .borrow_mut()
@@ -591,6 +596,11 @@ impl GlobalScope {
                 new_registration
             },
         };
+
+        // Keep the stored script url current (e.g. after re-registering
+        // the same scope with a new script) so `update()` uses it when
+        // no worker object exists yet.
+        registration.set_script_url(script_url.clone());
 
         // Steps 2.6-2.8: reflect the installing/waiting/active workers.
         let installing = installing_worker

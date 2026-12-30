@@ -470,6 +470,59 @@ impl ServiceWorkerContainer {
         }
     }
 
+    /// Continuation for
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-update>
+    pub(crate) fn create_and_schedule_update_job(
+        &self,
+        cx: &mut JSContext,
+        storage_key: ImmutableOrigin,
+        scope: ServoUrl,
+        script_url: ServoUrl,
+        promise: &RootedPromise,
+    ) {
+        let global = self.global();
+        let result_handler = self.get_or_setup_callback(promise);
+
+        // Let job be the result of running Create Job with update,
+        // registration’s storage key, registration’s scope url,
+        // registration’s script url, promise, and this’s relevant
+        // settings object.
+        // Note: unlike unregister, an update job spawns a worker scope,
+        // so it must carry scope things (as register does).
+        let scope_things =
+            ServiceWorkerRegistration::create_scope_things(&global, script_url.clone());
+        let job = Job::create_job(
+            JobType::Update,
+            scope,
+            script_url,
+            result_handler,
+            global.creation_url(),
+            Some(scope_things),
+            storage_key,
+        );
+
+        // Invoke Schedule Job with job.
+        if global
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+                ServiceWorkerAlgorithm::Update(job),
+            ))
+            .is_err()
+        {
+            // Note: pop the promise we just pushed, since we will not get a result back to handle it.
+            self.pending_algorithm_results.borrow_mut().pop_back();
+
+            debug_assert!(
+                false,
+                "Failed to send Update algorithm message to the constellation."
+            );
+            promise.reject_error(
+                cx,
+                Error::Type(c"Failed to update a ServiceWorker".to_owned()),
+            );
+        }
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#validate-and-normalize-a-service-worker-url>
     fn validate_and_normalize_service_worker_url(url: Option<ServoUrl>) -> Result<ServoUrl, Error> {
         // Step 1. If url is failure, return failure.

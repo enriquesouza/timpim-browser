@@ -48,6 +48,11 @@ pub(crate) struct ServiceWorkerRegistration {
     cookie_manager: MutNullableDom<CookieStoreManager>,
     #[no_trace]
     scope: ServoUrl,
+    /// The script URL this registration was created (or last updated)
+    /// with, so `update()` can run even when no worker object exists
+    /// yet (e.g. a registration restored from disk).
+    #[no_trace]
+    script_url: DomRefCell<ServoUrl>,
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-navigation-preload-enabled>
     navigation_preload_enabled: Cell<bool>,
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-navigation-preload-header-value>
@@ -61,6 +66,7 @@ pub(crate) struct ServiceWorkerRegistration {
 impl ServiceWorkerRegistration {
     fn new_inherited(
         scope: ServoUrl,
+        script_url: ServoUrl,
         registration_id: ServiceWorkerRegistrationId,
     ) -> ServiceWorkerRegistration {
         ServiceWorkerRegistration {
@@ -71,6 +77,7 @@ impl ServiceWorkerRegistration {
             navigation_preload: MutNullableDom::new(None),
             cookie_manager: MutNullableDom::new(None),
             scope,
+            script_url: DomRefCell::new(script_url),
             // https://w3c.github.io/ServiceWorker/#service-worker-registration-navigation-preload-enabled
             // A service worker registration has an associated navigation preload enabled,
             // which is a boolean. It is initially set to false.
@@ -89,16 +96,26 @@ impl ServiceWorkerRegistration {
         cx: &mut JSContext,
         global: &GlobalScope,
         scope: ServoUrl,
+        script_url: ServoUrl,
         registration_id: ServiceWorkerRegistrationId,
     ) -> DomRoot<ServiceWorkerRegistration> {
         reflect_dom_object(
             cx,
             Box::new(ServiceWorkerRegistration::new_inherited(
                 scope,
+                script_url,
                 registration_id,
             )),
             global,
         )
+    }
+
+    pub(crate) fn script_url(&self) -> ServoUrl {
+        self.script_url.borrow().clone()
+    }
+
+    pub(crate) fn set_script_url(&self, script_url: ServoUrl) {
+        *self.script_url.borrow_mut() = script_url;
     }
 
     /// <https://cookiestore.spec.whatwg.org/#subscribe>
@@ -281,6 +298,67 @@ impl ServiceWorkerRegistrationMethods<crate::DomTypeHolder> for ServiceWorkerReg
     fn GetInstalling(&self) -> Option<DomRoot<ServiceWorker>> {
         self.installing.get()
     }
+
+    /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-update>
+    fn Update(&self, cx: &mut JSContext) -> RootedPromise {
+        // Let promise be a new promise.
+        let promise = Promise::new(cx, &self.global());
+
+        // If registration’s uninstalling flag is set, reject promise
+        // with a TypeError and abort these steps.
+        // Note: nothing sets the flag yet, so this preserves current
+        // behaviour while wiring the check for when it does.
+        if self.uninstalling.get() {
+            promise.reject_error(cx, Error::Type(c"Registration is uninstalling".to_owned()));
+            return promise;
+        }
+
+        let global = self.global();
+        let Some(window) = global.downcast::<Window>() else {
+            // Like `unregister()`, only Window clients are wired up
+            // today; workers reject instead of silently succeeding.
+            promise.reject_error(
+                cx,
+                Error::Type(c"Failed to update a ServiceWorker".to_owned()),
+            );
+            return promise;
+        };
+        let service_worker_container = window.Navigator(cx).ServiceWorker(cx);
+
+        let Some(storage_key) = global.obtain_storage_key() else {
+            promise.reject_error(
+                cx,
+                Error::Type(c"Failed to obtain a storage key".to_owned()),
+            );
+            return promise;
+        };
+
+        // The newest worker (if any) carries the current script url;
+        // fall back to the one stored with the registration so a
+        // registration restored from disk (no worker yet) can still
+        // be updated.
+        let script_url = self
+            .get_newest_worker()
+            .map(|worker| worker.get_script_url())
+            .unwrap_or_else(|| self.script_url());
+
+        // Let job be the result of running Create Job with update,
+        // and invoke Schedule Job with job.
+        // Note: done in the container.
+        service_worker_container.create_and_schedule_update_job(
+            cx,
+            storage_key,
+            self.scope.clone(),
+            script_url,
+            &promise,
+        );
+
+        // Return promise.
+        promise
+    }
+
+    // <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-onupdatefound>
+    event_handler!(updatefound, GetOnupdatefound, SetOnupdatefound);
 
     /// <https://w3c.github.io/ServiceWorker/#dom-serviceworkerregistration-unregister>
     fn Unregister(&self, cx: &mut JSContext) -> RootedPromise {
