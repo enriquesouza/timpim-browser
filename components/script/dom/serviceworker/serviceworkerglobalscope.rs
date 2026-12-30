@@ -970,11 +970,18 @@ impl Callback for FetchEventResolveHandler {
             let _ = mediator.response_chan.send(None);
             return;
         };
+        // A status that is not a valid HTTP code (0, for `Response.error()`) cannot
+        // become a synthetic response; treat it like a rejected promise and let the
+        // load fall through to the network, instead of taking the process down.
+        let Some(status) = snapshot.status.try_code() else {
+            let _ = mediator.response_chan.send(None);
+            return;
+        };
         let pending = PendingFetchResponse {
             mediator,
             headers: snapshot.headers,
             raw_status: (
-                snapshot.status.code(),
+                status,
                 String::from_utf8_lossy(snapshot.status.message()).into_owned(),
             ),
         };

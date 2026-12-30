@@ -87,12 +87,20 @@ impl Request {
         url: ServoUrl,
         state: Option<&FetchCallState>,
     ) -> DomRoot<Request> {
-        reflect_dom_object_with_proto(
+        let request = reflect_dom_object_with_proto(
             cx,
             Box::new(Request::new_inherited(global, url, state)),
             global,
             proto,
-        )
+        );
+        // A request's signal is never null, whichever way the request is built.
+        // The constructor replaces it with the dependent one; a request that
+        // reaches a service worker's `fetch()` by another route keeps this one,
+        // where it used to be missing and took the process down on `.Signal()`.
+        request
+            .signal
+            .set(Some(&AbortSignal::new_with_proto(cx, global, None)));
+        request
     }
 
     pub(crate) fn from_net_request(
