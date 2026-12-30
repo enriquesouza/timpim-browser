@@ -1,0 +1,22 @@
+[package]
+name = "servo-media-demux"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Pure-Rust ISOBMFF (MP4) demuxing via Mozilla's mp4parse: track/sample tables for the media player. Not wired into any backend yet; GStreamer remains the demuxer of record."
+
+[lib]
+name = "servo_media_demux"
+path = "lib.rs"
+doctest = false
+
+[dependencies]
+mp4parse = { workspace = true }
+servo-media-player = { workspace = true }
+
+[lints]
+workspace = true

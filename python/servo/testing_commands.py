@@ -207,6 +207,7 @@ class MachCommands(CommandBase):
             "servo",
             "servo-metrics",
             "servo-media-audio",
+            "servo-media-demux",
             "servo-media-gstreamer",
             "servo-net",
             "servo-net-traits",

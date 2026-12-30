@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "components/avif",
+    "components/media/demux",
     "components/media/examples",
     "components/passwords",
     "components/svg",
@@ -170,6 +171,7 @@ mime_guess = "2.0.5"
 ml-dsa = { version = "0.1", features = ["zeroize"] }
 ml-kem = { version = "0.3", features = ["getrandom", "pkcs8", "zeroize"] }
 mozangle = "0.7"
+mp4parse = "0.17"
 napi-derive-ohos = "1.2.0"
 napi-ohos = "1.2.0"
 nix = "0.30"
@@ -385,6 +387,7 @@ servo-media = { version = "=0.9.0", path = "components/media/servo-media" }
 servo-media-audio = { version = "=0.9.0", path = "components/media/audio" }
 servo-media-auto = { version = "=0.9.0", path = "components/media/backends/auto" }
 servo-media-derive = { version = "=0.9.0", path = "components/media/servo-media-derive" }
+servo-media-demux = { version = "=0.9.0", path = "components/media/demux" }
 servo-media-dummy = { version = "=0.9.0", path = "components/media/backends/dummy" }
 servo-media-gstreamer = { version = "=0.9.0", path = "components/media/backends/gstreamer" }
 servo-media-gstreamer-render = { version = "=0.9.0", path = "components/media/backends/gstreamer/render" }
