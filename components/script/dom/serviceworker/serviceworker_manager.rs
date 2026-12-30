@@ -774,6 +774,28 @@ impl ServiceWorkerManager {
                     error!("Failed to send ClaimClients message to constellation.");
                 }
             },
+            ServiceWorkerMsg::MatchRegistrationForNewClient {
+                pipeline_id,
+                client_url,
+            } => {
+                // A new client is born controlled when it matches a
+                // registration with an active worker; no answer otherwise
+                // (the client then starts uncontrolled, as before).
+                // <https://w3c.github.io/ServiceWorker/#client-active-service-worker>
+                if serviceworker_enabled() &&
+                    let Some(registration) =
+                        self.match_registration_info(client_url.origin(), &client_url) &&
+                    registration.active_worker.is_some() &&
+                    self.constellation_sender
+                        .send(ServiceWorkerManagerMsg::SetControllerForPipeline {
+                            pipeline_id,
+                            registration,
+                        })
+                        .is_err()
+                {
+                    error!("Failed to send SetControllerForPipeline message to constellation.");
+                }
+            },
             ServiceWorkerMsg::ForwardWorkerMessage {
                 data,
                 url,
@@ -954,6 +976,23 @@ impl ServiceWorkerManager {
     ) {
         // Step 1: Run the following steps atomically.
         // Note: done using the channel from which this message was received.
+        let info = self.match_registration_info(storage_key, &client_url);
+        if result_handler
+            .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(info))
+            .is_err()
+        {
+            warn!("Failed to send match registration result to script.");
+        }
+    }
+
+    /// Steps 2-9 of Match Service Worker Registration, shared by
+    /// `handle_match_registration` and the born-controlled query for new
+    /// clients (`ServiceWorkerMsg::MatchRegistrationForNewClient`).
+    fn match_registration_info(
+        &self,
+        storage_key: ImmutableOrigin,
+        client_url: &ServoUrl,
+    ) -> Option<ServiceWorkerRegistrationInfo> {
 
         // Step 2: Let clientURLString be serialized clientURL.
         let client_url_string = client_url.as_str();
@@ -987,13 +1026,7 @@ impl ServiceWorkerManager {
             // Step 8.1. Set matchingScope to the result of parsing matchingScopeString.
             let Ok(parsed_matching_scope) = ServoUrl::parse(&matching_scope_string) else {
                 error!("Failed to parse matching scope string as URL.");
-                if result_handler
-                    .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(None))
-                    .is_err()
-                {
-                    warn!("Failed to send match registration result to script.");
-                }
-                return;
+                return None;
             };
             matching_scope = Some(parsed_matching_scope);
 
@@ -1004,44 +1037,28 @@ impl ServiceWorkerManager {
             );
         }
 
-        let Some(matching_scope) = matching_scope else {
-            if result_handler
-                .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(None))
-                .is_err()
-            {
-                warn!("Failed to send match registration result to script.");
-            }
-            return;
-        };
+        let matching_scope = matching_scope?;
 
         // Step 9: Return the result of running Get Registration given storage key and matchingScope.
-        let registration = self.registrations.get(&matching_scope);
-        let info = registration.as_ref().and_then(|registration| {
-            // A registration restored from disk has no worker yet; fall back
-            // to its persisted script URL.
-            let script_url = registration
-                .get_newest_worker()
-                .map(|worker| worker.script_url)
-                .or_else(|| registration.script_url.clone())?;
-            Some(ServiceWorkerRegistrationInfo {
-                scope_url: matching_scope,
-                script_url,
-                storage_key,
-                id: registration.id,
-                installing_worker: registration
-                    .installing_worker
-                    .as_ref()
-                    .map(|worker| worker.id),
-                waiting_worker: registration.waiting_worker.as_ref().map(|worker| worker.id),
-                active_worker: registration.active_worker.as_ref().map(|worker| worker.id),
-            })
-        });
-        if result_handler
-            .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(info))
-            .is_err()
-        {
-            warn!("Failed to send match registration result to script.");
-        }
+        let registration = self.registrations.get(&matching_scope)?;
+        // A registration restored from disk has no worker yet; fall back
+        // to its persisted script URL.
+        let script_url = registration
+            .get_newest_worker()
+            .map(|worker| worker.script_url)
+            .or_else(|| registration.script_url.clone())?;
+        Some(ServiceWorkerRegistrationInfo {
+            scope_url: matching_scope,
+            script_url,
+            storage_key,
+            id: registration.id,
+            installing_worker: registration
+                .installing_worker
+                .as_ref()
+                .map(|worker| worker.id),
+            waiting_worker: registration.waiting_worker.as_ref().map(|worker| worker.id),
+            active_worker: registration.active_worker.as_ref().map(|worker| worker.id),
+        })
     }
 
     /// <https://w3c.github.io/ServiceWorker/#register-algorithm>

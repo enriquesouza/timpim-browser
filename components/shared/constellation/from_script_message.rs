@@ -106,6 +106,15 @@ pub enum ServiceWorkerManagerMsg {
         /// The registration whose active worker claims matching clients.
         registration: ServiceWorkerRegistrationInfo,
     },
+    /// A newly created client matched a registration with an active worker,
+    /// so it is born controlled (without `clients.claim()`).
+    /// <https://w3c.github.io/ServiceWorker/#client-active-service-worker>
+    SetControllerForPipeline {
+        /// The new client's pipeline.
+        pipeline_id: PipelineId,
+        /// The matched registration whose active worker controls it.
+        registration: ServiceWorkerRegistrationInfo,
+    },
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-updatefound-event>
     UpdateFound {
         /// The identity of the service worker registration.
@@ -385,6 +394,15 @@ pub enum ServiceWorkerMsg {
     SkipWaiting(ServiceWorkerId),
     /// <https://w3c.github.io/ServiceWorker/#claim-clients>
     ClaimClients(ServiceWorkerId),
+    /// Ask whether a newly created client (pipeline) is born controlled:
+    /// match `client_url` against the registrations and answer with
+    /// `ServiceWorkerManagerMsg::SetControllerForPipeline` only when the
+    /// matched registration has an active worker. No answer otherwise.
+    /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
+    MatchRegistrationForNewClient {
+        pipeline_id: PipelineId,
+        client_url: ServoUrl,
+    },
     SetNetworkOnlineState(bool),
     ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
     /// A worker scope fetched its script; persist the bytes and response

@@ -1808,6 +1808,18 @@ impl ScriptThread {
         registration: ServiceWorkerRegistrationInfo,
     ) {
         let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
+            // The document may not exist yet: a client that is born
+            // controlled gets its controller while the load is still in
+            // progress. Buffer it on the load so `load()` can apply it
+            // before any script runs; it is discarded if the load aborts.
+            let mut loads = self.incomplete_loads.borrow_mut();
+            if let Some(load) = loads
+                .iter_mut()
+                .find(|load| load.pipeline_id == pipeline_id)
+            {
+                load.pending_sw_controller = Some(registration);
+                return;
+            }
             log::warn!(
                 "Received set service worker controller for unknown pipeline: {:?}",
                 pipeline_id
@@ -3880,6 +3892,21 @@ impl ScriptThread {
 
         // Step 10. Set window's associated Document to document.
         window.init_document(&document);
+
+        // A client matched to a registration with an active worker before
+        // its document existed is born controlled: apply the buffered
+        // controller now, before parsing and before any script can observe
+        // `navigator.serviceWorker.controller`. Revalidate against the
+        // final (post-redirect) URL with the same origin + path-prefix
+        // filter the constellation uses for `clients.claim()`.
+        if let Some(info) = &incomplete.pending_sw_controller &&
+            final_url.origin() == info.scope_url.origin() &&
+            final_url.path().starts_with(info.scope_url.path())
+        {
+            window
+                .as_global_scope()
+                .set_service_worker_controller(cx, info);
+        }
 
         let window_proxy = window.window_proxy();
         if window_proxy.parent().is_some() {

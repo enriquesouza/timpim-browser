@@ -1063,6 +1063,12 @@ where
             .get(&webview_id)
             .and_then(|webview| webview.user_content_manager_id);
 
+        // Captured before `load_data` moves into the pipeline info: used
+        // below to ask the service worker manager whether this new client
+        // is born controlled.
+        let new_client_url = load_data.url.clone();
+        let new_client_is_initial_about_blank = load_data.is_initial_about_blank;
+
         let new_pipeline_info = NewPipelineInfo {
             webview_state,
             parent_info: parent_pipeline_id,
@@ -1082,6 +1088,28 @@ where
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
         self.pipelines.insert(new_pipeline_id, pipeline);
+
+        // A new client under a scope with an active worker is born
+        // controlled, without waiting for `clients.claim()`.
+        // <https://w3c.github.io/ServiceWorker/#client-active-service-worker>
+        // Only ask a manager that already exists for the origin: never
+        // spawn one just to navigate. Any failure leaves the client
+        // uncontrolled, exactly as before this query existed.
+        if !new_client_is_initial_about_blank &&
+            matches!(new_client_url.scheme(), "http" | "https") &&
+            let Some(manager) = self.sw_managers.get(&new_client_url.origin()) &&
+            manager
+                .send(ServiceWorkerMsg::MatchRegistrationForNewClient {
+                    pipeline_id: new_pipeline_id,
+                    client_url: new_client_url,
+                })
+                .is_err()
+        {
+            warn!(
+                "Failed to send MatchRegistrationForNewClient for pipeline {}",
+                new_pipeline_id
+            );
+        }
     }
 
     /// Get an iterator for the fully active browsing contexts in a subtree.
@@ -1415,6 +1443,42 @@ where
                             );
                         }
                     });
+            },
+            ServiceWorkerManagerMsg::SetControllerForPipeline {
+                pipeline_id,
+                registration,
+            } => {
+                // A new client matched a registration with an active worker
+                // and is born controlled. Unlike ClaimClients this targets
+                // only the new pipeline: existing clients keep requiring an
+                // explicit `clients.claim()`. Revalidate against the
+                // pipeline's current URL (updated after redirects) with the
+                // same origin + path-prefix filter as ClaimClients.
+                let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+                    warn!(
+                        "SetControllerForPipeline for unknown pipeline {}",
+                        pipeline_id
+                    );
+                    return;
+                };
+                if pipeline.url.origin() == registration.scope_url.origin() &&
+                    pipeline
+                        .url
+                        .path()
+                        .starts_with(registration.scope_url.path()) &&
+                    pipeline
+                        .event_loop
+                        .send(ScriptThreadMessage::SetServiceWorkerController {
+                            pipeline_id,
+                            registration,
+                        })
+                        .is_err()
+                {
+                    error!(
+                        "Failed to send SetServiceWorkerController to pipeline {}",
+                        pipeline_id
+                    );
+                }
             },
             // Step 7 of <https://w3c.github.io/ServiceWorker/#install>
             ServiceWorkerManagerMsg::UpdateFound {
