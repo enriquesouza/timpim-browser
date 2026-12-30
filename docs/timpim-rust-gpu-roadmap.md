@@ -340,9 +340,16 @@ time, each flip gated by an A/B probe against the GStreamer path
    GStreamer keeps MP3/Vorbis encoder padding), peaks/energies
    match to resampler phase, Opus output is bit-identical via the
    fallback, and decode wall time drops from GStreamer's
-   pipeline-bound 4–56 ms to ~4 ms per clip. Known gap: AAC keeps
-   ~1.6k priming frames GStreamer trims (iTunSMPB/edit-list
-   trimming is a follow-up).
+   pipeline-bound 4–56 ms to ~4 ms per clip. The AAC priming gap
+   is since closed: the decoder now cuts encoder priming/padding
+   from iTunSMPB (incl. Binary-typed tags), `Track` delay/padding,
+   or the MP4 edit list (rate-1 entries only), scoped to the
+   decoded track, distrusting stale tags whose declared total
+   disagrees with the decoded length, and never trimming a decode
+   that dropped packets — 13 unit tests green (Colab). Runtime
+   check against a real M4A still pending a Mac app build. The
+   remaining 15 workflow pieces live unverified on
+   `timpim/agents/*` branches awaiting serial integration.
 2. **Audio output** (`audio_sink.rs`) → cpal over CoreAudio/ALSA/
    WASAPI; device monitor (`device_monitor.rs`) rides along.
 3. **Progressive playback** (`player.rs`/`source.rs`) → demux with
