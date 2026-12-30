@@ -83,11 +83,26 @@ impl Activatable for HTMLLabelElement {
         &self,
         cx: &mut js::context::JSContext,
         _event: &Event,
-        _target: &EventTarget,
+        target: &EventTarget,
     ) {
-        if let Some(e) = self.GetControl(cx.no_gc()) {
-            e.Click(cx);
+        let Some(control) = self.GetControl(cx.no_gc()) else {
+            return;
+        };
+
+        // The label does nothing for an event aimed at its control, or at something inside
+        // it: the control's own activation behavior has run already, and a second click
+        // would undo it (a checkbox ticks and unticks, a select's menu is asked for twice).
+        let control_node = control.upcast::<Node>();
+        let aimed_at_control = target.downcast::<Node>().is_some_and(|target_node| {
+            target_node
+                .inclusive_ancestors(ShadowIncluding::No)
+                .any(|ancestor| std::ptr::eq(&*ancestor, control_node))
+        });
+        if aimed_at_control {
+            return;
         }
+
+        control.Click(cx);
     }
 }
 
