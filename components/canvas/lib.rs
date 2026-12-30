@@ -12,3 +12,5 @@ mod peniko_conversions;
 mod vello_cpu_backend;
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
 mod vello_gpu_backend;
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
+mod vello_hybrid;

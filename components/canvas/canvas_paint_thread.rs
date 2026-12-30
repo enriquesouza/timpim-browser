@@ -331,6 +331,8 @@ enum Canvas {
     VelloCPU(Box<CanvasData<crate::vello_cpu_backend::VelloCPUDrawTarget>>),
     #[cfg(not(any(target_os = "android", target_env = "ohos")))]
     VelloGPU(Box<CanvasData<crate::vello_gpu_backend::VelloGPUDrawTarget>>),
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    VelloHybrid(Box<crate::vello_hybrid::HybridCanvas>),
 }
 
 impl Canvas {
@@ -339,6 +341,18 @@ impl Canvas {
             .to_lowercase()
             .as_str()
         {
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            "vello_hybrid" if crate::vello_gpu_backend::available() => Some(Self::VelloHybrid(
+                Box::new(crate::vello_hybrid::HybridCanvas::new(size, paint_api)),
+            )),
+            // The hybrid needs the GPU backend for its heavy
+            // scenes; without a GPU device it degenerates to the
+            // pure CPU backend, like the "vello_gpu" fallback.
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            "vello_hybrid" => {
+                log::warn!("GPU canvas backend unavailable; falling back to vello_cpu");
+                Some(Self::VelloCPU(Box::new(CanvasData::new(size, paint_api))))
+            },
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             "vello_gpu" if crate::vello_gpu_backend::available() => {
                 Some(Self::VelloGPU(Box::new(CanvasData::new(size, paint_api))))
@@ -366,6 +380,8 @@ impl Canvas {
             Canvas::VelloCPU(canvas_data) => canvas_data.collect_memory_report(canvas_id, ops),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.collect_memory_report(canvas_id, ops),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.collect_memory_report(canvas_id, ops),
         }
     }
 
@@ -374,6 +390,8 @@ impl Canvas {
             Canvas::VelloCPU(canvas_data) => canvas_data.set_image_key(image_key),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.set_image_key(image_key),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.set_image_key(image_key),
         }
     }
 
@@ -382,6 +400,8 @@ impl Canvas {
             Canvas::VelloCPU(canvas_data) => canvas_data.pop_clips(clips),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.pop_clips(clips),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.pop_clips(clips),
         }
     }
 
@@ -407,6 +427,16 @@ impl Canvas {
             ),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.stroke_text(
+                text_bounds,
+                text_runs,
+                fill_or_stroke_style,
+                line_options,
+                shadow_options,
+                composition_options,
+                transform,
+            ),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.stroke_text(
                 text_bounds,
                 text_runs,
                 fill_or_stroke_style,
@@ -445,6 +475,15 @@ impl Canvas {
                 composition_options,
                 transform,
             ),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.fill_text(
+                text_bounds,
+                text_runs,
+                fill_or_stroke_style,
+                shadow_options,
+                composition_options,
+                transform,
+            ),
         }
     }
 
@@ -462,6 +501,10 @@ impl Canvas {
             },
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => {
+                canvas_data.fill_rect(rect, style, shadow_options, composition_options, transform)
+            },
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => {
                 canvas_data.fill_rect(rect, style, shadow_options, composition_options, transform)
             },
         }
@@ -487,6 +530,15 @@ impl Canvas {
             ),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.stroke_rect(
+                rect,
+                style,
+                line_options,
+                shadow_options,
+                composition_options,
+                transform,
+            ),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.stroke_rect(
                 rect,
                 style,
                 line_options,
@@ -524,6 +576,15 @@ impl Canvas {
                 composition_options,
                 transform,
             ),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.fill_path(
+                path,
+                fill_rule,
+                style,
+                shadow_options,
+                composition_options,
+                transform,
+            ),
         }
     }
 
@@ -554,6 +615,15 @@ impl Canvas {
                 composition_options,
                 transform,
             ),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.stroke_path(
+                path,
+                style,
+                line_options,
+                shadow_options,
+                composition_options,
+                transform,
+            ),
         }
     }
 
@@ -562,6 +632,8 @@ impl Canvas {
             Canvas::VelloCPU(canvas_data) => canvas_data.clear_rect(rect, transform),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.clear_rect(rect, transform),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.clear_rect(rect, transform),
         }
     }
 
@@ -596,6 +668,16 @@ impl Canvas {
                 composition_options,
                 transform,
             ),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.draw_image(
+                snapshot,
+                dest_rect,
+                source_rect,
+                smoothing_enabled,
+                shadow_options,
+                composition_options,
+                transform,
+            ),
         }
     }
 
@@ -604,6 +686,8 @@ impl Canvas {
             Canvas::VelloCPU(canvas_data) => canvas_data.read_pixels(read_rect),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.read_pixels(read_rect),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.read_pixels(read_rect),
         }
     }
 
@@ -612,6 +696,8 @@ impl Canvas {
             Canvas::VelloCPU(canvas_data) => canvas_data.clip_path(path, fill_rule, transform),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.clip_path(path, fill_rule, transform),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.clip_path(path, fill_rule, transform),
         }
     }
 
@@ -620,6 +706,8 @@ impl Canvas {
             Canvas::VelloCPU(canvas_data) => canvas_data.put_image_data(snapshot, rect),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.put_image_data(snapshot, rect),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.put_image_data(snapshot, rect),
         }
     }
 
@@ -628,6 +716,8 @@ impl Canvas {
             Canvas::VelloCPU(canvas_data) => canvas_data.update_image_rendering(canvas_epoch),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.update_image_rendering(canvas_epoch),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.update_image_rendering(canvas_epoch),
         }
     }
 
@@ -636,6 +726,8 @@ impl Canvas {
             Canvas::VelloCPU(canvas_data) => canvas_data.recreate(size),
             #[cfg(not(any(target_os = "android", target_env = "ohos")))]
             Canvas::VelloGPU(canvas_data) => canvas_data.recreate(size),
+            #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+            Canvas::VelloHybrid(canvas_data) => canvas_data.recreate(size),
         }
     }
 }

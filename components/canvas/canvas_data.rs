@@ -50,6 +50,28 @@ impl<DrawTarget: GenericDrawTarget> CanvasData<DrawTarget> {
         }
     }
 
+    /// Take the image key without deleting the WebRender image, so
+    /// the hybrid backend can hand residency to its other
+    /// `CanvasData`. The caller must immediately
+    /// [`Self::adopt_image_key`] it elsewhere; dropping this
+    /// `CanvasData` with no key deletes nothing.
+    pub(crate) fn take_image_key(&mut self) -> Option<ImageKey> {
+        self.image_key.take()
+    }
+
+    /// Adopt an image key taken from another `CanvasData` (see
+    /// [`Self::take_image_key`]). No image is added or deleted; the
+    /// next `update_image_rendering` updates the existing image
+    /// with this target's pixels.
+    pub(crate) fn adopt_image_key(&mut self, image_key: Option<ImageKey>) {
+        debug_assert!(self.image_key.is_none());
+        self.image_key = image_key;
+    }
+
+    pub(crate) fn size(&self) -> Size2D<u32> {
+        self.draw_target.get_size().cast()
+    }
+
     /// Returns memory-usage reports for a canvas.
     ///
     /// Called once for each canvas during memory reporting.
