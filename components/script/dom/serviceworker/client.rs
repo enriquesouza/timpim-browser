@@ -39,6 +39,11 @@ pub(crate) struct Client {
 
     #[no_trace]
     worker_id: ServiceWorkerId,
+
+    /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-id>
+    /// The client's own opaque id (the `Display` form of its `PipelineId`),
+    /// not the id of the service worker that obtained this object.
+    id: DOMString,
 }
 
 impl Client {
@@ -47,6 +52,7 @@ impl Client {
         url: ServoUrl,
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
+        id: DOMString,
     ) -> Client {
         Client {
             reflector_: Reflector::new(),
@@ -54,6 +60,7 @@ impl Client {
             url,
             frame_type,
             worker_id,
+            id,
         }
     }
 
@@ -64,6 +71,7 @@ impl Client {
         url: ServoUrl,
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
+        id: DOMString,
     ) -> DomRoot<Client> {
         reflect_dom_object(
             cx,
@@ -72,6 +80,7 @@ impl Client {
                 url,
                 frame_type,
                 worker_id,
+                id,
             )),
             global,
         )
@@ -147,6 +156,6 @@ impl ClientMethods<crate::DomTypeHolder> for Client {
 
     /// <https://w3c.github.io/ServiceWorker/#client-id>
     fn Id(&self) -> DOMString {
-        format!("{}", self.worker_id).into()
+        self.id.clone()
     }
 }

@@ -169,7 +169,8 @@ use servo_constellation_traits::{
     IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, PaintMetricEvent,
     PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
     ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
-    ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
+    ServiceWorkerAlgorithm, ServiceWorkerClientFrameType, ServiceWorkerClientInfo,
+    ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
     SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
     UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
@@ -1509,6 +1510,46 @@ where
                             );
                         }
                     });
+            },
+            ServiceWorkerManagerMsg::GetClient {
+                storage_key,
+                id,
+                callback,
+            } => {
+                // <https://w3c.github.io/ServiceWorker/#clients-get>: find
+                // the client whose id matches and whose storage key (here
+                // approximated by its origin, as in `ClaimClients` above)
+                // matches the requesting worker's registration. A client's
+                // id is the `Display` form of its pipeline id. The lookup
+                // is instantaneous: unlike the spec, it does not wait for
+                // a still-loading (reserved) client to become ready.
+                let client_info = self
+                    .pipelines
+                    .values()
+                    .find(|pipeline| {
+                        pipeline.url.origin() == storage_key &&
+                            format!("{}", pipeline.id) == id
+                    })
+                    .map(|pipeline| {
+                        // <https://w3c.github.io/ServiceWorker/#get-frame-type>
+                        let frame_type = if self.pipelines.values().any(|parent| {
+                            parent.children.contains(&pipeline.browsing_context_id)
+                        }) {
+                            ServiceWorkerClientFrameType::Nested
+                        } else if pipeline.opener.is_some() {
+                            ServiceWorkerClientFrameType::Auxiliary
+                        } else {
+                            ServiceWorkerClientFrameType::TopLevel
+                        };
+                        ServiceWorkerClientInfo {
+                            id: format!("{}", pipeline.id),
+                            url: pipeline.url.clone(),
+                            frame_type,
+                        }
+                    });
+                if callback.send(client_info).is_err() {
+                    warn!("Failed to send GetClient result to service worker.");
+                }
             },
             // Step 7 of <https://w3c.github.io/ServiceWorker/#install>
             ServiceWorkerManagerMsg::UpdateFound {

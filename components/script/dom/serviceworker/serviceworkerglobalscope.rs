@@ -706,6 +706,7 @@ impl ServiceWorkerGlobalScope {
                     self.scope_url.clone(),
                     FrameType::None,
                     self.worker_id,
+                    format!("{}", msg.pipeline_id).into(),
                 );
                 if let Ok(ports) =
                     structuredclone::read(cx, scope.upcast(), *msg.data, message.handle_mut())

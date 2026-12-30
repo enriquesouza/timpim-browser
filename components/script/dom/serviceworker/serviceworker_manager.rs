@@ -790,6 +790,39 @@ impl ServiceWorkerManager {
                     error!("Failed to send SetControllerForPipeline message to constellation.");
                 }
             },
+            ServiceWorkerMsg::GetClient {
+                worker_id,
+                id,
+                callback,
+            } => {
+                // <https://w3c.github.io/ServiceWorker/#clients-get>: only
+                // clients whose storage key matches the requesting worker's
+                // registration may be returned. Like `ClaimClients`, only
+                // the registration's active worker is considered; anything
+                // else resolves with `None` (undefined) instead of hanging.
+                let storage_key = self.registrations.iter().find_map(|(scope, registration)| {
+                    let active = registration.active_worker.as_ref()?;
+                    (active.id == worker_id).then(|| scope.origin())
+                });
+                if let Some(storage_key) = storage_key {
+                    if self
+                        .constellation_sender
+                        .send(ServiceWorkerManagerMsg::GetClient {
+                            storage_key,
+                            id,
+                            callback: callback.clone(),
+                        })
+                        .is_err()
+                    {
+                        error!("Failed to send GetClient message to constellation.");
+                        if callback.send(None).is_err() {
+                            warn!("Failed to send GetClient result to service worker.");
+                        }
+                    }
+                } else if callback.send(None).is_err() {
+                    warn!("Failed to send GetClient result to service worker.");
+                }
+            },
             ServiceWorkerMsg::ForwardWorkerMessage {
                 data,
                 url,

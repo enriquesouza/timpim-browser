@@ -6,7 +6,8 @@
 
 [Pref="dom_serviceworker_enabled", SecureContext, Exposed=ServiceWorker]
 interface Clients {
-  // TODO: get(), matchAll() and openWindow() require client enumeration
-  // in the constellation, which does not exist yet.
+  [NewObject] Promise<(Client or undefined)> get(DOMString id);
+  // TODO: matchAll() and openWindow() still require full client
+  // enumeration in the constellation.
   [NewObject] Promise<undefined> claim();
 };

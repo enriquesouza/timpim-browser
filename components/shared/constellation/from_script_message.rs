@@ -128,6 +128,16 @@ pub enum ServiceWorkerManagerMsg {
         /// The script url origin.
         origin: ImmutableOrigin,
     },
+    /// <https://w3c.github.io/ServiceWorker/#clients-get>
+    GetClient {
+        /// The storage key of the requesting worker's registration;
+        /// only clients with a matching storage key may be returned.
+        storage_key: ImmutableOrigin,
+        /// The opaque id of the client being requested.
+        id: String,
+        /// Where to send the matching client, if any.
+        callback: GenericCallback<Option<ServiceWorkerClientInfo>>,
+    },
 }
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-state>
@@ -419,6 +429,15 @@ pub enum ServiceWorkerMsg {
     },
     /// Exit the service worker manager
     Exit,
+    /// <https://w3c.github.io/ServiceWorker/#clients-get>
+    GetClient {
+        /// The identity of the service worker asking for the client.
+        worker_id: ServiceWorkerId,
+        /// The opaque id of the client being requested.
+        id: String,
+        /// Where to send the matching client, if any.
+        callback: GenericCallback<Option<ServiceWorkerClientInfo>>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
@@ -475,6 +494,35 @@ pub struct ServiceWorkerRegistrationInfo {
     pub scope_url: ServoUrl,
     /// <https://w3c.github.io/ServiceWorker/#dfn-job-script-url>
     pub script_url: ServoUrl,
+}
+
+/// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-frame-type>
+#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+pub enum ServiceWorkerClientFrameType {
+    /// "auxiliary".
+    Auxiliary,
+    /// "top-level".
+    TopLevel,
+    /// "nested".
+    Nested,
+    /// "none".
+    None,
+}
+
+/// A snapshot of a service worker client, as returned to a
+/// `Clients.get()` request by the constellation.
+/// <https://w3c.github.io/ServiceWorker/#service-worker-client>
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct ServiceWorkerClientInfo {
+    /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-id>
+    /// An opaque string; currently the `Display` form of the client's
+    /// `PipelineId`, which is also what `FetchEvent.clientId` and
+    /// `Client.id` are expected to carry.
+    pub id: String,
+    /// <https://w3c.github.io/ServiceWorker/#client-url>
+    pub url: ServoUrl,
+    /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-frame-type>
+    pub frame_type: ServiceWorkerClientFrameType,
 }
 
 /// <https://w3c.github.io/ServiceWorker/#algorithms>
