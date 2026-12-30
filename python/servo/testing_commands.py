@@ -226,6 +226,7 @@ class MachCommands(CommandBase):
             "servo-xpath",
             "servo-deny-public-fields",
             "servo-dom-struct",
+            "servo-webrtc",
             "servo-webvtt",
             "servo-webgl",
             "vedro-sql",

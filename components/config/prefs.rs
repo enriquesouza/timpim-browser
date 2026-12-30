@@ -453,6 +453,11 @@ pub struct Preferences {
     /// GStreamer monitor at runtime. Default off until measured
     /// against GStreamer on real hardware.
     pub media_rust_device_monitor_enabled: bool,
+    /// Fork (timpim): run WebRTC on the pure-Rust str0m spike in
+    /// `components/webrtc` instead of the no-op stub controller. Default
+    /// off: construction of the spike falls back to the stub on any error,
+    /// so enabling this can never remove the existing behavior.
+    pub media_rust_webrtc_enabled: bool,
     /// Enable a non-standard event handler for verifying behavior of media elements during tests.
     pub media_testing_enabled: bool,
     /// The default timeout set for establishing a network connection in seconds. This amount
@@ -767,6 +772,7 @@ impl Preferences {
             media_rust_audio_decoder_enabled: true,
             media_rust_audio_sink_enabled: false,
             media_rust_device_monitor_enabled: false,
+            media_rust_webrtc_enabled: false,
             media_testing_enabled: false,
             network_connection_timeout: 15,
             // Fork default-on (secure by default): block web content from connecting to
