@@ -166,6 +166,24 @@ impl IDBCursor {
         self.request.set(Some(request));
     }
 
+    pub(crate) fn source(&self) -> &ObjectStoreOrIndex {
+        &self.source
+    }
+
+    /// The key range the backend filters on for the next iteration.
+    ///
+    /// For object store cursors this is the cursor range, since the backend
+    /// stores records keyed by primary key. For index cursors the full range
+    /// is used instead: the backend can only filter by primary key, which
+    /// would corrupt index semantics; index entries are derived in script and
+    /// the cursor range is applied by iterate_cursor.
+    fn backend_range(&self) -> IndexedDBKeyRange {
+        match &self.source {
+            ObjectStoreOrIndex::ObjectStore(_) => self.range.clone(),
+            ObjectStoreOrIndex::Index(_) => IndexedDBKeyRange::default(),
+        }
+    }
+
     pub(crate) fn value(&self, mut out: MutableHandleValue) {
         out.set(self.value.get());
     }
@@ -328,7 +346,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             count: Some(count),
         };
 
-        let range = self.range.clone();
+        let range = self.backend_range();
         // NOTE: According to the spec, execute_async should take the cursor's source
         // (which may be an index). Using effective_object_store here is a temporary
         // workaround until execute_async supports ObjectStoreOrIndex as source.
@@ -422,7 +440,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             count: None,
         };
 
-        let range = self.range.clone();
+        let range = self.backend_range();
         // NOTE: According to the spec, execute_async should take the cursor's source
         // (which may be an index). Using effective_object_store here is a temporary
         // workaround until execute_async supports ObjectStoreOrIndex as source.
@@ -568,7 +586,7 @@ impl IDBCursorMethods<crate::DomTypeHolder> for IDBCursor {
             count: None,
         };
 
-        let range = self.range.clone();
+        let range = self.backend_range();
         // NOTE: According to the spec, execute_async should take the cursor's source
         // (which may be an index). Using effective_object_store here is a temporary
         // workaround until execute_async supports ObjectStoreOrIndex as source.

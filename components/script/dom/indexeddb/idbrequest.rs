@@ -17,8 +17,9 @@ use script_bindings::reflector::{DomObject, reflect_dom_object};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericSend, SendError};
 use storage_traits::indexeddb::{
-    AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyType,
-    IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult, SyncOperation,
+    AsyncOperation, AsyncReadOnlyOperation, BackendError, BackendResult, IndexedDBKeyRange,
+    IndexedDBKeyType, IndexedDBRecord, IndexedDBThreadMsg, IndexedDBTxnMode, PutItemResult,
+    SyncOperation,
 };
 use stylo_atoms::Atom;
 
@@ -36,8 +37,11 @@ use crate::dom::domexception::DOMException;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::indexeddb::idbcursor::{IterationParam, iterate_cursor};
+use crate::dom::indexeddb::idbcursor::{IterationParam, ObjectStoreOrIndex, iterate_cursor};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
+use crate::dom::indexeddb::idbindex::{
+    IDBIndex, IndexQueryKind, IndexQueryParam, compute_index_entries, handle_index_query,
+};
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
 use crate::dom::indexeddb::idbtransaction::IDBTransaction;
 use crate::dom::indexeddb::key::key_type_to_jsval;
@@ -47,7 +51,40 @@ use crate::realms::enter_auto_realm;
 struct RequestListener {
     request: Trusted<IDBRequest>,
     iteration_param: Option<IterationParam>,
+    index_query: Option<IndexQueryParam>,
     request_id: u64,
+}
+
+impl RequestListener {
+    /// Turns raw object store records into the result of an index-backed
+    /// request: index read queries compute their final result from the
+    /// records, while cursors over an index iterate the index entries derived
+    /// in script. Other requests use the records as they come from the
+    /// backend.
+    fn transform_iterate_records(
+        &self,
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        records: Vec<IndexedDBRecord>,
+    ) -> BackendResult<IdbResult> {
+        if let Some(index_query) = &self.index_query {
+            return handle_index_query(cx, global, index_query, records)
+                .map_err(|_| BackendError::DbErr("Index query failed".to_owned()));
+        }
+
+        // Cursors over an index iterate the index entries, which the backend
+        // does not store; derive them from the object store records.
+        if let Some(param) = &self.iteration_param {
+            let cursor = param.cursor.root();
+            if let ObjectStoreOrIndex::Index(index) = cursor.source() {
+                return compute_index_entries(cx, global, index, records)
+                    .map(IdbResult::Iterate)
+                    .map_err(|_| BackendError::DbErr("Failed to derive index entries".to_owned()));
+            }
+        }
+
+        Ok(IdbResult::Iterate(records))
+    }
 }
 
 pub enum IdbResult {
@@ -476,6 +513,59 @@ impl IDBRequest {
         T: Into<IdbResult> + for<'a> Deserialize<'a> + Serialize + Send + Sync + 'static,
         F: FnOnce(GenericCallback<BackendResult<T>>) -> AsyncOperation,
     {
+        Self::execute_async_internal(cx, source, operation_fn, request, iteration_param, None)
+    }
+
+    /// Asynchronously executes a read request against an index.
+    ///
+    /// The backend has no index-aware operations, so the request iterates the
+    /// whole object store and `param` derives the index result in script when
+    /// the records come back.
+    pub(crate) fn execute_async_index_query(
+        cx: &mut JSContext,
+        index: &IDBIndex,
+        kind: IndexQueryKind,
+        query_range: IndexedDBKeyRange,
+        count: Option<u32>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        let store = index.object_store();
+        let param = IndexQueryParam {
+            index: Trusted::new(index),
+            kind,
+            range: query_range,
+            count,
+        };
+        Self::execute_async_internal(
+            cx,
+            &store,
+            |callback| {
+                AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
+                    callback,
+                    // The backend can only filter by primary key, which would
+                    // corrupt index semantics; the query range is applied in
+                    // script once the index entries are derived.
+                    key_range: IndexedDBKeyRange::default(),
+                })
+            },
+            None,
+            None,
+            Some(param),
+        )
+    }
+
+    // https://www.w3.org/TR/IndexedDB-3/#asynchronously-execute-a-request
+    fn execute_async_internal<T, F>(
+        cx: &mut JSContext,
+        source: &IDBObjectStore,
+        operation_fn: F,
+        request: Option<DomRoot<IDBRequest>>,
+        iteration_param: Option<IterationParam>,
+        index_query: Option<IndexQueryParam>,
+    ) -> Fallible<DomRoot<IDBRequest>>
+    where
+        T: Into<IdbResult> + for<'a> Deserialize<'a> + Serialize + Send + Sync + 'static,
+        F: FnOnce(GenericCallback<BackendResult<T>>) -> AsyncOperation,
+    {
         // Step 1: Let transaction be the transaction associated with source.
         let transaction = source.transaction();
         let global = transaction.global();
@@ -508,8 +598,11 @@ impl IDBRequest {
         let response_listener = RequestListener {
             request: Trusted::new(&request),
             iteration_param: iteration_param.clone(),
+            index_query,
             request_id,
         };
+        let has_iteration_param = iteration_param.is_some();
+        let has_index_query = response_listener.index_query.is_some();
 
         let task_source = global
             .task_manager()
@@ -519,14 +612,25 @@ impl IDBRequest {
         let closure = move |message: Result<BackendResult<T>, SendError>| {
             let response_listener = response_listener.clone();
             task_source.queue(task!(request_callback: move |cx| {
-                response_listener.handle_async_request_finished(
-                    cx,
-                    message.expect("Could not unwrap message").inspect_err(|e| {
+                let result = message
+                    .expect("Could not unwrap message")
+                    .inspect_err(|e| {
                         if let BackendError::DbErr(e) = e {
                             error!("Error in IndexedDB operation: {}", e);
                         }
-                    }).map(|t| t.into()),
-                );
+                    })
+                    .map(|t| t.into());
+                // Index-backed requests need their records turned into index
+                // entries (or a direct result) before the outcome is applied.
+                let result = match result {
+                    Ok(IdbResult::Iterate(records)) => {
+                        let request = response_listener.request.root();
+                        let global = request.global();
+                        response_listener.transform_iterate_records(cx, &global, records)
+                    },
+                    other => other,
+                };
+                response_listener.handle_async_request_finished(cx, result);
             }));
         };
         let callback = GenericCallback::new(closure).expect("Could not create callback");
@@ -537,13 +641,14 @@ impl IDBRequest {
             AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate { .. })
         ) {
             assert!(
-                iteration_param.is_some(),
-                "iteration_param must be provided for Iterate"
+                has_iteration_param || has_index_query,
+                "iteration_param or index_query must be provided for Iterate"
             );
         } else {
             assert!(
-                iteration_param.is_none(),
-                "iteration_param should not be provided for operation other than Iterate"
+                !has_iteration_param && !has_index_query,
+                "iteration_param and index_query should not be provided for operation \
+                 other than Iterate"
             );
         }
 

@@ -1,12 +1,14 @@
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+use std::cmp::Ordering;
+
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::gc::MutableHandleValue;
 use js::jsapi::Heap;
-use js::jsval::JSVal;
+use js::jsval::{JSVal, UndefinedValue};
 use js::rust::HandleValue;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::IDBIndexBinding::IDBIndexMethods;
@@ -15,19 +17,145 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::error::{Error, ErrorResult, Fallible};
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::str::DOMString;
-use storage_traits::indexeddb::{AsyncOperation, AsyncReadOnlyOperation};
+use storage_traits::indexeddb::{
+    AsyncOperation, AsyncReadOnlyOperation, IndexedDBKeyRange, IndexedDBRecord,
+};
 
 use crate::dom::bindings::codegen::Bindings::IDBCursorBinding::IDBCursorDirection;
 use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
+use crate::dom::bindings::structuredclone;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::idbobjectstore::KeyPath;
 use crate::dom::indexeddb::idbcursor::{IDBCursor, IterationParam, ObjectStoreOrIndex};
 use crate::dom::indexeddb::idbcursorwithvalue::IDBCursorWithValue;
 use crate::dom::indexeddb::idbobjectstore::IDBObjectStore;
-use crate::dom::indexeddb::idbrequest::IDBRequest;
-use crate::dom::indexeddb::key::convert_value_to_key_range;
+use crate::dom::indexeddb::idbrequest::{IDBRequest, IdbResult};
+use crate::dom::indexeddb::key::{
+    EvaluationResult, convert_value_to_key_range, evaluate_key_path_on_value, extract_index_keys,
+};
+
+/// The read operations that can be executed against an index.
+#[derive(Clone, Copy)]
+pub(crate) enum IndexQueryKind {
+    Get,
+    GetKey,
+    GetAll,
+    GetAllKeys,
+    Count,
+}
+
+/// Parameters of a script-side index read request.
+///
+/// The storage backend only stores object store records and cannot decode
+/// their values, so index reads fetch the whole object store and the index
+/// entries are derived in script when the records come back.
+#[derive(Clone)]
+pub(crate) struct IndexQueryParam {
+    pub(crate) index: Trusted<IDBIndex>,
+    pub(crate) kind: IndexQueryKind,
+    /// The range of index keys the query is limited to.
+    pub(crate) range: IndexedDBKeyRange,
+    pub(crate) count: Option<u32>,
+}
+
+/// Derives the entries of an index from raw object store records.
+///
+/// Each record value is deserialized, the index key is extracted from it with
+/// the index key path (expanded per member for multiEntry indexes), and every
+/// entry pairs the index key with the record's primary key and serialized
+/// value. Entries are sorted by index key, then by primary key. Records whose
+/// key path evaluation fails or does not convert to a valid key contribute no
+/// entries.
+pub(crate) fn compute_index_entries(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    index: &IDBIndex,
+    records: Vec<IndexedDBRecord>,
+) -> Result<Vec<IndexedDBRecord>, Error> {
+    let mut entries = Vec::new();
+    for record in records {
+        // Deserialize the record value so the index key can be extracted from it.
+        rooted!(&in(cx) let mut value = UndefinedValue());
+        let deserialized = postcard::from_bytes(&record.value)
+            .map_err(|_| Error::Data(None))
+            .and_then(|data| structuredclone::read(cx, global, data, value.handle_mut()));
+        if deserialized.is_err() {
+            return Err(Error::Data(None));
+        }
+
+        // Records whose key path evaluation fails do not belong to the index.
+        rooted!(&in(cx) let mut evaluated = UndefinedValue());
+        if let EvaluationResult::Failure =
+            evaluate_key_path_on_value(cx, value.handle(), &index.key_path, evaluated.handle_mut())?
+        {
+            continue;
+        }
+
+        // One entry per index key; multiEntry indexes may add several.
+        for key in extract_index_keys(cx, evaluated.handle(), index.multi_entry)? {
+            entries.push(IndexedDBRecord {
+                key,
+                primary_key: record.key.clone(),
+                value: record.value.clone(),
+            });
+        }
+    }
+
+    // Index entries are ordered by index key, with ties broken by primary key.
+    entries.sort_by(|a, b| {
+        a.key.partial_cmp(&b.key).unwrap_or(Ordering::Equal).then(
+            a.primary_key
+                .partial_cmp(&b.primary_key)
+                .unwrap_or(Ordering::Equal),
+        )
+    });
+    Ok(entries)
+}
+
+/// Computes the result of an index read request from raw object store records.
+pub(crate) fn handle_index_query(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    param: &IndexQueryParam,
+    records: Vec<IndexedDBRecord>,
+) -> Result<IdbResult, Error> {
+    let index = param.index.root();
+    let mut entries = compute_index_entries(cx, global, &index, records)?;
+
+    // Keep only the entries whose index key is inside the query range.
+    entries.retain(|entry| param.range.contains(&entry.key));
+
+    fn limited<T>(mut values: Vec<T>, count: Option<u32>) -> Vec<T> {
+        if let Some(count) = count {
+            values.truncate(count as usize);
+        }
+        values
+    }
+
+    // The keys an index hands out are the primary keys of its records; the index
+    // key only selects them.
+    Ok(match param.kind {
+        IndexQueryKind::Get => match entries.first() {
+            Some(entry) => IdbResult::Value(entry.value.clone()),
+            None => IdbResult::None,
+        },
+        IndexQueryKind::GetKey => match entries.first() {
+            Some(entry) => IdbResult::Key(entry.primary_key.clone()),
+            None => IdbResult::None,
+        },
+        IndexQueryKind::GetAll => IdbResult::Values(limited(
+            entries.into_iter().map(|entry| entry.value).collect(),
+            param.count,
+        )),
+        IndexQueryKind::GetAllKeys => IdbResult::Keys(limited(
+            entries.into_iter().map(|entry| entry.primary_key).collect(),
+            param.count,
+        )),
+        IndexQueryKind::Count => IdbResult::Count(entries.len() as u64),
+    })
+}
 
 #[dom_struct]
 pub(crate) struct IDBIndex {
@@ -165,13 +293,45 @@ impl IDBIndex {
             |callback| {
                 AsyncOperation::ReadOnly(AsyncReadOnlyOperation::Iterate {
                     callback,
-                    key_range: range,
+                    // The backend can only filter by primary key, which would
+                    // corrupt index semantics; the whole store is fetched and
+                    // the cursor range is applied in script by iterate_cursor
+                    // once the index entries are derived.
+                    key_range: IndexedDBKeyRange::default(),
                 })
             },
             None,
             Some(iteration_param),
         )
         .inspect(|request| cursor.set_request(request))
+    }
+
+    /// Shared steps of the index read operations
+    /// (get, getKey, getAll, getAllKeys and count).
+    fn execute_read_query(
+        &self,
+        cx: &mut JSContext,
+        kind: IndexQueryKind,
+        query: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        // If index or its object store has been deleted, throw an "InvalidStateError" DOMException.
+        self.verify_not_deleted()?;
+
+        // If transaction is not active, throw a "TransactionInactiveError" DOMException.
+        let transaction = self.object_store.transaction();
+        if !transaction.is_active() || !transaction.is_usable() {
+            return Err(Error::TransactionInactive(Some(
+                "Transaction is not active".to_owned(),
+            )));
+        }
+
+        // Let range be the result of converting a value to a key range with query.
+        // The null-disallowed flag is only set for get and getKey.
+        let null_disallowed = matches!(kind, IndexQueryKind::Get | IndexQueryKind::GetKey);
+        let range = convert_value_to_key_range(cx, query, Some(null_disallowed))?;
+
+        IDBRequest::execute_async_index_query(cx, self, kind, range, count)
     }
 }
 
@@ -282,5 +442,40 @@ impl IDBIndexMethods<crate::DomTypeHolder> for IDBIndex {
         direction: IDBCursorDirection,
     ) -> Fallible<DomRoot<IDBRequest>> {
         self.open_cursor(cx, query, direction, true)
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-get>
+    fn Get(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
+        self.execute_read_query(cx, IndexQueryKind::Get, query, None)
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-getkey>
+    fn GetKey(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
+        self.execute_read_query(cx, IndexQueryKind::GetKey, query, None)
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-getall>
+    fn GetAll(
+        &self,
+        cx: &mut JSContext,
+        query: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.execute_read_query(cx, IndexQueryKind::GetAll, query, count)
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-getallkeys>
+    fn GetAllKeys(
+        &self,
+        cx: &mut JSContext,
+        query: HandleValue,
+        count: Option<u32>,
+    ) -> Fallible<DomRoot<IDBRequest>> {
+        self.execute_read_query(cx, IndexQueryKind::GetAllKeys, query, count)
+    }
+
+    /// <https://www.w3.org/TR/IndexedDB-3/#dom-idbindex-count>
+    fn Count(&self, cx: &mut JSContext, query: HandleValue) -> Fallible<DomRoot<IDBRequest>> {
+        self.execute_read_query(cx, IndexQueryKind::Count, query, None)
     }
 }

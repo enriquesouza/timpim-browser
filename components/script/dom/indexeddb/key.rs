@@ -857,3 +857,56 @@ pub(crate) fn extract_key(
     // Step 5. Return key.
     Ok(ExtractionResult::Key(key))
 }
+
+/// Returns the index keys an evaluated key path value contributes to an index.
+///
+/// For a multiEntry index whose evaluated value is an Array, each member that is
+/// a valid key contributes one entry and members that are not valid keys are
+/// ignored; any other value contributes a single key. Values that do not
+/// convert to a valid key contribute no entries.
+#[expect(unsafe_code)]
+pub(crate) fn extract_index_keys(
+    cx: &mut JSContext,
+    value: HandleValue,
+    multi_entry: bool,
+) -> Result<Vec<IndexedDBKeyType>, Error> {
+    if !multi_entry {
+        return match convert_value_to_key(cx, value, None)? {
+            ConversionResult::Valid(key) => Ok(vec![key]),
+            ConversionResult::Invalid => Ok(vec![]),
+        };
+    }
+
+    // MultiEntry expansion only applies when the evaluated value is an Array.
+    let mut is_array = false;
+    if unsafe { !IsArrayObject(cx, value, &mut is_array) } {
+        return Err(Error::JSFailed);
+    }
+    if !is_array {
+        return match convert_value_to_key(cx, value, None)? {
+            ConversionResult::Valid(key) => Ok(vec![key]),
+            ConversionResult::Invalid => Ok(vec![]),
+        };
+    }
+
+    rooted!(&in(cx) let object = value.to_object());
+    let mut len = 0;
+    if unsafe { !GetArrayLength(cx, object.handle(), &mut len) } {
+        return Err(Error::JSFailed);
+    }
+    let mut keys = vec![];
+    for index in 0..len {
+        rooted!(&in(cx) let mut id = PropertyKey::default());
+        if unsafe { !JS_IndexToId(cx, index, id.handle_mut()) } {
+            return Err(Error::JSFailed);
+        }
+        rooted!(&in(cx) let mut entry = UndefinedValue());
+        if !JS_GetPropertyById(cx, object.handle(), id.handle(), entry.handle_mut()) {
+            return Err(Error::JSFailed);
+        }
+        if let ConversionResult::Valid(key) = convert_value_to_key(cx, entry.handle(), None)? {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
