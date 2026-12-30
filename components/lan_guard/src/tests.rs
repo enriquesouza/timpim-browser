@@ -275,7 +275,24 @@ fn a_fully_qualified_name_is_judged_like_the_name_itself() {
         let Ok(name) = String::from_utf8(name) else {
             return true;
         };
-        is_local_domain(&name) == is_local_domain(&format!("{name}."))
+        // A name that already ends in the dot of the root cannot be qualified
+        // by adding another: that is not a name.
+        name.ends_with('.') || is_local_domain(&name) == is_local_domain(&format!("{name}."))
+    }
+    quickcheck(property as fn(Vec<u8>) -> bool);
+}
+
+#[test]
+fn the_dot_of_the_root_is_ignored_once() {
+    // The dot of the root is dropped before the name is looked at, and only
+    // one: `printer.local..` is not a name, and is not local.
+    assert!(is_local_domain("printer.local."));
+    assert!(!is_local_domain("printer.local.."));
+    fn property(name: Vec<u8>) -> bool {
+        let Ok(name) = String::from_utf8(name) else {
+            return true;
+        };
+        is_local_domain(&name) == is_local_domain(name.strip_suffix('.').unwrap_or(&name))
     }
     quickcheck(property as fn(Vec<u8>) -> bool);
 }

@@ -83,9 +83,15 @@ pub fn is_local_host(host: &Host) -> bool {
 /// mDNS (RFC 6762), which end in `.local`. A name written as fully qualified,
 /// with the dot of the root at the end, is the same name.
 pub fn is_local_domain(name: &str) -> bool {
-    // Compared as bytes: the suffixes are ASCII, and a slice at any distance
-    // from the end is a valid boundary for them.
-    let name = name.strip_suffix('.').unwrap_or(name).as_bytes();
+    is_local_name(name.as_bytes())
+}
+
+/// Whether a name, given as the bytes it is written with, is reserved for the
+/// local machine or the local network; see [`is_local_domain`]. A name as the
+/// URL parser normalised it is ASCII.
+pub fn is_local_name(name: &[u8]) -> bool {
+    // Only the dot of the root is dropped, so `printer.local..` is not local.
+    let name = name.strip_suffix(b".").unwrap_or(name);
     name.eq_ignore_ascii_case(b"localhost") ||
         ends_with_ignore_ascii_case(name, b".localhost") ||
         ends_with_ignore_ascii_case(name, b".local")
