@@ -516,29 +516,29 @@ impl ServiceWorkerGlobalScope {
                     _ => None,
                 };
                 let (url, source, to_store) = {
-                        let request = RequestBuilder::new(
-                            Some(webview_id),
-                            UrlWithBlobClaim::for_url(script_url.clone())
-                                .expect("blob URLs are rejected during registration"),
-                            referrer,
-                        )
-                        .destination(Destination::ServiceWorker)
-                        .credentials_mode(CredentialsMode::Include)
-                        .parser_metadata(ParserMetadata::NotParserInserted)
-                        .use_url_credentials(true)
-                        .pipeline_id(Some(pipeline_id))
-                        .referrer_policy(referrer_policy)
-                        // TODO: Use policy container from ScopeThings
-                        .policy_container(global_scope.policy_container())
-                        .origin(origin);
+                    let request = RequestBuilder::new(
+                        Some(webview_id),
+                        UrlWithBlobClaim::for_url(script_url.clone())
+                            .expect("blob URLs are rejected during registration"),
+                        referrer,
+                    )
+                    .destination(Destination::ServiceWorker)
+                    .credentials_mode(CredentialsMode::Include)
+                    .parser_metadata(ParserMetadata::NotParserInserted)
+                    .use_url_credentials(true)
+                    .pipeline_id(Some(pipeline_id))
+                    .referrer_policy(referrer_policy)
+                    // TODO: Use policy container from ScopeThings
+                    .policy_container(global_scope.policy_container())
+                    .origin(origin);
 
-                        let load_result = load_whole_resource(
-                            request,
-                            &resource_threads_sender,
-                            service_worker_global_scope.upcast(),
-                            &ServiceWorkerCspProcessor {},
-                            cx,
-                        );
+                    let load_result = load_whole_resource(
+                        request,
+                        &resource_threads_sender,
+                        service_worker_global_scope.upcast(),
+                        &ServiceWorkerCspProcessor {},
+                        cx,
+                    );
                     match load_result {
                         Err(_) => match stored_fallback {
                             Some((url, bytes)) => (url, bytes, None),
@@ -644,8 +644,8 @@ impl ServiceWorkerGlobalScope {
                         // until the event loop is destroyed,
                         // which happens after the closing flag is set to true,
                         // or until the worker has run beyond its allocated time.
-                        while !worker_global_scope.is_closing() &&
-                            !service_worker_global_scope.has_timed_out()
+                        while !worker_global_scope.is_closing()
+                            && !service_worker_global_scope.has_timed_out()
                         {
                             run_worker_event_loop(&*service_worker_global_scope, None, cx);
                         }

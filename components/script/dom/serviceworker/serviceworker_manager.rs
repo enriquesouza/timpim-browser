@@ -320,8 +320,8 @@ impl ServiceWorkerRegistration {
         // It is roughly implemented in `update_serviceworker` but not fully spec-conforming
         // Step 10.1.1. Queue a task task on activeWorker’s event loop using
         // the DOM manipulation task source to run the following steps:
-        if let Some(ref active_worker) = self.active_worker &&
-            active_worker
+        if let Some(ref active_worker) = self.active_worker
+            && active_worker
                 .send_message(ServiceWorkerScriptMsg::ActivateEvent)
                 .is_err()
         {
@@ -645,10 +645,10 @@ impl ServiceWorkerManager {
     }
 
     fn handle_message_from_resource(&mut self, mediator: CustomResponseMediator) -> bool {
-        if serviceworker_enabled() &&
-            let Some(scope) = self.get_matching_scope(&mediator.load_url) &&
-            let Some(registration) = self.registrations.get(&scope) &&
-            let Some(ref worker) = registration.active_worker
+        if serviceworker_enabled()
+            && let Some(scope) = self.get_matching_scope(&mediator.load_url)
+            && let Some(registration) = self.registrations.get(&scope)
+            && let Some(ref worker) = registration.active_worker
         {
             if worker
                 .send_message(ServiceWorkerScriptMsg::Response(mediator))
@@ -676,8 +676,8 @@ impl ServiceWorkerManager {
             },
             ServiceWorkerMsg::ServiceWorkerUpdateFound(registration_id) => {
                 for registration in self.registrations.values() {
-                    if let Some(ref control_sender) = registration.control_sender &&
-                        control_sender
+                    if let Some(ref control_sender) = registration.control_sender
+                        && control_sender
                             .send(ServiceWorkerControlMsg::ServiceWorkerUpdateFound(
                                 registration_id,
                             ))
@@ -704,8 +704,8 @@ impl ServiceWorkerManager {
                 // Find the relevant worker in the registration map.
                 let mut url = None;
                 for (scope_url, registration) in self.registrations.iter() {
-                    if let Some(worker) = &registration.installing_worker &&
-                        worker.id == worker_id
+                    if let Some(worker) = &registration.installing_worker
+                        && worker.id == worker_id
                     {
                         url = Some(scope_url.clone());
                         break;
@@ -728,8 +728,8 @@ impl ServiceWorkerManager {
                         registration.installing_worker.as_mut(),
                         registration.waiting_worker.as_mut(),
                     ] {
-                        if let Some(worker) = worker &&
-                            worker.id == worker_id
+                        if let Some(worker) = worker
+                            && worker.id == worker_id
                         {
                             worker.skip_waiting = true;
                             scope_url = Some(url.clone());
@@ -765,8 +765,9 @@ impl ServiceWorkerManager {
                             active_worker: Some(active.id),
                         })
                     });
-                if let Some(registration) = registration_info &&
-                    self.constellation_sender
+                if let Some(registration) = registration_info
+                    && self
+                        .constellation_sender
                         .send(ServiceWorkerManagerMsg::ClaimClients { registration })
                         .is_err()
                 {
@@ -879,8 +880,8 @@ impl ServiceWorkerManager {
             }
 
             // Step 2: If registration’s active worker is not null and registration’s active worker’s state is "activating", return.
-            if let Some(active_worker) = registration.active_worker.as_ref() &&
-                active_worker.state == ServiceWorkerState::Activating
+            if let Some(active_worker) = registration.active_worker.as_ref()
+                && active_worker.state == ServiceWorkerState::Activating
             {
                 return;
             }
@@ -1066,8 +1067,8 @@ impl ServiceWorkerManager {
         // Step 2: If job’s script url’s origin and job’s referrer’s origin are not same origin, then:
         // Step 3: If job’s scope url’s origin and job’s referrer’s origin are not same origin, then:
         // Note: both steps done in one conditional.
-        if job.script_url.origin() != job.referrer.origin() ||
-            job.scope_url.origin() != job.referrer.origin()
+        if job.script_url.origin() != job.referrer.origin()
+            || job.scope_url.origin() != job.referrer.origin()
         {
             // Step 2.1: Invoke Reject Job Promise with job and "SecurityError" DOMException
             if job
@@ -1095,8 +1096,8 @@ impl ServiceWorkerManager {
             // job’s script url equals newestWorker’s script url,
             // job’s worker type equals newestWorker’s type,
             // and job’s update via cache mode’s value equals registration’s update via cache mode, then:
-            if newest_worker.is_some() &&
-                newest_worker.as_ref().unwrap().script_url == job.script_url
+            if newest_worker.is_some()
+                && newest_worker.as_ref().unwrap().script_url == job.script_url
             {
                 // TODO: Check worker type and cache mode.
 
@@ -1341,8 +1342,8 @@ impl ServiceWorkerManager {
                 let newest_worker = registration.get_newest_worker();
 
                 // Step 4.
-                if let Some(worker) = newest_worker &&
-                    worker.script_url != job.script_url
+                if let Some(worker) = newest_worker
+                    && worker.script_url != job.script_url
                 {
                     let _ = job.client.send(ServiceWorkerAlgorithmResult::Job(
                         JobResult::RejectPromise(JobError::TypeError),
@@ -1362,9 +1363,9 @@ impl ServiceWorkerManager {
                 // refreshes the copy), and only a failed fetch evaluates
                 // the stored bytes. Every other case keeps plain `Fetch`,
                 // exactly as before.
-                if registration.get_newest_worker().is_none() &&
-                    let Some(stored) = registration.stored_script.clone() &&
-                    stored.script_url == job.script_url
+                if registration.get_newest_worker().is_none()
+                    && let Some(stored) = registration.stored_script.clone()
+                    && stored.script_url == job.script_url
                 {
                     scope_things.script_source =
                         ServiceWorkerScriptSource::FetchWithStoredFallback(stored);
@@ -1459,8 +1460,8 @@ fn update_serviceworker(
 
         scope_things.init.from_devtools_sender = Some(devtools_sender);
 
-        if let Some(ref chan) = scope_things.devtools_chan &&
-            let Some(ref sender) = scope_things.init.from_devtools_sender
+        if let Some(ref chan) = scope_things.devtools_chan
+            && let Some(ref sender) = scope_things.init.from_devtools_sender
         {
             let page_info = DevtoolsPageInfo {
                 title: format!("Service Worker for {}", scope_things.script_url),
