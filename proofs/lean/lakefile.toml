@@ -1,0 +1,13 @@
+# Fork (timpim). A Lean 4 model of the Local Network Access guard's decision.
+#
+# It has no dependencies beyond Lean itself, so it builds offline. From this
+# directory:
+#
+#     lake build
+
+name = "LanGuard"
+version = "0.0.0"
+defaultTargets = ["LanGuard"]
+
+[[lean_lib]]
+name = "LanGuard"

@@ -1,0 +1,24 @@
+# Fork (timpim). Kani harnesses for the rules of the Local Network Access guard.
+#
+# A workspace of its own, like `fuzz/`, so that the checker has nothing to
+# look at but the crate under test. From this directory:
+#
+#     cargo kani                      # the policy and the address rules
+#     cargo kani --features names     # the name rule, which is much slower
+
+[workspace]
+
+[package]
+name = "lan-guard-proofs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+names = []
+
+[dependencies]
+lan_guard = { package = "servo-lan-guard", path = "../../components/lan_guard", features = ["rules-table"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
