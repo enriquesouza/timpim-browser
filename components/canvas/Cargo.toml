@@ -38,5 +38,11 @@ tracing = { workspace = true, optional = true }
 vello_cpu = { workspace = true }
 webrender_api = { workspace = true }
 
+# The GPU canvas backend is not built for Android/OHOS, where it is not
+# tested; those targets always use the CPU backend.
+[target.'cfg(not(any(target_os = "android", target_env = "ohos")))'.dependencies]
+pollster = { workspace = true }
+vello = { workspace = true }
+
 [lints]
 workspace = true

@@ -10,3 +10,5 @@ pub mod canvas_data;
 pub mod canvas_paint_thread;
 mod peniko_conversions;
 mod vello_cpu_backend;
+#[cfg(not(any(target_os = "android", target_env = "ohos")))]
+mod vello_gpu_backend;
