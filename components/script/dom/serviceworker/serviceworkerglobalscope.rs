@@ -29,6 +29,7 @@ use net_traits::request::{
 use net_traits::{CustomResponse, CustomResponseMediator};
 use rand::random;
 use script_bindings::interfaces::HasOrigin;
+use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{GenericReceiver, GenericSend, GenericSender, RoutedReceiver};
 use servo_base::id::{
     BrowsingContextId, PipelineId, ScriptEventLoopId, ServiceWorkerId, ServiceWorkerRegistrationId,
@@ -74,6 +75,7 @@ use crate::dom::serviceworker::installevent::InstallEvent;
 use crate::dom::serviceworker::serviceworkerregistration::ServiceWorkerRegistration;
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
+use crate::dom::window::useractivation::UserActivationTimestamp;
 use crate::dom::worker::TrustedWorkerAddress;
 use crate::dom::workerglobalscope::{
     WorkerDebuggerGlobalScope, WorkerDevtoolsControlMsg, WorkerGlobalScope,
@@ -220,6 +222,14 @@ pub(crate) struct ServiceWorkerGlobalScope {
 
     /// <https://w3c.github.io/ServiceWorker/#service-worker-global-scope-clients>
     clients: MutNullableDom<Clients>,
+
+    /// Last activation timestamp used as this worker's transient
+    /// activation state for `Clients.openWindow`.
+    /// Initially negative infinity: no event dispatched to service
+    /// workers grants activation yet (there is no notificationclick
+    /// dispatch), so `openWindow` always takes the spec's
+    /// InvalidAccessError path until a granting event exists.
+    last_activation_timestamp: Cell<UserActivationTimestamp>,
 }
 
 impl WorkerEventLoopMethods for ServiceWorkerGlobalScope {
@@ -315,6 +325,7 @@ impl ServiceWorkerGlobalScope {
             image_cache,
             cookie_store: Default::default(),
             clients: Default::default(),
+            last_activation_timestamp: Cell::new(UserActivationTimestamp::NegativeInfinity),
         }
     }
 
@@ -823,6 +834,37 @@ impl ServiceWorkerGlobalScope {
 
     pub(crate) fn scope_url(&self) -> ServoUrl {
         self.scope_url.clone()
+    }
+
+    /// Record transient activation for this service worker, e.g. from
+    /// a user-triggered event such as notificationclick once such an
+    /// event is dispatched to service workers.
+    #[expect(
+        dead_code,
+        reason = "No activation-granting service worker event is dispatched yet"
+    )]
+    pub(crate) fn note_transient_activation(&self) {
+        self.last_activation_timestamp
+            .set(UserActivationTimestamp::TimeStamp(CrossProcessInstant::now()));
+    }
+
+    /// Whether this service worker currently has transient activation,
+    /// mirroring `Window::has_transient_activation`.
+    /// <https://html.spec.whatwg.org/multipage/#transient-activation>
+    pub(crate) fn has_transient_activation(&self) -> bool {
+        let current_time = CrossProcessInstant::now();
+        UserActivationTimestamp::TimeStamp(current_time) >= self.last_activation_timestamp.get() &&
+            UserActivationTimestamp::TimeStamp(current_time) <
+                self.last_activation_timestamp.get() +
+                    pref!(dom_transient_activation_duration_ms)
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#consume-user-activation>
+    pub(crate) fn consume_user_activation(&self) {
+        if self.last_activation_timestamp.get() != UserActivationTimestamp::PositiveInfinity {
+            self.last_activation_timestamp
+                .set(UserActivationTimestamp::NegativeInfinity);
+        }
     }
 
     pub(crate) fn image_cache(&self) -> Arc<dyn ImageCache> {

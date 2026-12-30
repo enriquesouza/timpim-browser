@@ -1551,6 +1551,48 @@ where
                     warn!("Failed to send GetClient result to service worker.");
                 }
             },
+            ServiceWorkerManagerMsg::OpenWindow {
+                registration,
+                url,
+                response_sender,
+            } => {
+                // <https://w3c.github.io/ServiceWorker/#clients-openwindow>
+                // step 7: create a new top-level browsing context and
+                // navigate it to url.
+                // The only constellation-to-embedder request for a new
+                // webview is anchored on an existing webview, so anchor
+                // on a same-origin pipeline (enumerated like ClaimClients
+                // above). A service worker with no same-origin window
+                // gets no new webview yet; that case needs a motherless
+                // embedder request, which does not exist.
+                let anchor_webview_id = self
+                    .pipelines
+                    .values()
+                    .find(|pipeline| {
+                        pipeline.url.origin() == registration.scope_url.origin()
+                    })
+                    .map(|pipeline| pipeline.webview_id);
+                let new_webview_details = anchor_webview_id.and_then(|anchor_webview_id| {
+                    let (sender, receiver) = generic_channel::channel()?;
+                    self.constellation_to_embedder_proxy.send(
+                        ConstellationToEmbedderMsg::AllowOpeningWebView(anchor_webview_id, sender),
+                    );
+                    // Like handle_script_new_auxiliary, this blocks the
+                    // constellation until the embedder responds.
+                    receiver.recv().ok().flatten()
+                });
+                let opened_url = match new_webview_details {
+                    Some(new_webview_details) => {
+                        self.handle_new_top_level_browsing_context(
+                            url.clone(),
+                            new_webview_details,
+                        );
+                        Some(url)
+                    },
+                    None => None,
+                };
+                let _ = response_sender.send(opened_url);
+            },
             // Step 7 of <https://w3c.github.io/ServiceWorker/#install>
             ServiceWorkerManagerMsg::UpdateFound {
                 registration_id,

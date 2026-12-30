@@ -7,7 +7,8 @@
 [Pref="dom_serviceworker_enabled", SecureContext, Exposed=ServiceWorker]
 interface Clients {
   [NewObject] Promise<(Client or undefined)> get(DOMString id);
-  // TODO: matchAll() and openWindow() still require full client
-  // enumeration in the constellation.
+  // TODO: matchAll() still requires full client enumeration in
+  // the constellation.
+  [NewObject] Promise<WindowClient?> openWindow(USVString url);
   [NewObject] Promise<undefined> claim();
 };

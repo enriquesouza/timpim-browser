@@ -121,6 +121,16 @@ pub enum ServiceWorkerManagerMsg {
         /// The registration that just gained an active worker.
         registration: ServiceWorkerRegistrationInfo,
     },
+    /// <https://w3c.github.io/ServiceWorker/#clients-openwindow>
+    OpenWindow {
+        /// The registration whose active worker requested the window.
+        registration: ServiceWorkerRegistrationInfo,
+        /// The already parsed URL to open.
+        url: ServoUrl,
+        /// Sender for the constellation's response: the opened URL on
+        /// success, or `None` when no window was opened.
+        response_sender: GenericSender<Option<ServoUrl>>,
+    },
     /// <https://w3c.github.io/ServiceWorker/#service-worker-registration-updatefound-event>
     UpdateFound {
         /// The identity of the service worker registration.
@@ -418,6 +428,15 @@ pub enum ServiceWorkerMsg {
     MatchRegistrationForNewClient {
         pipeline_id: PipelineId,
         client_url: ServoUrl,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#clients-openwindow>
+    OpenWindow {
+        worker_id: ServiceWorkerId,
+        /// The already parsed URL to open.
+        url: ServoUrl,
+        /// Sender for the response: the opened URL on success, or
+        /// `None` when no window was opened.
+        response_sender: GenericSender<Option<ServoUrl>>,
     },
     SetNetworkOnlineState(bool),
     ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),

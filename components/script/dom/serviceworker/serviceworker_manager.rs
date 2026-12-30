@@ -832,6 +832,51 @@ impl ServiceWorkerManager {
                     warn!("Failed to send GetClient result to service worker.");
                 }
             },
+            ServiceWorkerMsg::OpenWindow {
+                worker_id,
+                url,
+                response_sender,
+            } => {
+                // <https://w3c.github.io/ServiceWorker/#clients-openwindow>:
+                // only the registration's active worker may open a
+                // window, mirroring the ClaimClients validation above.
+                let registration_info =
+                    self.registrations.iter().find_map(|(scope, registration)| {
+                        let active = registration.active_worker.as_ref()?;
+                        if active.id != worker_id {
+                            return None;
+                        }
+                        Some(ServiceWorkerRegistrationInfo {
+                            scope_url: scope.clone(),
+                            script_url: active.script_url.clone(),
+                            storage_key: scope.origin(),
+                            id: registration.id,
+                            installing_worker: registration
+                                .installing_worker
+                                .as_ref()
+                                .map(|worker| worker.id),
+                            waiting_worker: registration
+                                .waiting_worker
+                                .as_ref()
+                                .map(|worker| worker.id),
+                            active_worker: Some(active.id),
+                        })
+                    });
+                let forwarded = registration_info.is_some_and(|registration| {
+                    self.constellation_sender
+                        .send(ServiceWorkerManagerMsg::OpenWindow {
+                            registration,
+                            url,
+                            response_sender: response_sender.clone(),
+                        })
+                        .is_ok()
+                });
+                if !forwarded {
+                    // No window will be opened; answer the worker so
+                    // its promise can resolve with null.
+                    let _ = response_sender.send(None);
+                }
+            },
             ServiceWorkerMsg::ForwardWorkerMessage {
                 data,
                 url,
