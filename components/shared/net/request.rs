@@ -1358,25 +1358,48 @@ pub fn create_request_body_with_content(content: String) -> RequestBody {
     create_request_body_with_bytes(content.into_bytes())
 }
 
+/// Register the route handler for an in-memory request body created by
+/// [`create_request_body_with_bytes`]. Mirrors
+/// `TransmitBodyConnectHandler::re_extract` in script: following a
+/// redirect, `RequestBody::extract_source` sends `Extract` with a fresh
+/// receiver and expects the handler to re-register itself on it, so the
+/// body can be transmitted again. This body is stateless (every `Connect`
+/// re-sends all the bytes), so there is no `done` flag to reset.
+fn register_in_memory_body_route(
+    chunk_request_receiver: IpcReceiver<BodyChunkRequest>,
+    content_bytes: GenericSharedMemory,
+) {
+    ROUTER.add_typed_route(
+        chunk_request_receiver,
+        Box::new(move |message| {
+            let request = message.unwrap();
+            match request {
+                BodyChunkRequest::Connect(sender) => {
+                    let _ = sender.send(BodyChunkResponse::Chunk(content_bytes.clone()));
+                    let _ = sender.send(BodyChunkResponse::Done);
+                },
+                BodyChunkRequest::Extract(receiver) => {
+                    register_in_memory_body_route(receiver, content_bytes.clone());
+                },
+                // The whole body is sent on `Connect`, so there is
+                // nothing left to pull.
+                BodyChunkRequest::Chunk => {},
+            }
+        }),
+    );
+}
+
 /// A replayable in-memory request body holding `bytes`: every `Connect`
 /// re-sends the same bytes followed by `Done`, so the body can be
 /// transmitted more than once (e.g. offered to a service worker first,
-/// then sent to the network if the worker does not handle it).
+/// then sent to the network if the worker does not handle it, and
+/// re-sent again after a redirect that keeps the body).
 pub fn create_request_body_with_bytes(bytes: Vec<u8>) -> RequestBody {
     let content_bytes = GenericSharedMemory::from_vec(bytes);
     let content_len = content_bytes.len();
 
     let (chunk_request_sender, chunk_request_receiver) = ipc::channel().unwrap();
-    ROUTER.add_typed_route(
-        chunk_request_receiver,
-        Box::new(move |message| {
-            let request = message.unwrap();
-            if let BodyChunkRequest::Connect(sender) = request {
-                let _ = sender.send(BodyChunkResponse::Chunk(content_bytes.clone()));
-                let _ = sender.send(BodyChunkResponse::Done);
-            }
-        }),
-    );
+    register_in_memory_body_route(chunk_request_receiver, content_bytes);
 
     RequestBody::new(chunk_request_sender, BodySource::Object, Some(content_len))
 }

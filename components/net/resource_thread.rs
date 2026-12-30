@@ -966,6 +966,12 @@ impl CoreResourceManager {
                         &context,
                     )
                     .await;
+                    // The redirect fetch may have replaced the request
+                    // body (see `try_service_worker_response` in
+                    // `fetch::methods`); also close the replacement
+                    // body this invocation now holds when it ends.
+                    request_body_stream_closer
+                        .track_replacement(fetch_params.request.body.as_ref());
                     if transfers_request_body_stream_to_later_manual_redirect(
                         &fetch_params.request,
                         &response,

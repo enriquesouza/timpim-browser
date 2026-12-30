@@ -160,23 +160,43 @@ impl CancellationListener {
 /// deserialized "RequestBody", so each invocation owns closing only its local copy.
 pub(crate) struct AutoRequestBodyStreamCloser {
     body: Option<RequestBody>,
+    /// A body installed in place of the original one while fetching
+    /// (e.g. the replayable copy installed by
+    /// `try_service_worker_response` after draining the original).
+    /// Its sender state is a different `Arc` from the original body's,
+    /// so it must be tracked separately to be closed when this fetch
+    /// invocation ends instead of leaking its IPC route.
+    replacement_body: Option<RequestBody>,
 }
 
 impl AutoRequestBodyStreamCloser {
     pub(crate) fn new(body: Option<&RequestBody>) -> Self {
         Self {
             body: body.cloned(),
+            replacement_body: None,
         }
+    }
+
+    /// Also close `body` (the request's current body after fetching,
+    /// which may be a replacement for the original one) when this
+    /// closer drops. Tracking the original body again is harmless:
+    /// `RequestBody::close_stream` can be called multiple times.
+    pub(crate) fn track_replacement(&mut self, body: Option<&RequestBody>) {
+        self.replacement_body = body.cloned();
     }
 
     pub(crate) fn disarm(&mut self) {
         self.body = None;
+        self.replacement_body = None;
     }
 }
 
 impl Drop for AutoRequestBodyStreamCloser {
     fn drop(&mut self) {
         if let Some(body) = self.body.take() {
+            body.close_stream();
+        }
+        if let Some(body) = self.replacement_body.take() {
             body.close_stream();
         }
     }
@@ -311,6 +331,10 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
     // Step 17: Run main fetch given fetchParams.
     let response = main_fetch(&mut fetch_params, false, target, &mut None, context).await;
 
+    // Main fetch may have replaced the request body (see
+    // `try_service_worker_response`); make sure the closer also covers
+    // the replacement body `fetch_params.request` now holds.
+    request_body_stream_closer.track_replacement(fetch_params.request.body.as_ref());
     if transfers_request_body_stream_to_later_manual_redirect(&fetch_params.request, &response) {
         request_body_stream_closer.disarm();
     }
@@ -426,55 +450,121 @@ fn should_response_be_blocked_by_csp(
         .unwrap_or((csp::CheckResult::Allowed, Vec::new()))
 }
 
+/// Progress events forwarded from the IPC route draining a request
+/// body in [`buffer_request_body`] to its asynchronous loop.
+enum RequestBodyDrainEvent {
+    Chunk(Vec<u8>),
+    Done,
+    Error,
+}
+
+/// Outcome of [`buffer_request_body`]. The distinction between the two
+/// failure cases matters: once the body stream has been consumed from,
+/// falling back to the network would send an empty suffix of the body
+/// with the original `Content-Length`, so the caller must fail the
+/// fetch explicitly instead.
+enum BufferedRequestBody {
+    /// The whole body was drained into memory.
+    Bytes(Vec<u8>),
+    /// The drain never started consuming the body (the IPC channel
+    /// could not be created, the sender state was already closed, or
+    /// the initial `Connect` failed), so the untouched request can
+    /// still proceed to the network as usual.
+    Unavailable,
+    /// The drain failed after connecting to the body stream: the
+    /// stream has been (partially) consumed and cannot be replayed.
+    FailedAfterConsumption,
+}
+
 /// Drain a request body into memory using the same pull protocol as
 /// `obtain_response_setup_router_callback` in `http_loader`, but with a
-/// `Vec<u8>` sink instead of the network. Returns `None` if the body
-/// stream is closed, errors, or does not finish in time.
-async fn buffer_request_body(body: &RequestBody) -> Option<Vec<u8>> {
+/// `Vec<u8>` sink instead of the network.
+///
+/// Each received chunk resets a 30-second inactivity timeout, so a
+/// large but steadily-progressing body is not cut off by a total
+/// deadline, while a stalled stream still fails. On a failure after
+/// the stream has been consumed from, the body sender state is closed
+/// explicitly so neither the drain route nor the script side keeps
+/// pulling from a stream nobody is listening to any more.
+async fn buffer_request_body(body: &RequestBody) -> BufferedRequestBody {
     let chunk_requester = body.clone_stream();
-    let (body_chan, body_port) = ipc::channel().ok()?;
-    {
+    let (body_chan, body_port) = match ipc::channel() {
+        Ok(channel) => channel,
+        Err(_) => return BufferedRequestBody::Unavailable,
+    };
+    // The sender lock must be released before any `close_stream` call
+    // below: `chunk_requester` and the body's sender state are the
+    // same `Arc<Mutex<..>>`, and the mutex is not reentrant.
+    let drain_started = {
         let mut lock = chunk_requester.lock();
-        let chunk_requester = lock.as_mut()?;
-        chunk_requester
-            .send(BodyChunkRequest::Connect(body_chan))
-            .ok()?;
-        chunk_requester.send(BodyChunkRequest::Chunk).ok()?;
+        match lock.as_mut() {
+            None => None,
+            Some(chunk_requester) => {
+                if chunk_requester
+                    .send(BodyChunkRequest::Connect(body_chan))
+                    .is_err()
+                {
+                    None
+                } else {
+                    // `Connect` succeeded, so the script side now holds
+                    // our response sender: a failure to request the
+                    // first chunk may already have consumed part of
+                    // the stream.
+                    Some(chunk_requester.send(BodyChunkRequest::Chunk).is_ok())
+                }
+            },
+        }
+    };
+    match drain_started {
+        None => return BufferedRequestBody::Unavailable,
+        Some(false) => {
+            body.close_stream();
+            return BufferedRequestBody::FailedAfterConsumption;
+        },
+        Some(true) => {},
     }
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Option<Vec<u8>>>();
-    let done_tx = Arc::new(Mutex::new(Some(done_tx)));
-    let buffered = Arc::new(Mutex::new(Vec::new()));
+    let (event_tx, mut event_rx) =
+        tokio::sync::mpsc::unbounded_channel::<RequestBodyDrainEvent>();
     ROUTER.add_typed_route(
         body_port,
         Box::new(move |message| {
-            let finish = |result: Option<Vec<u8>>| {
-                if let Some(done_tx) = done_tx.lock().take() {
-                    let _ = done_tx.send(result);
-                }
-            };
             let bytes = match message {
                 Ok(BodyChunkResponse::Chunk(bytes)) => bytes,
                 Ok(BodyChunkResponse::Done) => {
-                    let bytes = mem::take(&mut *buffered.lock());
-                    finish(Some(bytes));
+                    let _ = event_tx.send(RequestBodyDrainEvent::Done);
                     return;
                 },
                 Ok(BodyChunkResponse::Error) | Err(_) => {
-                    finish(None);
+                    let _ = event_tx.send(RequestBodyDrainEvent::Error);
                     return;
                 },
             };
-            buffered.lock().extend_from_slice(&bytes);
+            let _ = event_tx.send(RequestBodyDrainEvent::Chunk(bytes.to_vec()));
             let mut lock = chunk_requester.lock();
             match lock.as_mut() {
                 Some(chunk_requester) if chunk_requester.send(BodyChunkRequest::Chunk).is_ok() => {},
-                _ => finish(None),
+                _ => {
+                    let _ = event_tx.send(RequestBodyDrainEvent::Error);
+                },
             }
         }),
     );
-    match tokio::time::timeout(std::time::Duration::from_secs(30), done_rx).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => None,
+    let mut buffered = Vec::new();
+    loop {
+        // The timeout starts on every iteration, so each chunk that
+        // arrives resets the inactivity deadline.
+        match tokio::time::timeout(std::time::Duration::from_secs(30), event_rx.recv()).await {
+            Ok(Some(RequestBodyDrainEvent::Chunk(bytes))) => {
+                buffered.extend_from_slice(&bytes);
+            },
+            Ok(Some(RequestBodyDrainEvent::Done)) => {
+                return BufferedRequestBody::Bytes(buffered);
+            },
+            Ok(Some(RequestBodyDrainEvent::Error)) | Ok(None) | Err(_) => {
+                body.close_stream();
+                return BufferedRequestBody::FailedAfterConsumption;
+            },
+        }
     }
 }
 
@@ -484,7 +574,12 @@ async fn buffer_request_body(body: &RequestBody) -> Option<Vec<u8>> {
 /// Returns the worker-provided response, or `None` when no worker handled
 /// the request (no manager, no active worker, the worker did not call
 /// `respondWith`, or it took too long), in which case fetching proceeds
-/// to the network as usual.
+/// to the network as usual. The one exception is a request body whose
+/// buffering failed after its stream had been consumed from: the body
+/// can no longer be sent to the network, so an explicit network error
+/// is returned instead of silently uploading a truncated body. `main_fetch`
+/// treats any `Some(response)` returned here as the fetch result, so
+/// that error response short-circuits the network fallback.
 async fn try_service_worker_response(
     request: &mut Request,
     context: &FetchContext,
@@ -502,18 +597,44 @@ async fn try_service_worker_response(
     }
     // Buffer the request body, if any, so it can be forwarded to the
     // worker. Streaming bodies (a `ReadableStream` source) are not
-    // buffered: the request keeps today's behaviour and goes straight
-    // to the network without being offered to a worker. The same applies
-    // to navigation bodies kept alive for a later manual-redirect replay,
-    // whose original body stream must not be replaced.
+    // buffered. For `GET`, `HEAD`, and `OPTIONS` requests such bodies
+    // keep the behaviour from before bodies were forwarded: the request
+    // is still offered to the worker, just without a body, and the
+    // stream is left untouched for the network fallback. For other
+    // methods a streaming body is not offered at all and goes straight
+    // to the network. The same applies to navigation bodies kept alive
+    // for a later manual-redirect replay, whose original body stream
+    // must not be replaced.
     let buffered_body = if let Some(body) = request.body.as_ref() {
-        if body.source_is_null() ||
-            (request.mode == RequestMode::Navigate &&
-                request.redirect_mode == RedirectMode::Manual)
+        if body.source_is_null() {
+            if matches!(
+                request.method,
+                http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+            ) {
+                // Offer without forwarding (or draining) the body.
+                None
+            } else {
+                return None;
+            }
+        } else if request.mode == RequestMode::Navigate &&
+            request.redirect_mode == RedirectMode::Manual
         {
             return None;
+        } else {
+            match buffer_request_body(body).await {
+                BufferedRequestBody::Bytes(bytes) => Some(bytes),
+                // Nothing was consumed, so fetching can still proceed
+                // to the network with the original body.
+                BufferedRequestBody::Unavailable => return None,
+                // The stream was (partially) consumed and cannot be
+                // replayed to the network. Fail explicitly rather
+                // than uploading an empty suffix of the body with
+                // the original `Content-Length`.
+                BufferedRequestBody::FailedAfterConsumption => {
+                    return Some(Response::network_error(NetworkError::ConnectionFailure));
+                },
+            }
         }
-        Some(buffer_request_body(body).await?)
     } else {
         None
     };
