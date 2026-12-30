@@ -144,6 +144,12 @@ impl ServoShellWindow {
             webview_builder = webview_builder.gamepad_delegate(gamepad_delegate);
         }
 
+        // Give geolocation requests a real backend backed by macOS CoreLocation. One delegate
+        // is shared by every WebView. Other platforms keep the built-in geolocation delegate.
+        #[cfg(target_os = "macos")]
+        let webview_builder = webview_builder
+            .geolocation_delegate(crate::geolocation::CoreLocationDelegate::shared());
+
         let webview = webview_builder.build();
         self.add_webview(webview.clone());
 

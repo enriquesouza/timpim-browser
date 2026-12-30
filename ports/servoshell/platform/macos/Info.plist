@@ -26,6 +26,8 @@
 	<false/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Servo needs Bluetooth access to support the Web Bluetooth API</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Servo needs your location to support websites that use the Geolocation API</string>
 	<key>CFBundleSupportedPlatforms</key>
     <array>
         <string>MacOSX</string>

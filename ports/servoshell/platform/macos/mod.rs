@@ -13,6 +13,10 @@ use mach2::traps::current_task;
 use mach2::vm::mach_vm_deallocate;
 
 pub fn deinit(clean_shutdown: bool) {
+    // Stop the CoreLocation run loop before the thread-count check below, which otherwise waits
+    // forever for it to exit.
+    crate::geolocation::shutdown();
+
     // An unfortunate hack to make sure the linker's dead code stripping doesn't strip our
     // `Info.plist`.
     unsafe {
@@ -79,4 +83,4 @@ fn count_running_threads() -> Option<u32> {
 
 #[unsafe(link_section = "__TEXT,__info_plist")]
 #[unsafe(no_mangle)]
-pub static INFO_PLIST: [u8; 1050] = *include_bytes!("Info.plist");
+pub static INFO_PLIST: [u8; 1191] = *include_bytes!("Info.plist");
