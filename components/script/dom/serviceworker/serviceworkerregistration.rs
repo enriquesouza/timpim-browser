@@ -12,9 +12,7 @@ use script_bindings::codegen::GenericBindings::NavigatorBinding::NavigatorMethod
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::id::{ServiceWorkerRegistrationId, WorkerId};
-use servo_constellation_traits::{
-    ScopeThings, ServiceWorkerScriptSource, WorkerScriptLoadOrigin,
-};
+use servo_constellation_traits::{ScopeThings, ServiceWorkerScriptSource, WorkerScriptLoadOrigin};
 use servo_url::ServoUrl;
 use uuid::Uuid;
 

@@ -14,7 +14,9 @@ use servo_base::id::ServiceWorkerId;
 use servo_constellation_traits::ServiceWorkerMsg;
 use servo_url::ServoUrl;
 
-use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientMethods, ClientType, FrameType};
+use crate::dom::bindings::codegen::Bindings::ClientBinding::{
+    ClientMethods, ClientType, FrameType,
+};
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::reflector::DomGlobal;

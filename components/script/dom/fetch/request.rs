@@ -114,9 +114,7 @@ impl Request {
     /// transmitted by a later `fetch(event.request)`.
     pub(crate) fn set_body_bytes(&self, cx: &mut JSContext, bytes: Vec<u8>) -> Fallible<()> {
         let global = self.global();
-        let (net_body, stream) = bytes
-            .extract(cx, &global, false)?
-            .into_net_request_body(cx);
+        let (net_body, stream) = bytes.extract(cx, &global, false)?.into_net_request_body(cx);
         self.body_stream.set(Some(&*stream));
         self.request.borrow_mut().body = Some(net_body);
         Ok(())

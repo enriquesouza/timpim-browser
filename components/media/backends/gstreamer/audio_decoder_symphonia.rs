@@ -148,7 +148,10 @@ fn itunsmpb_in_revision(revision: &MetadataRevision, track_id: u32) -> Option<Ga
         if key != "itunsmpb" && !key.ends_with(":itunsmpb") {
             continue;
         }
-        if let Some(trim) = itunsmpb_text(&tag.raw.value).as_deref().and_then(parse_itunsmpb) {
+        if let Some(trim) = itunsmpb_text(&tag.raw.value)
+            .as_deref()
+            .and_then(parse_itunsmpb)
+        {
             return Some(trim);
         }
     }
@@ -255,8 +258,11 @@ fn mp4_trak_priming(data: &[u8], trak: (usize, usize), source_rate: u32) -> Opti
     let (start, end) = mp4_find_box(data, edts.0, edts.1, b"elst")?;
     let version = *data.get(start)?;
     let entry_count = read_u32_be(data, start.checked_add(4)?)?.min(16) as usize;
-    let (entry_size, media_time_offset, media_rate_offset) =
-        if version == 1 { (20, 8, 16) } else { (12, 4, 8) };
+    let (entry_size, media_time_offset, media_rate_offset) = if version == 1 {
+        (20, 8, 16)
+    } else {
+        (12, 4, 8)
+    };
     for index in 0..entry_count {
         let entry = start
             .checked_add(8)?
@@ -289,8 +295,8 @@ fn mp4_trak_priming(data: &[u8], trak: (usize, usize), source_rate: u32) -> Opti
         }
         let samples = (media_time as u64)
             .checked_mul(source_rate as u64)?
-            .checked_add(timescale / 2)?
-            / timescale;
+            .checked_add(timescale / 2)? /
+            timescale;
         return u32::try_from(samples).ok();
     }
     None

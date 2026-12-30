@@ -287,9 +287,7 @@ impl Backend for GStreamerBackend {
         // and capture behaves exactly as before.
         #[cfg(target_os = "macos")]
         if servo_config::pref!(media_avfoundation_capture_enabled) {
-            if let Some(id) =
-                media_capture_avfoundation::create_audioinput_stream_unconstrained()
-            {
+            if let Some(id) = media_capture_avfoundation::create_audioinput_stream_unconstrained() {
                 return Some(id);
             }
         }
@@ -305,9 +303,7 @@ impl Backend for GStreamerBackend {
         // fallback with `set` intact; see `create_audioinput_stream`.
         #[cfg(target_os = "macos")]
         if servo_config::pref!(media_avfoundation_capture_enabled) {
-            if let Some(id) =
-                media_capture_avfoundation::create_videoinput_stream_unconstrained()
-            {
+            if let Some(id) = media_capture_avfoundation::create_videoinput_stream_unconstrained() {
                 return Some(id);
             }
         }

@@ -644,8 +644,8 @@ impl ServiceWorkerGlobalScope {
                         // until the event loop is destroyed,
                         // which happens after the closing flag is set to true,
                         // or until the worker has run beyond its allocated time.
-                        while !worker_global_scope.is_closing()
-                            && !service_worker_global_scope.has_timed_out()
+                        while !worker_global_scope.is_closing() &&
+                            !service_worker_global_scope.has_timed_out()
                         {
                             run_worker_event_loop(&*service_worker_global_scope, None, cx);
                         }

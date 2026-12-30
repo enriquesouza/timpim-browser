@@ -63,15 +63,11 @@ impl Shared {
     }
 
     fn low_water(&self) -> usize {
-        LOW_WATER_QUANTA *
-            FRAMES_PER_BLOCK_USIZE *
-            self.channels.load(Ordering::Acquire).max(1)
+        LOW_WATER_QUANTA * FRAMES_PER_BLOCK_USIZE * self.channels.load(Ordering::Acquire).max(1)
     }
 
     fn high_water(&self) -> usize {
-        HIGH_WATER_QUANTA *
-            FRAMES_PER_BLOCK_USIZE *
-            self.channels.load(Ordering::Acquire).max(1)
+        HIGH_WATER_QUANTA * FRAMES_PER_BLOCK_USIZE * self.channels.load(Ordering::Acquire).max(1)
     }
 }
 
@@ -177,8 +173,8 @@ fn run_stream_owner(
                     }
                     let remaining = queue.len();
                     drop(queue);
-                    if remaining < data_shared.low_water()
-                        && !data_shared.need_data_pending.swap(true, Ordering::AcqRel)
+                    if remaining < data_shared.low_water() &&
+                        !data_shared.need_data_pending.swap(true, Ordering::AcqRel)
                     {
                         // Mirror of the appsrc `need_data` callback.
                         let _ = need_data.send(AudioRenderThreadMsg::SinkNeedData);
@@ -284,12 +280,7 @@ impl AudioSink for CpalAudioSink {
         }
     }
 
-    fn init_stream(
-        &self,
-        _: u8,
-        _: f32,
-        _: Box<dyn MediaSocket>,
-    ) -> Result<(), AudioSinkError> {
+    fn init_stream(&self, _: u8, _: f32, _: Box<dyn MediaSocket>) -> Result<(), AudioSinkError> {
         // MediaStreamDestinationNode needs the GStreamer proxy sink;
         // `SelectedAudioSink` never routes this call here.
         Err(AudioSinkError::Backend(
@@ -306,8 +297,8 @@ impl AudioSink for CpalAudioSink {
     }
 
     fn has_enough_data(&self) -> bool {
-        self.shared.channels.load(Ordering::Acquire) > 0
-            && self.shared.queued_samples() >= self.shared.high_water()
+        self.shared.channels.load(Ordering::Acquire) > 0 &&
+            self.shared.queued_samples() >= self.shared.high_water()
     }
 
     fn push_data(&self, mut chunk: Chunk) -> Result<(), AudioSinkError> {

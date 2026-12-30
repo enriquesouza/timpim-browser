@@ -265,7 +265,9 @@ impl ServiceWorkerContainer {
             .borrow()
             .as_ref()
             .map(|promise| promise.root(cx));
-        if let Some(promise) = promise && promise.is_pending() {
+        if let Some(promise) = promise &&
+            promise.is_pending()
+        {
             promise.resolve_native(cx, registration);
         }
     }

@@ -387,10 +387,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
         let origin = match global.obtain_storage_key() {
             Some(origin) => origin,
             None => {
-                promise.reject_error(
-                    cx,
-                    Error::Security(Some(STORAGE_KEY_ERROR.to_owned())),
-                );
+                promise.reject_error(cx, Error::Security(Some(STORAGE_KEY_ERROR.to_owned())));
                 return promise;
             },
         };
