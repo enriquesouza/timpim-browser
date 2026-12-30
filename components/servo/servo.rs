@@ -144,6 +144,14 @@ mod media_platform {
                 plugin_dir.push("lib");
             }
 
+            // Packaged builds bundle the GStreamer plugins beside the binary
+            // (macOS: `Contents/MacOS/lib`, see `mach package`). Local builds
+            // don't have that directory and use the system GStreamer instead,
+            // so skip the per-plugin loading and its warning entirely.
+            if !plugin_dir.is_dir() {
+                return GStreamerBackend::init();
+            }
+
             let plugin_list = crate::gstreamer_plugins::gstreamer_plugins();
             match GStreamerBackend::init_with_plugins(plugin_dir, &plugin_list) {
                 Ok(backend) => return backend,

@@ -130,7 +130,8 @@ def package_gstreamer_dylibs(binary_path: str, library_target_directory: str, ta
     absolute path while the plugin scan loads the packaged copy), corrupting the
     GObject type system and segfaulting the plugin scan. Local builds link
     GStreamer directly via absolute /opt/homebrew paths, and Servo's media init
-    falls back to the Homebrew plugin directory when <exe>/lib has no plugins.
+    initializes GStreamer directly against the Homebrew plugin directory when
+    <exe>/lib does not exist (no warning, no per-plugin fallback).
 
     If distribution packaging is needed later, return via a real bundling story
     (upstream PR #45152 — gstreamer-rs binary bundles via system-deps) rather
