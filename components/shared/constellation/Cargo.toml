@@ -50,7 +50,9 @@ strum = { workspace = true }
 uuid = { workspace = true }
 webgpu_traits = { workspace = true, optional = true }
 webrender_api = { workspace = true }
-zeroize = { workspace = true }
+# `structured_data::serializable` derives `Zeroize`/`ZeroizeOnDrop`; without this the
+# package only built when another one in the same build happened to enable the derive.
+zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [lints]
 workspace = true
