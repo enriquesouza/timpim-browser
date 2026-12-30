@@ -279,9 +279,10 @@ pub enum NavigationHistoryBehavior {
     Replace,
 }
 
-/// A persisted copy of a service worker script, as last fetched.
-/// Stored next to the persisted registrations so a worker can be
-/// respawned (e.g. after a restart) without refetching its script.
+/// A persisted copy of a service worker script, as last fetched
+/// successfully. Stored next to the persisted registrations so a
+/// worker can still spawn when a later fetch fails (e.g. offline
+/// after a restart); a successful fetch always wins over the copy.
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub struct StoredWorkerScript {
     /// <https://w3c.github.io/ServiceWorker/#dfn-script-url>
@@ -304,8 +305,9 @@ pub enum ServiceWorkerScriptSource {
     /// Fetch the script over the network (the pre-existing behaviour).
     #[default]
     Fetch,
-    /// Evaluate a previously persisted copy, skipping the network fetch.
-    FromStored(StoredWorkerScript),
+    /// Fetch over the network, evaluating this persisted copy only
+    /// if the fetch itself fails.
+    FetchWithStoredFallback(StoredWorkerScript),
 }
 
 /// Entities required to spawn service workers
@@ -328,7 +330,8 @@ pub struct ScopeThings {
     /// the webview id of the page that registered the service worker
     pub webview_id: WebViewId,
     /// Script source for this spawn; `Fetch` preserves the historical
-    /// always-fetch behaviour, `FromStored` evaluates persisted bytes.
+    /// always-fetch behaviour, `FetchWithStoredFallback` additionally
+    /// carries persisted bytes for a failed fetch.
     #[serde(default)]
     pub script_source: ServiceWorkerScriptSource,
 }

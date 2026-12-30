@@ -840,9 +840,11 @@ impl ServiceWorkerManager {
                     warn!("Ignoring fetched script for unexpected script URL.");
                     return true;
                 }
-                // Byte-identical refetches simply refresh the stored
-                // headers/status; the install flow that already ran for
-                // this spawn is deliberately left unchanged.
+                if registration.stored_script.as_ref() == Some(&script) {
+                    // Byte-identical refetch: persisting again would
+                    // rewrite every origin's scripts for no change.
+                    return true;
+                }
                 registration.stored_script = Some(script);
                 self.persist_registrations();
             },
@@ -1135,6 +1137,12 @@ impl ServiceWorkerManager {
                 .insert(job.scope_url.clone(), new_registration);
         }
         if let Some(registration) = self.registrations.get_mut(&job.scope_url) {
+            if registration.script_url.as_ref() != Some(&job.script_url) {
+                // A stored copy belongs to the previous script URL;
+                // drop it so it is neither persisted under the new
+                // registration nor offered as its fallback.
+                registration.stored_script = None;
+            }
             registration.script_url = Some(job.script_url.clone());
         }
 
@@ -1349,16 +1357,17 @@ impl ServiceWorkerManager {
 
                 // A restored registration with no live worker yet and a
                 // persisted script copy for this exact script URL spawns
-                // from the stored bytes, skipping the refetch that every
-                // post-restart spawn used to make. Every other case keeps
-                // `Fetch`, so first registrations and in-session updates
-                // behave exactly as before (and refresh the stored copy).
+                // with that copy as a fallback: the scope still fetches
+                // first (so a new script on the server is picked up and
+                // refreshes the copy), and only a failed fetch evaluates
+                // the stored bytes. Every other case keeps plain `Fetch`,
+                // exactly as before.
                 if registration.get_newest_worker().is_none() &&
                     let Some(stored) = registration.stored_script.clone() &&
                     stored.script_url == job.script_url
                 {
                     scope_things.script_source =
-                        ServiceWorkerScriptSource::FromStored(stored);
+                        ServiceWorkerScriptSource::FetchWithStoredFallback(stored);
                 }
 
                 let image_cache = self.image_cache_factory.create(

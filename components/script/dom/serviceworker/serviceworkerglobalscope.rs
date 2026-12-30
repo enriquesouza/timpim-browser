@@ -504,17 +504,18 @@ impl ServiceWorkerGlobalScope {
                     .map(Referrer::ReferrerUrl)
                     .unwrap_or_else(|| global_scope.get_referrer());
 
-                // A persisted copy for this exact script URL is evaluated
-                // directly, without any network fetch. Anything else
-                // (no copy, or a copy for a different script URL) takes
-                // the pre-existing fetch path below, unchanged.
-                let (url, source) = match script_source {
-                    ServiceWorkerScriptSource::FromStored(stored)
+                // A persisted copy only backstops a failed fetch: a
+                // successful network answer always wins, so the stored
+                // copy can never go permanently stale.
+                let stored_fallback = match script_source {
+                    ServiceWorkerScriptSource::FetchWithStoredFallback(stored)
                         if stored.script_url == script_url =>
                     {
-                        (stored.final_url, stored.bytes)
+                        Some((stored.final_url, stored.bytes))
                     },
-                    _ => {
+                    _ => None,
+                };
+                let (url, source, to_store) = {
                         let request = RequestBuilder::new(
                             Some(webview_id),
                             UrlWithBlobClaim::for_url(script_url.clone())
@@ -538,17 +539,23 @@ impl ServiceWorkerGlobalScope {
                             &ServiceWorkerCspProcessor {},
                             cx,
                         );
-                        match load_result {
-                            Err(_) => {
+                    match load_result {
+                        Err(_) => match stored_fallback {
+                            Some((url, bytes)) => (url, bytes, None),
+                            None => {
                                 error!("error loading script {}", serialized_worker_url);
                                 worker_global_scope.clear_js_runtime();
                                 return;
                             },
-                            Ok((metadata, bytes, _)) => {
-                                // Report the raw bytes plus the response
-                                // metadata that used to be discarded here,
-                                // so the manager can persist them for
-                                // later no-refetch spawns.
+                        },
+                        Ok((metadata, bytes, _)) => {
+                            // Prepare the copy to persist once this
+                            // script has actually run. Only 2xx
+                            // responses qualify: an error page must
+                            // never overwrite a good stored copy. The
+                            // send happens after evaluation, below.
+                            let raw_status = metadata.status.raw_code();
+                            let to_store = (200..300).contains(&raw_status).then(|| {
                                 let headers: Vec<(String, String)> = metadata
                                     .headers
                                     .as_deref()
@@ -558,10 +565,7 @@ impl ServiceWorkerGlobalScope {
                                             .map(|(name, value)| {
                                                 (
                                                     name.as_str().to_owned(),
-                                                    value
-                                                        .to_str()
-                                                        .unwrap_or_default()
-                                                        .to_owned(),
+                                                    value.to_str().unwrap_or_default().to_owned(),
                                                 )
                                             })
                                             .collect()
@@ -571,30 +575,18 @@ impl ServiceWorkerGlobalScope {
                                     .iter()
                                     .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
                                     .map(|(_, value)| value.clone());
-                                let raw_status = metadata.status.raw_code();
-                                let stored = StoredWorkerScript {
+                                StoredWorkerScript {
                                     script_url: script_url.clone(),
                                     final_url: metadata.final_url.clone(),
                                     bytes: bytes.clone(),
                                     headers,
-                                    status_code: (raw_status != 0).then_some(raw_status),
+                                    status_code: Some(raw_status),
                                     content_type,
-                                };
-                                if swmanager_sender_for_store
-                                    .send(ServiceWorkerMsg::StoreFetchedScript {
-                                        scope_url: scope_url_for_store,
-                                        script: stored,
-                                    })
-                                    .is_err()
-                                {
-                                    warn!(
-                                        "Failed to send fetched script to the service worker manager."
-                                    );
                                 }
-                                (metadata.final_url, bytes)
-                            },
-                        }
-                    },
+                            });
+                            (metadata.final_url, bytes, to_store)
+                        },
+                    }
                 };
 
                 unsafe {
@@ -617,12 +609,30 @@ impl ServiceWorkerGlobalScope {
                         Some(IntroductionType::WORKER),
                         1,
                     );
-                    _ = global_scope.run_a_classic_script(
+                    let ran = global_scope.run_a_classic_script(
                         &mut realm,
                         script,
                         RethrowErrors::No,
                         None, // return_value
                     );
+                    // Persist only a script that actually ran: one
+                    // that failed to compile or threw would otherwise
+                    // be replayed from the stored copy forever.
+                    if ran.is_ok() {
+                        if let Some(stored) = to_store {
+                            if swmanager_sender_for_store
+                                .send(ServiceWorkerMsg::StoreFetchedScript {
+                                    scope_url: scope_url_for_store,
+                                    script: stored,
+                                })
+                                .is_err()
+                            {
+                                warn!(
+                                    "Failed to send fetched script to the service worker manager."
+                                );
+                            }
+                        }
+                    }
                 }
 
                 let reporter_name = format!("service-worker-reporter-{}", random::<u64>());
