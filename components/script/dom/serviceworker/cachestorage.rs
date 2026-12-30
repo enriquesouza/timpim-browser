@@ -209,6 +209,25 @@ impl CacheStorage {
     }
 }
 
+fn obtain_caches_proxy_map(
+    global: &GlobalScope,
+    origin: &ImmutableOrigin,
+) -> Option<StorageProxyMap> {
+    let handle = global.storage_threads().client_storage_handle();
+    let message = handle
+        .obtain_a_storage_bottle_map(
+            StorageType::Local,
+            global.webview_id(),
+            StorageIdentifier::Caches,
+            origin.clone(),
+        )
+        .recv();
+    match message {
+        Ok(Ok(proxy_map)) => Some(proxy_map),
+        _ => None,
+    }
+}
+
 /// <https://w3c.github.io/ServiceWorker/#relevant-name-to-cache-map>
 fn relevant_name_to_cache_map(
     global: &GlobalScope,
@@ -220,20 +239,11 @@ fn relevant_name_to_cache_map(
     let origin = global
         .obtain_storage_key()
         .ok_or_else(|| Error::Security(Some(STORAGE_KEY_ERROR.to_owned())))?;
-    let handle = global.storage_threads().client_storage_handle();
-    let message = handle
-        .obtain_a_storage_bottle_map(
-            StorageType::Local,
-            global.webview_id(),
-            StorageIdentifier::Caches,
-            origin.clone(),
-        )
-        .recv();
-    let Ok(Ok(proxy_map)) = message else {
-        return Err(Error::Operation(Some(
+    let proxy_map = obtain_caches_proxy_map(global, &origin).ok_or_else(|| {
+        Error::Operation(Some(
             "Could not obtain a local storage bottle map.".to_string(),
-        )));
-    };
+        ))
+    })?;
     Ok((origin, proxy_map))
 }
 
@@ -370,13 +380,21 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
         let promise = Promise::new(cx, &global);
 
         // Step 2: Run the following substeps in parallel:
-        let (origin, proxy_map) = match relevant_name_to_cache_map(&global) {
-            Ok(result) => result,
-            Err(err) => {
-                promise.reject_error(cx, err);
+        // Unlike has/open/delete, keys() could always answer from the
+        // in-memory name map, so a bottle failure degrades to that
+        // (proxy: None) instead of rejecting; only a missing storage
+        // key rejects, as before.
+        let origin = match global.obtain_storage_key() {
+            Some(origin) => origin,
+            None => {
+                promise.reject_error(
+                    cx,
+                    Error::Security(Some(STORAGE_KEY_ERROR.to_owned())),
+                );
                 return promise;
             },
         };
+        let proxy_map = obtain_caches_proxy_map(&global, &origin);
         let callback = self.get_or_setup_callback();
         if global
             .storage_threads()

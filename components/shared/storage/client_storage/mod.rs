@@ -87,13 +87,21 @@ impl ClientStorageThreadHandle {
     pub fn list_databases(
         &self,
         bottle_id: i64,
-    ) -> GenericReceiver<Result<Vec<String>, String>> {
+    ) -> GenericReceiver<Result<Vec<(String, PathBuf)>, String>> {
         let (sender, receiver) = generic_channel::channel().unwrap();
         let message = ClientStorageThreadMessage::ListDatabases {
             bottle_id,
             sender,
         };
-        self.sender.send(message).unwrap();
+        if self.sender.send(message).is_err() {
+            // Listing is a read-only hint for cache hydration: degrade
+            // to an error answer instead of panicking the caller (the
+            // cache thread, for `caches.has`/`keys`) when the client
+            // storage thread is gone.
+            let (err_sender, err_receiver) = generic_channel::channel().unwrap();
+            let _ = err_sender.send(Err("Client storage thread is gone".to_owned()));
+            return err_receiver;
+        }
         receiver
     }
 
@@ -207,7 +215,7 @@ pub enum ClientStorageThreadMessage {
     },
     ListDatabases {
         bottle_id: i64,
-        sender: GenericSender<Result<Vec<String>, String>>,
+        sender: GenericSender<Result<Vec<(String, PathBuf)>, String>>,
     },
     /// Sent after an authority, such as the constellation, approves
     /// `storage_key` for a new connection. Tests may send this directly.

@@ -51,6 +51,17 @@ fn obtain_bottle_map(
         .unwrap()
 }
 
+fn list_names(handle: &ClientStorageThreadHandle, bottle_id: i64) -> Vec<String> {
+    handle
+        .list_databases(bottle_id)
+        .recv()
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|(name, _dir)| name)
+        .collect()
+}
+
 #[test]
 fn test_exit() {
     let storage_directory = DataDirectory::temporary_with_fallback(None);
@@ -154,10 +165,7 @@ fn test_list_databases_in_creation_order_and_after_restart() {
         StorageIdentifier::IndexedDB,
         origin.clone(),
     );
-    assert_eq!(
-        handle.list_databases(proxy.bottle_id).recv().unwrap().unwrap(),
-        Vec::<String>::new()
-    );
+    assert_eq!(list_names(&handle, proxy.bottle_id), Vec::<String>::new());
     handle
         .create_database(proxy.bottle_id, "test1".to_string())
         .recv()
@@ -169,16 +177,12 @@ fn test_list_databases_in_creation_order_and_after_restart() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        handle.list_databases(proxy.bottle_id).recv().unwrap().unwrap(),
+        list_names(&handle, proxy.bottle_id),
         ["test1".to_string(), "test2".to_string()]
     );
     // Bottles are listed independently.
     assert_eq!(
-        handle
-            .list_databases(other_proxy.bottle_id)
-            .recv()
-            .unwrap()
-            .unwrap(),
+        list_names(&handle, other_proxy.bottle_id),
         Vec::<String>::new()
     );
     handle
@@ -186,10 +190,7 @@ fn test_list_databases_in_creation_order_and_after_restart() {
         .recv()
         .unwrap()
         .unwrap();
-    assert_eq!(
-        handle.list_databases(proxy.bottle_id).recv().unwrap().unwrap(),
-        ["test2".to_string()]
-    );
+    assert_eq!(list_names(&handle, proxy.bottle_id), ["test2".to_string()]);
 
     let bottle_id = proxy.bottle_id;
 
@@ -209,10 +210,7 @@ fn test_list_databases_in_creation_order_and_after_restart() {
         origin,
     );
     assert_eq!(proxy.bottle_id, bottle_id);
-    assert_eq!(
-        handle.list_databases(proxy.bottle_id).recv().unwrap().unwrap(),
-        ["test2".to_string()]
-    );
+    assert_eq!(list_names(&handle, proxy.bottle_id), ["test2".to_string()]);
 }
 
 #[test]

@@ -128,7 +128,7 @@ fn test_persisted_caches_visible_after_restart_without_open() {
         .send(CacheStorageThreadMessage::CacheNames {
             origin: origin.clone(),
             callback,
-            proxy: proxy.clone(),
+            proxy: Some(proxy.clone()),
         })
         .unwrap();
     let CacheStorageThreadResponse::CacheNames(names) = responses.recv().unwrap() else {

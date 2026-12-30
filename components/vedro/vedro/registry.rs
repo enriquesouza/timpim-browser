@@ -34,11 +34,16 @@ pub trait RegistryEngine {
         bottle_id: i64,
         name: String,
     ) -> Result<(), ClientStorageError<Self::Error>>;
-    /// List database names in a bottle, in creation order (`databases.id`).
+    /// List databases in a bottle as (name, directory) pairs, in
+    /// creation order (`databases.id`). Callers use the directories
+    /// read-only; listing must not create anything. The default
+    /// yields no databases, for engines without a registry.
     fn list_databases(
         &mut self,
-        bottle_id: i64,
-    ) -> Result<Vec<String>, ClientStorageError<Self::Error>>;
+        _bottle_id: i64,
+    ) -> Result<Vec<(String, PathBuf)>, ClientStorageError<Self::Error>> {
+        Ok(Vec::new())
+    }
     /// Returns the id of the storage bottle; the caller selects the shed and wraps the
     /// bottle in a storage proxy map.
     fn obtain_a_storage_bottle_map(
@@ -546,21 +551,26 @@ impl RegistryEngine for SqliteEngine {
     fn list_databases(
         &mut self,
         bottle_id: i64,
-    ) -> Result<Vec<String>, ClientStorageError<Self::Error>> {
+    ) -> Result<Vec<(String, PathBuf)>, ClientStorageError<Self::Error>> {
         let mut stmt = self
             .connection
             .prepare(
-                "SELECT name FROM databases WHERE bottle_id = ?1 ORDER BY id;",
+                "SELECT databases.name, directories.path FROM databases
+                 JOIN directories ON directories.database_id = databases.id
+                 WHERE bottle_id = ?1 ORDER BY databases.id;",
             )
             .map_err(ClientStorageError::Internal)?;
         let rows = stmt
-            .query_map([bottle_id], |row| row.get::<_, String>(0))
+            .query_map([bottle_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(ClientStorageError::Internal)?;
-        let mut names = Vec::new();
-        for name in rows {
-            names.push(name.map_err(ClientStorageError::Internal)?);
+        let mut databases = Vec::new();
+        for row in rows {
+            let (name, path) = row.map_err(ClientStorageError::Internal)?;
+            databases.push((name, PathBuf::from(path)));
         }
-        Ok(names)
+        Ok(databases)
     }
 
     /// <https://storage.spec.whatwg.org/#obtain-a-storage-bottle-map>

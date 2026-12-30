@@ -471,23 +471,31 @@ pub struct MemCacheStorageEngine {
     events: Sender<CacheEvent>,
     /// Origins whose persisted caches were already loaded this session.
     loaded_origins: HashSet<ImmutableOrigin>,
+    /// Snapshots of hydrated persisted caches not read yet: listing a
+    /// cache's name must not pay for loading its entries, so the
+    /// snapshot loads lazily on the cache's first operation.
+    pending_snapshots: HashMap<CacheId, PathBuf>,
 }
 
 impl MemCacheStorageEngine {
     /// Create (or reopen) the registry database for a cache, restore its
-    /// snapshot and insert it into the name-to-cache map.
+    /// snapshot and insert it into the name-to-cache map. The handle is
+    /// created before anything is persisted or inserted, so a failure
+    /// cannot leave behind a registered cache that `has`/`keys` can see
+    /// but `open` rejected.
     fn create_cache_entry(
         &mut self,
         origin: &ImmutableOrigin,
         cache_name: CacheName,
         proxy_map: &StorageProxyMap,
-    ) -> Result<Arc<CacheReference>, CacheStorageError<()>> {
+    ) -> Result<(Arc<CacheReference>, CacheHandle), CacheStorageError<()>> {
         let id = CacheId(self.next_cache_id);
         self.next_cache_id += 1;
         let cache = Arc::new(CacheReference {
             id,
             events: self.events.clone(),
         });
+        let handle = cache.handle()?;
         let Ok(response) = proxy_map
             .handle
             .create_database(proxy_map.bottle_id, cache_database_name(&cache_name))
@@ -507,7 +515,36 @@ impl MemCacheStorageEngine {
             .entry(origin.clone())
             .or_default()
             .insert(cache_name, Arc::clone(&cache));
-        Ok(cache)
+        Ok((cache, handle))
+    }
+
+    /// Register a persisted cache found by listing: name and directory
+    /// only, no registry writes and no snapshot load. The snapshot is
+    /// read on the cache's first operation (see `pending_snapshots`).
+    fn register_persisted_entry(
+        &mut self,
+        origin: &ImmutableOrigin,
+        cache_name: CacheName,
+        dir: PathBuf,
+    ) {
+        let id = CacheId(self.next_cache_id);
+        self.next_cache_id += 1;
+        let cache = Arc::new(CacheReference {
+            id,
+            events: self.events.clone(),
+        });
+        self.cache_dirs.insert(id, dir.clone());
+        self.pending_snapshots.insert(id, dir);
+        self.caches.insert(
+            id,
+            RequestResponseList {
+                list: Vec::new(),
+            },
+        );
+        self.caches_by_origin
+            .entry(origin.clone())
+            .or_default()
+            .insert(cache_name, cache);
     }
 }
 
@@ -522,6 +559,11 @@ impl CacheStorageEngine for MemCacheStorageEngine {
                     operation.as_ref(),
                     Some(CacheOperation::Put { .. } | CacheOperation::Delete { .. })
                 );
+                if let Some(dir) = self.pending_snapshots.remove(&id) {
+                    if let Some(cache) = self.caches.get_mut(&id) {
+                        cache.list = load_snapshot(&dir);
+                    }
+                }
                 if let Some(cache) = self.caches.get_mut(&id) {
                     cache.run(operation.take().unwrap());
                     if mutating &&
@@ -535,6 +577,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
             CacheEvent::Released(id) => {
                 self.caches.remove(&id);
                 self.cache_dirs.remove(&id);
+                self.pending_snapshots.remove(&id);
             },
         }
     }
@@ -548,15 +591,18 @@ impl CacheStorageEngine for MemCacheStorageEngine {
             return;
         }
         // On any failure keep the in-memory behaviour and retry next call.
-        let Ok(Ok(names)) = proxy_map.handle.list_databases(proxy_map.bottle_id).recv() else {
+        let Ok(Ok(entries)) = proxy_map.handle.list_databases(proxy_map.bottle_id).recv() else {
             warn!("Failed to list persisted caches for {origin:?}");
             return;
         };
-        for database_name in names {
+        let mut persisted_names: Vec<CacheName> = Vec::new();
+        let mut inserted_any = false;
+        for (database_name, dir) in entries {
             let Some(cache_name) = cache_name_from_database_name(&database_name) else {
                 warn!("Skipping malformed persisted cache name {database_name:?}");
                 continue;
             };
+            persisted_names.push(cache_name.clone());
             if self
                 .caches_by_origin
                 .get(origin)
@@ -564,12 +610,25 @@ impl CacheStorageEngine for MemCacheStorageEngine {
             {
                 continue;
             }
-            if self
-                .create_cache_entry(origin, cache_name, proxy_map)
-                .is_err()
-            {
-                warn!("Failed to load persisted cache {database_name:?} for {origin:?}");
-                return;
+            self.register_persisted_entry(origin, cache_name, dir);
+            inserted_any = true;
+        }
+        if inserted_any {
+            // `keys()` is creation order: persisted caches (listed in
+            // registry creation order) precede any created this
+            // session, even one opened before a retried hydration.
+            if let Some(map) = self.caches_by_origin.get_mut(origin) {
+                let old = std::mem::take(map);
+                let mut reordered = IndexMap::with_capacity(old.len());
+                for name in &persisted_names {
+                    if let Some(cache) = old.get(name) {
+                        reordered.insert(name.clone(), Arc::clone(cache));
+                    }
+                }
+                for (name, cache) in old {
+                    reordered.entry(name).or_insert(cache);
+                }
+                *map = reordered;
             }
         }
         self.loaded_origins.insert(origin.clone());
@@ -619,11 +678,11 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         // reject promise with a QuotaExceededError and abort these steps.
         // Note: there are no quota checks storage side at this point.
         // Restores entries persisted in a previous session, if any.
-        let cache = self.create_cache_entry(&origin, cache_name, proxy_map)?;
+        let (_cache, handle) = self.create_cache_entry(&origin, cache_name, proxy_map)?;
 
         // Step 2.4: Resolve promise with a new Cache object that represents cache.
         // Note: promise resolved in script.
-        cache.handle()
+        Ok(handle)
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
@@ -659,9 +718,14 @@ impl CacheStorageEngine for MemCacheStorageEngine {
 
         // Step 2.3: Run the following substeps in parallel:
         // Step 2.3.1: Remove the relevant name to cache map[cacheName].
-        let has = caches.shift_remove(cache_name).is_some();
+        let removed = caches.shift_remove(cache_name);
+        let has = removed.is_some();
+        let removed_id = removed.map(|cache| cache.id);
         if caches.is_empty() {
             self.caches_by_origin.remove(&origin);
+        }
+        if let Some(id) = removed_id {
+            self.pending_snapshots.remove(&id);
         }
 
         if has {
@@ -706,6 +770,7 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
                     next_cache_id: 0,
                     events: events_sender,
                     loaded_origins: Default::default(),
+                    pending_snapshots: HashMap::new(),
                 };
                 let mut cache_storage_thread = CacheStorageThread::new(
                     sender_clone,
@@ -810,7 +875,9 @@ where
                 } => {
                     // <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
                     // Step 2: Run the following substeps in parallel:
-                    self.engine.ensure_persisted_loaded(&origin, &proxy);
+                    if let Some(proxy) = &proxy {
+                        self.engine.ensure_persisted_loaded(&origin, proxy);
+                    }
                     let names = self.engine.cache_names(&origin);
                     if callback
                         .send(CacheStorageThreadResponse::CacheNames(names))

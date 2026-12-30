@@ -164,7 +164,10 @@ pub enum CacheStorageThreadMessage {
     CacheNames {
         origin: ImmutableOrigin,
         callback: GenericCallback<CacheStorageThreadResponse>,
-        proxy: StorageProxyMap,
+        /// `None` when the storage bottle could not be obtained:
+        /// `keys()` then degrades to the in-memory names, as it did
+        /// before persisted caches were listed.
+        proxy: Option<StorageProxyMap>,
     },
     Exit(GenericSender<()>),
 }
