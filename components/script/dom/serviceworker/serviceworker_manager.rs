@@ -797,12 +797,21 @@ impl ServiceWorkerManager {
             } => {
                 // <https://w3c.github.io/ServiceWorker/#clients-get>: only
                 // clients whose storage key matches the requesting worker's
-                // registration may be returned. Like `ClaimClients`, only
-                // the registration's active worker is considered; anything
-                // else resolves with `None` (undefined) instead of hanging.
+                // registration may be returned. Unlike `ClaimClients`, this
+                // algorithm is not gated on the worker being the
+                // registration's active worker: an installing or waiting
+                // worker resolves against its registration's storage key
+                // too. A worker with no registration resolves with `None`
+                // (undefined) instead of hanging.
                 let storage_key = self.registrations.iter().find_map(|(scope, registration)| {
-                    let active = registration.active_worker.as_ref()?;
-                    (active.id == worker_id).then(|| scope.origin())
+                    let is_requesting_worker = [
+                        &registration.installing_worker,
+                        &registration.waiting_worker,
+                        &registration.active_worker,
+                    ]
+                    .iter()
+                    .any(|worker| worker.as_ref().is_some_and(|worker| worker.id == worker_id));
+                    is_requesting_worker.then(|| scope.origin())
                 });
                 if let Some(storage_key) = storage_key {
                     if self

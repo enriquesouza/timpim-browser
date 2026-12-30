@@ -47,7 +47,7 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    fn new_inherited(
+    pub(crate) fn new_inherited(
         swmanager_sender: GenericSender<ServiceWorkerMsg>,
         url: ServoUrl,
         frame_type: FrameType,
