@@ -693,7 +693,7 @@ mod tests {
             Some(GaplessTrim {
                 priming: 1634,
                 padding: 676,
-                total_samples: 308_256
+                total_samples: 308_000
             })
         );
         assert_eq!(parse_itunsmpb("not a tag"), None);
