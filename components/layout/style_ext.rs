@@ -1541,9 +1541,19 @@ impl From<stylo::Display> for Display {
             stylo::DisplayInside::RubyBase |
             stylo::DisplayInside::RubyBaseContainer |
             stylo::DisplayInside::RubyText |
-            stylo::DisplayInside::RubyTextContainer |
-            stylo::DisplayInside::WebkitBox => {
+            stylo::DisplayInside::RubyTextContainer => {
                 unreachable!("Should be disabled behind a pref")
+            },
+
+            // Fork (alugue-main): Servo does not implement the legacy `-webkit-box`
+            // layout, so lay out `-webkit-box` as a regular block container. This
+            // matches what Gecko and Blink do at computed-value time when the box has
+            // `line-clamp` set with a vertical orientation (see Stylo's
+            // `adjust_for_webkit_line_clamp`), which is the dominant use of
+            // `-webkit-box` on the web today, and it is what `-webkit-line-clamp`
+            // requires in order to clamp its contents.
+            stylo::DisplayInside::WebkitBox => DisplayInside::FlowRoot {
+                is_list_item: packed.is_list_item(),
             },
         };
         Display::GeneratingBox(DisplayGeneratingBox::OutsideInside { outside, inside })

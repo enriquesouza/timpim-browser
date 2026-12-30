@@ -339,6 +339,26 @@ impl ShapedText {
         glyph_store
     }
 
+    /// Create a [`ShapedText`] that contains a single glyph for `character`, using `font`
+    /// to map the character to a glyph and to find its advance. Unlike normal shaping, this
+    /// does not run the shaping pipeline, which is appropriate for synthesized text like
+    /// the ellipsis character used by `text-overflow` and `line-clamp`, where the character
+    /// does not exist in the text being laid out.
+    ///
+    /// Returns `None` when the font has no glyph for the character.
+    pub fn single_character(font: &crate::font::Font, character: char) -> Option<Arc<ShapedText>> {
+        let glyph_id = font.glyph_index(character)?;
+        let shaped_glyph = ShapedGlyph {
+            glyph_id,
+            string_byte_offset: 0,
+            advance: Au::from_f64_px(font.glyph_h_advance(glyph_id)),
+            offset: None,
+        };
+        let mut glyph_store = ShapedText::new(1, false);
+        glyph_store.add_glyph(character, &shaped_glyph);
+        Some(Arc::new(glyph_store))
+    }
+
     /// Return the number of glyphs stored in this [`ShapedText`].
     #[inline]
     pub fn glyph_count(&self) -> usize {
@@ -777,6 +797,47 @@ impl ShapedTextSlice {
         let mut new = self.clone();
         new.split_off_count(self.trailing_white_space.removable.count);
         Arc::new(new)
+    }
+
+    /// Produce a new [`ShapedTextSlice`] which only contains the longest logical prefix of
+    /// the glyphs in this slice whose total advance fits within `max_advance`, removing all
+    /// remaining glyphs from the logical end of the slice. This is used to truncate the last
+    /// line of a block when painting `text-overflow: ellipsis` or when `line-clamp` is in
+    /// effect.
+    ///
+    /// Returns `None` when not even the first glyph fits within `max_advance`.
+    pub fn take_until_advance(&self, max_advance: Au) -> Option<Arc<Self>> {
+        let mut total_advance = Au::zero();
+        let mut kept_glyph_count = 0;
+
+        // Glyphs are stored in physical left-to-right order, so for right-to-left text
+        // the logical start of the slice is at the end of the glyph range. Walk glyphs in
+        // logical order to find the longest logical prefix that fits.
+        let glyphs = self.glyphs();
+        let logical_order = if self.is_rtl() {
+            Either::Left(glyphs.rev())
+        } else {
+            Either::Right(glyphs)
+        };
+        for glyph in logical_order {
+            let glyph_advance = glyph.advance();
+            if total_advance + glyph_advance > max_advance {
+                break;
+            }
+            total_advance += glyph_advance;
+            kept_glyph_count += 1;
+        }
+
+        let removed_glyph_count = self.glyph_count() - kept_glyph_count;
+        if removed_glyph_count == 0 {
+            return Some(Arc::new(self.clone()));
+        }
+        if kept_glyph_count == 0 {
+            return None;
+        }
+        let mut truncated = self.clone();
+        truncated.split_off_count(removed_glyph_count);
+        Some(Arc::new(truncated))
     }
 }
 

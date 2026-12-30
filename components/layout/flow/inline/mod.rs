@@ -76,6 +76,7 @@ mod line_breaker;
 mod mathml_italics;
 mod shaping_queue;
 mod small_kana;
+mod text_overflow;
 pub mod text_run;
 pub mod text_transform;
 mod typeset_orientation;
@@ -1077,6 +1078,20 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// Whether block-level boxes inside this inline formatting context should ignore their
     /// margins for the purpose of stretching in the block axis.
     ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+
+    /// Fork (alugue-main): the number of line boxes already laid out in this inline
+    /// formatting context. Used by `line-clamp` to find the last allowed line.
+    line_count_so_far: usize,
+
+    /// Fork (alugue-main): the index of the [`InlineItem`] currently being processed
+    /// and whether its processing has finished. Used by `line-clamp` to know whether
+    /// more content follows the current line.
+    current_inline_item_index: usize,
+    current_inline_item_finished: bool,
+
+    /// Fork (alugue-main): set when `line-clamp` reached its line limit, at which
+    /// point the rest of the inline content of this formatting context is discarded.
+    line_clamp_stop: bool,
 }
 
 impl InlineFormattingContextLayout<'_> {
@@ -1220,6 +1235,12 @@ impl InlineFormattingContextLayout<'_> {
     }
 
     fn finish_last_line(&mut self) {
+        // Fork (alugue-main): when `line-clamp` stopped the layout, the current line
+        // is empty and must not produce any fragments.
+        if self.line_clamp_stop {
+            return;
+        }
+
         // First, process any deferred forced line breaks.
         self.possibly_flush_deferred_forced_line_break();
 
@@ -1250,7 +1271,13 @@ impl InlineFormattingContextLayout<'_> {
         last_line_or_forced_line_break: bool,
         for_block_level: bool,
     ) {
-        let hanging_white_space = self
+        // Fork (alugue-main): once `line-clamp` has stopped the layout, no further
+        // line boxes may be produced; any leftover content is discarded.
+        if self.line_clamp_stop {
+            return;
+        }
+
+        let mut hanging_white_space = self
             .current_line
             .trim_trailing_white_space_and_calculate_hanging(
                 self.available_line_space(),
@@ -1265,6 +1292,11 @@ impl InlineFormattingContextLayout<'_> {
             self.current_line.inline_position +=
                 self.current_line.cloneable_inline_box_pbm_size.end;
         }
+
+        // Fork (alugue-main): truncate the line for `text-overflow` and `line-clamp`
+        // before the line alignment is calculated, so that alignment and justification
+        // see the truncated content.
+        text_overflow::truncate_line_for_text_overflow(self, &mut hanging_white_space);
 
         let (inline_start_position, justification_adjustment) = self
             .calculate_current_line_inline_start_and_justification_adjustment(
@@ -1385,6 +1417,9 @@ impl InlineFormattingContextLayout<'_> {
         {
             return;
         }
+
+        // Fork (alugue-main): track the number of laid out lines for `line-clamp`.
+        self.line_count_so_far += 1;
 
         // The inline part of this start offset was taken into account when determining
         // the inline start of the line in `calculate_inline_start_for_current_line` so
@@ -2363,12 +2398,25 @@ impl InlineFormattingContext {
             white_space_collapse: style_text.white_space_collapse,
             text_wrap_mode: style_text.text_wrap_mode,
             ignore_block_margins_for_stretch,
+            line_count_so_far: 0,
+            current_inline_item_index: 0,
+            current_inline_item_finished: false,
+            line_clamp_stop: false,
         };
 
-        for item in self.inline_items.iter() {
+        for (item_index, item) in self.inline_items.iter().enumerate() {
+            layout.current_inline_item_index = item_index;
+            layout.current_inline_item_finished = false;
+
             // Any new box should flush a pending hard line break.
             if !matches!(item, InlineItem::EndInlineBox(..)) {
                 layout.possibly_flush_deferred_forced_line_break();
+            }
+
+            // Fork (alugue-main): when `line-clamp` truncated its last allowed line,
+            // the rest of the inline content of this formatting context is discarded.
+            if text_overflow::should_stop_processing_for_line_clamp(&layout) {
+                break;
             }
 
             match item {
@@ -2403,6 +2451,8 @@ impl InlineFormattingContext {
                     block_level.borrow().layout_into_line_items(&mut layout);
                 },
             }
+
+            layout.current_inline_item_finished = true;
         }
 
         layout.finish_last_line();
