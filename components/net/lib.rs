@@ -41,4 +41,10 @@ pub mod test {
     pub use crate::decoder::{BodyStreamError, DECODER_BUFFER_SIZE, map_decode_error};
     pub use crate::hosts::parse_hostsfile;
     pub use crate::http_loader::HttpState;
+
+    /// The JavaScript string literal the directory listing writes a file name
+    /// as; the listing itself is built from a directory on disk.
+    pub fn script_string_literal(value: &str) -> String {
+        crate::local_directory_listing::script_string_literal(value)
+    }
 }

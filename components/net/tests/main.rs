@@ -21,6 +21,7 @@ mod hsts;
 mod http_cache;
 mod http_loader;
 mod image_cache;
+mod local_directory_listing;
 mod local_network_access;
 mod resource_thread;
 mod subresource_integrity;
