@@ -7,7 +7,7 @@ use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
 use script_bindings::str::USVString;
-use servo_base::generic_channel::{GenericCallback, GenericSend, GenericSender};
+use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_base::id::ServiceWorkerId;
 use servo_constellation_traits::{
     OpenWindowResult, ServiceWorkerClientFrameType, ServiceWorkerClientInfo,
@@ -361,50 +361,48 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
             self.worker_id,
             scope_origin,
         ));
-        let response_callback =
-            GenericCallback::<Option<OpenWindowResult>>::new(move |message| {
-                let Some((trusted_promise, swmanager_sender, worker_id, scope_origin)) =
-                    state.take()
-                else {
-                    return;
-                };
-                let opened = match message {
-                    Ok(opened) => opened,
-                    Err(_) => None,
-                };
-                task_source.queue(task!(settle_open_window: move |cx| {
-                    let promise = trusted_promise.root(cx);
-                    match opened {
-                        // Step 7.7.2-3: Create a WindowClient for the
-                        // new context and resolve promise with it. The
-                        // client's id is the pipeline the constellation
-                        // created for it, so distinct windows have
-                        // distinct ids.
-                        Some(opened) if opened.url.origin() == scope_origin => {
-                            let global = promise.global();
-                            let window_client = WindowClient::new(
-                                cx,
-                                &global,
-                                swmanager_sender,
-                                opened.url,
-                                FrameType::Top_level,
-                                worker_id,
-                                format!("{}", opened.pipeline_id).into(),
-                            );
-                            promise.resolve_native(cx, &Some(window_client));
-                        },
-                        // Step 7.7.1: If the new context's storage key
-                        // is not equal to this service worker
-                        // registration's storage key (approximated here
-                        // by origin), or no window was opened (e.g.
-                        // the embedder refused), resolve promise with
-                        // null.
-                        _ => {
-                            promise.resolve_native(cx, &None::<DomRoot<WindowClient>>);
-                        },
-                    }
-                }));
-            });
+        let response_callback = GenericCallback::<Option<OpenWindowResult>>::new(move |message| {
+            let Some((trusted_promise, swmanager_sender, worker_id, scope_origin)) = state.take()
+            else {
+                return;
+            };
+            let opened = match message {
+                Ok(opened) => opened,
+                Err(_) => None,
+            };
+            task_source.queue(task!(settle_open_window: move |cx| {
+                let promise = trusted_promise.root(cx);
+                match opened {
+                    // Step 7.7.2-3: Create a WindowClient for the
+                    // new context and resolve promise with it. The
+                    // client's id is the pipeline the constellation
+                    // created for it, so distinct windows have
+                    // distinct ids.
+                    Some(opened) if opened.url.origin() == scope_origin => {
+                        let global = promise.global();
+                        let window_client = WindowClient::new(
+                            cx,
+                            &global,
+                            swmanager_sender,
+                            opened.url,
+                            FrameType::Top_level,
+                            worker_id,
+                            format!("{}", opened.pipeline_id).into(),
+                        );
+                        promise.resolve_native(cx, &Some(window_client));
+                    },
+                    // Step 7.7.1: If the new context's storage key
+                    // is not equal to this service worker
+                    // registration's storage key (approximated here
+                    // by origin), or no window was opened (e.g.
+                    // the embedder refused), resolve promise with
+                    // null.
+                    _ => {
+                        promise.resolve_native(cx, &None::<DomRoot<WindowClient>>);
+                    },
+                }
+            }));
+        });
         let sent = match response_callback {
             Ok(response_callback) => self
                 .swmanager_sender

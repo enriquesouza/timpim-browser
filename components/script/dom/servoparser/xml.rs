@@ -145,7 +145,7 @@ mod tests {
         let attributes: Vec<_> = svg
             .attrs
             .iter()
-            .map(|attribute| (&**attribute.name.local, &**attribute.value))
+            .map(|attribute| (&*attribute.name.local, &*attribute.value))
             .collect();
         assert_eq!(attributes, vec![("aria-label", "first"), ("fill", "red")]);
 

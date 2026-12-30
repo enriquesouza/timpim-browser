@@ -117,7 +117,7 @@ fn enumerate_audio() -> Option<Vec<MediaDeviceInfo>> {
     target_os = "ios"
 ))]
 fn enumerate_audio_with_host() -> Option<Vec<MediaDeviceInfo>> {
-    use cpal::traits::{DeviceTrait, HostTrait};
+    use cpal::traits::HostTrait;
 
     let host = cpal::default_host();
     let inputs = host.input_devices();
@@ -200,12 +200,16 @@ impl MediaDeviceMonitor for RustDeviceMonitor {
 
 #[cfg(test)]
 mod test {
-    use super::{info, union_missing_kinds};
     use servo_media_streams::device_monitor::MediaDeviceKind;
+
+    use super::{info, union_missing_kinds};
 
     #[test]
     fn info_id_equals_label_like_gstreamer() {
-        let device = info("Built-in Microphone".to_owned(), MediaDeviceKind::AudioInput);
+        let device = info(
+            "Built-in Microphone".to_owned(),
+            MediaDeviceKind::AudioInput,
+        );
         assert_eq!(device.device_id, "Built-in Microphone");
         assert_eq!(device.label, device.device_id);
         assert!(matches!(device.kind, MediaDeviceKind::AudioInput));

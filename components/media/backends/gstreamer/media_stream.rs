@@ -38,6 +38,10 @@ pub struct GStreamerMediaStream {
     // Keeps an external capture session (e.g. an AVFoundation session
     // feeding the source element through `appsrc`) alive for exactly as
     // long as the stream. Dropped last, after the elements above.
+    #[allow(
+        dead_code,
+        reason = "held only for its lifetime: dropping it ends the capture session"
+    )]
     keepalive: Option<Box<dyn Any + Send>>,
 }
 

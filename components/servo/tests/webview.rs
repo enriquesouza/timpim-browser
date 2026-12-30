@@ -1156,6 +1156,12 @@ fn test_preferences_change() {
     let servo_test = ServoTest::new();
     let delegate = Rc::new(WebViewDelegateImpl::default());
 
+    // Fork (timpim): this preference is on by default here, so start from off;
+    // what the test exercises is the change, not the upstream default.
+    servo_test
+        .servo()
+        .set_preference("layout_css_backdrop_filter_enabled", PrefValue::Bool(false));
+
     let test_page =
         Url::parse("data:text/html,<div id=\"target\" style=\"backdrop-filter: sepia(1)\"></div>")
             .expect("Data URL failed to build");
