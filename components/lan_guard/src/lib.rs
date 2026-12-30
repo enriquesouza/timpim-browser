@@ -47,24 +47,51 @@ pub enum Host<'a> {
     Ipv6(Ipv6Addr),
 }
 
-/// Whether the request comes from somewhere that is allowed to connect to a
-/// local address.
+/// An origin without its host: what the decision needs to know about the host
+/// is one answer, given to [`decide`] as `host_is_local`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OriginKind {
+    /// A context that has no script global of its own.
+    Client,
+    /// An opaque origin; `file` tells whether it is a local file's.
+    Opaque { file: bool },
+    /// A scheme, host and port tuple.
+    Tuple,
+}
+
+/// Whether a request comes from somewhere that is allowed to connect to a
+/// local address: the whole of the decision, stated over the kind of request,
+/// the kind of its origin and whether the origin's own host is local. There is
+/// no name and no address in it, which is what lets it be proven for every
+/// input; the host is judged apart, by [`is_local_host`].
 ///
 /// A navigation is never held back: it is not a local network request. What it
 /// loads is shown to the user rather than read by the page that asked for it,
 /// and every browser lets a public page link to a development server, or send
 /// a sign-in back to one. The address bar, a bookmark and WebDriver navigate
 /// with an opaque origin, which by origin alone cannot be told from a `data:`
-/// document of a public site.
-pub fn may_reach_local_network(mode: Mode, origin: &Origin) -> bool {
+/// document of a public site; among opaque origins only a local file's is
+/// let through.
+pub fn decide(mode: Mode, origin: OriginKind, host_is_local: bool) -> bool {
     match mode {
         Mode::Navigate => true,
         _ => match origin {
-            Origin::Client => true,
-            Origin::Opaque { file } => *file,
-            Origin::Tuple { host } => is_local_host(host),
+            OriginKind::Client => true,
+            OriginKind::Opaque { file } => file,
+            OriginKind::Tuple => host_is_local,
         },
     }
+}
+
+/// Whether the request comes from somewhere that is allowed to connect to a
+/// local address; see [`decide`] for the rule.
+pub fn may_reach_local_network(mode: Mode, origin: &Origin) -> bool {
+    let (kind, host_is_local) = match origin {
+        Origin::Client => (OriginKind::Client, false),
+        Origin::Opaque { file } => (OriginKind::Opaque { file: *file }, false),
+        Origin::Tuple { host } => (OriginKind::Tuple, is_local_host(host)),
+    };
+    decide(mode, kind, host_is_local)
 }
 
 /// Whether the host of an origin is itself local, judged by name for the names
@@ -137,11 +164,9 @@ fn is_blocked_ipv4(address: Ipv4Addr) -> bool {
 
 fn is_blocked_ipv6(address: Ipv6Addr) -> bool {
     let segments = address.segments();
-    if address.is_unspecified() || address.is_loopback() {
-        return true;
-    }
     // Addresses that carry an IPv4 address in their last 32 bits are classified
-    // by that address, since that is where the traffic ends up.
+    // by that address, since that is where the traffic ends up. `::` and `::1`
+    // are among them, as 0.0.0.0 and 0.0.0.1.
     if let Some(embedded) = embedded_ipv4(&segments) {
         return is_blocked_ipv4(embedded);
     }
@@ -157,10 +182,26 @@ fn is_blocked_ipv6(address: Ipv6Addr) -> bool {
         (segments[0] & 0xfe00) == 0xfc00 ||
         // Site-local addresses (deprecated by RFC 3879): fec0::/10.
         (segments[0] & 0xffc0) == 0xfec0 ||
-        // Benchmarking (RFC 5180): 2001:2::/48.
-        (segments[0] == 0x2001 && segments[1] == 0x0002 && segments[2] == 0) ||
-        // Documentation range (RFC 3849): 2001:db8::/32.
+        // Discard-only addresses (RFC 6666), 100::/64, and the dummy prefix
+        // (RFC 9780), 100:0:0:1::/64: nothing is reached at either.
+        (segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 &&
+            (segments[3] == 0 || segments[3] == 1)) ||
+        // Segment routing identifiers, SRv6 SIDs (RFC 9602): 5f00::/16.
+        segments[0] == 0x5f00 ||
+        // IETF protocol assignments (RFC 2928): 2001::/23, which holds the
+        // benchmarking range 2001:2::/48 (RFC 5180), Teredo, 2001::/32, and
+        // ORCHID, 2001:10::/28. Teredo is the reason to take the whole block:
+        // the IPv4 address of the client sits in its bits 64..96, not in the
+        // last 32, so no rule about an embedded address reaches it. Eight
+        // sub-ranges that the registry marks as globally reachable are blocked
+        // with it, as 192.0.0.0/24 is above: anycast addresses of protocols,
+        // AMT, ORCHIDv2 and drone tags, where no web site lives.
+        (segments[0] == 0x2001 && (segments[1] & 0xfe00) == 0) ||
+        // Documentation (RFC 3849): 2001:db8::/32; and (RFC 9637): 3fff::/20,
+        // whose last four bits of decision are the first four of the second
+        // segment.
         (segments[0] == 0x2001 && segments[1] == 0x0db8) ||
+        (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0) ||
         // Local-use NAT64 (RFC 8215): 64:ff9b:1::/48. Blocked entirely, since the
         // offset of the embedded IPv4 address depends on the network's prefix
         // length (RFC 6052).
@@ -177,7 +218,8 @@ fn is_blocked_ipv6(address: Ipv6Addr) -> bool {
 /// - the lower 96 bits of `::/8` ([RFC 4291, section 2.5.5]): the IPv4-compatible
 ///   form `::a.b.c.d`, the IPv4-mapped form `::ffff:a.b.c.d` that a dual-stack
 ///   socket hands back for every IPv4 peer, and the IPv4-translated form
-///   `::ffff:0:a.b.c.d` ([RFC 2765]);
+///   `::ffff:0:a.b.c.d` ([RFC 2765]). `::` and `::1` are of this form too, and
+///   are blocked as 0.0.0.0 and 0.0.0.1 are;
 /// - the well-known NAT64 prefix (RFC 6052), `64:ff9b::/96`, which a NAT64
 ///   gateway translates to the embedded address.
 ///

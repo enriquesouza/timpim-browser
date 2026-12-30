@@ -11,12 +11,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use quickcheck::quickcheck;
 
 use super::{
-    Host, Mode, Origin, is_blocked_address, is_local_domain, is_local_host, may_reach_local_network,
+    Host, Mode, Origin, OriginKind, decide, is_blocked_address, is_local_domain, is_local_host,
+    is_local_name, may_reach_local_network,
 };
 use crate::rules_table as table;
 
 fn blocked(address: &str) -> bool {
-    is_blocked_address(address.parse().expect("test address should parse"))
+    let parsed = address
+        .parse()
+        .unwrap_or_else(|_| panic!("{address} should be an IP address"));
+    is_blocked_address(parsed)
 }
 
 #[test]
@@ -86,13 +90,47 @@ fn ipv6_blocked_ranges() {
     // Documentation: 2001:db8::/32. Benchmarking: 2001:2::/48.
     assert!(blocked("2001:db8::1"));
     assert!(blocked("2001:2::1"));
-    assert!(!blocked("2001:3::1"));
+    // The first address beyond the protocol assignments of 2001::/23.
+    assert!(!blocked("2001:200::1"));
     // Local-use NAT64: the whole 64:ff9b:1::/48.
     assert!(blocked("64:ff9b:1::1"));
     assert!(!blocked("64:ff9b:2::1"));
     // Public addresses must not be blocked.
     assert!(!blocked("2606:2800:220:1:248:1893:25c8:1946"));
     assert!(!blocked("2001:4860:4860::8888"));
+}
+
+#[test]
+fn the_reserved_ipv6_ranges_of_the_registry_are_blocked() {
+    // IETF protocol assignments, 2001::/23: Teredo, 2001::/32, whose client
+    // address no rule about an embedded address reaches, is the reason to take
+    // the whole block; the eight sub-ranges marked as globally reachable go
+    // with it.
+    assert!(blocked("2001::1"));
+    assert!(blocked("2001:1::1"));
+    assert!(blocked("2001:3::1"));
+    assert!(blocked("2001:20::1"));
+    assert!(blocked("2001:1ff:ffff::1"));
+    assert!(!blocked("2001:200::"));
+    assert!(!blocked("2001:ffff::1"));
+    // Documentation, 3fff::/20 (RFC 9637).
+    assert!(!blocked("3eff::1"));
+    assert!(blocked("3fff::1"));
+    assert!(blocked("3fff:fff::1"));
+    assert!(!blocked("3fff:1000::1"));
+    // Segment routing identifiers, 5f00::/16 (RFC 9602).
+    assert!(!blocked("5eff::1"));
+    assert!(blocked("5f00::1"));
+    assert!(blocked("5f00:ffff::1"));
+    assert!(!blocked("5f01::1"));
+    // Discard-only, 100::/64 (RFC 6666), and the dummy prefix, 100:0:0:1::/64
+    // (RFC 9780): the first sixty-four bits decide, the rest is free.
+    assert!(!blocked("ff:ffff:ffff:ffff::1"));
+    assert!(blocked("100::"));
+    assert!(blocked("100::ffff:ffff:ffff:ffff"));
+    assert!(blocked("100:0:0:1::"));
+    assert!(blocked("100:0:0:1:ffff:ffff:ffff:ffff"));
+    assert!(!blocked("100:0:0:2::1"));
 }
 
 #[test]
@@ -114,6 +152,12 @@ fn ipv6_addresses_that_carry_an_ipv4_address_follow_it() {
     assert!(blocked("::ffff:192.168.1.1"));
     assert!(blocked("::ffff:127.0.0.1"));
     assert!(!blocked("::ffff:8.8.8.8"));
+    // Every octet is read where it is: 192.0.1.1 is public, while 192.0.0.1,
+    // which differs in the third octet, is in the range of protocol assignments.
+    assert!(!blocked("::ffff:192.0.1.1"));
+    assert!(!blocked("64:ff9b::192.0.1.1"));
+    assert!(!blocked("2002:c000:0101::"));
+    assert!(blocked("::ffff:192.0.0.1"));
     // IPv4-translated (RFC 2765) and the deprecated IPv4-compatible form.
     assert!(blocked("::ffff:0:192.168.1.1"));
     assert!(blocked("::192.168.1.1"));
@@ -292,7 +336,14 @@ fn the_dot_of_the_root_is_ignored_once() {
         let Ok(name) = String::from_utf8(name) else {
             return true;
         };
-        is_local_domain(&name) == is_local_domain(name.strip_suffix('.').unwrap_or(&name))
+        if name.ends_with("..") {
+            // One dot is dropped and the name is left ending in a dot, which
+            // no reserved name does.
+            !is_local_domain(&name)
+        } else {
+            let stripped = name.strip_suffix('.').unwrap_or(&name);
+            is_local_domain(&name) == is_local_domain(stripped)
+        }
     }
     quickcheck(property as fn(Vec<u8>) -> bool);
 }
@@ -339,4 +390,138 @@ fn the_decision_follows_the_table() {
         })
     }
     quickcheck(property as fn(bool, u32, u8) -> bool);
+}
+
+// A wrong mask shows at the edge of a range, so the edges are compared with the
+// table one by one: the properties above sample, and a sample rarely lands on
+// an edge.
+
+#[test]
+fn every_ipv4_range_starts_and_ends_where_both_statements_say() {
+    for address in table::ipv4_boundaries() {
+        assert_eq!(
+            is_blocked_address(IpAddr::V4(address)),
+            table::ipv4(address.octets()),
+            "{address}"
+        );
+    }
+}
+
+#[test]
+fn every_ipv6_range_starts_and_ends_where_both_statements_say() {
+    // The first and the last address of every range, and the address just
+    // before and the one just after it.
+    let edges = [
+        // The forms that carry an IPv4 address in their last 32 bits.
+        "::",
+        "::1",
+        "::ffff:ffff",
+        "::1:0:0:0",
+        "::ffff:0:0",
+        "::ffff:0:ffff:ffff",
+        "::ffff:ffff:ffff",
+        // The two NAT64 prefixes.
+        "64:ff9b::",
+        "64:ff9b::ffff:ffff",
+        "64:ff9b:0:1::",
+        "64:ff9b:1::",
+        "64:ff9b:1:ffff:ffff::",
+        "64:ff9b:2::",
+        // Discard-only and the dummy prefix.
+        "ff:ffff:ffff:ffff::",
+        "100::",
+        "100::ffff:ffff:ffff:ffff",
+        "100:0:0:0:1::",
+        "100:0:0:1::",
+        "100:0:0:1:ffff:ffff:ffff:ffff",
+        "100:0:0:2::",
+        // Segment routing identifiers.
+        "5eff::",
+        "5f00::",
+        "5f00:ffff::",
+        "5f01::",
+        // Protocol assignments, documentation and 6to4.
+        "2000::",
+        "2001::",
+        "2001:1ff:ffff::",
+        "2001:200::",
+        "2001:db7:ffff::",
+        "2001:db8::",
+        "2001:db8:ffff::",
+        "2001:db9::",
+        "2001:ffff::",
+        "2002::",
+        "2002:ffff:ffff::",
+        "2002:0808:0808::",
+        "2003::",
+        "3eff::",
+        "3fff::",
+        "3fff:fff::",
+        "3fff:1000::",
+        // Unique-local, link-local, site-local and multicast.
+        "fbff::",
+        "fc00::",
+        "fdff:ffff::",
+        "fe00::",
+        "fe7f::",
+        "fe80::",
+        "febf:ffff::",
+        "fec0::",
+        "feff:ffff::",
+        "ff00::",
+        "ffff::",
+    ];
+    for edge in edges {
+        let address: Ipv6Addr = edge.parse().expect("test address should parse");
+        assert_eq!(
+            is_blocked_address(IpAddr::V6(address)),
+            table::ipv6(address.octets()),
+            "{edge}"
+        );
+    }
+}
+
+#[test]
+fn the_decision_is_the_same_whatever_the_kind_of_request() {
+    // Every kind of request, every kind of origin and both answers about the
+    // host: all forty cases.
+    for mode in [
+        Mode::Navigate,
+        Mode::SameOrigin,
+        Mode::NoCors,
+        Mode::Cors,
+        Mode::WebSocket,
+    ] {
+        for kind in [
+            OriginKind::Client,
+            OriginKind::Opaque { file: true },
+            OriginKind::Opaque { file: false },
+            OriginKind::Tuple,
+        ] {
+            for host_is_local in [false, true] {
+                let expected = match kind {
+                    OriginKind::Client => true,
+                    OriginKind::Opaque { file } => file,
+                    OriginKind::Tuple => host_is_local,
+                };
+                assert_eq!(
+                    decide(mode, kind, host_is_local),
+                    mode == Mode::Navigate || expected,
+                    "{mode:?} {kind:?} {host_is_local}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_bytes_and_the_text_of_a_name_agree() {
+    fn property(name: Vec<u8>) -> bool {
+        let Ok(text) = String::from_utf8(name.clone()) else {
+            return true;
+        };
+        is_local_domain(&text) == is_local_name(&name) &&
+            is_local_host(&Host::Domain(&text)) == is_local_name(&name)
+    }
+    quickcheck(property as fn(Vec<u8>) -> bool);
 }
