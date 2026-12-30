@@ -511,6 +511,17 @@ codegen-units = 1
 # reconfig/sleep/app-switch), freezing Servo on every click that triggered a
 # repaint. See third_party/surfman/src/base/io_surface/surface.rs.
 surfman = { path = "third_party/surfman" }
+
+# Fork (alugue-main): vendored usvg 0.51.0 (same version as crates.io) with two
+# fixes for x.com icon rendering:
+# 1. `clip-path: path('...')` (SVG 2 / CSS Masking basic shape) is rewritten
+#    into an implicit single-path `clipPath` instead of being rejected.
+#    See third_party/usvg/src/parser/svgtree/parse.rs.
+# 2. The `currentColor` CSS keyword is matched ASCII case-insensitively
+#    (`currentcolor` used to fail and fall back to black).
+#    See third_party/usvg/src/parser/svgtree/mod.rs and
+#    third_party/usvg/src/parser/style.rs.
+usvg = { path = "third_party/usvg" }
 # stylo_atoms = { path = "../stylo/stylo_atoms" }
 # stylo_dom = { path = "../stylo/stylo_dom" }
 # stylo_malloc_size_of = { path = "../stylo/malloc_size_of" }

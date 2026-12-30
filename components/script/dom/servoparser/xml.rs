@@ -74,3 +74,86 @@ impl Tokenizer {
         self.inner.sink.sink.current_line.get() as u32
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use markup5ever::TokenizerResult;
+    use xml5ever::buffer_queue::BufferQueue;
+    use xml5ever::local_name;
+    use xml5ever::tendril::StrTendril;
+    use xml5ever::tokenizer::{ProcessResult, Tag, Token, TokenSink, XmlTokenizer};
+
+    /// Records the tags and parse errors the tokenizer delivers.
+    struct RecordingSink {
+        tags: RefCell<Vec<Tag>>,
+        errors: RefCell<Vec<String>>,
+    }
+
+    impl TokenSink for RecordingSink {
+        type Handle = ();
+
+        fn process_token(&self, token: Token) -> ProcessResult<()> {
+            match token {
+                Token::Tag(tag) => self.tags.borrow_mut().push(tag),
+                Token::ParseError(error) => self.errors.borrow_mut().push(error.to_string()),
+                _ => {},
+            }
+            ProcessResult::Continue
+        }
+    }
+
+    fn tokenize(input: &str) -> (Vec<Tag>, Vec<String>) {
+        let sink = RecordingSink {
+            tags: RefCell::new(Vec::new()),
+            errors: RefCell::new(Vec::new()),
+        };
+        let queue = BufferQueue::default();
+        queue.push_back(StrTendril::from(input));
+        let tokenizer = XmlTokenizer::new(sink, Default::default());
+        assert!(matches!(tokenizer.feed(&queue), TokenizerResult::Done));
+        tokenizer.end();
+
+        let tags = tokenizer.sink.tags.into_inner();
+        let errors = tokenizer.sink.errors.into_inner();
+        (tags, errors)
+    }
+
+    // A duplicated attribute must keep the first value, keep the element, and
+    // only surface as a parse error, so the rest of the document is still
+    // parsed. This is the recovery Chromium applies to duplicated attributes
+    // and to SVGs (the "duplicate-attribute" parse error in the HTML spec).
+    #[test]
+    fn duplicate_attributes_keep_first_value_and_continue_parsing() {
+        let (tags, errors) = tokenize(
+            r#"<svg aria-label="first" aria-label="ignored" fill="red" fill="blue"><circle r="4"/></svg>"#,
+        );
+
+        // One recoverable parse error per duplicated attribute.
+        assert_eq!(
+            errors,
+            ["Duplicate attribute", "Duplicate attribute"].map(String::from)
+        );
+
+        // First occurrence wins: the duplicated values are dropped, the
+        // element keeps the remaining attributes in order.
+        let svg = tags
+            .iter()
+            .find(|tag| tag.name.local == local_name!("svg"))
+            .expect("the svg start tag should still be parsed");
+        let attributes: Vec<_> = svg
+            .attrs
+            .iter()
+            .map(|attribute| (&**attribute.name.local, &**attribute.value))
+            .collect();
+        assert_eq!(attributes, vec![("aria-label", "first"), ("fill", "red")]);
+
+        // The tokenizer recovered from the error: the circle inside the SVG
+        // still made it through.
+        assert!(
+            tags.iter()
+                .any(|tag| tag.name.local == local_name!("circle"))
+        );
+    }
+}
