@@ -15,10 +15,14 @@
 //! `deny.toml`'s multiple-versions rule.
 //!
 //! Mapping (trait -> str0m):
-//! - `create_offer`/`create_answer`: `Rtc::sdp_api()` add_channel +
-//!   apply / accept_answer, answer from `accept_offer`. DTLS is
-//!   invisible at this layer: str0m generates a self-signed cert and the
-//!   fingerprint rides inside the SDP it produces.
+//! - `create_offer`/`create_answer`: `Rtc::sdp_api()`
+//!   `add_channel_with_config` + apply / accept_answer, answer from
+//!   `accept_offer`. DTLS is invisible at this layer: str0m generates a
+//!   self-signed cert and the fingerprint rides inside the SDP it
+//!   produces. Only the first ever data channel produces an SdpOffer
+//!   (str0m 0.24.1, `SdpApi::apply`); later channels open without a
+//!   negotiation and `apply()` returns `None`, which the engine answers
+//!   with the current offer instead of failing.
 //! - `set_remote_description`: `accept_offer`/`accept_answer` on the
 //!   parsed SDP; the completion callback fires after a successful apply
 //!   (the stub this replaces dropped it).
@@ -32,7 +36,16 @@
 //! - Data channels: servo-side ids are allocated monotonically here
 //!   (the stub returned `Ok(0)` for every channel) and mapped to str0m
 //!   `ChannelId`s inside the engine; `create_data_channel` never errors
-//!   because script `expect()`s it.
+//!   because script `expect()`s it. The full `DataChannelInit` (ordered,
+//!   reliability, protocol, out-of-band negotiated id) rides along and
+//!   is applied through str0m's `SdpApi::add_channel_with_config`.
+//!   str0m 0.24.1 exposes no local channel-close API, so a local close
+//!   only forgets the mapping and reports `Close` to script, while
+//!   remote-initiated closes arrive as `Event::ChannelClose`.
+//! - Connection teardown: str0m's `Event::Closed` (remote DTLS/SCTP
+//!   shutdown) maps to servo's terminal `IceConnectionState::Closed`;
+//!   str0m 0.24.1 has no `Failed` ICE state, so that servo state stays
+//!   unreachable until phase 2 adds its own failure policy.
 //! - `add_stream` stays `Ok(())`: phase 1 is datachannel-only, and
 //!   `servo-media-streams` exposes no encoded packets to feed RTP yet.
 //!
@@ -67,8 +80,11 @@ use servo_media_webrtc::{
 };
 
 /// The pieces of a remote SDP blob this spike needs. Full SDP semantics
-/// belong to str0m; this parser only drives signaling bookkeeping and
-/// rejects garbage before it reaches the engine.
+/// belong to str0m; this parser rejects garbage before it reaches the
+/// engine and drives signaling bookkeeping. Every build consumes it in
+/// `Str0mController::set_description` (validation + diagnostics before
+/// the pump roundtrip); the placeholder engine additionally reads
+/// `setup` and `candidates` from the parsed result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SdpInfo {
     pub session_id: Option<String>,
@@ -210,6 +226,9 @@ fn copy_message(message: &DataChannelMessage) -> DataChannelMessage {
 }
 
 /// Snapshot of `DataChannelInit` (not `Clone`) for the pump thread.
+/// The str0m engine turns it into a `ChannelConfig` via
+/// `SdpApi::add_channel_with_config`; the placeholder engine only logs
+/// it (no transport to configure).
 #[derive(Clone, Debug)]
 struct ChannelParams {
     label: String,
@@ -501,6 +520,21 @@ impl Engine for PlaceholderEngine {
     }
 
     fn add_channel(&mut self, servo_id: DataChannelId, params: &ChannelParams) {
+        // Log the full init so placeholder debugging shows exactly what
+        // the str0m build would configure: this engine carries no
+        // transport, so the params exist only for the record here.
+        log::debug!(
+            "webrtc spike: placeholder channel {servo_id} label={:?} ordered={} \
+             max_packet_life_time={:?} max_retransmits={:?} protocol={:?} \
+             negotiated={} id={:?}",
+            params.label,
+            params.ordered,
+            params.max_packet_life_time,
+            params.max_retransmits,
+            params.protocol,
+            params.negotiated,
+            params.id,
+        );
         self.channels.push((servo_id, params.clone()));
     }
 
@@ -545,11 +579,10 @@ impl Engine for PlaceholderEngine {
     }
 }
 
-/// Real sans-IO engine. DRAFT: written against the str0m API as
-/// documented on docs.rs (the research dossier could not confirm the
-/// exact pinned release without a build). All upstream surface lives
-/// in this impl alone; the integration compile pins the version and
-/// the openssl-free crypto feature, and fixes any drift here.
+/// Real sans-IO engine. Written against the pinned str0m 0.24.1 API
+/// (with its `is` 0.11.1 ICE agent), cross-checked against docs.rs and
+/// the upstream tag sources. All upstream surface lives in this module
+/// alone; a version bump that drifts fails to compile here first.
 #[cfg(feature = "str0m")]
 mod str0m_engine {
     use std::collections::{HashMap, VecDeque};
@@ -561,7 +594,7 @@ mod str0m_engine {
     use servo_media_webrtc::datachannel::{DataChannelId, DataChannelMessage};
     use servo_media_webrtc::{BundlePolicy, IceConnectionState, SdpType};
     use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
-    use str0m::channel::ChannelId;
+    use str0m::channel::{ChannelConfig, ChannelId, Reliability};
     use str0m::net::{Protocol, Receive};
     use str0m::{Candidate, Event, Input, Output, Rtc};
 
@@ -573,6 +606,11 @@ mod str0m_engine {
         next_servo_id: Arc<AtomicUsize>,
         pending_offer: Option<SdpPendingOffer>,
         pending_answer_sdp: Option<String>,
+        /// The most recent SdpOffer this engine produced. str0m only
+        /// needs SDP for the first-ever data channel; script still
+        /// expects an offer from every createOffer, so later
+        /// `apply()` -> `None` rounds replay this blob.
+        last_offer_sdp: Option<String>,
         pending_channels: Vec<(DataChannelId, ChannelParams)>,
         servo_to_str0m: HashMap<DataChannelId, ChannelId>,
         str0m_to_servo: HashMap<ChannelId, DataChannelId>,
@@ -597,6 +635,7 @@ mod str0m_engine {
                 next_servo_id,
                 pending_offer: None,
                 pending_answer_sdp: None,
+                last_offer_sdp: None,
                 pending_channels: Vec::new(),
                 servo_to_str0m: HashMap::new(),
                 str0m_to_servo: HashMap::new(),
@@ -652,17 +691,38 @@ mod str0m_engine {
                 },
                 Event::IceConnectionStateChange(state) => {
                     use str0m::IceConnectionState as Str0mState;
+                    // Every str0m 0.24.1 state (declared by its `is`
+                    // 0.11.1 agent) is mapped explicitly: that enum has
+                    // exactly these five variants with no Failed/Closed,
+                    // so servo's Closed arrives as Event::Closed below
+                    // and a new upstream state is a compile error here,
+                    // not a silently swallowed Failed.
                     let state = match state {
                         Str0mState::New => IceConnectionState::New,
                         Str0mState::Checking => IceConnectionState::Checking,
                         Str0mState::Connected => IceConnectionState::Connected,
                         Str0mState::Completed => IceConnectionState::Completed,
                         Str0mState::Disconnected => IceConnectionState::Disconnected,
-                        // Newer str0m states collapse conservatively.
-                        _ => IceConnectionState::Failed,
                     };
                     self.events
                         .push_back(EngineEvent::IceConnectionState(state));
+                },
+                Event::ChannelClose(channel_id) => {
+                    // The remote closed the SCTP stream (str0m 0.24.1
+                    // has no local close API, so this is the only
+                    // source of true channel teardown): forget the
+                    // mapping and tell script once.
+                    if let Some(servo_id) = self.str0m_to_servo.remove(&channel_id) {
+                        self.servo_to_str0m.remove(&servo_id);
+                        self.events
+                            .push_back(EngineEvent::ChannelClosed { servo_id });
+                    }
+                },
+                Event::Closed => {
+                    // Remote DTLS/SCTP shutdown is servo's terminal
+                    // ICE/connection state.
+                    self.events
+                        .push_back(EngineEvent::IceConnectionState(IceConnectionState::Closed));
                 },
                 Event::ChannelOpen(channel_id, _label) => {
                     let servo_id = match self.str0m_to_servo.get(&channel_id) {
@@ -696,6 +756,45 @@ mod str0m_engine {
         }
     }
 
+    /// Map a servo `DataChannelInit` snapshot onto str0m's channel
+    /// configuration (`SdpApi::add_channel_with_config`, str0m 0.24.1).
+    /// W3C's constructDataChannel makes `maxPacketLifeTime` and
+    /// `maxRetransmits` mutually exclusive, but Servo's DOM converts
+    /// both without checking (`rtcdatachannel.rs`), so a channel asking
+    /// for both deterministically gets the retransmit budget.
+    fn channel_config(servo_id: DataChannelId, params: &ChannelParams) -> ChannelConfig {
+        let reliability = if let Some(retransmits) = params.max_retransmits {
+            Reliability::MaxRetransmits { retransmits }
+        } else if let Some(lifetime) = params.max_packet_life_time {
+            Reliability::MaxPacketLifetime { lifetime }
+        } else {
+            Reliability::Reliable
+        };
+        let negotiated = if params.negotiated {
+            match params.id {
+                // Out-of-band negotiation rides on the explicit SCTP
+                // stream id; str0m stores it as `negotiated`.
+                Some(stream_id) => Some(stream_id),
+                None => {
+                    log::warn!(
+                        "webrtc spike: channel {servo_id} negotiated out-of-band without an \
+                         id; falling back to in-band DCEP"
+                    );
+                    None
+                },
+            }
+        } else {
+            None
+        };
+        ChannelConfig {
+            label: params.label.clone(),
+            ordered: params.ordered,
+            reliability,
+            negotiated,
+            protocol: params.protocol.clone(),
+        }
+    }
+
     impl Engine for Str0mEngine {
         fn configure(&mut self, stun_server: &str, _policy: BundlePolicy) {
             // TODO(integration): srflx gathering needs a STUN binding
@@ -710,18 +809,31 @@ mod str0m_engine {
             let pending = std::mem::take(&mut self.pending_channels);
             let mut api = self.rtc.sdp_api();
             for (servo_id, params) in &pending {
-                let channel_id = api.add_channel(params.label.clone());
+                let channel_id = api.add_channel_with_config(channel_config(*servo_id, params));
                 self.servo_to_str0m.insert(*servo_id, channel_id);
                 self.str0m_to_servo.insert(channel_id, *servo_id);
             }
-            let (offer, pending_offer) = api
-                .apply()
-                .ok_or_else(|| "str0m produced no offer (nothing to negotiate)".to_owned())?;
-            self.pending_offer = Some(pending_offer);
-            let sdp = offer.to_sdp_string();
-            self.queue_host_candidate();
-            self.drain();
-            Ok(sdp)
+            match api.apply() {
+                Some((offer, pending_offer)) => {
+                    self.pending_offer = Some(pending_offer);
+                    let sdp = offer.to_sdp_string();
+                    self.last_offer_sdp = Some(sdp.clone());
+                    self.queue_host_candidate();
+                    self.drain();
+                    Ok(sdp)
+                },
+                // Only the first-ever data channel needs a negotiation
+                // (str0m `SdpApi::apply`): later channels are created
+                // immediately and an empty change set also yields None.
+                // Both are success for JSEP — hand script the current
+                // offer rather than failing createOffer.
+                None => {
+                    self.drain();
+                    self.last_offer_sdp
+                        .clone()
+                        .ok_or_else(|| "create_offer before any negotiable change".to_owned())
+                },
+            }
         }
 
         fn create_answer(&mut self) -> Result<String, String> {
@@ -825,8 +937,11 @@ mod str0m_engine {
         fn close_channel(&mut self, servo_id: DataChannelId) {
             if let Some(channel_id) = self.servo_to_str0m.remove(&servo_id) {
                 self.str0m_to_servo.remove(&channel_id);
-                // TODO(integration): close the SCTP stream on the
-                // pinned str0m (channel close API), then drain.
+                // str0m 0.24.1 exposes no channel-close API (`Channel`
+                // is write/buffered_amount/threshold/config only), so
+                // the local side just forgets the mapping and reports
+                // the close to script; teardown the remote initiates
+                // arrives via Event::ChannelClose (handled above).
                 self.events
                     .push_back(EngineEvent::ChannelClosed { servo_id });
             }
@@ -1238,6 +1353,42 @@ impl Str0mController {
         callback: Box<dyn FnOnce() + Send + 'static>,
         local: bool,
     ) -> WebRtcResult {
+        // Parse on this thread, before the pump roundtrip: malformed
+        // SDP fails here with a precise error instead of inside the
+        // engine, the ICE credentials and DTLS fingerprint WebRTC
+        // mandates (RFC 8829 section 5.1, RFC 8122) are checked, and
+        // media sections this datachannel-only spike cannot carry are
+        // surfaced in the log.
+        let info = SdpInfo::parse(&description.sdp).map_err(WebRtcError::Backend)?;
+        if info.ice_ufrag.is_none() || info.ice_pwd.is_none() {
+            return Err(WebRtcError::Backend(
+                "webrtc spike: description without a=ice-ufrag/a=ice-pwd".to_owned(),
+            ));
+        }
+        if info.fingerprint.is_none() {
+            return Err(WebRtcError::Backend(
+                "webrtc spike: description without a=fingerprint (DTLS is mandatory)".to_owned(),
+            ));
+        }
+        if info.has_audio || info.has_video {
+            log::warn!(
+                "webrtc spike: {} description carries audio/video m-lines; this backend \
+                 negotiates data channels only and drops RTP media",
+                if local { "local" } else { "remote" }
+            );
+        }
+        log::debug!(
+            "webrtc spike: set_{}_description {:?}: session {:?}, {} mids, {} embedded \
+             candidates, end_of_candidates={}, datachannel={}, setup={:?}",
+            if local { "local" } else { "remote" },
+            description.type_,
+            info.session_id,
+            info.mids.len(),
+            info.candidates.len(),
+            info.end_of_candidates,
+            info.has_datachannel,
+            info.setup,
+        );
         let result = self.roundtrip(move |reply| {
             if local {
                 Command::SetLocal { description, reply }
@@ -1453,11 +1604,12 @@ impl WebRtcControllerBackend for Str0mController {
 mod test {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+    use servo_media_webrtc::SdpType;
+    use servo_media_webrtc::datachannel::DataChannelInit;
+
     use super::{
         ChannelParams, Engine, EngineEvent, PlaceholderEngine, SdpInfo, parse_ice_candidate,
     };
-    use servo_media_webrtc::SdpType;
-    use servo_media_webrtc::datachannel::DataChannelInit;
 
     const CHROME_LIKE_OFFER: &str = "v=0\r\n\
          o=- 4611733050430601532 2 IN IP4 127.0.0.1\r\n\

@@ -11,7 +11,6 @@ use servo_media_webrtc::{
     BundlePolicy, IceCandidate, SdpType, SessionDescription, WebRtcController,
     WebRtcControllerBackend, WebRtcDataChannelResult, WebRtcError, WebRtcResult, WebRtcSignaller,
 };
-
 use str0m_controller::Str0mController;
 
 /// The upstream no-op controller, kept verbatim as the fallback: with
