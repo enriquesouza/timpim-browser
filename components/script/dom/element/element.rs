@@ -89,6 +89,7 @@ use crate::dom::animation::Animation;
 use crate::dom::animations::keyframeeffect::KeyframeEffect;
 use crate::dom::attr::{Attr, is_relevant_attribute};
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
+use crate::dom::bindings::codegen::Bindings::AnimatableBinding::GetAnimationsOptions;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::{
@@ -5331,6 +5332,16 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Step 7. Return animation.
         animation
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations>
+    fn GetAnimations(&self, _options: &GetAnimationsOptions) -> Vec<DomRoot<Animation>> {
+        // Servo does not yet represent CSS animations, CSS transitions, or
+        // script animations as DOM `Animation` objects (CSS animations and
+        // transitions are tracked in the style system by the document's
+        // `AnimationManager` instead), so there are no `Animation` objects to
+        // return yet.
+        Vec::new()
     }
 }
 
