@@ -450,8 +450,9 @@ pub struct Preferences {
     /// Fork (timpim): enumerate media devices in Rust first (audio via
     /// cpal) instead of GStreamer's device monitor. Whatever the Rust
     /// path cannot enumerate on this platform is unioned from the
-    /// GStreamer monitor at runtime. Default off until measured
-    /// against GStreamer on real hardware.
+    /// GStreamer monitor at runtime. Default on: measured on 2026-12-30
+    /// against the GStreamer monitor on the owner's Mac — the same five
+    /// devices with the same names, only in another order.
     pub media_rust_device_monitor_enabled: bool,
     /// Fork (timpim): run WebRTC on the pure-Rust str0m spike in
     /// `components/webrtc` instead of the no-op stub controller. Default
@@ -771,7 +772,7 @@ impl Preferences {
             media_hardware_video_decoding_enabled: true,
             media_rust_audio_decoder_enabled: true,
             media_rust_audio_sink_enabled: false,
-            media_rust_device_monitor_enabled: false,
+            media_rust_device_monitor_enabled: true,
             media_rust_webrtc_enabled: false,
             media_testing_enabled: false,
             network_connection_timeout: 15,
