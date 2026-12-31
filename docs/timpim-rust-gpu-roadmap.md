@@ -215,9 +215,9 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    background on an edge pixel and comes out with 1/255 under a 90°
    rotation scaled 25×50; the CPU backend passes it. `strokeText`
    still uses the GPU's own stroke, so a very wide stroke around text
-   keeps the old defect until glyph outlines are extracted. The five
-   tests that passed only on CPU in pattern compositing were not
-   looked at.
+   keeps the old defect until glyph outlines are extracted. In the other
+   direction, five compositing tests with patterns pass on the GPU and
+   fail on the CPU; that difference was not looked at.
 3. **WebRender presentation**: it is Rust over OpenGL 4.1 via CGL. A
    Metal path (via wgpu-hal's Metal backend, already used for WebGPU)
    is a research spike first — the one prior WebRender-on-Metal
