@@ -137,6 +137,11 @@ pub(crate) struct ServoParser {
     #[ignore_malloc_size_of = "Defined in html5ever"]
     #[no_trace]
     script_input: BufferQueue,
+    /// The input of each `write()` call in progress, the innermost last. Each
+    /// is a buffer of its own, so `abort()` reaches it through this list.
+    #[ignore_malloc_size_of = "Defined in html5ever"]
+    #[no_trace]
+    write_inputs: DomRefCell<Vec<Rc<BufferQueue>>>,
     /// The tokenizer of this parser.
     tokenizer: Tokenizer,
     /// Whether to expect any further input from the associated network request.
@@ -448,7 +453,7 @@ impl ServoParser {
         // and process, with nothing pushed to the parser script input.
         assert!(self.script_input.is_empty());
 
-        let input = BufferQueue::default();
+        let input = Rc::new(BufferQueue::default());
         input.push_back(String::from(text).into());
 
         let profiler_chan = self
@@ -462,9 +467,13 @@ impl ServoParser {
             iframe: TimerMetadataFrameType::RootWindow,
             incremental: TimerMetadataReflowType::FirstReflow,
         };
+        self.write_inputs
+            .safe_borrow_mut(cx.no_gc())
+            .push(input.clone());
         self.tokenize(cx, |cx, tokenizer| {
             tokenizer.feed(cx, &input, profiler_chan.clone(), profiler_metadata.clone())
         });
+        self.write_inputs.safe_borrow_mut(cx.no_gc()).pop();
 
         if self.suspended.get() {
             // Parser got suspended, insert remaining input at end of
@@ -473,6 +482,15 @@ impl ServoParser {
             while let Some(chunk) = input.pop_front() {
                 self.script_input.push_back(chunk);
             }
+            return;
+        }
+
+        // After tokenizing, the input is either empty or the parser was
+        // suspended: a parser aborted while this text was tokenized (by a
+        // custom element reaction that calls `document.open()`, for instance)
+        // drops what is left of it right away, as
+        // <https://html.spec.whatwg.org/multipage/#abort-a-parser> asks.
+        if self.aborted.get() {
             return;
         }
 
@@ -510,6 +528,11 @@ impl ServoParser {
         // content that would have been added to it.
         self.script_input.replace_with(BufferQueue::default());
         self.network_input.replace_with(BufferQueue::default());
+        // A `write()` call in progress is tokenizing a buffer of its own; left
+        // alone, it would keep feeding a parser that no longer exists.
+        for input in self.write_inputs.safe_borrow_mut(cx.no_gc()).iter() {
+            input.replace_with(BufferQueue::default());
+        }
 
         // Step 2. Stop the speculative HTML parser for this HTML parser.
         // TODO: Implement this.
@@ -557,6 +580,7 @@ impl ServoParser {
             )),
             network_input: BufferQueue::default(),
             script_input: BufferQueue::default(),
+            write_inputs: DomRefCell::new(Vec::new()),
             tokenizer,
             last_chunk_received: Cell::new(false),
             suspended: Default::default(),

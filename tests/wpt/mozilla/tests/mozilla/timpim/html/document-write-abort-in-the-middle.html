@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>document.write() whose custom element callback reopens the document</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+"use strict";
+// The reactions of a custom element run while the text given to document.write()
+// is being tokenized. When one of them reopens the document, the parser handling
+// that write is aborted in the middle, with the text that follows the next script
+// tag still waiting inside the write() call.
+async_test(t => {
+    const iframe = document.createElement("iframe");
+    iframe.onload = t.step_func(() => {
+        iframe.onload = null;
+        const frame = iframe.contentWindow;
+        const doc = iframe.contentDocument;
+        class Reopener extends frame.HTMLElement {
+            connectedCallback() {
+                doc.open();
+            }
+        }
+        frame.customElements.define("x-reopener", Reopener);
+
+        doc.open();
+        doc.write('<x-reopener></x-reopener><script src="missing.js"><\/script>AFTER-SCRIPT');
+        doc.close();
+
+        const html = doc.documentElement ? doc.documentElement.outerHTML : "";
+        assert_false(html.includes("AFTER-SCRIPT"), "the rest of the aborted write is dropped");
+        t.done();
+    });
+    iframe.srcdoc = "<!doctype html><title>frame</title><body>";
+    document.body.appendChild(iframe);
+}, "no crash when the written text reopens the document before a script tag");
+</script>
+</body>
