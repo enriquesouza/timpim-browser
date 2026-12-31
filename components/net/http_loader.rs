@@ -16,7 +16,7 @@ use devtools_traits::DevtoolsControlMsg;
 #[cfg(feature = "devtools")]
 use devtools_traits::HttpResponseBody as DevtoolsHttpResponseBody;
 use embedder_traits::{AuthenticationResponse, GenericEmbedderProxy};
-use futures::{TryFutureExt, TryStreamExt, future};
+use futures::TryStreamExt;
 use headers::authorization::Basic;
 use headers::{
     AccessControlAllowCredentials, AccessControlAllowHeaders, AccessControlAllowMethods,
@@ -653,6 +653,21 @@ fn log_fetch_terminated_send_failure(terminated_with_error: bool, context: &str)
 
 const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 
+/// Whether `error` means that the server refused to read the request because
+/// it is closing the connection: a GOAWAY whose last stream comes before ours.
+/// Nothing of the request was processed, so it can be sent again on another
+/// connection (<https://www.rfc-editor.org/rfc/rfc9113#section-5.4.1>).
+fn is_refused_by_goaway(error: &hyper_util::client::legacy::Error) -> bool {
+    use std::error::Error as _;
+
+    error
+        .source()
+        .and_then(|source| source.downcast_ref::<hyper::Error>())
+        .and_then(|error| error.source())
+        .and_then(|source| source.downcast_ref::<h2::Error>())
+        .is_some_and(|error| error.is_go_away() && error.is_remote())
+}
+
 #[servo_tracing::instrument(skip_all, fields(url=url.as_str()))]
 /// This sets up the callback infrastructure to send body frames to `body_sender` and fires the client request.
 async fn obtain_response(
@@ -689,71 +704,6 @@ async fn obtain_response(
     // https://url.spec.whatwg.org/#percent-encoded-bytes
     let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
 
-    let request = if let Some(chunk_requester) = body_sender {
-        let (sink, stream) = if source_is_null {
-            // Step 4.2 of https://fetch.spec.whatwg.org/#concept-http-network-fetch
-            // TODO: this should not be set for HTTP/2(currently not supported?).
-            headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
-
-            let (sender, receiver) = channel(1);
-            (BodySink::Chunked(sender), BodyStream::Chunked(receiver))
-        } else {
-            // Note: Hyper seems to already buffer bytes when the request appears not stream-able,
-            // see https://github.com/hyperium/hyper/issues/2232#issuecomment-644322104
-            //
-            // However since this doesn't appear documented, and we're using an ancient version,
-            // for now we buffer manually to ensure we don't stream requests
-            // to servers that might not know how to handle them.
-            let (sender, receiver) = unbounded_channel();
-            (BodySink::Buffered(sender), BodyStream::Buffered(receiver))
-        };
-
-        #[cfg(feature = "devtools")]
-        obtain_response_setup_router_callback(
-            Some(devtools_bytes.clone()),
-            chunk_requester,
-            sink,
-            fetch_terminated,
-        )?;
-
-        #[cfg(not(feature = "devtools"))]
-        obtain_response_setup_router_callback(None, chunk_requester, sink, fetch_terminated)?;
-
-        let body = match stream {
-            BodyStream::Chunked(receiver) => {
-                let stream = ReceiverStream::new(receiver);
-                BoxBody::new(http_body_util::StreamBody::new(stream))
-            },
-            BodyStream::Buffered(mut receiver) => {
-                // Accumulate bytes received over IPC into a vector.
-                let mut body = vec![];
-                loop {
-                    match receiver.recv().await {
-                        Some(BodyChunk::Chunk(bytes)) => {
-                            body.extend_from_slice(&bytes);
-                        },
-                        Some(BodyChunk::Done) => break,
-                        None => warn!("Failed to read all chunks from request body."),
-                    }
-                }
-                Full::new(body.into()).map_err(|_| unreachable!()).boxed()
-            },
-        };
-        HyperRequest::builder()
-            .method(method)
-            .uri(encoded_url)
-            .body(body)
-    } else {
-        HyperRequest::builder()
-            .method(method)
-            .uri(encoded_url)
-            .body(
-                http_body_util::Empty::new()
-                    .map_err(|_| unreachable!())
-                    .boxed(),
-            )
-    };
-
     // TODO(#21261) connect_start: set if a persistent connection is *not* used and the last non-redirected
     // fetch passes the timing allow check
     let connect_start = CrossProcessInstant::now();
@@ -771,28 +721,13 @@ async fn obtain_response(
             .set_attribute(ResourceAttribute::SecureConnectionStart);
     }
 
-    let mut request = match request {
-        Ok(request) => request,
-        Err(error) => return Err(NetworkError::HttpError(error.to_string())),
-    };
-    *request.headers_mut() = headers.clone();
-
     let connect_end = CrossProcessInstant::now();
     fetch_params
         .timing_info
         .set_attribute(ResourceAttribute::ConnectEnd(connect_end));
 
-    let host = request.uri().host().unwrap_or("").to_owned();
+    let host = url.host_str().unwrap_or("").to_owned();
     let override_manager = context.state.override_manager.clone();
-    #[cfg(feature = "devtools")]
-    let (request_id, pipeline_id, closure_url, method, send_start, headers) = (
-        request_id.map(|value| value.to_owned()),
-        pipeline_id,
-        url.clone(),
-        method.clone(),
-        CrossProcessInstant::now(),
-        headers.clone(),
-    );
     let is_secure_scheme = url.is_secure_scheme();
 
     // Generally, we use a persistent connection, so we will also set other PerformanceResourceTiming
@@ -802,10 +737,117 @@ async fn obtain_response(
         .timing_info
         .set_attribute(ResourceAttribute::RequestStart);
 
-    let client_future = client
-        .request(request)
-        .and_then(move |res| {
+    let client_future = async move {
+        // A request that the server refused to read can be sent again, but only
+        // while it has no body: a body is streamed once, from the script thread.
+        let mut body_sender = body_sender;
+        let mut tries = if body_sender.is_none() { 2 } else { 1 };
+        let mut streamed_body = body_sender.take().map(|sender| (sender, fetch_terminated));
+
+        loop {
+            tries -= 1;
+
+            let request = if let Some((chunk_requester, fetch_terminated)) = streamed_body.take() {
+                let (sink, stream) = if source_is_null {
+                    // Step 4.2 of https://fetch.spec.whatwg.org/#concept-http-network-fetch
+                    // TODO: this should not be set for HTTP/2(currently not supported?).
+                    headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+
+                    let (sender, receiver) = channel(1);
+                    (BodySink::Chunked(sender), BodyStream::Chunked(receiver))
+                } else {
+                    // Note: Hyper seems to already buffer bytes when the request appears not stream-able,
+                    // see https://github.com/hyperium/hyper/issues/2232#issuecomment-644322104
+                    //
+                    // However since this doesn't appear documented, and we're using an ancient version,
+                    // for now we buffer manually to ensure we don't stream requests
+                    // to servers that might not know how to handle them.
+                    let (sender, receiver) = unbounded_channel();
+                    (BodySink::Buffered(sender), BodyStream::Buffered(receiver))
+                };
+
+                #[cfg(feature = "devtools")]
+                obtain_response_setup_router_callback(
+                    Some(devtools_bytes.clone()),
+                    chunk_requester,
+                    sink,
+                    fetch_terminated,
+                )?;
+
+                #[cfg(not(feature = "devtools"))]
+                obtain_response_setup_router_callback(
+                    None,
+                    chunk_requester,
+                    sink,
+                    fetch_terminated,
+                )?;
+
+                let body = match stream {
+                    BodyStream::Chunked(receiver) => {
+                        let stream = ReceiverStream::new(receiver);
+                        BoxBody::new(http_body_util::StreamBody::new(stream))
+                    },
+                    BodyStream::Buffered(mut receiver) => {
+                        // Accumulate bytes received over IPC into a vector.
+                        let mut body = vec![];
+                        loop {
+                            match receiver.recv().await {
+                                Some(BodyChunk::Chunk(bytes)) => {
+                                    body.extend_from_slice(&bytes);
+                                },
+                                Some(BodyChunk::Done) => break,
+                                None => warn!("Failed to read all chunks from request body."),
+                            }
+                        }
+                        Full::new(body.into()).map_err(|_| unreachable!()).boxed()
+                    },
+                };
+                HyperRequest::builder()
+                    .method(method)
+                    .uri(encoded_url.as_str())
+                    .body(body)
+                    .map_err(|error| NetworkError::HttpError(error.to_string()))?
+            } else {
+                let mut request = HyperRequest::builder()
+                    .method(method)
+                    .uri(encoded_url.as_str())
+                    .body(
+                        http_body_util::Empty::new()
+                            .map_err(|_| unreachable!())
+                            .boxed(),
+                    )
+                    .map_err(|error| NetworkError::HttpError(error.to_string()))?;
+                *request.headers_mut() = headers.clone();
+                request
+            };
+
+            #[cfg(feature = "devtools")]
+            let (request_id, closure_url, closure_method, send_start, headers) = (
+                request_id.map(|value| value.to_owned()),
+                url.clone(),
+                method.clone(),
+                CrossProcessInstant::now(),
+                headers.clone(),
+            );
+
             // TODO(#21271) response_start: immediately after receiving first byte of response
+            let response = match client.request(request).await {
+                Ok(response) => response,
+                Err(error) if tries > 0 && is_refused_by_goaway(&error) => {
+                    warn!(
+                        "the server closed the connection without reading the request, sending it again: {error:?}"
+                    );
+                    continue;
+                },
+                Err(error) => {
+                    warn!("network error: {error:?}");
+                    return Err(NetworkError::from_hyper_error(
+                        &error,
+                        override_manager.remove_certificate_failing_verification(host.as_str()),
+                    ));
+                },
+            };
+
             #[cfg(feature = "devtools")]
             let msg = if let Some(request_id) = request_id {
                 let send_end = CrossProcessInstant::now();
@@ -820,7 +862,7 @@ async fn obtain_response(
                         Some(prepare_devtools_request(
                             request_id,
                             closure_url,
-                            method.clone(),
+                            closure_method,
                             headers,
                             Some(devtools_bytes.lock().clone()),
                             pipeline_id,
@@ -847,21 +889,15 @@ async fn obtain_response(
                 None
             };
 
-            future::ready(Ok((
-                Decoder::detect(res.map(|r| r.boxed()), is_secure_scheme),
+            return Ok((
+                Decoder::detect(response.map(|r| r.boxed()), is_secure_scheme),
                 #[cfg(feature = "devtools")]
                 msg,
                 #[cfg(not(feature = "devtools"))]
                 None,
-            )))
-        })
-        .map_err(move |error| {
-            warn!("network error: {error:?}");
-            NetworkError::from_hyper_error(
-                &error,
-                override_manager.remove_certificate_failing_verification(host.as_str()),
-            )
-        });
+            ));
+        }
+    };
 
     #[cfg(feature = "tracing")]
     {

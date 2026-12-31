@@ -18,6 +18,7 @@ fn fetch(request: Request, dc: Option<Sender<DevtoolsControlMsg>>) -> Response {
 mod file_loader;
 mod filemanager_thread;
 mod hsts;
+mod http2_goaway;
 mod http_cache;
 mod http_loader;
 mod image_cache;
@@ -42,7 +43,8 @@ use net::protocols::ProtocolRegistry;
 use net::request_interceptor::RequestInterceptor;
 use net::test::HttpState;
 use net::test_util::{
-    create_generic_embedder_proxy, make_body, make_server, make_ssl_server, replace_host_table,
+    create_generic_embedder_proxy, make_body, make_http2_tls_listener, make_server,
+    make_ssl_server, replace_host_table,
 };
 use net_traits::FetchTaskTarget;
 use net_traits::blob_url_store::BlobTokenCommunicator;

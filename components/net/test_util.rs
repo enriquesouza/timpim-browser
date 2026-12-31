@@ -254,6 +254,32 @@ where
     )
 }
 
+/// A TLS listener whose connections speak HTTP/2, for tests that write the
+/// frames themselves. Returns the listener, the server certificates and the
+/// acceptor to hand each accepted stream to.
+pub fn make_http2_tls_listener() -> (TcpListener, Vec<CertificateDer<'static>>, TlsAcceptor) {
+    if !async_runtime_initialized() {
+        let _ = &*ASYNC_RUNTIME;
+    }
+
+    let certificates = load_certificates_from_pem().expect("Invalid certificate");
+    let key = load_private_key_from_file().expect("Invalid key");
+
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certificates.clone(), key)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
+        .expect("Could not create rustls ServerConfig");
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+
+    let listener = StdTcpListener::bind("[::0]:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = spawn_blocking_task(async move { TcpListener::from_std(listener).unwrap() });
+
+    (listener, certificates, acceptor)
+}
+
 pub fn make_body(bytes: Vec<u8>) -> BoxBody<Bytes, hyper::Error> {
     Full::new(Bytes::from(bytes))
         .map_err(|_| unreachable!())
