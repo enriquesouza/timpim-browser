@@ -4,6 +4,14 @@ Fork (timpim). This document records an adversarially verified audit of
 where this browser is slow, where its memory goes, and which of its parts
 are C or C++ — and the plan that follows from it.
 
+Updated 30/12/2026 for timpim 0.2.0: the audit below was taken against the
+tree at `c26023d73b8`; measurements marked with that 30/12/2026 date were
+taken by the coordinator on release builds of `266d919c127` ("the Rust
+paths and the Service Worker are on by default") and `b8fec07a00c` ("the
+user agent says 0.2.0 too") on `timpim/rust-gpu-media`. The assembled app
+(`~/Applications/timpim.app`, build `b8fec07a00c`) was validated
+separately: page load, canvas, and the APIs a page can see.
+
 ## How this was verified
 
 Fifty concrete claims (A1–A18 local audit, B19–B25 JavaScript engines,
@@ -39,8 +47,12 @@ Standing rules for everything that follows, set by the project owner:
   (C — A7), and ANGLE's shader translator only (C++; rendering is native
   OpenGL via surfman/CGL — A9). FreeType and HarfBuzz C do not run on
   macOS at all (A8, D40); Stylo, image decoding, text shaping (HarfRust),
-  canvas (`vello_cpu`) and the HTTP/TLS protocol stack are already Rust
-  (A10, D38, D40, D41, D35).
+  canvas (`vello_cpu`, now `vello_gpu` by default) and the HTTP/TLS
+  protocol stack are already Rust (A10, D38, D40, D41, D35).
+- Measured again on the shipped 0.2.0 binary (30/12/2026): Rust 67.6 MiB
+  (80.6%), C++ 11.6 MiB (13.9% — SpiderMonkey and ANGLE), C 4.6 MiB
+  (5.5% — aws-lc, SQLite, jemalloc). The only dynamic libraries are
+  GStreamer/glib (C) and the macOS system ones.
 - Replacing a C/C++ part with Rust does not by itself save memory or gain
   speed (E47, confirmed): cache budgets, GC sizing and algorithms
   dominate. Every proposed swap below is judged on measurements, not on
@@ -66,7 +78,9 @@ Standing rules for everything that follows, set by the project owner:
   `rusty_h264`, `rav1d` for AV1 — C27/C28/C31), and hardware decode is
   reachable from Rust today via `objc2-video-toolbox` (C29, confirmed;
   Ladybird cut video CPU from 45–90% to ~20% this way). The real gap is
-  an MSE-grade Rust demuxer (C31). DRM/EME does not exist in Servo at
+  an MSE-grade Rust demuxer (C31): measured 30/12/2026, the
+  `servo-media-demux` crate exists but is not linked into the 0.2.0
+  binary — work to do, not work done. DRM/EME does not exist in Servo at
   all, so nothing regresses there; Widevine has no open path anywhere.
 
 ### Memory and speed: the measured culprits
@@ -164,7 +178,7 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    headless runs the player stalls after preroll (timers/timeupdate
    starve) with both hardware and software decoders — pre-existing,
    not investigated here.
-2. **Canvas 2D on GPU**: **done, and now the default** —
+2. **Canvas 2D on GPU**: **the default, not done** —
    `VelloGPUDrawTarget` (`components/canvas/vello_gpu_backend.rs`)
    implements `GenericDrawTarget` beside `vello_cpu`, selected by
    `dom_canvas_backend` (default `vello_gpu` since the fork flipped
@@ -189,20 +203,23 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    Servo's WebGPU is on wgpu-core 31, vello 0.12 on wgpu 30), shader
    compilation on the first GPU canvas, and every presented frame
    still copies through system memory (no shared-texture path to
-   WebRender).
+   WebRender). Not done, measured 30/12/2026: across the canvas suite
+   5 tests pass only on CPU and 5 pass only on GPU — on GPU a stroke
+   wider than its shape leaves holes in the interior of the fill.
 3. **WebRender presentation**: it is Rust over OpenGL 4.1 via CGL. A
    Metal path (via wgpu-hal's Metal backend, already used for WebGPU)
    is a research spike first — the one prior WebRender-on-Metal
    experiment was *slower* than GL (D39), so this only lands if it wins
    on this hardware.
 4. **AVIF and JPEG XL decoding** (missing features, D38): **JPEG XL is
-   done** — pure-Rust `jxl-oxide` 0.12 behind the `image` feature,
+   partial** — pure-Rust `jxl-oxide` 0.12 behind the `image` feature,
    sniffed by codestream/container signature in `servo-pixels`,
    advertised as `image/jxl` in the image `Accept` header, verified
    pixel-exact against the WPT lossless PNG pair in a unit test and
    in-browser via canvas readback (animated JXL decodes its first
-   frame for now; the WPT `jpegxl/` reftest expectations have not been
-   re-baselined yet). **AVIF is done** — the `servo-avif` crate
+   frame for now). Measured 30/12/2026: 14 tests still fail —
+   wide-gamut, CMYK, premultiplied alpha, progressive, animation, and
+   `<picture>`. **AVIF is done** — the `servo-avif` crate
    (ISOBMFF demux for stills incl. grids and alpha auxiliary items,
    AV1 via `rav1d` 1.1 behind a small safe wrapper over its C API,
    H.273 YUV→sRGB conversion with range/matrix/transfer/primaries
@@ -255,8 +272,9 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    constructor, a chooser for mediated `get()`, persisting
    `preventSilentAccess`, and Touch ID unlock via
    LocalAuthentication.
-2. **Service Worker + Cache API — core done** (behind
-   `dom_serviceworker_enabled`; also in `--enable-experimental-web-platform-features`).
+2. **Service Worker + Cache API — on by default, measured on real
+   sites** (`dom_serviceworker_enabled`, default on since `266d919c127`,
+   30/12/2026; also in `--enable-experimental-web-platform-features`).
    Root cause of the dead lifecycle was the embedder web-resource
    round-trip in `RequestInterceptor`: the worker-script fetch waited
    forever for a delegate answer that headless/idle embedders never
@@ -292,12 +310,28 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    worker until the next update/register job spawns one. Verified by
    a two-process browser probe (53-byte snapshot; after restart
    `getRegistration` finds the scope inactive, then reactivation
-   serves the synthetic response again). Still open: request bodies
+   serves the synthetic response again).
+   Measured on real sites, worker on versus off (30/12/2026): YouTube,
+   Facebook, Instagram and x.com load the same — none of them registers
+   a worker on the public page; Excalidraw's worker (built on Workbox)
+   registers, activates and controls the second visit with the page
+   intact; the 506 video and Media Source tests are unchanged (463
+   pass, the same 43 failures, nothing worse). Two crashes in the
+   worker's fetch path were fixed on the way (a run went from 35
+   crashes to 1). Cache API: 92 subtests pass where the upstream
+   registry expects failure (cache-add, cache-abort, cache-match,
+   cache-storage). Still missing in the sketch: `getRegistrations()`.
+   `caches.match`/`caches.matchAll` landed in `913f44f7979` (30/12/2026):
+   the 11 `cache-storage-match` subtests pass in all 4 contexts (window,
+   worker, shared worker, service worker). The conformance suite still
+   shows 33 timeouts, 44 subtests failing where success is expected,
+   and 1 intermittent crash (`activation.https.html`). Still open:
+   request bodies
    in intercepted fetches (GET/HEAD/OPTIONS only), control at
    navigation time without `clients.claim()`,
    `Clients.get/matchAll/openWindow`, `ServiceWorkerContainer.ready`,
-   `registration.update()` / `onupdatefound` tasks, stored worker
-   scripts (update re-fetches), and default-enabling the pref.
+   `registration.update()` / `onupdatefound` tasks, and stored worker
+   scripts (update re-fetches).
 2b. **Keychain prompt loop fixed** (macOS). Every loose dev/test binary
    launch read the password-vault key from the login Keychain, and
    each rebuild's fresh ad-hoc code hash voided the stored "Always
@@ -351,18 +385,31 @@ time, each flip gated by an A/B probe against the GStreamer path
    remaining 15 workflow pieces live unverified on
    `timpim/agents/*` branches awaiting serial integration.
 2. **Audio output** (`audio_sink.rs`) → cpal over CoreAudio/ALSA/
-   WASAPI; device monitor (`device_monitor.rs`) rides along.
+   WASAPI — **on by default since `266d919c127`** (30/12/2026):
+   measured against the GStreamer sink (the context runs the same time
+   and nothing reaches the GStreamer sink); nobody has heard the result
+   yet, so the proof by ear is pending. The device monitor
+   (`device_monitor.rs`) rode along and is **the default** since
+   `a03eccfa500`: measured equal to the GStreamer monitor — 5 devices,
+   the same names.
 3. **Progressive playback** (`player.rs`/`source.rs`) → demux with
    mp4parse (ISOBMFF) / a Matroska demuxer (WebM), decode with
    rav1d (AV1, already in-tree), VideoToolbox via objc2
    (H.264/HEVC), Symphonia (audio), and a Rust A/V clock; split by
-   container×codec so each combination flips independently.
+   container×codec so each combination flips independently. Measured
+   30/12/2026: the `servo-media-demux` crate exists but is not linked
+   into the 0.2.0 binary — the demux piece is still work to do.
 4. **MSE** (`mse.rs`) → incremental fragmented-MP4/WebM segment
    parsing on top of the same decode path (the YouTube piece).
 5. **Camera/microphone capture** (`media_capture.rs`) →
-   AVFoundation via objc2 on macOS.
+   AVFoundation via objc2 on macOS — **on by default since
+   `266d919c127`**; it compiles, and the capture itself has not been
+   exercised (it waits on the macOS permission prompt).
 6. **WebRTC** (`webrtc.rs`/`datachannel.rs`) → a pure-Rust stack
-   (str0m or webrtc-rs); isolated, so it can go last.
+   (str0m or webrtc-rs): str0m is compiled in and the backend is on by
+   default since `266d919c127`, but pages do not see WebRTC —
+   `dom_webrtc_enabled` is still off, because the sketch loads data
+   channels only, no audio or video. Isolated, so it can go last.
 
 Only the genuinely-impossible pieces stay C until the ecosystem
 closes them: production-grade H.264 *software* decode in pure Rust

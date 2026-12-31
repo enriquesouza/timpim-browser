@@ -31,18 +31,50 @@ below.
   to the system; it loads again when it is shown.
 - **Media.** Media Source Extensions play and seek, and audio reaches the
   speakers on macOS.
+- **The Rust media paths are on by default** (266d919c127, 30/12/2026).
+  `decodeAudioData` decodes with Symphonia. WebAudio realtime output plays
+  through the cpal sink: measured against GStreamer (the context runs the
+  same time and nothing reaches the GStreamer sink), but nobody has heard
+  the result yet — the proof by ear is pending. Media devices are
+  enumerated in Rust first: measured equal to the GStreamer monitor (5
+  devices, the same names). Camera and microphone capture goes through
+  AVFoundation on macOS; it compiles, and the capture itself has not been
+  exercised yet, because it waits on the macOS permission prompt. A
+  WebRTC backend with the str0m engine compiled in is on by default too,
+  but pages do not see WebRTC: `dom_webrtc_enabled` is off, and the
+  sketch loads data channels only, no audio or video.
+- **Service Worker and Cache API.** On by default (266d919c127,
+  30/12/2026) and measured on real sites, on versus off: YouTube,
+  Facebook, Instagram and x.com load the same — none of them registers a
+  worker on the public page; Excalidraw's Workbox worker registers,
+  activates and controls the second visit with the page intact; the 506
+  video and Media Source tests are unchanged (463 pass, the same 43
+  failures). Two crashes in the worker's fetch path were fixed first: a
+  run went from 35 crashes to 1. In the Cache API, 92 subtests pass where
+  the upstream registry expects failure.
 - **WebGL** keeps its context across resizes.
 - **On macOS**, `system-ui` is San Francisco.
 
 The product calls itself `timpim` (`app.timpim.browser`) and keeps its profile
-apart from Servo's. Its home page is <https://enriquesouza.github.io/timpim/>.
+apart from Servo's. The current version is 0.2.0, and the user agent says
+`timpim/0.2.0` (30/12/2026, build `b8fec07a00c`). Its home page is
+<https://enriquesouza.github.io/timpim/>.
 
 ## What is missing
 
 The author holds the browser to the most demanding sites, and it is not there
 yet. Known gaps, among others:
 
-- no Service Worker, no Cache API, no Web Animations beyond a shell;
+- Service Worker and Cache API are in, but not finished: no
+  `getRegistrations()` yet (`caches.match`/`caches.matchAll` landed in
+  `913f44f7979`); the conformance suite still shows 33 timeouts, 44
+  subtests failing where success is expected, and one intermittent
+  crash (`activation.https.html`);
+- no Web Animations beyond a shell: x.com calls
+  `document.getAnimations()` more than 300 times per page load, with or
+  without a Service Worker, and the fork does not have it;
+- vscode.dev answers "The request is blocked", with or without a
+  Service Worker;
 - CSS that the layout does not implement yet: counters, multiple columns,
   container queries, `mask-image`;
 - one process for every tab; the multiprocess mode of Servo exists but is off;
@@ -79,7 +111,8 @@ The code of this fork was written with the help of AI tools. The Servo
 project does not accept such contributions, and nothing from here is submitted
 to it.
 
-The line of development is the branch `alugue-main`; `main` is Servo's.
+Development happens on the branch `timpim/rust-gpu-media`, ahead of the
+repository's default branch `alugue-main`; `main` is Servo's.
 
 [getting]: https://book.servo.org/building/getting-the-code.html
 [building]: https://book.servo.org/building/building.html
