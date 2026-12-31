@@ -21,3 +21,8 @@ dictionary CacheQueryOptions {
   boolean ignoreMethod = false;
   boolean ignoreVary = false;
 };
+
+// https://w3c.github.io/ServiceWorker/#dictdef-multicachequeryoptions
+dictionary MultiCacheQueryOptions : CacheQueryOptions {
+  DOMString cacheName;
+};
