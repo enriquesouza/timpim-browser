@@ -160,6 +160,20 @@ pub enum CacheStorageThreadMessage {
         proxy: StorageProxyMap,
         origin: ImmutableOrigin,
     },
+    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+    /// One pass over the name to cache map, which opens no cache: a
+    /// `match()` cannot create one, and nothing of it is left pending for a
+    /// `delete()` to race with.
+    MatchAcrossCaches {
+        request: Box<RequestBuilder>,
+        options: CacheQueryOptions,
+        /// The only cache asked, when `options["cacheName"]` was given.
+        cache_name: Option<CacheName>,
+        origin: ImmutableOrigin,
+        client: Box<RequestClient>,
+        callback: GenericCallback<CacheStorageThreadResponse>,
+        proxy: StorageProxyMap,
+    },
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
     CacheNames {
         origin: ImmutableOrigin,
@@ -178,5 +192,9 @@ pub enum CacheStorageThreadResponse {
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-open>
     OpenCacheResult(Result<CacheHandle, String>),
     DeleteCacheResult(Result<bool, String>),
+    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+    /// The first response found across the caches, in the order they were
+    /// created; `None` when no cache has one.
+    MatchAcrossCachesResult(Result<Option<CachedResponse>, CacheMatchError>),
     CacheNames(Vec<CacheName>),
 }

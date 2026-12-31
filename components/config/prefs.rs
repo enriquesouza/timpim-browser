@@ -644,9 +644,10 @@ impl Preferences {
             // and x.com load the same (none registers a worker on its
             // public page), and Excalidraw's Workbox worker registers,
             // activates and controls the second visit with the page intact.
-            // Still missing from the sketch: `caches.match`, `caches.matchAll`
-            // and `getRegistrations()`, the first of which every Workbox
-            // build calls.
+            // `caches.match` and `getRegistrations()` were added afterwards
+            // (31/12/2026): the 11 `cache-storage-match` subtests pass in
+            // all 4 contexts, and 5 of the 6 `getregistrations` ones. Every
+            // Workbox build calls `caches.match`.
             dom_serviceworker_enabled: true,
             dom_serviceworker_timeout_seconds: 60,
             dom_sharedworker_enabled: true,

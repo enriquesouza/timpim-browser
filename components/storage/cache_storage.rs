@@ -38,11 +38,7 @@ trait CacheStorageEngine {
     /// Load persisted caches for `origin` before its first operation in this
     /// session, so has/keys/delete see caches created before a restart.
     /// Default keeps the previous in-memory-only behaviour.
-    fn ensure_persisted_loaded(
-        &mut self,
-        _origin: &ImmutableOrigin,
-        _proxy_map: &StorageProxyMap,
-    ) {
+    fn ensure_persisted_loaded(&mut self, _origin: &ImmutableOrigin, _proxy_map: &StorageProxyMap) {
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-has>
@@ -62,6 +58,19 @@ trait CacheStorageEngine {
 
     /// <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
     fn cache_names(&self, origin: &ImmutableOrigin) -> Vec<CacheName>;
+
+    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+    /// The parallel steps: the first response the caches hold for `request`,
+    /// asked in the order the caches were created, and only the one named by
+    /// `cache_name` when it is given.
+    fn match_across_caches(
+        &mut self,
+        origin: &ImmutableOrigin,
+        request: &RequestBuilder,
+        options: &CacheQueryOptions,
+        cache_name: Option<&CacheName>,
+        client: &RequestClient,
+    ) -> Result<Option<CachedResponse>, CacheMatchError>;
 
     /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-delete>
     fn delete_cache(
@@ -535,16 +544,22 @@ impl MemCacheStorageEngine {
         });
         self.cache_dirs.insert(id, dir.clone());
         self.pending_snapshots.insert(id, dir);
-        self.caches.insert(
-            id,
-            RequestResponseList {
-                list: Vec::new(),
-            },
-        );
+        self.caches
+            .insert(id, RequestResponseList { list: Vec::new() });
         self.caches_by_origin
             .entry(origin.clone())
             .or_default()
             .insert(cache_name, cache);
+    }
+
+    /// Reads a hydrated persisted cache's snapshot before its first use,
+    /// whether that is one of its own operations or a match across caches.
+    fn load_pending_snapshot(&mut self, id: CacheId) {
+        if let Some(dir) = self.pending_snapshots.remove(&id) &&
+            let Some(cache) = self.caches.get_mut(&id)
+        {
+            cache.list = load_snapshot(&dir);
+        }
     }
 }
 
@@ -559,11 +574,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
                     operation.as_ref(),
                     Some(CacheOperation::Put { .. } | CacheOperation::Delete { .. })
                 );
-                if let Some(dir) = self.pending_snapshots.remove(&id) {
-                    if let Some(cache) = self.caches.get_mut(&id) {
-                        cache.list = load_snapshot(&dir);
-                    }
-                }
+                self.load_pending_snapshot(id);
                 if let Some(cache) = self.caches.get_mut(&id) {
                     cache.run(operation.take().unwrap());
                     if mutating &&
@@ -582,11 +593,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         }
     }
 
-    fn ensure_persisted_loaded(
-        &mut self,
-        origin: &ImmutableOrigin,
-        proxy_map: &StorageProxyMap,
-    ) {
+    fn ensure_persisted_loaded(&mut self, origin: &ImmutableOrigin, proxy_map: &StorageProxyMap) {
         if self.loaded_origins.contains(origin) {
             return;
         }
@@ -694,6 +701,55 @@ impl CacheStorageEngine for MemCacheStorageEngine {
             .get(origin)
             .map(|caches| caches.keys().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+    fn match_across_caches(
+        &mut self,
+        origin: &ImmutableOrigin,
+        request: &RequestBuilder,
+        options: &CacheQueryOptions,
+        cache_name: Option<&CacheName>,
+        client: &RequestClient,
+    ) -> Result<Option<CachedResponse>, CacheMatchError> {
+        // The method steps walk the relevant name to cache map in order: once,
+        // asking only the cache that options["cacheName"] names (and answering
+        // undefined when there is no such cache), or once per cache when no
+        // name was given. The map is in creation order.
+        let caches: Vec<CacheId> = self
+            .caches_by_origin
+            .get(origin)
+            .map(|caches| {
+                caches
+                    .iter()
+                    .filter(|(name, _)| cache_name.is_none_or(|wanted| *name == wanted))
+                    .map(|(_, cache)| cache.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // For each cacheName → cache of the relevant name to cache map:
+        for id in caches {
+            self.load_pending_snapshot(id);
+            let Some(cache) = self.caches.get(&id) else {
+                continue;
+            };
+            // The match(request, options) method of the Cache interface, run for
+            // this cache: its first response, once the cross-origin resource
+            // policy check has passed.
+            let mut responses = cache.match_all(
+                CacheMatchMode::First,
+                Some(request),
+                options,
+                origin.clone(),
+                client,
+            )?;
+            // If response is not undefined, return response.
+            if let Some(response) = responses.pop() {
+                return Ok(Some(response));
+            }
+        }
+        // Every cache answered undefined, or there was none to ask.
+        Ok(None)
     }
 
     /// <https://w3c.github.io/ServiceWorker/#dom-cachestorage-delete>
@@ -905,6 +961,32 @@ where
                         .is_err()
                     {
                         error!("Failed to send response to script for DeleteCache message.");
+                    }
+                },
+                CacheStorageThreadMessage::MatchAcrossCaches {
+                    request,
+                    options,
+                    cache_name,
+                    origin,
+                    client,
+                    callback,
+                    proxy,
+                } => {
+                    // <https://w3c.github.io/ServiceWorker/#cache-storage-match>
+                    // "Run the following substeps in parallel":
+                    self.engine.ensure_persisted_loaded(&origin, &proxy);
+                    let result = self.engine.match_across_caches(
+                        &origin,
+                        &request,
+                        &options,
+                        cache_name.as_ref(),
+                        &client,
+                    );
+                    if callback
+                        .send(CacheStorageThreadResponse::MatchAcrossCachesResult(result))
+                        .is_err()
+                    {
+                        error!("Failed to send response to script for MatchAcrossCaches message.");
                     }
                 },
                 CacheStorageThreadMessage::Exit(sender) => {

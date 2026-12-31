@@ -455,7 +455,9 @@ impl Cache {
 
     /// <https://w3c.github.io/ServiceWorker/#cache-match>
     /// <https://w3c.github.io/ServiceWorker/#cache-matchall>
-    fn resolve_match_responses(
+    /// Also how `CacheStorage.match()` settles, with the responses the storage
+    /// thread found across the caches.
+    pub(crate) fn resolve_match_responses(
         cx: &mut JSContext,
         global: &GlobalScope,
         promise: &RootedPromise,
