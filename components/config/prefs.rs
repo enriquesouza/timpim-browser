@@ -19,7 +19,10 @@ pub use crate::pref_util::PrefValue;
 /// the brand is written (same as the `timpim` AI assistant); it is also the name of the
 /// profile directory.
 pub const PRODUCT_NAME: &str = "timpim";
-pub const PRODUCT_VERSION: &str = "0.1.0";
+/// The version sites see, in the user agent. Bump it together with the one in
+/// `ports/servoshell/lib.rs`, `support/timpim-app-Info.plist` and
+/// `ports/servoshell/platform/macos/Info.plist`.
+pub const PRODUCT_VERSION: &str = "0.2.0";
 /// Reverse-DNS identifier of the application, used for the macOS bundle and for window classes.
 /// `browser` leaves room for the other products of the line (the assistant is `ai.aizzy.app`).
 pub const PRODUCT_ID: &str = "app.timpim.browser";

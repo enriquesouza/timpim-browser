@@ -2,4 +2,4 @@
 source: components/config/prefs.rs
 expression: "UserAgentPlatform::desktop_user_agent_string(USER_AGENT_OS_MACOS)"
 ---
-Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) timpim/0.1.0 Firefox/153.0
+Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:153.0) timpim/0.2.0 Firefox/153.0

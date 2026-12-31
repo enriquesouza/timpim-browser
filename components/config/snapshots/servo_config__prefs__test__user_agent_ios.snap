@@ -2,4 +2,4 @@
 source: components/config/prefs.rs
 expression: "UserAgentPlatform::Ios.to_user_agent_string()"
 ---
-Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X; rv:153.0) timpim/0.1.0 Firefox/153.0
+Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X; rv:153.0) timpim/0.2.0 Firefox/153.0
