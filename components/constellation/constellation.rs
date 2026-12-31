@@ -3212,6 +3212,9 @@ where
             ServiceWorkerAlgorithm::MatchServiceWorkerRegistrationForReady {
                 storage_key, ..
             } => storage_key.clone(),
+            ServiceWorkerAlgorithm::MatchServiceWorkerRegistrations { storage_key, .. } => {
+                storage_key.clone()
+            },
         };
 
         if self

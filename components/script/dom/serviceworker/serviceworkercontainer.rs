@@ -7,7 +7,7 @@ use std::default::Default;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
-use js::jsval::UndefinedValue;
+use js::jsval::{JSVal, UndefinedValue};
 use js::realm::CurrentRealm;
 use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
@@ -31,6 +31,7 @@ use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::USVString;
 use crate::dom::bindings::structuredclone;
+use crate::dom::bindings::utils::to_frozen_array;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::Promise;
@@ -214,6 +215,46 @@ impl ServiceWorkerContainer {
         promise.resolve_native(cx, &*registration);
     }
 
+    /// Continuation of the parallel steps from
+    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations>
+    fn handle_match_registrations_result(
+        &self,
+        cx: &mut JSContext,
+        registration_infos: Vec<ServiceWorkerRegistrationInfo>,
+        promise: &RootedPromise,
+    ) {
+        // Step 4.1: Let registrations be the result of running Get Registrations
+        // given client’s storage key.
+        // Note: the `registration_infos` argument is the result from the parallel algorithm run,
+        // already in creation order.
+
+        // Step 4.2: Let registrationObjects be a new list.
+        // Step 4.3: For each registration of registrations: set registrationObjects to the result of
+        // getting the service worker registration object that represents registration
+        // in promise’s relevant settings object, appended to registrationObjects.
+        let global = self.global();
+        let registrations: Vec<DomRoot<ServiceWorkerRegistration>> = registration_infos
+            .into_iter()
+            .map(|info| {
+                global.get_serviceworker_registration(
+                    cx,
+                    &info.script_url,
+                    &info.scope_url,
+                    info.id,
+                    info.installing_worker,
+                    info.waiting_worker,
+                    info.active_worker,
+                )
+            })
+            .collect();
+
+        // Step 4.4: Resolve promise with a new frozen array created from
+        // registrationObjects, in promise’s relevant realm.
+        rooted!(&in(cx) let mut array: JSVal);
+        to_frozen_array(cx, &registrations, array.handle_mut());
+        promise.resolve_native(cx, &array.handle());
+    }
+
     /// Continuation of the parallel steps of the `ready` getter. The
     /// ready promise never rejects: without a matched registration that
     /// has an active worker it simply stays pending.
@@ -326,6 +367,18 @@ impl ServiceWorkerContainer {
                     return;
                 };
                 self.handle_match_registration_result(cx, registration_info, &promise);
+            },
+            ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistrations(registration_infos) => {
+                let promise = self
+                    .pending_algorithm_results
+                    .borrow_mut()
+                    .pop_front()
+                    .map(|promise| promise.root(cx));
+                let Some(promise) = promise else {
+                    debug_assert!(false, "No pending algorithm result.");
+                    return;
+                };
+                self.handle_match_registrations_result(cx, registration_infos, &promise);
             },
             ServiceWorkerAlgorithmResult::MatchForReady(registration_info) => {
                 self.handle_match_for_ready_result(cx, registration_info);
@@ -805,6 +858,51 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
         }
 
         // Step 9: Return promise.
+        promise
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations>
+    fn GetRegistrations(&self, realm: &mut CurrentRealm) -> RootedPromise {
+        // Step 1: Let client be this’s service worker client.
+        let global = self.global();
+
+        // Step 3: Let promise be a new promise.
+        // Note: done here so it can be used to handle failure of the below steps.
+        let promise = Promise::new_in_realm(realm);
+
+        // Step 2: Let client storage key be the result of running obtain a storage key given client.
+        let Some(storage_key) = global.obtain_storage_key() else {
+            promise.reject_error(
+                realm,
+                Error::Type(c"Failed to obtain a storage key".to_owned()),
+            );
+            return promise;
+        };
+
+        let result_handler = self.get_or_setup_callback(&promise);
+
+        // Step 4: Run the following substeps in parallel:
+        // Note: continues in parallel in the service worker manager,
+        // by way of the constellation.
+        if global
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
+                ServiceWorkerAlgorithm::MatchServiceWorkerRegistrations {
+                    storage_key,
+                    result_handler,
+                },
+            ))
+            .is_err()
+        {
+            // Note: pop the promise we just pushed, since we will not get a result back to handle it.
+            self.pending_algorithm_results.borrow_mut().pop_back();
+            promise.reject_error(
+                realm,
+                Error::Type(c"Failed to send MatchServiceWorkerRegistrations algorithm".to_owned()),
+            );
+        }
+
+        // Step 5: Return promise.
         promise
     }
 

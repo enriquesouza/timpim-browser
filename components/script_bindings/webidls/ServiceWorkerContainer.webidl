@@ -12,7 +12,10 @@ interface ServiceWorkerContainer : EventTarget {
                                                           optional RegistrationOptions options = {});
 
   [NewObject] Promise<(ServiceWorkerRegistration or undefined)> getRegistration(optional USVString clientURL = "");
-  //[NewObject] Promise<FrozenArray<ServiceWorkerRegistration>> getRegistrations();
+  // Workaround until FrozenArray gets implemented: the promise is resolved
+  // with a frozen array (see to_frozen_array in the implementation).
+  // [NewObject] Promise<FrozenArray<ServiceWorkerRegistration>> getRegistrations();
+  [NewObject] Promise<sequence<ServiceWorkerRegistration>> getRegistrations();
 
   //void startMessages();
 

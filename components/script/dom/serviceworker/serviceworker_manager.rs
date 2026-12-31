@@ -1002,6 +1002,12 @@ impl ServiceWorkerManager {
                 } => {
                     self.handle_match_for_ready(storage_key, client_url, result_handler);
                 },
+                ServiceWorkerAlgorithm::MatchServiceWorkerRegistrations {
+                    storage_key,
+                    result_handler,
+                } => {
+                    self.handle_match_registrations(storage_key, result_handler);
+                },
             },
             ServiceWorkerMsg::StoreFetchedScript { scope_url, script } => {
                 // A worker scope fetched its script over the network:
@@ -1270,6 +1276,70 @@ impl ServiceWorkerManager {
             .is_err()
         {
             warn!("Failed to send match-for-ready result to script.");
+        }
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#get-registrations>
+    fn find_matching_registrations(
+        &self,
+        storage_key: ImmutableOrigin,
+    ) -> Vec<ServiceWorkerRegistrationInfo> {
+        // Step 1: Let registrations be an empty list.
+        // Step 2: For each (entry storage key, entry scope) of registration map:
+        // Step 2.1: If entry storage key equals storage key, then append the
+        // result of running Get Registration given entry storage key and
+        // entry scope to the end of registrations.
+        //
+        // Note: a registration restored from disk has no worker yet; fall
+        // back to its persisted script URL, as `match_registration_info`
+        // does. Registrations without any script URL are skipped.
+        let mut infos: Vec<ServiceWorkerRegistrationInfo> = self
+            .registrations
+            .iter()
+            .filter(|(scope, _registration)| scope.origin() == storage_key)
+            .filter_map(|(scope, registration)| {
+                let script_url = registration
+                    .get_newest_worker()
+                    .map(|worker| worker.script_url)
+                    .or_else(|| registration.script_url.clone())?;
+                Some(ServiceWorkerRegistrationInfo {
+                    scope_url: scope.clone(),
+                    script_url,
+                    storage_key: storage_key.clone(),
+                    id: registration.id,
+                    installing_worker: registration
+                        .installing_worker
+                        .as_ref()
+                        .map(|worker| worker.id),
+                    waiting_worker: registration.waiting_worker.as_ref().map(|worker| worker.id),
+                    active_worker: registration.active_worker.as_ref().map(|worker| worker.id),
+                })
+            })
+            .collect();
+
+        // Step 3: Return registrations, which is in creation order.
+        // Note: the registration map is a `HashMap` without a stable
+        // order, but registration ids are assigned sequentially within
+        // this manager's pipeline namespace (`ServiceWorkerRegistration::new`),
+        // so sorting by id restores creation order.
+        infos.sort_by_key(|info| info.id);
+        infos
+    }
+
+    /// Parallel steps of `getRegistrations()`; same filter as above,
+    /// reported on a distinct result variant so the container does not
+    /// consume a pending job/match promise.
+    fn handle_match_registrations(
+        &self,
+        storage_key: ImmutableOrigin,
+        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
+    ) {
+        let infos = self.find_matching_registrations(storage_key);
+        if result_handler
+            .send(ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistrations(infos))
+            .is_err()
+        {
+            warn!("Failed to send match registrations result to script.");
         }
     }
 

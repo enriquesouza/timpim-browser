@@ -620,6 +620,14 @@ pub enum ServiceWorkerAlgorithm {
         client_url: ServoUrl,
         result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
     },
+    /// Parallel steps of `getRegistrations()`:
+    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations>
+    /// Note: like `MatchServiceWorkerRegistration`, but returning every
+    /// registration of the client's storage key.
+    MatchServiceWorkerRegistrations {
+        storage_key: ImmutableOrigin,
+        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
+    },
 }
 
 /// <https://w3c.github.io/ServiceWorker/#algorithms>
@@ -636,6 +644,10 @@ pub enum ServiceWorkerAlgorithmResult {
     /// Result of the match run for the `ready` getter; only resolves the
     /// ready promise when the registration has an active worker.
     MatchForReady(Option<ServiceWorkerRegistrationInfo>),
+
+    /// All registrations of a client's storage key, in creation order:
+    /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations>
+    MatchServiceWorkerRegistrations(Vec<ServiceWorkerRegistrationInfo>),
 
     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
     /// Note: this is not algorithm; re-using algo channel for convenience.
