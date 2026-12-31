@@ -206,6 +206,18 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    WebRender). Not done, measured 30/12/2026: across the canvas suite
    5 tests pass only on CPU and 5 pass only on GPU — on GPU a stroke
    wider than its shape leaves holes in the interior of the fill.
+   Since `594fa5de09e` (31/12/2026) the GPU backend generates a
+   stroke's outline with kurbo, the stroker the CPU backend uses, and
+   fills that on the GPU: the five holes are gone, and the miter limit
+   is decided in f64 rather than in the f16 the GPU stroke used (the
+   cause of `2d.line.miter.acute`). One residue, with its reason in the
+   expectation file: `2d.path.stroke.scale2` asks for exactly 0 of the
+   background on an edge pixel and comes out with 1/255 under a 90°
+   rotation scaled 25×50; the CPU backend passes it. `strokeText`
+   still uses the GPU's own stroke, so a very wide stroke around text
+   keeps the old defect until glyph outlines are extracted. The five
+   tests that passed only on CPU in pattern compositing were not
+   looked at.
 3. **WebRender presentation**: it is Rust over OpenGL 4.1 via CGL. A
    Metal path (via wgpu-hal's Metal backend, already used for WebGPU)
    is a research spike first — the one prior WebRender-on-Metal
@@ -217,9 +229,22 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    advertised as `image/jxl` in the image `Accept` header, verified
    pixel-exact against the WPT lossless PNG pair in a unit test and
    in-browser via canvas readback (animated JXL decodes its first
-   frame for now). Measured 30/12/2026: 14 tests still fail —
-   wide-gamut, CMYK, premultiplied alpha, progressive, animation, and
-   `<picture>`. **AVIF is done** — the `servo-avif` crate
+   frame for now). Measured 31/12/2026: of the 65 `jpegxl` tests, 14
+   fail (13 fail, 1 times out) — wide-gamut, CMYK, premultiplied alpha,
+   progressive and animation — and what each is missing is written in
+   its expectation file under `tests/wpt/meta/jpegxl/`. `<picture>`
+   with `<source type="image/jxl">` was one of them and is fixed
+   (`ae42a19ef48`: the srcset MIME list did not know `image/jxl`). A
+   JPEG XL file with premultiplied alpha is multiplied twice (the
+   decoder hands it over already multiplied, and the pipeline
+   multiplies again), an animated one shows its first frame because
+   `is_animated()` answers false for the format, and a wide-gamut one
+   comes out in its own color space because nothing asks for sRGB and
+   no color management exists in the engine for any format. The real
+   fix for the first three is a decoder of our own on jxl-oxide's main
+   `JxlImage` API instead of its `image` integration, which exposes
+   none of this; enabling the crate's `moxcms` color-management
+   feature for CMYK was tried and changed nothing. **AVIF is done** — the `servo-avif` crate
    (ISOBMFF demux for stills incl. grids and alpha auxiliary items,
    AV1 via `rav1d` 1.1 behind a small safe wrapper over its C API,
    H.273 YUV→sRGB conversion with range/matrix/transfer/primaries
@@ -301,9 +326,12 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    (round-trip incl. corrupt-snapshot tolerance) and a two-process
    browser probe (write → restart → worker reads the asset back with
    zero network fetches; 693-byte snapshot for one small entry).
-   Caveat: after a restart, `caches.has`/`keys` only see a persisted
-   cache once it has been opened again (the registry has no
-   list-databases API yet). **Registration persistence is done**: the
+   After a restart, `caches.has`/`keys`/`delete` see a persisted cache
+   without an `open` first: the registry lists its databases, the
+   names are registered, and each cache's entries are read on its
+   first use (storage test
+   `test_persisted_caches_visible_after_restart_without_open`).
+   **Registration persistence is done**: the
    manager snapshots `(scope, script)` pairs (postcard) in the
    client-storage registry (`StorageIdentifier::ServiceWorkerRegistrations`)
    and restores them at startup; a restored registration has no
@@ -320,13 +348,43 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    worker's fetch path were fixed on the way (a run went from 35
    crashes to 1). Cache API: 92 subtests pass where the upstream
    registry expects failure (cache-add, cache-abort, cache-match,
-   cache-storage). Still missing in the sketch: `getRegistrations()`.
-   `caches.match`/`caches.matchAll` landed in `913f44f7979` (30/12/2026):
+   cache-storage). `caches.match` landed in `913f44f7979` (30/12/2026)
+   as a walk through `keys()` and `open()`, which created any cache it
+   looked for and blocked the storage thread once per cache; it is now
+   one operation on the storage thread, which opens nothing (31/12/2026):
    the 11 `cache-storage-match` subtests pass in all 4 contexts (window,
-   worker, shared worker, service worker). The conformance suite still
-   shows 33 timeouts, 44 subtests failing where success is expected,
-   and 1 intermittent crash (`activation.https.html`). Still open:
-   request bodies
+   worker, shared worker, service worker), and a storage test pins the
+   first-created cache answering, the `cacheName` filter, and no cache
+   left behind. A `caches.matchAll` that `913f44f7979` had exposed is
+   gone with it: the specification gives `CacheStorage` only `match`.
+   `getRegistrations()` exists since `003987d0160` and passes 5 of its
+   6 subtests (the one that fails unregisters a registration whose
+   frame is controlled — the state below that never reaches the page).
+   The conformance suite, the whole of `/service-workers/` measured on
+   31/12/2026: 342 tests, 252 end as expected, 74 time out, 12 end in
+   a cleanup error, 1 crashes (`activation.https.html`, now and then,
+   no stack in the log); of 3239 subtests, 300 fail, time out or never
+   run where success is expected, and 393 pass where the upstream
+   registry expects failure. Against 30/12: 70 subtests pass that did
+   not, and 2 do not — `referrer-policy-header.https.html`, where a
+   redirected navigation leaves an empty referrer on the document; it
+   fails the same way with the 0.2.0 binary of that night and with the
+   media preferences off, so the cause is not isolated. The timeouts
+   were read in the code and group into five causes: (C1) a worker's
+   `postMessage` to a client is delivered to the container that
+   registered, looked up by the client's URL instead of its scope or
+   pipeline, so the client never hears it (about 13 tests); (C2) a
+   `{type: "module"}` worker is evaluated as a classic script and
+   there is no Static Router (about 19 tests); (C3) a worker's own
+   requests (`importScripts`, `fetch`, `cache.add`) are intercepted
+   again, and the synchronous `importScripts` deadlocks for the 30 s
+   of the network timeout; (C4) `installing`/`waiting`/`active` changes
+   are never queued to the documents, `unregister` reports no
+   `redundant`, and a script that fails to load leaves `register()`
+   pending forever; (C5) the request a `fetch` event sees carries only
+   URL, method, headers and body (no referrer, client id, cache mode,
+   integrity), and `WindowClient.focus()`/`navigate()` never settle.
+   Still open: request bodies
    in intercepted fetches (GET/HEAD/OPTIONS only), control at
    navigation time without `clients.claim()`,
    `Clients.get/matchAll/openWindow`, `ServiceWorkerContainer.ready`,
@@ -344,7 +402,14 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    save created only the file key, with zero `securityd` activity.
 3. **Web Animations, CSS counters, multi-column, container queries
    (style), `mask-image`** — the remaining gaps listed in the README,
-   in the order real sites need them.
+   in the order real sites need them. One step in: since `947f8f36155`
+   `document.getAnimations()` and `element.getAnimations()` exist,
+   without a preference, and answer an empty list (13 subtests of the
+   suite pass that did not). It is the specification's answer for a
+   page that has no animation objects, which is every page here: the
+   CSS animations the engine runs are style structures with no
+   `Animation` object in front of them, and `dom_web_animations_enabled`
+   stays off because of the timer bug noted in the preferences.
 4. **Incremental layout adoption**: track upstream Servo's incremental
    layout work and take each piece as it lands; it is the single
    biggest speed item (E48).
@@ -409,7 +474,13 @@ time, each flip gated by an A/B probe against the GStreamer path
    (str0m or webrtc-rs): str0m is compiled in and the backend is on by
    default since `266d919c127`, but pages do not see WebRTC —
    `dom_webrtc_enabled` is still off, because the sketch loads data
-   channels only, no audio or video. Isolated, so it can go last.
+   channels only, no audio or video, and its one local candidate is a
+   loopback address written by hand (no STUN). `9c55c6c7b7b` connected
+   what was written but never reached the engine: the SDP is parsed
+   before it is applied, a data channel's ordered, reliability,
+   negotiated and protocol settings are handed to str0m, and a channel
+   the peer closes is torn down. Nothing of this has been exercised
+   against another endpoint. Isolated, so it can go last.
 
 Only the genuinely-impossible pieces stay C until the ecosystem
 closes them: production-grade H.264 *software* decode in pure Rust

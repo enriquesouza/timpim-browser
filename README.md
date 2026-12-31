@@ -50,8 +50,23 @@ below.
   activates and controls the second visit with the page intact; the 506
   video and Media Source tests are unchanged (463 pass, the same 43
   failures). Two crashes in the worker's fetch path were fixed first: a
-  run went from 35 crashes to 1. In the Cache API, 92 subtests pass where
-  the upstream registry expects failure.
+  run went from 35 crashes to 1. `caches.match` is one operation on the
+  storage thread, which opens no cache and so cannot create one or race
+  a `caches.delete()` (31/12/2026): its 11 subtests pass in all four
+  contexts (window, worker, shared worker, service worker), and a
+  storage test pins that a match never leaves a cache behind. In the
+  Cache API, 92 subtests pass where the upstream registry expects
+  failure.
+- **`document.getAnimations()` and `element.getAnimations()`** exist
+  and answer an empty list (947f8f36155). x.com calls the first more
+  than 300 times per page load; there is no animation engine behind
+  these methods yet.
+- **`<picture><source type="image/jxl">`** picks the JPEG XL source
+  (ae42a19ef48); decoding itself is still partial (see below).
+- **Canvas 2D on the GPU** draws a stroke's outline the way the CPU
+  backend does, which fixed the five strokes that left a hole inside a
+  shape (594fa5de09e); one test keeps a one-unit difference on an edge
+  pixel.
 - **WebGL** keeps its context across resizes.
 - **On macOS**, `system-ui` is San Francisco.
 
@@ -65,14 +80,20 @@ apart from Servo's. The current version is 0.2.0, and the user agent says
 The author holds the browser to the most demanding sites, and it is not there
 yet. Known gaps, among others:
 
-- Service Worker and Cache API are in, but not finished: no
-  `getRegistrations()` yet (`caches.match`/`caches.matchAll` landed in
-  `913f44f7979`); the conformance suite still shows 33 timeouts, 44
-  subtests failing where success is expected, and one intermittent
-  crash (`activation.https.html`);
-- no Web Animations beyond a shell: x.com calls
-  `document.getAnimations()` more than 300 times per page load, with or
-  without a Service Worker, and the fork does not have it;
+- Service Worker and Cache API are in, but not finished. The whole
+  `/service-workers/` suite, measured on 31/12/2026: 342 tests, 252 end
+  as expected; 74 time out, 12 end in a cleanup error, and one
+  (`activation.https.html`) crashed, as it does now and then, without a
+  stack. Of the 3239 subtests, 300 fail, time out or never run where
+  success is expected; 393 pass where the upstream registry expects a
+  failure. Against the run of 30/12/2026, 70 subtests pass that did not
+  and 2 do not (`referrer-policy-header.https.html`: the referrer a
+  redirected navigation leaves on the document is empty; it also fails
+  with the 0.2.0 binary of that night, and the cause is not isolated).
+  The causes of the timeouts were read in the code and are listed in
+  the roadmap. `getRegistrations()` exists (003987d0160) and passes 5
+  of its 6 subtests;
+- no Web Animations beyond the shell above;
 - vscode.dev answers "The request is blocked", with or without a
   Service Worker;
 - CSS that the layout does not implement yet: counters, multiple columns,
