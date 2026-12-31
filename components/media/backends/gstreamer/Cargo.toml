@@ -48,7 +48,7 @@ servo-media-webrtc = { workspace = true }
 speexdsp-resampler = { workspace = true }
 symphonia = { workspace = true }
 url = { workspace = true }
-webrtc = { workspace = true }
+webrtc = { workspace = true, features = ["str0m"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
 servo-media-gstreamer-render-unix = { workspace = true, features = [

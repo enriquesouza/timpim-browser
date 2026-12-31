@@ -431,6 +431,10 @@ pub struct Preferences {
     /// macOS instead of GStreamer's device monitor. Any AVFoundation
     /// failure (no permission, no device, unsupported format) falls back
     /// to the GStreamer capture path at runtime, so nothing is lost.
+    /// Default on since 2026-12-30, at the owner's direction. It compiles
+    /// on macOS, but the capture itself has not been exercised there yet:
+    /// it needs the camera permission prompt, which only the owner can
+    /// answer.
     pub media_avfoundation_capture_enabled: bool,
     /// Enable hardware acceleration for video playback.
     pub media_glvideo_enabled: bool,
@@ -445,7 +449,10 @@ pub struct Preferences {
     /// cpal sink instead of GStreamer's `autoaudiosink`. Any cpal failure
     /// (no device, no F32 config at the context rate) falls back to the
     /// GStreamer sink at runtime; `MediaStreamDestinationNode` always
-    /// uses GStreamer. Default off until measured against GStreamer.
+    /// uses GStreamer. Default on since 2026-12-30: measured against
+    /// GStreamer on the owner's Mac — the context runs for the same time
+    /// and nothing reaches the GStreamer sink. The proof by ear is still
+    /// pending.
     pub media_rust_audio_sink_enabled: bool,
     /// Fork (timpim): enumerate media devices in Rust first (audio via
     /// cpal) instead of GStreamer's device monitor. Whatever the Rust
@@ -456,8 +463,10 @@ pub struct Preferences {
     pub media_rust_device_monitor_enabled: bool,
     /// Fork (timpim): run WebRTC on the pure-Rust str0m spike in
     /// `components/webrtc` instead of the no-op stub controller. Default
-    /// off: construction of the spike falls back to the stub on any error,
-    /// so enabling this can never remove the existing behavior.
+    /// on since 2026-12-30, with the `str0m` feature built in;
+    /// construction of the spike falls back to the stub on any error.
+    /// Pages only see WebRTC once `dom_webrtc_enabled` is on, which it
+    /// is not: the spike carries data channels only, no audio or video.
     pub media_rust_webrtc_enabled: bool,
     /// Enable a non-standard event handler for verifying behavior of media elements during tests.
     pub media_testing_enabled: bool,
@@ -627,7 +636,15 @@ impl Preferences {
             dom_sanitizer_enabled: true,
             dom_script_asynch: false,
             dom_storage_manager_api_enabled: true,
-            dom_serviceworker_enabled: false,
+            // Fork default-on since 2026-12-30, at the owner's direction.
+            // Measured that day, on and off: YouTube, Facebook, Instagram
+            // and x.com load the same (none registers a worker on its
+            // public page), and Excalidraw's Workbox worker registers,
+            // activates and controls the second visit with the page intact.
+            // Still missing from the sketch: `caches.match`, `caches.matchAll`
+            // and `getRegistrations()`, the first of which every Workbox
+            // build calls.
+            dom_serviceworker_enabled: true,
             dom_serviceworker_timeout_seconds: 60,
             dom_sharedworker_enabled: true,
             dom_servo_helpers_enabled: false,
@@ -765,15 +782,13 @@ impl Preferences {
             layout_parallelism_job_count_minimum: 4,
             layout_parallelism_job_size_minimum: 16,
             mathml_core_enabled: false,
-            // Off until the AVFoundation path is compile- and
-            // device-verified on a Mac; flip the pref to try it.
-            media_avfoundation_capture_enabled: false,
+            media_avfoundation_capture_enabled: true,
             media_glvideo_enabled: false,
             media_hardware_video_decoding_enabled: true,
             media_rust_audio_decoder_enabled: true,
-            media_rust_audio_sink_enabled: false,
+            media_rust_audio_sink_enabled: true,
             media_rust_device_monitor_enabled: true,
-            media_rust_webrtc_enabled: false,
+            media_rust_webrtc_enabled: true,
             media_testing_enabled: false,
             network_connection_timeout: 15,
             // Fork default-on (secure by default): block web content from connecting to
