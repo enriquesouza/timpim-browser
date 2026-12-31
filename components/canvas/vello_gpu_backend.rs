@@ -327,6 +327,57 @@ fn paint(style: FillOrStrokeStyle, alpha: f64) -> peniko::Brush {
     brush.multiply_alpha(alpha as f32)
 }
 
+/// Expands a stroke into a filled outline with kurbo's CPU stroker, for the
+/// GPU backend to fill with `Fill::NonZero`.
+///
+/// Vello's GPU-side stroker (the `flatten` compute stage) emits the two offset
+/// curves of every segment with opposite winding and connects the joins on the
+/// inner side of the path without trimming them. That renders the stroke band
+/// correctly only while the inner offset contour stays simple; when the line
+/// width is comparable to or wider than the shape, the inner contour
+/// self-intersects and its winding cancels the outer contour's, leaving a hole
+/// in the middle of the shape (WPT `2d.path.rect.selfintersect`,
+/// `2d.path.roundrect.selfintersect`, `2d.path.stroke.scale1` and
+/// `2d.strokeStyle.parse.current.notcached`). Kurbo's stroker is the same one
+/// `vello_cpu` uses (`vello_common` calls `kurbo::stroke_with`), so outlines
+/// generated here match the CPU backend, which passes those tests.
+///
+/// Generating the outline on the CPU also applies dashing and the
+/// full-precision `f64` miter limit; vello's GPU stroke style quantizes the
+/// miter limit to `f16`, which cannot tell WPT `2d.line.miter.acute`'s 2.613
+/// from 2.614.
+///
+/// Rasterization itself stays on the GPU: only outline generation (path
+/// processing, not rasterization) moved to the CPU, exactly like vello's own
+/// `Scene::stroke` CPU fallback and its dashed-stroke path.
+fn stroked_outline(
+    path: &kurbo::BezPath,
+    line_options: LineOptions,
+    transform: Transform2D<f64>,
+) -> Option<kurbo::BezPath> {
+    let stroke = line_options.convert();
+    if !(stroke.width > 0.0) || !stroke.is_finite() {
+        return None;
+    }
+    // Generate the outline in user space with a flattening tolerance scaled by
+    // the transform, so that the error stays small in device pixels. The scale
+    // is the largest stretch of the whole matrix: reading only its diagonal
+    // would miss a rotation by 90°, whose diagonal is ~0.
+    const TOLERANCE: f64 = 0.25; // `vello_common::flatten::TOL`
+    let scale = transform
+        .m11
+        .hypot(transform.m12)
+        .max(transform.m21.hypot(transform.m22))
+        .max(1.0);
+    let tolerance = TOLERANCE / scale;
+    Some(kurbo::stroke(
+        path,
+        &stroke,
+        &kurbo::StrokeOpts::default(),
+        tolerance,
+    ))
+}
+
 fn snapshot_as_image_data(mut snapshot: Snapshot) -> Arc<peniko::ImageData> {
     let size = snapshot.size().cast::<u32>();
     snapshot.transform(
@@ -569,12 +620,18 @@ impl GenericDrawTarget for VelloGPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing();
+        let Some(stroked) = stroked_outline(&path.0, line_options, transform) else {
+            return;
+        };
         let brush = paint(style, composition_options.alpha);
-        let stroke = line_options.convert();
         self.with_composition(composition_options.composition_operation, |self_| {
-            self_
-                .scene
-                .stroke(&stroke, affine(transform), &brush, None, &path.0);
+            self_.scene.fill(
+                peniko::Fill::NonZero,
+                affine(transform),
+                &brush,
+                None,
+                &stroked,
+            );
         });
     }
 
@@ -603,15 +660,18 @@ impl GenericDrawTarget for VelloGPUDrawTarget {
         transform: Transform2D<f64>,
     ) {
         self.ensure_drawing();
+        let rect = kurbo::Rect::from(rect.cast::<f64>()).to_path(0.1);
+        let Some(stroked) = stroked_outline(&rect, line_options, transform) else {
+            return;
+        };
         let brush = paint(style, composition_options.alpha);
-        let stroke = line_options.convert();
         self.with_composition(composition_options.composition_operation, |self_| {
-            self_.scene.stroke(
-                &stroke,
+            self_.scene.fill(
+                peniko::Fill::NonZero,
                 affine(transform),
                 &brush,
                 None,
-                &kurbo::Rect::from(rect.cast::<f64>()),
+                &stroked,
             );
         });
     }
@@ -708,6 +768,7 @@ fn draw_text_runs(
 
 #[cfg(test)]
 mod tests {
+    use servo_canvas_traits::canvas::{LineCapStyle, LineJoinStyle};
     use style::color::AbsoluteColor;
 
     use super::*;
@@ -795,6 +856,60 @@ mod tests {
             &[10, 20, 30, 255],
             "other half is kept: {:?}",
             &bytes[..32]
+        );
+    }
+
+    /// A stroke much wider than the shape must cover the shape's middle on
+    /// both backends. Vello's GPU-side stroker used to cancel the inner and
+    /// outer winding there, leaving a hole.
+    #[test]
+    fn gpu_matches_cpu_on_wide_stroke_rect() {
+        if !available() {
+            return;
+        }
+        let rect = Rect::new(Point2D::new(3., 3.), Size2D::new(2., 2.));
+        let mut cpu = VelloCPUDrawTarget::new(Size2D::new(8, 8));
+        cpu.stroke_rect(
+            &rect,
+            solid(0, 255, 0, 1.0),
+            LineOptions {
+                width: 90.,
+                cap_style: LineCapStyle::Butt,
+                join_style: LineJoinStyle::Miter,
+                miter_limit: 10.,
+                dash: Vec::new(),
+                dash_offset: 0.,
+            },
+            source_over(),
+            Transform2D::identity(),
+        );
+        let mut gpu = VelloGPUDrawTarget::new(Size2D::new(8, 8));
+        gpu.stroke_rect(
+            &rect,
+            solid(0, 255, 0, 1.0),
+            LineOptions {
+                width: 90.,
+                cap_style: LineCapStyle::Butt,
+                join_style: LineJoinStyle::Miter,
+                miter_limit: 10.,
+                dash: Vec::new(),
+                dash_offset: 0.,
+            },
+            source_over(),
+            Transform2D::identity(),
+        );
+        let cpu_bytes = snapshot_bytes(&mut cpu);
+        let gpu_bytes = snapshot_bytes(&mut gpu);
+        let middle = 4 * (4 * 8 + 4);
+        assert_eq!(
+            &cpu_bytes[middle..middle + 4],
+            &[0, 255, 0, 255],
+            "cpu must paint the middle of a widely stroked shape"
+        );
+        assert_eq!(
+            &gpu_bytes[middle..middle + 4],
+            &[0, 255, 0, 255],
+            "gpu must paint the middle of a widely stroked shape"
         );
     }
 }
