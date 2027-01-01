@@ -12,12 +12,13 @@ use std::time::Duration;
 
 use cssparser::ToCss;
 use embedder_traits::{AnimationState as AnimationsPresentState, UntrustedNodeAddress};
-use js::context::NoGC;
-use layout_api::AnimatingImages;
+use euclid::{Point2D, Rect, Size2D};
+use js::context::{JSContext, NoGC};
+use layout_api::{AnimatingImages, BoxAreaType};
 use libc::c_void;
 use paint_api::ImageUpdate;
 use parking_lot::RwLock;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::domstring::TracedDOMString;
@@ -31,6 +32,7 @@ use style::animation::{
 };
 use style::dom::OpaqueNode;
 use style::selector_parser::PseudoElement;
+use style_traits::CSSPixel;
 use stylo_atoms::Atom;
 use timers::TimerId;
 
@@ -82,10 +84,32 @@ pub(crate) struct AnimationManager {
     /// has not changed.
     timeline_value_at_last_dirty: Cell<f64>,
 
+    /// The animated nodes that are inside the viewport or within one
+    /// viewport's distance of it, as of the last time their positions were
+    /// looked at. Marking a node dirty costs a restyle, a layout and a paint,
+    /// so the animations of the other nodes are not painted.
+    nodes_in_view: DomRefCell<FxHashSet<NoTrace<OpaqueNode>>>,
+
+    /// Animation ticks left before every animated node is marked dirty once
+    /// and their positions are looked at again.
+    ticks_until_positions_are_checked: Cell<u32>,
+
+    /// Whether the positions are to be looked at right after the next reflow.
+    check_positions_after_reflow: Cell<bool>,
+
+    /// Whether a scrolling box was scrolled since the positions were looked at.
+    viewport_scrolled: Cell<bool>,
+
     /// The [`TimerId`] of the currently scheduled animated image update callback.
     #[no_trace]
     image_callback_timer_id: Cell<Option<TimerId>>,
 }
+
+/// How many animation ticks pass between two looks at the positions of the
+/// animated nodes. A node that was left alone gets one frame every so often,
+/// so that an animation which moves its node towards the viewport is seen in
+/// time.
+const TICKS_BETWEEN_POSITION_CHECKS: u32 = 12;
 
 impl AnimationManager {
     pub(crate) fn new() -> Self {
@@ -97,6 +121,10 @@ impl AnimationManager {
             rooted_image_nodes: Default::default(),
             pending_events: Default::default(),
             timeline_value_at_last_dirty: Cell::new(0.0),
+            nodes_in_view: Default::default(),
+            ticks_until_positions_are_checked: Default::default(),
+            check_positions_after_reflow: Default::default(),
+            viewport_scrolled: Default::default(),
             image_callback_timer_id: Default::default(),
         }
     }
@@ -114,6 +142,7 @@ impl AnimationManager {
         self.animating_images.write().node_to_state_map.clear();
         self.rooted_animation_nodes.borrow_mut().clear();
         self.rooted_image_nodes.borrow_mut().clear();
+        self.nodes_in_view.borrow_mut().clear();
         self.pending_events.borrow_mut().clear();
     }
 
@@ -141,6 +170,107 @@ impl AnimationManager {
         }
 
         true
+    }
+
+    /// Notes that a scrolling box of the document was scrolled.
+    pub(crate) fn note_viewport_scrolled(&self) {
+        self.viewport_scrolled.set(true);
+    }
+
+    /// A style query (`getComputedStyle()`) has to see the animation of `node`
+    /// at the current time even when the node is out of sight and its animation
+    /// is not being painted: mark its style dirty so the query's reflow
+    /// computes it again.
+    pub(crate) fn refresh_node_style_for_query(&self, cx: &mut JSContext, node: &Node) {
+        if !node.get_flag(NodeFlags::HAS_EVER_ANIMATED) {
+            return;
+        }
+        if self
+            .nodes_in_view
+            .borrow()
+            .contains(&NoTrace(node.to_opaque()))
+        {
+            return;
+        }
+        node.dirty(cx.no_gc(), NodeDamage::Style);
+    }
+
+    /// Notes that the viewport was resized: which animated nodes are in sight
+    /// has to be worked out all over again, from a layout of the new size.
+    pub(crate) fn note_viewport_resized(&self) {
+        self.ticks_until_positions_are_checked.set(0);
+    }
+
+    /// Like [`Self::mark_animating_nodes_as_dirty`], but marks dirty only the
+    /// nodes that are in sight; see [`Self::nodes_in_view`].
+    pub(crate) fn mark_animating_nodes_in_view_as_dirty(
+        &self,
+        cx: &mut JSContext,
+        window: &Window,
+        current_timeline_value: f64,
+    ) -> bool {
+        if current_timeline_value <= self.timeline_value_at_last_dirty.get() {
+            return false;
+        }
+        self.timeline_value_at_last_dirty
+            .set(current_timeline_value);
+
+        // Every so often all the animated nodes are marked dirty, and once
+        // the layout that follows has run, their positions are looked at again.
+        let mark_all = self.ticks_until_positions_are_checked.get() == 0;
+        self.ticks_until_positions_are_checked.set(if mark_all {
+            TICKS_BETWEEN_POSITION_CHECKS
+        } else {
+            self.ticks_until_positions_are_checked.get() - 1
+        });
+        if mark_all {
+            self.check_positions_after_reflow.set(true);
+        } else if self.viewport_scrolled.replace(false) {
+            self.check_node_positions(window);
+        }
+
+        let sets = self.sets.sets.read();
+        let rooted_nodes = self.rooted_animation_nodes.borrow();
+        let nodes_in_view = self.nodes_in_view.borrow();
+        for node in sets
+            .keys()
+            .filter_map(|key| rooted_nodes.get(&NoTrace(key.node)))
+        {
+            if mark_all || nodes_in_view.contains(&NoTrace(node.to_opaque())) {
+                node.dirty(cx.no_gc(), NodeDamage::Style);
+            }
+        }
+
+        true
+    }
+
+    /// Works out which animated nodes are inside the viewport or within one
+    /// viewport's distance of it, from the layout as it stands.
+    fn check_node_positions(&self, window: &Window) {
+        let width = window.InnerWidth() as f32;
+        let height = window.InnerHeight() as f32;
+        let near_enough: Rect<f32, CSSPixel> = Rect::new(
+            Point2D::new(-width, -height),
+            Size2D::new(3.0 * width, 3.0 * height),
+        );
+
+        self.nodes_in_view.borrow_mut().clear();
+        let rooted_nodes = self.rooted_animation_nodes.borrow();
+        let mut nodes_in_view = self.nodes_in_view.borrow_mut();
+        for (node, element) in rooted_nodes.iter() {
+            let Some(rect) =
+                window.box_area_query_without_reflow(element, BoxAreaType::Border, false)
+            else {
+                continue;
+            };
+            let rect = Rect::new(
+                Point2D::new(rect.origin.x.to_f32_px(), rect.origin.y.to_f32_px()),
+                Size2D::new(rect.size.width.to_f32_px(), rect.size.height.to_f32_px()),
+            );
+            if rect.intersects(&near_enough) {
+                nodes_in_view.insert(NoTrace(node.0));
+            }
+        }
     }
 
     pub(crate) fn update_for_new_timeline_value(&self, window: &Window, now: f64) {
@@ -246,6 +376,10 @@ impl AnimationManager {
         if self.animating_images().write().clear_dirty() {
             self.root_nodes_with_newly_animating_images();
             self.maybe_schedule_image_animation_update(window, now);
+        }
+
+        if self.check_positions_after_reflow.take() {
+            self.check_node_positions(window);
         }
     }
 
@@ -512,6 +646,10 @@ impl AnimationManager {
                 set.transitions.iter().any(|transition| transition.is_new)
             {
                 root_node_and_mark_as_having_animated(&mut rooted_nodes, opaque_node);
+                // Its animation starts now, so it is painted from the first
+                // frame on, wherever it is; the next look at the positions
+                // says whether it stays that way.
+                self.nodes_in_view.borrow_mut().insert(NoTrace(opaque_node));
             }
         }
     }
@@ -525,6 +663,9 @@ impl AnimationManager {
         self.rooted_animation_nodes
             .borrow_mut()
             .retain(|node, _| nodes.contains(&node.0) || pending_nodes.contains(&node.0));
+        self.nodes_in_view
+            .borrow_mut()
+            .retain(|node| nodes.contains(&node.0) || pending_nodes.contains(&node.0));
     }
 
     fn add_transition_event(

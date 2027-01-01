@@ -1,0 +1,46 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>An animation of an element out of sight keeps going</title>
+<style>
+  @keyframes fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  #far {
+    position: absolute;
+    top: 5000px;
+    left: 0;
+    width: 10px;
+    height: 10px;
+    animation: fade 2s linear infinite;
+  }
+</style>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<div id="far"></div>
+<script>
+"use strict";
+// The browser leaves alone the animations of the elements that are out of sight,
+// to not restyle, lay out and paint them. Their clock has to keep going all the
+// same: the computed style is asked for at a time of its own, and their events
+// are promised to the page.
+async_test(t => {
+    const far = document.getElementById("far");
+    const events = [];
+    for (const type of ["animationstart", "animationiteration"]) {
+        far.addEventListener(type, () => events.push(type));
+    }
+
+    t.step_timeout(() => {
+        const opacity = parseFloat(getComputedStyle(far).opacity);
+        assert_true(
+            opacity > 0.05 && opacity < 0.95,
+            "the second run of the animation is under way (opacity " + opacity + ")"
+        );
+        assert_array_equals(events, ["animationstart", "animationiteration"]);
+        t.done();
+    }, 2300);
+}, "computed style and events of an animated element far below the viewport");
+</script>
+</body>

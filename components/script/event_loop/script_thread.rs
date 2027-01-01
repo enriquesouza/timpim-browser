@@ -1233,6 +1233,7 @@ impl ScriptThread {
                     .evaluate_media_queries_and_report_changes(cx);
             }
             if resized {
+                document.animation_manager().note_viewport_resized();
                 // https://html.spec.whatwg.org/multipage/#img-environment-changes
                 // As per the spec, this can be run at any time.
                 document.react_to_environment_changes(cx);

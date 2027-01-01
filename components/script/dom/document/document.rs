@@ -1838,6 +1838,10 @@ impl Document {
             })
             .collect();
 
+        if !boxes_that_were_scrolled.is_empty() {
+            self.animation_manager.note_viewport_scrolled();
+        }
+
         for target in boxes_that_were_scrolled.into_iter() {
             // Step 1.1: If box belongs to a viewport, let doc be the viewport’s associated
             // Document and target be the viewport. If box belongs to a VisualViewport,
@@ -5494,7 +5498,12 @@ impl Document {
         let current_timeline_value = self.current_animation_timeline_value();
         self.animation_manager
             .update_for_new_timeline_value(&self.window, current_timeline_value);
-        self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
+        if self.layout_animations_test_enabled {
+            self.maybe_mark_animating_nodes_as_dirty(cx.no_gc());
+        } else {
+            self.animation_manager
+                .mark_animating_nodes_in_view_as_dirty(cx, &self.window, current_timeline_value);
+        }
 
         // > 3. Perform a microtask checkpoint.
         self.window().perform_a_microtask_checkpoint(cx);

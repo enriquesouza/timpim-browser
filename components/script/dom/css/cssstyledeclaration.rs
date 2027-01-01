@@ -310,6 +310,12 @@ impl CSSStyleDeclaration {
                     return DOMString::new();
                 }
                 let node = element.upcast::<Node>();
+                // The node's animation may be left alone while it is out of
+                // sight, so its style has to be brought up to date before the
+                // query reads it.
+                node.owner_document()
+                    .animation_manager()
+                    .refresh_node_style_for_query(cx, node);
                 let addr = node.to_trusted_node_address();
                 node.owner_window()
                     .resolved_style_query(cx, addr, self.pseudo, property)
