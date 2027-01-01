@@ -100,6 +100,21 @@ pub(crate) struct AnimationManager {
     /// Whether a scrolling box was scrolled since the positions were looked at.
     viewport_scrolled: Cell<bool>,
 
+    /// Which of the [`TICKS_BETWEEN_POSITION_CHECKS`] slices of the animated
+    /// nodes is refreshed on this tick while there are animated nodes in sight.
+    refresh_phase: Cell<u32>,
+
+    /// The slice of the animated nodes whose positions are to be looked at
+    /// again right after the next reflow, if any.
+    slice_to_check_after_reflow: Cell<Option<u32>>,
+
+    /// The animation timeline value of the last style query
+    /// (`getComputedStyle()`) that marked a node out of sight dirty, and the
+    /// nodes that it marked at that value. Reading several properties of the
+    /// same style at the same animation time only needs to dirty each node once.
+    timeline_value_at_last_query_refresh: Cell<f64>,
+    queried_nodes_out_of_view: DomRefCell<FxHashSet<NoTrace<OpaqueNode>>>,
+
     /// The [`TimerId`] of the currently scheduled animated image update callback.
     #[no_trace]
     image_callback_timer_id: Cell<Option<TimerId>>,
@@ -125,6 +140,10 @@ impl AnimationManager {
             ticks_until_positions_are_checked: Default::default(),
             check_positions_after_reflow: Default::default(),
             viewport_scrolled: Default::default(),
+            refresh_phase: Default::default(),
+            slice_to_check_after_reflow: Default::default(),
+            timeline_value_at_last_query_refresh: Default::default(),
+            queried_nodes_out_of_view: Default::default(),
             image_callback_timer_id: Default::default(),
         }
     }
@@ -143,6 +162,8 @@ impl AnimationManager {
         self.rooted_animation_nodes.borrow_mut().clear();
         self.rooted_image_nodes.borrow_mut().clear();
         self.nodes_in_view.borrow_mut().clear();
+        self.queried_nodes_out_of_view.borrow_mut().clear();
+        self.slice_to_check_after_reflow.set(None);
         self.pending_events.borrow_mut().clear();
     }
 
@@ -185,24 +206,73 @@ impl AnimationManager {
         if !node.get_flag(NodeFlags::HAS_EVER_ANIMATED) {
             return;
         }
-        if self
-            .nodes_in_view
-            .borrow()
-            .contains(&NoTrace(node.to_opaque()))
+        let opaque = node.to_opaque();
+        if self.nodes_in_view.borrow().contains(&NoTrace(opaque)) {
+            return;
+        }
+        // `HAS_EVER_ANIMATED` stays set for the whole life of the node, but the
+        // node may have no animation or transition left at all (a finished
+        // transition, a removed animation). Dirtying it then would buy a
+        // restyle, a layout and a paint of the whole document for nothing.
+        if !self.node_has_animations(opaque) {
+            return;
+        }
+        // Reading several properties of the same style at the same animation
+        // time only needs the node dirtied once. Otherwise every property read
+        // of a `getComputedStyle()` on an out-of-sight animated node would
+        // restyle and lay out the document again.
+        let timeline_value = node.owner_document().current_animation_timeline_value();
+        if self.timeline_value_at_last_query_refresh.get() != timeline_value {
+            self.timeline_value_at_last_query_refresh
+                .set(timeline_value);
+            self.queried_nodes_out_of_view.borrow_mut().clear();
+        }
+        if !self
+            .queried_nodes_out_of_view
+            .borrow_mut()
+            .insert(NoTrace(opaque))
         {
             return;
         }
         node.dirty(cx.no_gc(), NodeDamage::Style);
     }
 
+    /// Whether `opaque` has any animation or transition in [`Self::sets`]: one
+    /// of its own, or one of its `::before` or `::after` pseudo-elements.
+    fn node_has_animations(&self, opaque: OpaqueNode) -> bool {
+        let sets = self.sets.sets.read();
+        sets.contains_key(&AnimationSetKey::new_for_non_pseudo(opaque)) ||
+            sets.contains_key(&AnimationSetKey::new_for_pseudo(
+                opaque,
+                PseudoElement::Before,
+            )) ||
+            sets.contains_key(&AnimationSetKey::new_for_pseudo(
+                opaque,
+                PseudoElement::After,
+            ))
+    }
+
     /// Notes that the viewport was resized: which animated nodes are in sight
     /// has to be worked out all over again, from a layout of the new size.
     pub(crate) fn note_viewport_resized(&self) {
         self.ticks_until_positions_are_checked.set(0);
+        self.check_positions_after_reflow.set(true);
     }
 
     /// Like [`Self::mark_animating_nodes_as_dirty`], but marks dirty only the
     /// nodes that are in sight; see [`Self::nodes_in_view`].
+    ///
+    /// An animated node out of sight still gets one frame every
+    /// [`TICKS_BETWEEN_POSITION_CHECKS`] ticks, so that an animation which moves
+    /// its node towards the viewport is noticed. Those frames are handed out one
+    /// slice of the nodes per tick instead of restyling and repainting every
+    /// animated node of the document at once every so often: a page with an
+    /// animation in sight is being laid out and painted anyway, so refreshing
+    /// off-screen nodes in slices costs no extra frame, while a single refresh
+    /// of every node would drop one frame every two hundred milliseconds (every
+    /// hundred on a 120 Hz display). When nothing is in sight no frame is painted
+    /// at all, so the refresh waits for every [`TICKS_BETWEEN_POSITION_CHECKS`]
+    /// ticks instead.
     pub(crate) fn mark_animating_nodes_in_view_as_dirty(
         &self,
         cx: &mut JSContext,
@@ -215,17 +285,38 @@ impl AnimationManager {
         self.timeline_value_at_last_dirty
             .set(current_timeline_value);
 
-        // Every so often all the animated nodes are marked dirty, and once
-        // the layout that follows has run, their positions are looked at again.
-        let mark_all = self.ticks_until_positions_are_checked.get() == 0;
-        self.ticks_until_positions_are_checked.set(if mark_all {
-            TICKS_BETWEEN_POSITION_CHECKS
-        } else {
-            self.ticks_until_positions_are_checked.get() - 1
-        });
-        if mark_all {
+        let some_node_is_in_view = !self.nodes_in_view.borrow().is_empty();
+        let phase = self.refresh_phase.get();
+        self.refresh_phase
+            .set((phase + 1) % TICKS_BETWEEN_POSITION_CHECKS);
+
+        let mark_every_node;
+        let refresh_slice;
+        if some_node_is_in_view {
+            // The page is being painted anyway: refresh the slice of this tick.
+            // Every node is refreshed once every TICKS_BETWEEN_POSITION_CHECKS
+            // ticks, but never all of them on the same tick.
+            mark_every_node = false;
+            refresh_slice = Some(phase);
+            self.slice_to_check_after_reflow.set(Some(phase));
+        } else if self.ticks_until_positions_are_checked.get() <= 1 {
+            // Nothing is in sight: no frame is painted anyway. Refresh every
+            // node at once every TICKS_BETWEEN_POSITION_CHECKS ticks, as the
+            // first version did; the picture does not change on screen.
+            self.ticks_until_positions_are_checked
+                .set(TICKS_BETWEEN_POSITION_CHECKS);
             self.check_positions_after_reflow.set(true);
-        } else if self.viewport_scrolled.replace(false) {
+            self.slice_to_check_after_reflow.set(None);
+            mark_every_node = true;
+            refresh_slice = None;
+        } else {
+            self.ticks_until_positions_are_checked
+                .set(self.ticks_until_positions_are_checked.get() - 1);
+            mark_every_node = false;
+            refresh_slice = None;
+        }
+
+        if !mark_every_node && self.viewport_scrolled.replace(false) {
             self.check_node_positions(window);
         }
 
@@ -236,7 +327,11 @@ impl AnimationManager {
             .keys()
             .filter_map(|key| rooted_nodes.get(&NoTrace(key.node)))
         {
-            if mark_all || nodes_in_view.contains(&NoTrace(node.to_opaque())) {
+            let opaque = node.to_opaque();
+            if mark_every_node ||
+                nodes_in_view.contains(&NoTrace(opaque)) ||
+                refresh_slice.is_some_and(|slice| Self::slice_for_node(opaque) == slice)
+            {
                 node.dirty(cx.no_gc(), NodeDamage::Style);
             }
         }
@@ -244,31 +339,101 @@ impl AnimationManager {
         true
     }
 
+    /// The slice of the periodic off-screen refresh that `node` belongs to.
+    /// Mixing the address keeps nodes that were allocated one after the other
+    /// from all falling into the same slice.
+    fn slice_for_node(node: OpaqueNode) -> u32 {
+        let mut hash = node.0 as u64;
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        hash ^= hash >> 33;
+        hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        hash ^= hash >> 33;
+        (hash % u64::from(TICKS_BETWEEN_POSITION_CHECKS)) as u32
+    }
+
+    /// The rectangle of the coordinate space of the initial containing block
+    /// (which is the space that box area queries use) that is the viewport
+    /// widened by one viewport on every side. `None` if the viewport has no
+    /// size yet: nothing can be told about what is in sight then.
+    fn near_viewport_rect(window: &Window) -> Option<Rect<f32, CSSPixel>> {
+        let width = window.InnerWidth() as f32;
+        let height = window.InnerHeight() as f32;
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        Some(Rect::new(
+            Point2D::new(-width, -height),
+            Size2D::new(3.0 * width, 3.0 * height),
+        ))
+    }
+
+    /// Whether `element` is inside `band` (which is in the coordinate space of
+    /// the initial containing block). A node with no box of its own, or whose
+    /// box has no area (a wrapper whose `::before` or `::after` is what is seen,
+    /// a `display: contents` element, a child of a replaced document), counts as
+    /// being in sight: its animation cannot be placed, and leaving it unpainted
+    /// would make what is on screen blink at the pace of the periodic refresh.
+    fn node_is_in_view(window: &Window, element: &Node, band: &Rect<f32, CSSPixel>) -> bool {
+        let Some(rect) = window.box_area_query_without_reflow(element, BoxAreaType::Border, false)
+        else {
+            return true;
+        };
+        let rect: Rect<f32, CSSPixel> = Rect::new(
+            Point2D::new(rect.origin.x.to_f32_px(), rect.origin.y.to_f32_px()),
+            Size2D::new(rect.size.width.to_f32_px(), rect.size.height.to_f32_px()),
+        );
+        // Compare inclusively: `Rect::intersects` uses strict inequalities, so
+        // a box with zero width or height never intersects anything.
+        rect.max_x() >= band.min_x() &&
+            rect.min_x() <= band.max_x() &&
+            rect.max_y() >= band.min_y() &&
+            rect.min_y() <= band.max_y()
+    }
+
     /// Works out which animated nodes are inside the viewport or within one
     /// viewport's distance of it, from the layout as it stands.
     fn check_node_positions(&self, window: &Window) {
-        let width = window.InnerWidth() as f32;
-        let height = window.InnerHeight() as f32;
-        let near_enough: Rect<f32, CSSPixel> = Rect::new(
-            Point2D::new(-width, -height),
-            Size2D::new(3.0 * width, 3.0 * height),
-        );
+        let band = Self::near_viewport_rect(window);
+        let rooted_nodes = self.rooted_animation_nodes.borrow();
+        let mut nodes_in_view = self.nodes_in_view.borrow_mut();
+        nodes_in_view.clear();
+        for (node, element) in rooted_nodes.iter() {
+            let in_view = match band {
+                Some(ref band) => Self::node_is_in_view(window, element, band),
+                // No viewport size to speak of yet: keep painting every
+                // animated node, as before the nodes out of sight were left
+                // alone.
+                None => true,
+            };
+            if in_view {
+                nodes_in_view.insert(NoTrace(node.0));
+            }
+        }
+    }
 
-        self.nodes_in_view.borrow_mut().clear();
+    /// Looks at the positions of the animated nodes of one `slice` (see
+    /// [`Self::slice_for_node`]) and adds them to or removes them from
+    /// [`Self::nodes_in_view`] after a reflow. The positions of the other
+    /// animated nodes were looked at within the last
+    /// [`TICKS_BETWEEN_POSITION_CHECKS`] ticks, or their nodes have not been in
+    /// sight.
+    fn check_node_positions_of_slice(&self, window: &Window, slice: u32) {
+        let band = Self::near_viewport_rect(window);
         let rooted_nodes = self.rooted_animation_nodes.borrow();
         let mut nodes_in_view = self.nodes_in_view.borrow_mut();
         for (node, element) in rooted_nodes.iter() {
-            let Some(rect) =
-                window.box_area_query_without_reflow(element, BoxAreaType::Border, false)
-            else {
+            if Self::slice_for_node(node.0) != slice {
                 continue;
+            }
+            let in_view = match band {
+                Some(ref band) => Self::node_is_in_view(window, element, band),
+                None => true,
             };
-            let rect = Rect::new(
-                Point2D::new(rect.origin.x.to_f32_px(), rect.origin.y.to_f32_px()),
-                Size2D::new(rect.size.width.to_f32_px(), rect.size.height.to_f32_px()),
-            );
-            if rect.intersects(&near_enough) {
+            if in_view {
                 nodes_in_view.insert(NoTrace(node.0));
+            } else {
+                nodes_in_view.remove(&NoTrace(node.0));
             }
         }
     }
@@ -347,7 +512,7 @@ impl AnimationManager {
         }
 
         let pipeline_id = window.pipeline_id();
-        self.root_newly_animating_dom_nodes(&sets);
+        self.root_newly_animating_dom_nodes(window, &sets);
 
         for (key, set) in sets.iter_mut() {
             self.handle_canceled_animations(key, set, now, pipeline_id);
@@ -380,6 +545,9 @@ impl AnimationManager {
 
         if self.check_positions_after_reflow.take() {
             self.check_node_positions(window);
+        }
+        if let Some(slice) = self.slice_to_check_after_reflow.take() {
+            self.check_node_positions_of_slice(window, slice);
         }
     }
 
@@ -633,8 +801,10 @@ impl AnimationManager {
     /// immediately after a restyle, to ensure that these addresses are still valid.
     fn root_newly_animating_dom_nodes(
         &self,
+        window: &Window,
         sets: &style::FxHashMap<AnimationSetKey, ElementAnimationSet>,
     ) {
+        let band = Self::near_viewport_rect(window);
         let mut rooted_nodes = self.rooted_animation_nodes.borrow_mut();
         for (key, set) in sets.iter() {
             let opaque_node = key.node;
@@ -647,9 +817,19 @@ impl AnimationManager {
             {
                 root_node_and_mark_as_having_animated(&mut rooted_nodes, opaque_node);
                 // Its animation starts now, so it is painted from the first
-                // frame on, wherever it is; the next look at the positions
-                // says whether it stays that way.
-                self.nodes_in_view.borrow_mut().insert(NoTrace(opaque_node));
+                // frame on when it is anywhere near the viewport; one that
+                // starts out of sight is picked up by its refresh slice, the
+                // same as any other node out of sight.
+                let Some(node) = rooted_nodes.get(&NoTrace(opaque_node)) else {
+                    continue;
+                };
+                let in_view = match band {
+                    Some(ref band) => Self::node_is_in_view(window, node, band),
+                    None => true,
+                };
+                if in_view {
+                    self.nodes_in_view.borrow_mut().insert(NoTrace(opaque_node));
+                }
             }
         }
     }
