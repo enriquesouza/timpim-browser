@@ -3502,7 +3502,13 @@ class CGWrapMethod(CGAbstractMethod):
             proxy_handler = "None"
         proto_object_fn = "GetProtoObject::<D>"
         if self.descriptor.proxy:
-            c = "None"
+            if self.descriptor.interface.identifier.name == "HTMLAllCollection":
+                # HTMLAllCollection objects have an [[IsHTMLDDA]] internal slot (falsy,
+                # loosely equal to null and undefined, `typeof` is "undefined"), which in
+                # SpiderMonkey requires a JSClass with JSCLASS_EMULATES_UNDEFINED.
+                c = "Some(&crate::wrap::HTML_ALL_COLLECTION_PROXY_CLASS)"
+            else:
+                c = "None"
         else:
             c = "Some(&Class.get().base)"
 

@@ -8,7 +8,11 @@ use js::JSCLASS_IS_GLOBAL;
 use js::context::JSContext;
 use js::gc::{HandleObject, MutableHandleObject};
 use js::glue::SetProxyReservedSlot;
-use js::jsapi::{JS_SetReservedSlot, JSAutoRealm, JSClass, JSObject};
+use js::jsapi::{
+    JS_SetReservedSlot, JSAutoRealm, JSCLASS_DELAY_METADATA_BUILDER, JSCLASS_EMULATES_UNDEFINED,
+    JSCLASS_IS_PROXY, JSCLASS_RESERVED_SLOTS_MASK, JSCLASS_RESERVED_SLOTS_SHIFT, JSClass,
+    JSClass_NON_NATIVE, JSObject, ProxyClassExtension, ProxyClassOps, ProxyObjectOps,
+};
 use js::jsval::{PrivateValue, UndefinedValue};
 use js::rust::wrappers2::{
     JS_InitializePropertiesFromCompatibleNativeObject, JS_WrapObject, NewProxyObject,
@@ -24,6 +28,25 @@ use crate::utils::DOM_PROTO_UNFORGEABLE_HOLDER_SLOT;
 use crate::{DomObject, DomTypes, MutDomObject};
 
 type ProtoObjectFn = fn(&mut js::context::JSContext, HandleObject, MutableHandleObject);
+
+/// Proxy JSClass used for `HTMLAllCollection` (`document.all`) objects. It has the
+/// `JSCLASS_EMULATES_UNDEFINED` flag, which gives these objects an [[IsHTMLDDA]] internal
+/// slot: they are falsy, loosely equal to `null` and `undefined`, and `typeof document.all`
+/// reports `"undefined"`.
+///
+/// <https://html.spec.whatwg.org/multipage/infrastructure.html#the-htmlallcollection-interface>
+pub(crate) static HTML_ALL_COLLECTION_PROXY_CLASS: JSClass = JSClass {
+    name: c"HTMLAllCollection".as_ptr(),
+    flags: JSClass_NON_NATIVE |
+        JSCLASS_IS_PROXY |
+        JSCLASS_DELAY_METADATA_BUILDER |
+        JSCLASS_EMULATES_UNDEFINED |
+        ((1 & JSCLASS_RESERVED_SLOTS_MASK) << JSCLASS_RESERVED_SLOTS_SHIFT), /* JSCLASS_HAS_RESERVED_SLOTS(1) */
+    cOps: unsafe { &ProxyClassOps },
+    spec: ptr::null(),
+    ext: unsafe { &ProxyClassExtension },
+    oOps: unsafe { &ProxyObjectOps },
+};
 
 /// TODO: unforgeable is missing
 pub(crate) struct WrapConfig {
@@ -78,6 +101,11 @@ unsafe fn wrap_object(
 
         if config.is_proxy {
             let handler: *const libc::c_void = config.proxy_handler.unwrap();
+            // Most proxy DOM objects use the default JS proxy class, but some (e.g.
+            // HTMLAllCollection) need a custom JSClass with extra flags.
+            let class: *const JSClass = config
+                .class
+                .map_or(ptr::null(), |class| class as *const JSClass);
 
             if config.is_maybe_cross_origin_object {
                 rval.set(NewProxyObject(
@@ -94,7 +122,7 @@ unsafe fn wrap_object(
                     handler,
                     Handle::undefined(),
                     canonical_proto.get(),
-                    ptr::null(),
+                    class,
                     false,
                 ));
             };
