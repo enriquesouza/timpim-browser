@@ -451,6 +451,27 @@ impl Convert<PermissionFeature> for PermissionName {
                 PermissionFeature::ScreenWakeLock(WakeLockType::Screen)
             },
             PermissionName::Gamepad => PermissionFeature::Gamepad,
+            PermissionName::Nfc => PermissionFeature::Nfc,
+            PermissionName::Display_capture => PermissionFeature::DisplayCapture,
+            PermissionName::Window_management => PermissionFeature::WindowManagement,
+            PermissionName::Local_fonts => PermissionFeature::LocalFonts,
+            PermissionName::Storage_access => PermissionFeature::StorageAccess,
+            PermissionName::Idle_detection => PermissionFeature::IdleDetection,
+            PermissionName::Periodic_background_sync => PermissionFeature::PeriodicBackgroundSync,
+            PermissionName::Background_fetch => PermissionFeature::BackgroundFetch,
+            PermissionName::Captured_surface_control => PermissionFeature::CapturedSurfaceControl,
+            PermissionName::Payment_handler => PermissionFeature::PaymentHandler,
+            PermissionName::Speaker_selection => PermissionFeature::SpeakerSelection,
+            PermissionName::Xr_spatial_tracking => PermissionFeature::XrSpatialTracking,
+            PermissionName::Accelerometer => PermissionFeature::Accelerometer,
+            PermissionName::Ambient_light_sensor => PermissionFeature::AmbientLightSensor,
+            PermissionName::Gyroscope => PermissionFeature::Gyroscope,
+            PermissionName::Magnetometer => PermissionFeature::Magnetometer,
+            PermissionName::Clipboard_read => PermissionFeature::ClipboardRead,
+            PermissionName::Clipboard_write => PermissionFeature::ClipboardWrite,
+            PermissionName::Local_network => PermissionFeature::LocalNetwork,
+            PermissionName::Loopback_network => PermissionFeature::LoopbackNetwork,
+            PermissionName::Local_network_access => PermissionFeature::LocalNetworkAccess,
         }
     }
 }

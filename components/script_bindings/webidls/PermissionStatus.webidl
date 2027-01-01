@@ -28,6 +28,33 @@ enum PermissionName {
   "persistent-storage",
   "screen-wake-lock",
   "gamepad",
+  // Permission names from the W3C Permissions registry and the specs that
+  // extend `PermissionName` (Web NFC, Screen Capture, Window Management,
+  // Local Font Access, Storage Access, Idle Detection, Periodic Background
+  // Sync, Background Fetch, Captured Surface Control, Payment Handler,
+  // Audio Output Devices, WebXR, Generic Sensor, Async Clipboard and
+  // Local Network Access).
+  "nfc",
+  "display-capture",
+  "window-management",
+  "local-fonts",
+  "storage-access",
+  "idle-detection",
+  "periodic-background-sync",
+  "background-fetch",
+  "captured-surface-control",
+  "payment-handler",
+  "speaker-selection",
+  "xr-spatial-tracking",
+  "accelerometer",
+  "ambient-light-sensor",
+  "gyroscope",
+  "magnetometer",
+  "clipboard-read",
+  "clipboard-write",
+  "local-network",
+  "loopback-network",
+  "local-network-access",
 };
 
 [Pref="dom_permissions_enabled", Exposed=(Window,Worker)]
