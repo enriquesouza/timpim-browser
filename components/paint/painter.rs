@@ -68,6 +68,15 @@ use crate::web_content_animation::WebContentAnimator;
 use crate::webrender_external_images::WebGLExternalImages;
 use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, WebViewRenderer};
 
+/// The distance (per axis) that a scroll offset may move from the offsets that a display
+/// list was built with before that display list must be rebuilt. This mirrors
+/// `display_port_rebuild_threshold` in `components/layout/display_list/mod.rs` (half of the
+/// display port margin, which is `DISPLAY_PORT_MARGIN_VIEWPORTS` = 1.0 viewport). Paint
+/// cannot use the layout crate's function directly, so both must be kept in sync.
+fn display_port_rebuild_threshold(viewport_size: LayoutSize) -> LayoutSize {
+    LayoutSize::new(viewport_size.width / 2., viewport_size.height / 2.)
+}
+
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
 /// This holds all of the WebRender specific data structures and state necessary for painting
 /// and handling events that happen to `WebView`s that use a particular [`RenderingContext`].
@@ -1073,10 +1082,36 @@ impl Painter {
         let pipeline_id = display_list_info.pipeline_id;
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
 
+        // The display list was culled to a display port computed from the scroll offsets
+        // that layout built it with (see `DisplayPortState` in `layout::display_list`), but
+        // WebRender will render this scene at the offsets that
+        // `install_new_scroll_tree_and_iframes` restores below from Paint's scroll tree.
+        // Those Paint-side offsets can be newer than the ones the display list was built
+        // with when the renderer scrolled (e.g. with the mouse wheel) while the script
+        // thread was busy. If they moved further than the display port allows, the content
+        // visible at the Paint offset was culled out of this display list and would be
+        // presented as a blank frame until a new display list is built. Remember the first
+        // scroll node that moved too far so that, below, layout is told the current offsets
+        // and flags a new display list.
+        let build_offsets = display_list_info.scroll_tree.scroll_offsets();
+        let rebuild_threshold =
+            display_port_rebuild_threshold(display_list_info.viewport_details.layout_size());
         details.install_new_scroll_tree_and_iframes(
             display_list_info.scroll_tree,
             display_list_info.iframes,
         );
+        let mut offset_stale_for_display_port = None;
+        for (external_scroll_id, offset) in details.scroll_tree.scroll_offsets() {
+            let Some(built_offset) = build_offsets.get(&external_scroll_id) else {
+                continue;
+            };
+            if (offset.x - built_offset.x).abs() > rebuild_threshold.width ||
+                (offset.y - built_offset.y).abs() > rebuild_threshold.height
+            {
+                offset_stale_for_display_port = Some(external_scroll_id);
+                break;
+            }
+        }
         details.viewport_scale = Some(display_list_info.viewport_details.hidpi_scale_factor);
 
         let epoch = display_list_info.epoch.into();
@@ -1118,6 +1153,18 @@ impl Painter {
             display_list_info.caret_property_binding,
             &self.web_content_animator,
         );
+
+        if let Some(external_scroll_id) = offset_stale_for_display_port {
+            // The offsets Paint is rendering this display list at are too far from the ones
+            // it was culled with (see the comment above). Send the current offsets to layout
+            // so that `set_scroll_offsets_from_renderer` notices the move beyond
+            // `display_port_rebuild_threshold` and flags a new display list, which is built
+            // on the next rendering update.
+            webview_renderer.send_scroll_positions_to_layout_for_pipeline(
+                pipeline_id.into(),
+                external_scroll_id,
+            );
+        }
 
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;

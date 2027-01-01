@@ -189,6 +189,23 @@ pub enum ScriptThreadMessage {
         /// The pipeline.
         pipeline_id: PipelineId,
     },
+    /// Dispatch a `message` event at this pipeline's `ServiceWorkerContainer`
+    /// for a message sent by a service worker through `Client.postMessage`.
+    /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+    ServiceWorkerPostMessageToClient {
+        /// The destination pipeline (the service worker client).
+        pipeline_id: PipelineId,
+        /// The serialized message payload.
+        message: Box<StructuredSerializedData>,
+        /// The service worker that sent the message.
+        source: ServiceWorkerId,
+        /// The scope URL of the sending worker's registration.
+        scope_url: ServoUrl,
+        /// The script URL of the sending worker.
+        script_url: ServoUrl,
+        /// The origin of the destination client.
+        origin: ImmutableOrigin,
+    },
     /// Span a new `Pipeline` in this `ScriptThread` and start fetching the contents
     /// according to the provided `LoadData`. This will ultimately create a `Window`
     /// and all associated data structures such as `Layout` in the `ScriptThread`.

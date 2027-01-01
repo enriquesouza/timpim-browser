@@ -2,7 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::path::PathBuf;
+// The SQLite engine is kept as the legacy reader/migrator for existing
+// `webstorage.sqlite` files; new data is stored in redb (see `engines/redb.rs`).
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use log::error;
@@ -120,4 +124,43 @@ impl WebStorageEngine for SqliteEngine {
             error!("localstorage save error: {:?}", e);
         }
     }
+}
+
+/// Reads all `(key, value)` pairs from a legacy `webstorage.sqlite` file.
+///
+/// This is only used to migrate existing data into the redb engine. The legacy file is never
+/// deleted and we only issue `SELECT` statements. We first try a read-only open so a clean legacy
+/// database stays byte for byte untouched; if that fails (for example a WAL-mode database that
+/// still needs to recover its `-wal` file), we retry once with read-write access so SQLite can
+/// recover the WAL.
+pub fn load_legacy_webstorage(path: &Path) -> rusqlite::Result<Vec<(String, String)>> {
+    let read_only_flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match read_legacy_webstorage(path, read_only_flags) {
+        Ok(entries) => Ok(entries),
+        Err(_) => {
+            let read_write_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            read_legacy_webstorage(path, read_write_flags)
+        },
+    }
+}
+
+fn read_legacy_webstorage(
+    path: &Path,
+    flags: rusqlite::OpenFlags,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let connection = Connection::open_with_flags(path, flags)?;
+    let mut statement = connection.prepare("SELECT key, value FROM data;")?;
+    let rows = statement.query_map([], |row| {
+        let key: String = row.get(0)?;
+        let value: String = row.get(1)?;
+        Ok((key, value))
+    })?;
+
+    let mut entries = Vec::new();
+    for row in rows {
+        entries.push(row?);
+    }
+    Ok(entries)
 }

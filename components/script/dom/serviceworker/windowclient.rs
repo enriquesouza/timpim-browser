@@ -9,7 +9,7 @@ use script_bindings::reflector::reflect_dom_object;
 use script_bindings::root::DomRoot;
 use script_bindings::str::USVString;
 use servo_base::generic_channel::GenericSender;
-use servo_base::id::ServiceWorkerId;
+use servo_base::id::{PipelineId, ServiceWorkerId};
 use servo_constellation_traits::ServiceWorkerMsg;
 use servo_url::ServoUrl;
 
@@ -31,6 +31,7 @@ impl WindowClient {
         url: ServoUrl,
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
+        pipeline_id: PipelineId,
         id: DOMString,
     ) -> WindowClient {
         WindowClient {
@@ -39,12 +40,14 @@ impl WindowClient {
                 url,
                 frame_type,
                 worker_id,
+                pipeline_id,
                 id,
                 ClientType::Window,
             ),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         cx: &mut JSContext,
         global: &GlobalScope,
@@ -52,6 +55,7 @@ impl WindowClient {
         url: ServoUrl,
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
+        pipeline_id: PipelineId,
         id: DOMString,
     ) -> DomRoot<WindowClient> {
         reflect_dom_object(
@@ -61,6 +65,7 @@ impl WindowClient {
                 url,
                 frame_type,
                 worker_id,
+                pipeline_id,
                 id,
             )),
             global,

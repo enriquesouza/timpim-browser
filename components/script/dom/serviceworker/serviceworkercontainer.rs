@@ -13,9 +13,11 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::inheritance::Castable;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::generic_channel::GenericCallback;
+use servo_base::id::ServiceWorkerId;
 use servo_constellation_traits::{
     Job, JobError, JobResult, JobResultValue, JobType, ScriptToConstellationMessage,
     ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerRegistrationInfo,
+    StructuredSerializedData,
 };
 use servo_url::{ImmutableOrigin, ServoUrl};
 
@@ -383,48 +385,52 @@ impl ServiceWorkerContainer {
             ServiceWorkerAlgorithmResult::MatchForReady(registration_info) => {
                 self.handle_match_for_ready_result(cx, registration_info);
             },
-            ServiceWorkerAlgorithmResult::MessageFromWorker {
-                message,
-                source,
-                scope_url,
-                script_url,
-                origin,
-            } => {
-                // <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
-                // Add a task that runs the following steps to destination’s client message queue:
-                // Note: we are in the task.
-                // Step 4.5.2: Let source be the result of getting the service worker object
-                // that represents contextObject’s relevant global object’s service worker in targetClient.
-                let global = self.global();
+        }
+    }
 
-                // Note: spec uses a MesssageEvent, so it's unclear what to do with source.
-                // Perhaps an ExtendableMessageEvent should be used instead.
-                // See https://github.com/w3c/ServiceWorker/issues/1823
-                let _source = global.get_serviceworker(cx, &script_url, &scope_url, source);
+    /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+    ///
+    /// Dispatch a `message` event at this container for a message sent by
+    /// a service worker through `Client.postMessage`. Runs in the task
+    /// queued on the destination client's event loop, in the destination
+    /// client's realm.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_message_from_worker(
+        &self,
+        cx: &mut JSContext,
+        message: StructuredSerializedData,
+        source: ServiceWorkerId,
+        scope_url: ServoUrl,
+        script_url: ServoUrl,
+        origin: ImmutableOrigin,
+    ) {
+        // Step 4.5.2: Let source be the result of getting the service worker
+        // object that represents contextObject's relevant global object's
+        // service worker in targetClient.
+        let global = self.global();
+        let source = global.get_serviceworker(cx, &script_url, &scope_url, source);
 
-                // Step 4.5.4: Let messageClone be deserializeRecord.[[Deserialized]].
-                // Step 4.5.5: Let newPorts be a new frozen array consisting of all MessagePort objects
-                // in deserializeRecord.[[TransferredValues]], if any.
-                rooted!(&in(cx) let mut message_val = UndefinedValue());
-                if let Ok(ports) =
-                    structuredclone::read(cx, &global, message, message_val.handle_mut())
-                {
-                    // Step 4.5.6: Dispatch an event named message at destination, using MessageEvent, with its origin initialized to origin,
-                    // the source attribute initialized to source,
-                    // the data attribute initialized to messageClone, and the ports attribute initialized to newPorts.
-                    MessageEvent::dispatch_jsval(
-                        cx,
-                        self.upcast(),
-                        &global,
-                        message_val.handle(),
-                        Some(origin.ascii_serialization()),
-                        None,
-                        ports,
-                    );
-                } else {
-                    error!("Failed to deserialize message ports in message from service worker.");
-                }
-            },
+        // Step 4.5.4: Let messageClone be deserializeRecord.[[Deserialized]].
+        // Step 4.5.5: Let newPorts be a new frozen array consisting of all
+        // MessagePort objects in deserializeRecord.[[TransferredValues]], if any.
+        rooted!(&in(cx) let mut message_val = UndefinedValue());
+        if let Ok(ports) = structuredclone::read(cx, &global, message, message_val.handle_mut()) {
+            // Step 4.5.6: Dispatch an event named message at destination, using
+            // MessageEvent, with its origin initialized to origin (the
+            // destination client's origin), the source attribute initialized
+            // to source, the data attribute initialized to messageClone, and
+            // the ports attribute initialized to newPorts.
+            MessageEvent::dispatch_jsval_with_service_worker_source(
+                cx,
+                self.upcast(),
+                &global,
+                message_val.handle(),
+                origin.ascii_serialization().into(),
+                &source,
+                ports,
+            );
+        } else {
+            error!("Failed to deserialize message ports in message from service worker.");
         }
     }
 

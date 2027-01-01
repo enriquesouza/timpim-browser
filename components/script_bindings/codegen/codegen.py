@@ -4347,6 +4347,15 @@ class CGDefineProxyHandler(CGAbstractMethod):
         ):
             getOwnEnumerablePropertyKeys = "getOwnEnumerablePropertyKeys::<D>"
 
+        customCall = "None"
+        customIsCallable = "None"
+        if self.descriptor.operations["LegacyCaller"]:
+            # `HTMLAllCollection` has a `legacycaller` operation: its objects are
+            # callable (`[[Call]]`), but `JSCLASS_EMULATES_UNDEFINED` still makes
+            # `typeof` report "undefined" and `Boolean` return false (HTMLDDA).
+            customCall = "Some(call::<D>)"
+            customIsCallable = "Some(is_callable)"
+
         return CGGeneric(f"""
 init_proxy_handler_dom_class::<D>();
 
@@ -4366,7 +4375,7 @@ let traps = ProxyTraps {{
     has: None,
     get: Some(get::<D>),
     set: {customSet},
-    call: None,
+    call: {customCall},
     construct: None,
     hasOwn: Some(hasOwn::<D>),
     getOwnEnumerablePropertyKeys: Some({getOwnEnumerablePropertyKeys}),
@@ -4379,7 +4388,7 @@ let traps = ProxyTraps {{
     trace: Some({TRACE_HOOK_NAME}::<D>),
     finalize: Some({FINALIZE_HOOK_NAME}::<D>),
     objectMoved: None,
-    isCallable: None,
+    isCallable: {customIsCallable},
     isConstructor: None,
 }};
 
@@ -7619,6 +7628,71 @@ class CGDOMJSProxyHandler_className(CGAbstractExternMethod):
         return CGGeneric(self.getBody())
 
 
+class CGProxyLegacyCaller(CGPerSignatureCall):
+    """
+    Generates the body of the proxy `call` trap for an interface with a
+    `legacycaller` operation (e.g. HTMLAllCollection): converts the JS call
+    arguments as a normal WebIDL operation and writes the converted return
+    value into `args.rval()`.
+    """
+
+    def __init__(self, descriptor: Descriptor) -> None:
+        operation = descriptor.operations["LegacyCaller"]
+        assert isinstance(operation, IDLMethod)
+        assert len(operation.signatures()) == 1
+        returnType, arguments = operation.signatures()[0]
+        nativeName = MakeNativeName(descriptor.binaryNameFor("LegacyCaller", False))
+        CGPerSignatureCall.__init__(
+            self, returnType, [], arguments, nativeName, False, descriptor, operation
+        )
+
+
+class CGDOMJSProxyHandler_call(CGAbstractExternMethod):
+    """
+    Generates the `call` trap ([[Call]]) for proxy interfaces that have a
+    `legacycaller` operation (HTMLAllCollection). The `this` value is ignored;
+    the legacycaller operation is invoked on the unwrapped DOM object.
+    """
+
+    def __init__(self, descriptor: Descriptor) -> None:
+        args = [
+            Argument("*mut RawJSContext", "cx"),
+            Argument("RawHandleObject", "proxy"),
+            Argument("*const CallArgs", "args"),
+        ]
+        CGAbstractExternMethod.__init__(self, descriptor, "call", "bool", args, templateArgs=["D: DomTypes"])
+        self.descriptor = descriptor
+
+    def definition_body(self) -> CGThing:
+        return CGGeneric(f"""
+let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());
+let mut cx = CurrentRealm::assert(&mut cx);
+let cx = &mut cx;
+
+let proxy = Handle::from_raw(proxy);
+let args = &*args;
+let argc = args.argc_;
+let this = UnwrapProxy::<D>(proxy.into());
+let this = &*this;
+{CGProxyLegacyCaller(self.descriptor).define()}
+""")
+
+
+class CGDOMJSProxyHandler_isCallable(CGAbstractExternMethod):
+    """
+    Generates the `isCallable` trap for proxy interfaces that have a
+    `legacycaller` operation (HTMLAllCollection). Such objects are callable
+    even though `JSCLASS_EMULATES_UNDEFINED` makes `typeof` report "undefined".
+    """
+
+    def __init__(self, descriptor: Descriptor) -> None:
+        args = [Argument("*mut JSObject", "_obj")]
+        CGAbstractExternMethod.__init__(self, descriptor, "is_callable", "bool", args, doesNotPanic=True)
+
+    def definition_body(self) -> CGThing:
+        return CGGeneric("true")
+
+
 class CGAbstractClassHook(CGAbstractExternMethod):
     """
     Meant for implementing JSClass hooks, like Finalize or Trace. Does very raw
@@ -8156,6 +8230,10 @@ class CGDescriptor(CGThing):
                 cgThings.append(CGDOMJSProxyHandler_className(descriptor))
                 cgThings.append(CGDOMJSProxyHandler_get(descriptor))
                 cgThings.append(CGDOMJSProxyHandler_hasOwn(descriptor))
+
+                if descriptor.operations["LegacyCaller"]:
+                    cgThings.append(CGDOMJSProxyHandler_call(descriptor))
+                    cgThings.append(CGDOMJSProxyHandler_isCallable(descriptor))
 
                 if (
                     descriptor.isMaybeCrossOriginObject()

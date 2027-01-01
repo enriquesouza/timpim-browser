@@ -77,6 +77,15 @@ class BuildType:
     def is_prod(self) -> bool:
         return self.is_custom() and (self.profile in ["production", "production-stripped"])
 
+    def is_shipping(self) -> bool:
+        """Whether this build type is a binary that is shipped to users.
+
+        The release and production profiles and the `timpim` profile the app is
+        packaged with are shipped. Development, CI profiles (`checked-release`,
+        `coverage`, ...) and direct cargo commands (no build type) are not.
+        """
+        return self.is_release() or self.is_prod() or (self.is_custom() and self.profile == "timpim")
+
     def is_custom(self) -> bool:
         return self.kind == BuildType.Kind.CUSTOM
 
@@ -811,7 +820,9 @@ class CommandBase(object):
                 features.append("js_backtrace")
             # Builds that are shipped leave out the conformance check of the
             # storage SQL implementation, which is only for development and CI.
-            if build_type is None or not build_type.is_prod():
+            # The check pulls in vedro-sql/vedro-sqlite (and with them SQLite),
+            # so release and the shipped `timpim` profile must not enable it.
+            if build_type is None or not build_type.is_shipping():
                 features.append("storage-sql-conformance")
 
         if features:

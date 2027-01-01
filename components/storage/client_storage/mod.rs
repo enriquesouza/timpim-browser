@@ -39,7 +39,7 @@ use storage_traits::client_storage::connection::{
 use storage_traits::client_storage::{
     ClientStorageThreadHandle, ClientStorageThreadMessage, StorageKey, StorageProxyMap, StorageType,
 };
-use vedro::{ClientStorageError, RegistryEngine, Shed, SqliteEngine};
+use vedro::{ClientStorageError, RedbEngine, RegistryEngine, Shed};
 
 use self::connection::ClientStorageConnection;
 use self::origin::OriginState;
@@ -65,9 +65,9 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
         thread::Builder::new()
             .name("ClientStorageThread".to_owned())
             .spawn(move || {
-                let engine = SqliteEngine::new(storage_directory.clone()).unwrap_or_else(|error| {
+                let engine = RedbEngine::new(storage_directory.clone()).unwrap_or_else(|error| {
                     warn!("Failed to initialize ClientStorage engine into storage dir: {error:?}");
-                    SqliteEngine::memory(storage_directory).unwrap()
+                    RedbEngine::memory(storage_directory).unwrap()
                 });
                 ClientStorageThread::new(sender_clone, generic_receiver, engine).start();
             })
@@ -166,7 +166,7 @@ where
         }
     }
 
-    pub fn start(&mut self) {
+    pub fn start(mut self) {
         loop {
             let message = match self.next_event() {
                 Event::Control(Some(message)) => message,
@@ -239,6 +239,10 @@ where
                     client,
                 } => self.add_client_storage_connection(storage_key, client),
                 ClientStorageThreadMessage::Exit(sender) => {
+                    // Release the registry (and the exclusive lock of its database file)
+                    // before acknowledging, so that a storage thread started on the same
+                    // directory right after the exit can open it.
+                    drop(self);
                     let _ = sender.send(());
                     break;
                 },
@@ -317,7 +321,7 @@ mod tests {
     use servo_url::ServoUrl;
     use storage_traits::client_storage::StorageKey;
     use storage_traits::client_storage::connection::ClientStorageConnection;
-    use vedro::SqliteEngine;
+    use vedro::RedbEngine;
 
     use super::{
         ClientStorageThread, ClientStorageThreadFactory, ClientStorageThreadHandle,
@@ -335,7 +339,7 @@ mod tests {
     fn test_origin_state_lives_as_long_as_its_connections() {
         let storage_directory = DataDirectory::temporary_with_fallback(None);
         let (sender, receiver) = generic_channel::channel().unwrap();
-        let engine = SqliteEngine::memory(storage_directory.path().to_owned()).unwrap();
+        let engine = RedbEngine::memory(storage_directory.path().to_owned()).unwrap();
         let mut thread = ClientStorageThread::new(sender, receiver, engine);
 
         let mut connect = |url: &str| {
@@ -354,7 +358,7 @@ mod tests {
         assert_eq!(thread.origins.len(), 2);
         drop(example);
 
-        let disconnect = |thread: &mut ClientStorageThread<SqliteEngine>,
+        let disconnect = |thread: &mut ClientStorageThread<RedbEngine>,
                           connection: ClientStorageConnection| {
             drop(connection);
             let Event::Connection(ConnectionEvent::Destroyed(id, DestroyReason::ClientGone)) =
@@ -387,7 +391,7 @@ mod tests {
     fn test_closed_connection_is_released_before_it_is_dropped() {
         let storage_directory = DataDirectory::temporary_with_fallback(None);
         let (sender, receiver) = generic_channel::channel().unwrap();
-        let engine = SqliteEngine::memory(storage_directory.path().to_owned()).unwrap();
+        let engine = RedbEngine::memory(storage_directory.path().to_owned()).unwrap();
         let mut thread = ClientStorageThread::new(sender, receiver, engine);
 
         let (connection, client) = ClientStorageConnection::new().unwrap();

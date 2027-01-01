@@ -94,6 +94,7 @@ impl Clients {
                 info.url,
                 frame_type,
                 self.worker_id,
+                info.pipeline_id,
                 info.id.into(),
                 ClientType::Worker,
             ),
@@ -104,6 +105,7 @@ impl Clients {
                 info.url,
                 frame_type,
                 self.worker_id,
+                info.pipeline_id,
                 info.id.into(),
             )),
         }
@@ -387,6 +389,7 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
                             opened.url,
                             FrameType::Top_level,
                             worker_id,
+                            opened.pipeline_id,
                             format!("{}", opened.pipeline_id).into(),
                         );
                         promise.resolve_native(cx, &Some(window_client));

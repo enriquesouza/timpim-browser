@@ -550,14 +550,20 @@ impl RunningAppState {
     }
 
     fn password_vault_exists() -> bool {
-        Self::password_vault_path().is_some_and(|path| path.exists())
+        Self::password_vault_path().is_some_and(|path| {
+            // A user upgrading from the SQLite vault only has the legacy
+            // `password-vault.sqlite3` until the redb vault is migrated on
+            // first open; count it as an existing vault so listing/autofill
+            // open the vault and trigger the migration.
+            path.exists() || path.with_extension("sqlite3").exists()
+        })
     }
 
     fn password_vault_path() -> Option<std::path::PathBuf> {
         match std::env::var_os("TIMPIM_PASSWORD_VAULT_PATH") {
             Some(path) => Some(std::path::PathBuf::from(path)),
             None => crate::prefs::default_config_directory()
-                .map(|dir| dir.join("password-vault.sqlite3")),
+                .map(|dir| dir.join("password-vault.redb")),
         }
     }
 

@@ -15,18 +15,25 @@
 //!
 //! * Progressive (non-fragmented) files only. Fragmented MP4
 //!   (`moof`/`traf`/`trun`, as used by MediaSource) keeps its samples
-//!   outside the `stbl` tables, so such tracks simply report zero
-//!   samples here and stay on the existing GStreamer path.
-//! * The whole input is buffered before parsing. `mp4parse` takes a
-//!   `Read` over the stream and a progressive file may carry `moov`
-//!   at the very end (our own example file does), so incremental
-//!   parsing is impossible in the general case. The intended feed is
-//!   "accumulate `Player::push_data` chunks, parse at end of stream",
-//!   mirroring how `decodeAudioData` uses Symphonia.
+//!   outside the `stbl` tables, so such files are rejected as
+//!   unsupported and stay on the existing GStreamer path.
+//! * Incremental "faststart" parsing. When `moov` precedes `mdat`
+//!   (the layout a progressive player needs: sample tables are known
+//!   before any media byte), `push`/`try_parse` parse the `moov` as
+//!   soon as its top-level box is fully buffered, and
+//!   [`Mp4Demuxer::next_sample_state`] reports
+//!   [`NextSample::WaitingForData`] until each sample's byte range
+//!   has arrived. A file with `moov` at the end still works through
+//!   [`Mp4Demuxer::finish`] once the whole input has been pushed.
 //! * Sample bytes are returned as stored (e.g. length-prefixed
-//!   AVCC/HVCC). Annex-B conversion and codec config records are the
-//!   future decoder consumer's job; the parsed [`mp4parse::Track`]
-//!   tables stay reachable through [`Mp4Demuxer::context`] for that.
+//!   AVCC/HVCC). Annex-B conversion and parameter-set splitting stay
+//!   the decoder consumer's job; the codec setup records are exposed
+//!   on [`TrackInfo::codec_config`] — [`TrackCodecConfig::Avc`] holds
+//!   the complete `AVCDecoderConfigurationRecord` from `avcC` (ready
+//!   for `CMVideoFormatDescriptionCreateFromH264ParameterSets`) and
+//!   [`TrackCodecConfig::Aac`] the `AudioSpecificConfig` from `esds`.
+//!   The parsed [`mp4parse::Track`] tables stay reachable through
+//!   [`Mp4Demuxer::context`] for anything else.
 //! * Edit lists are not applied to timestamps. The first edit's
 //!   `media_time` is exposed on [`TrackInfo`] so the consumer can
 //!   shift presentation timestamps; applying it here without a
@@ -45,16 +52,43 @@ use std::time::Duration;
 
 use servo_media_player::metadata::Metadata;
 
-/// Upper bound on samples per track. Real files stay far below this;
-/// the bound exists so a hostile `stts` table cannot make us
-/// pre-allocate unbounded sample vectors.
-const MAX_SAMPLES_PER_TRACK: usize = 10_000_000;
+/// Minimum number of samples a file may expand to no matter how few
+/// bytes have been buffered: a tiny but legitimate MP4 has a compact
+/// `moov` and only a handful of samples.
+const MIN_SAMPLE_BUDGET: usize = 4096;
+/// Hard ceiling on samples expanded across all tracks of one file.
+/// [`SampleInfo`] is 40 bytes, so this bounds the demuxer's largest
+/// allocation to ~40 MB even for a huge legitimate file; the Rust
+/// player only feeds the demuxer progressively streamed files well
+/// under that size anyway.
+const MAX_SAMPLE_BUDGET: usize = 1_000_000;
+/// Samples allowed per buffered byte.
+///
+/// A per-sample `stsz` table costs 4 bytes per sample inside `moov`, so
+/// any track carrying one stays below a quarter of this budget. The
+/// only way a tiny `moov` could claim millions of samples is a huge
+/// `stts` run count or a uniform `stsz` plus a huge `stsc`
+/// `samples_per_chunk`; tying the budget to the bytes actually
+/// buffered keeps that expansion proportional to what was received (a
+/// ~200-byte `moov` can claim at most [`MIN_SAMPLE_BUDGET`] samples),
+/// while giving compact uniform-size tables headroom.
+const SAMPLES_PER_BUFFERED_BYTE: usize = 4;
+
+/// How many samples (summed over every track) one file may expand to,
+/// given how many bytes of that file are buffered/parsed so far.
+fn sample_budget(buffered: usize) -> usize {
+    buffered
+        .saturating_mul(SAMPLES_PER_BUFFERED_BYTE)
+        .max(MIN_SAMPLE_BUDGET)
+        .min(MAX_SAMPLE_BUDGET)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DemuxError {
     /// `mp4parse` rejected the input (not ISOBMFF, truncated, ...).
     Parse(String),
-    /// A sample/metadata accessor was called before [`Mp4Demuxer::finish`].
+    /// A sample/metadata accessor was called before the `moov` was
+    /// parsed (see [`Mp4Demuxer::try_parse`] / [`Mp4Demuxer::finish`]).
     NotParsed,
     /// The sample tables are internally inconsistent.
     Malformed(&'static str),
@@ -87,6 +121,43 @@ pub enum TrackKind {
     Other,
 }
 
+/// Decoder configuration records extracted from a track's sample
+/// entry, in the shape the Rust decoder backends consume.
+///
+/// * [`Avc`]: the `avcC` payload — the complete
+///   `AVCDecoderConfigurationRecord` (version, profile, compatibility,
+///   level, `lengthSizeMinusOne`, length-prefixed SPS list and
+///   length-prefixed PPS list). `lengthSizeMinusOne` tells the
+///   consumer how the NAL units inside each sample are length-prefixed
+///   (normally `3` → 4-byte lengths, i.e. AVCC). This is exactly the
+///   record `CMVideoFormatDescriptionCreateFromH264ParameterSets`
+///   wants, split into its parameter-set array.
+/// * [`Aac`]: the `AudioSpecificConfig` bytes from the `esds`
+///   `DecoderSpecificInfo` (raw ASC, ready for Symphonia's
+///   `DecoderParameters`/`AudioSpecificConfig`), plus the sample rate
+///   in Hz and the channel count decoded from that same
+///   configuration.
+/// * `Other`: a codec this demuxer does not extract a config for
+///   (MP3, Opus, FLAC, VP8/9, AV1, ...); no Rust decoder is expected
+///   to handle it.
+///
+/// [`Avc`]: TrackCodecConfig::Avc
+/// [`Aac`]: TrackCodecConfig::Aac
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackCodecConfig {
+    Avc {
+        avcc: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    Aac {
+        decoder_specific_config: Vec<u8>,
+        sample_rate: u32,
+        channels: u16,
+    },
+    Other,
+}
+
 /// Static per-track facts, derived once at parse time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackInfo {
@@ -96,7 +167,8 @@ pub struct TrackInfo {
     pub track_id: Option<u32>,
     pub kind: TrackKind,
     /// Codec as reported by `mp4parse` for the first sample entry
-    /// (its `CodecType` debug name), or `"unknown"`.
+    /// (its `CodecType` debug name, e.g. `"H264"`, `"AAC"`), or
+    /// `"unknown"`.
     pub codec: String,
     /// Media timescale (units per second) from `mdhd`; 0 when absent.
     pub timescale: u64,
@@ -110,6 +182,12 @@ pub struct TrackInfo {
     pub width: u32,
     pub height: u32,
     pub sample_count: usize,
+    /// Decoder setup record for the first sample description: `Some`
+    /// with [`TrackCodecConfig::Avc`] / [`TrackCodecConfig::Aac`] when
+    /// the track carries a usable H.264 / AAC config,
+    /// [`TrackCodecConfig::Other`] for a known sample entry of another
+    /// codec, and `None` when there is no sample description at all.
+    pub codec_config: Option<TrackCodecConfig>,
 }
 
 /// One sample's location and timing within the buffered file.
@@ -135,6 +213,23 @@ pub struct SampleInfo {
 pub struct Sample<'a> {
     pub info: SampleInfo,
     pub data: &'a [u8],
+}
+
+/// Result of asking a track for its next sample, distinguishing "the
+/// track ended" from "the sample's bytes have not been pushed yet".
+///
+/// Returned by [`Mp4Demuxer::next_sample_state`].
+#[derive(Clone, Copy, Debug)]
+pub enum NextSample<'a> {
+    /// The next sample in decode order; the track cursor has advanced
+    /// past it.
+    Sample(Sample<'a>),
+    /// The next sample's byte range is not fully buffered yet; the
+    /// cursor does not move, so the same sample is returned once more
+    /// bytes have been pushed.
+    WaitingForData,
+    /// Every sample of the track has been returned.
+    End,
 }
 
 /// Whether `data` starts with an ISOBMFF `ftyp` box.
@@ -169,6 +264,130 @@ fn has_top_level_box(data: &[u8], kind: &[u8; 4]) -> bool {
     false
 }
 
+/// Length of a leading `ftyp` box when it sits at offset 0 and ends at
+/// or before `limit`; 0 when the buffer does not start with a complete
+/// `ftyp` box.
+fn leading_ftyp_len(data: &[u8], limit: usize) -> usize {
+    if limit < 8 || data.len() < 8 || &data[4..8] != b"ftyp" {
+        return 0;
+    }
+    let size32 = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    let (size, header) = match size32 {
+        1 if limit >= 16 && data.len() >= 16 => {
+            (u64::from_be_bytes(data[8..16].try_into().unwrap()), 16u64)
+        },
+        1 => return 0,
+        size => (u64::from(size), 8u64),
+    };
+    if size >= header && size <= limit as u64 {
+        size as usize
+    } else {
+        0
+    }
+}
+
+/// Walk the top-level boxes of `data` looking for a `moov` box whose
+/// complete payload is already buffered. Returns the `(start, end)`
+/// byte offsets of the box (header included), or `None` while the
+/// `moov` has not arrived in full — including the case where the
+/// buffer still ends inside an earlier box (e.g. `mdat`), because the
+/// walk cannot know what lies past it yet.
+///
+/// A top-level box with size 0 means "until end of file", so nothing
+/// after it can be located before the whole file has arrived.
+fn find_complete_moov(data: &[u8]) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    while data.len().saturating_sub(offset) >= 8 {
+        let size32 = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap());
+        let kind = &data[offset + 4..offset + 8];
+        let (size, header) = match size32 {
+            1 => {
+                if data.len() - offset < 16 {
+                    return None;
+                }
+                (
+                    u64::from_be_bytes(data[offset + 8..offset + 16].try_into().unwrap()),
+                    16u64,
+                )
+            },
+            // "Extends to end of file": no later top-level box can be
+            // located by walking headers.
+            0 => return None,
+            size => (u64::from(size), 8u64),
+        };
+        if size < header {
+            return None;
+        }
+        let end = (offset as u64).checked_add(size)?;
+        if end > data.len() as u64 {
+            // This box (possibly the `moov` itself) is not buffered in
+            // full yet; wait for more bytes.
+            return None;
+        }
+        let end = end as usize;
+        if kind == b"moov" {
+            return Some((offset, end));
+        }
+        offset = end;
+    }
+    None
+}
+
+/// Parse `moov` (plus the leading `ftyp`, when present) out of `data`.
+///
+/// Only those box bytes are fed to `mp4parse`, never an `mdat` payload
+/// that happens to sit before `moov`: chunk offsets in `stco`/`co64`
+/// are absolute file offsets, so the sample tables come out identical
+/// whether or not the media data is in the reader.
+fn parse_moov_prefix(
+    data: &[u8],
+    moov_start: usize,
+    moov_end: usize,
+) -> Result<mp4parse::MediaContext> {
+    let ftyp_len = leading_ftyp_len(data, moov_start);
+    let mut prefix = Vec::with_capacity(ftyp_len + (moov_end - moov_start));
+    prefix.extend_from_slice(&data[..ftyp_len]);
+    prefix.extend_from_slice(&data[moov_start..moov_end]);
+    let mut cursor = Cursor::new(prefix.as_slice());
+    mp4parse::read_mp4(&mut cursor).map_err(|e| DemuxError::Parse(format!("{e:?}")))
+}
+
+/// Turn a parsed `MediaContext` into the tracked tables, rejecting what
+/// this demuxer does not support. `buffered` is how many bytes of the
+/// file the caller has handed us so far; it caps how many samples the
+/// tables may expand to (see [`sample_budget`]).
+fn build_parsed(context: mp4parse::MediaContext, buffered: usize) -> Result<Parsed> {
+    if !context.psshs.is_empty() {
+        return Err(DemuxError::Unsupported("encrypted content (pssh present)"));
+    }
+    if context.tracks.is_empty() {
+        return Err(DemuxError::Malformed("no tracks found"));
+    }
+    let mut budget = sample_budget(buffered);
+    let mut infos = Vec::with_capacity(context.tracks.len());
+    let mut samples = Vec::with_capacity(context.tracks.len());
+    let mut total_samples: usize = 0;
+    for (index, track) in context.tracks.iter().enumerate() {
+        let track_samples = build_samples(track, budget)?;
+        budget = budget.saturating_sub(track_samples.len());
+        total_samples += track_samples.len();
+        infos.push(build_track_info(index, track, track_samples.len()));
+        samples.push(track_samples);
+    }
+    if total_samples == 0 {
+        return Err(DemuxError::Unsupported(
+            "no samples in any track (fragmented or empty file)",
+        ));
+    }
+    let cursors = vec![0; infos.len()];
+    Ok(Parsed {
+        context,
+        infos,
+        samples,
+        cursors,
+    })
+}
+
 struct Parsed {
     context: mp4parse::MediaContext,
     infos: Vec<TrackInfo>,
@@ -177,9 +396,17 @@ struct Parsed {
 }
 
 /// An accumulating MP4 demuxer: push bytes as they arrive (the shape
-/// of `servo_media_player::Player::push_data`), then [`finish`] to
-/// parse and start pulling samples.
+/// of `servo_media_player::Player::push_data`), then pull samples.
 ///
+/// For "faststart" files (`moov` before `mdat`) the `moov` is parsed as
+/// soon as its bytes are buffered — [`is_ready`] becomes true and the
+/// track tables are usable — and feeding more chunks lets
+/// [`next_sample_state`] return samples as their byte ranges arrive.
+/// For files with `moov` at the end, call [`finish`] once the whole
+/// file has been pushed.
+///
+/// [`is_ready`]: Mp4Demuxer::is_ready
+/// [`next_sample_state`]: Mp4Demuxer::next_sample_state
 /// [`finish`]: Mp4Demuxer::finish
 #[derive(Default)]
 pub struct Mp4Demuxer {
@@ -200,13 +427,22 @@ impl Mp4Demuxer {
         Ok(demuxer)
     }
 
-    /// Append the next chunk of the file. Pushing after [`finish`]
-    /// discards the parse; call `finish` again before reading samples.
+    /// Append the next chunk of the file.
     ///
-    /// [`finish`]: Mp4Demuxer::finish
+    /// Parsing is attempted whenever the `moov` box might now be
+    /// complete, so a faststart file becomes ready without an explicit
+    /// call. Errors are not lost: they are surfaced again by the next
+    /// [`try_parse`] or [`finish`] call (`push` has no error channel).
+    /// A parse that already succeeded is kept — pushing more bytes
+    /// after [`is_ready`] only grows the buffer.
+    ///
+    /// [`try_parse`]: Mp4Demuxer::try_parse
+    /// [`is_ready`]: Mp4Demuxer::is_ready
     pub fn push(&mut self, data: &[u8]) {
         self.buffer.extend_from_slice(data);
-        self.parsed = None;
+        if self.parsed.is_none() {
+            let _ = self.try_parse();
+        }
     }
 
     /// How many bytes have been pushed so far.
@@ -214,9 +450,45 @@ impl Mp4Demuxer {
         self.buffer.len()
     }
 
-    /// Parse everything pushed so far. Because `moov` may sit at the
-    /// end of a progressive file, this is only expected to succeed
-    /// once the caller has the whole file (end of stream).
+    /// Whether the `moov` box has been parsed: [`tracks`],
+    /// [`metadata`], [`context`] and the sample accessors are usable.
+    ///
+    /// [`tracks`]: Mp4Demuxer::tracks
+    /// [`metadata`]: Mp4Demuxer::metadata
+    /// [`context`]: Mp4Demuxer::context
+    pub fn is_ready(&self) -> bool {
+        self.parsed.is_some()
+    }
+
+    /// Try to parse the `moov` box out of the bytes pushed so far.
+    ///
+    /// * `Ok(true)` — the top-level `moov` box is complete and its
+    ///   track tables have been parsed (incremental "faststart"
+    ///   parsing: the `mdat` does not need to have arrived). Calling
+    ///   this again while ready is a cheap no-op returning `Ok(true)`.
+    /// * `Ok(false)` — more bytes are still needed to complete the
+    ///   `moov` box (nothing is committed; call again after `push`).
+    /// * `Err(_)` — a real parse/malformed/unsupported error, including
+    ///   sample tables claiming more samples than the buffered bytes
+    ///   allow (see [`sample_budget`]).
+    pub fn try_parse(&mut self) -> Result<bool> {
+        if self.parsed.is_some() {
+            return Ok(true);
+        }
+        let Some((moov_start, moov_end)) = find_complete_moov(&self.buffer) else {
+            return Ok(false);
+        };
+        let context = parse_moov_prefix(&self.buffer, moov_start, moov_end)?;
+        self.parsed = Some(build_parsed(context, self.buffer.len())?);
+        Ok(true)
+    }
+
+    /// Parse everything pushed so far. For "faststart" files this is
+    /// equivalent to [`try_parse`]; for files with `moov` at the end
+    /// the whole file must have been pushed first (as before).
+    /// Fragmented input (`moof` present) is rejected as unsupported.
+    ///
+    /// [`try_parse`]: Mp4Demuxer::try_parse
     pub fn finish(&mut self) -> Result<()> {
         // Fragmented files carry their samples in `moof` segments,
         // not in the `stbl` tables this demuxer expands; mp4parse
@@ -227,46 +499,24 @@ impl Mp4Demuxer {
                 "fragmented MP4 (moof present)",
             ));
         }
+        if self.try_parse()? {
+            return Ok(());
+        }
+        // The top-level walk did not find a complete `moov` (truncated
+        // input, or a box layout the walker cannot follow). Feed the
+        // whole buffer to mp4parse as before so it can report what is
+        // actually missing.
         let mut cursor = Cursor::new(self.buffer.as_slice());
         let context =
             mp4parse::read_mp4(&mut cursor).map_err(|e| DemuxError::Parse(format!("{e:?}")))?;
-        if !context.psshs.is_empty() {
-            return Err(DemuxError::Unsupported("encrypted content (pssh present)"));
-        }
-        if context.tracks.is_empty() {
-            return Err(DemuxError::Malformed("no tracks found"));
-        }
-        let mut infos = Vec::with_capacity(context.tracks.len());
-        let mut samples = Vec::with_capacity(context.tracks.len());
-        let mut total_samples: usize = 0;
-        for (index, track) in context.tracks.iter().enumerate() {
-            let track_samples = build_samples(track)?;
-            total_samples += track_samples.len();
-            if total_samples > MAX_SAMPLES_PER_TRACK {
-                return Err(DemuxError::Unsupported(
-                    "file has too many samples across all tracks",
-                ));
-            }
-            infos.push(build_track_info(index, track, track_samples.len()));
-            samples.push(track_samples);
-        }
-        if total_samples == 0 {
-            return Err(DemuxError::Unsupported(
-                "no samples in any track (fragmented or empty file)",
-            ));
-        }
-        let cursors = vec![0; infos.len()];
-        self.parsed = Some(Parsed {
-            context,
-            infos,
-            samples,
-            cursors,
-        });
+        self.parsed = Some(build_parsed(context, self.buffer.len())?);
         Ok(())
     }
 
-    /// The raw `mp4parse` result, for consumers that need codec
-    /// config records out of the sample descriptions.
+    /// The raw `mp4parse` result, for consumers that need anything
+    /// beyond [`TrackInfo`]; available once [`is_ready`] is true.
+    ///
+    /// [`is_ready`]: Mp4Demuxer::is_ready
     pub fn context(&self) -> Option<&mp4parse::MediaContext> {
         self.parsed.as_ref().map(|parsed| &parsed.context)
     }
@@ -332,6 +582,13 @@ impl Mp4Demuxer {
     }
 
     /// The `index`-th sample of a track, without moving its cursor.
+    ///
+    /// Unlike [`next_sample_state`], this does not wait for more data:
+    /// a sample whose bytes have not been pushed yet is
+    /// [`DemuxError::Malformed`] ("sample lies outside the buffered
+    /// data"), exactly as before incremental parsing existed.
+    ///
+    /// [`next_sample_state`]: Mp4Demuxer::next_sample_state
     pub fn sample_at(&self, track: usize, index: usize) -> Result<Option<Sample<'_>>> {
         let parsed = self.parsed()?;
         let samples = parsed
@@ -344,9 +601,18 @@ impl Mp4Demuxer {
         }
     }
 
-    /// The next sample of a track in decode order, advancing its
-    /// cursor. `Ok(None)` means the track is exhausted.
-    pub fn next_sample(&mut self, track: usize) -> Result<Option<Sample<'_>>> {
+    /// The next sample of a track in decode order, reporting whether
+    /// its bytes have arrived yet:
+    ///
+    /// * [`NextSample::Sample`] — the sample is buffered; the track
+    ///   cursor has advanced past it.
+    /// * [`NextSample::WaitingForData`] — the sample's byte range
+    ///   (`offset + size`) is not fully buffered yet; the cursor does
+    ///   not move, so calling this again after more `push`es returns
+    ///   the same sample.
+    /// * [`NextSample::End`] — the track has no more samples.
+    pub fn next_sample_state(&mut self, track: usize) -> Result<NextSample<'_>> {
+        let buffered_len = self.buffer.len() as u64;
         let info = {
             let parsed = self.parsed.as_mut().ok_or(DemuxError::NotParsed)?;
             let cursor = parsed
@@ -356,13 +622,33 @@ impl Mp4Demuxer {
             let samples = &parsed.samples[track];
             match samples.get(*cursor) {
                 Some(info) => {
+                    let end = info
+                        .offset
+                        .checked_add(u64::from(info.size))
+                        .ok_or(DemuxError::Malformed("sample range overflows"))?;
+                    if end > buffered_len {
+                        return Ok(NextSample::WaitingForData);
+                    }
                     *cursor += 1;
                     *info
                 },
-                None => return Ok(None),
+                None => return Ok(NextSample::End),
             }
         };
-        Ok(Some(self.sample_data(info)?))
+        Ok(NextSample::Sample(self.sample_data(info)?))
+    }
+
+    /// The next sample of a track in decode order, advancing its
+    /// cursor. `Ok(None)` means the track is exhausted *or* the next
+    /// sample's bytes have not been pushed yet — use
+    /// [`next_sample_state`] when the difference matters.
+    ///
+    /// [`next_sample_state`]: Mp4Demuxer::next_sample_state
+    pub fn next_sample(&mut self, track: usize) -> Result<Option<Sample<'_>>> {
+        match self.next_sample_state(track)? {
+            NextSample::Sample(sample) => Ok(Some(sample)),
+            NextSample::WaitingForData | NextSample::End => Ok(None),
+        }
     }
 
     /// Reset a track's [`next_sample`] cursor to `index` (clamped to
@@ -413,7 +699,7 @@ fn scaled_duration(units: u64, timescale: u64) -> Option<Duration> {
         return None;
     }
     let nanos = u128::from(units) * 1_000_000_000 / u128::from(timescale);
-    Some(Duration::from_nanos(nanos as u64))
+    u64::try_from(nanos).ok().map(Duration::from_nanos)
 }
 
 fn build_track_info(index: usize, track: &mp4parse::Track, sample_count: usize) -> TrackInfo {
@@ -425,34 +711,35 @@ fn build_track_info(index: usize, track: &mp4parse::Track, sample_count: usize) 
     let timescale = track.timescale.map(|scale| scale.0).unwrap_or(0);
     let duration = track
         .duration
+        // `mp4parse` only maps the all-ones "unknown" `mdhd` duration to
+        // `None`; a literal `mdhd` duration of 0 (common in files whose
+        // muxer left it unset) would otherwise win over the `stts`
+        // fallback and report a zero-length track.
+        .filter(|duration| duration.0 != 0)
         .and_then(|duration| scaled_duration(duration.0, timescale))
         .or_else(|| {
             track.stts.as_ref().and_then(|stts| {
-                let units: u64 = stts
-                    .samples
-                    .iter()
-                    .map(|s| u64::from(s.sample_count) * u64::from(s.sample_delta))
-                    .sum();
+                let units = stts.samples.iter().try_fold(0u64, |sum, sample| {
+                    sum.checked_add(u64::from(sample.sample_count) * u64::from(sample.sample_delta))
+                })?;
                 scaled_duration(units, timescale)
             })
         });
     let (mut codec, mut width, mut height) = ("unknown".to_owned(), 0, 0);
-    if let Some(entry) = track
+    let description = track
         .stsd
         .as_ref()
-        .and_then(|stsd| stsd.descriptions.iter().next())
-    {
-        match entry {
-            mp4parse::SampleEntry::Audio(audio) => {
-                codec = format!("{:?}", audio.codec_type);
-            },
-            mp4parse::SampleEntry::Video(video) => {
-                codec = format!("{:?}", video.codec_type);
-                width = u32::from(video.width);
-                height = u32::from(video.height);
-            },
-            mp4parse::SampleEntry::Unknown => {},
-        }
+        .and_then(|stsd| stsd.descriptions.iter().next());
+    match description {
+        Some(mp4parse::SampleEntry::Audio(audio)) => {
+            codec = format!("{:?}", audio.codec_type);
+        },
+        Some(mp4parse::SampleEntry::Video(video)) => {
+            codec = format!("{:?}", video.codec_type);
+            width = u32::from(video.width);
+            height = u32::from(video.height);
+        },
+        Some(mp4parse::SampleEntry::Unknown) | None => {},
     }
     if width == 0 {
         if let Some(tkhd) = &track.tkhd {
@@ -462,6 +749,11 @@ fn build_track_info(index: usize, track: &mp4parse::Track, sample_count: usize) 
             height = tkhd.height >> 16;
         }
     }
+    let codec_config = match description {
+        Some(mp4parse::SampleEntry::Audio(audio)) => Some(audio_codec_config(audio)),
+        Some(mp4parse::SampleEntry::Video(video)) => Some(video_codec_config(video, width, height)),
+        Some(mp4parse::SampleEntry::Unknown) | None => None,
+    };
     TrackInfo {
         index,
         track_id: track.track_id,
@@ -473,74 +765,91 @@ fn build_track_info(index: usize, track: &mp4parse::Track, sample_count: usize) 
         width,
         height,
         sample_count,
+        codec_config,
     }
 }
 
-/// Expand a track's `stbl` tables into per-sample locations/times.
+/// Decoder configuration for a video sample entry.
 ///
-/// Tracks whose samples live outside `stbl` (fragmented files) or
-/// that are missing a table are `Unsupported`, not empty: an empty
-/// success would be indistinguishable from a legitimately empty
-/// track, and the caller must fall back to another demuxer for the
-/// file instead of treating it as fully demuxed.
-fn build_samples(track: &mp4parse::Track) -> Result<Vec<SampleInfo>> {
-    let (Some(stts), Some(stsc), Some(stsz), Some(stco)) =
-        (&track.stts, &track.stsc, &track.stsz, &track.stco)
-    else {
-        return Err(DemuxError::Unsupported(
-            "track has no sample tables (fragmented file?)",
-        ));
-    };
+/// For AVC (H.264; sample entry `avc1`/`avc3`) the `avcC` payload that
+/// `mp4parse` exposes as `VideoCodecSpecific::AVCConfig` is already the
+/// complete `AVCDecoderConfigurationRecord`: version, profile,
+/// compatibility, level, `lengthSizeMinusOne`, length-prefixed SPS
+/// list and length-prefixed PPS list — exactly what
+/// `CMVideoFormatDescriptionCreateFromH264ParameterSets` consumes
+/// once the SPS/PPS are split out in order. It is passed through
+/// verbatim (it starts with `0x01`). Every other video codec, or an
+/// H.264 entry without an `avcC`, maps to `Other`.
+fn video_codec_config(
+    video: &mp4parse::VideoSampleEntry,
+    width: u32,
+    height: u32,
+) -> TrackCodecConfig {
+    if video.codec_type != mp4parse::CodecType::H264 {
+        return TrackCodecConfig::Other;
+    }
+    match &video.codec_specific {
+        mp4parse::VideoCodecSpecific::AVCConfig(avcc) if !avcc.is_empty() => {
+            TrackCodecConfig::Avc {
+                avcc: avcc.iter().copied().collect(),
+                width,
+                height,
+            }
+        },
+        _ => TrackCodecConfig::Other,
+    }
+}
 
-    // Decode timestamps and durations from the `stts` runs.
-    let total: u64 = stts.samples.iter().map(|s| u64::from(s.sample_count)).sum();
-    if total > MAX_SAMPLES_PER_TRACK as u64 {
-        return Err(DemuxError::Unsupported("track has too many samples"));
+/// Decoder configuration for an audio sample entry.
+///
+/// For AAC (`mp4a` with an `esds`) the `AudioSpecificConfig` bytes are
+/// the `DecoderSpecificInfo` payload `mp4parse` stores in
+/// `ES_Descriptor::decoder_specific_data`. Sample rate and channel
+/// count come from the same descriptor — authoritative over the
+/// `mp4a` sample entry header, which muxers sometimes fill in
+/// inconsistently — falling back to the sample entry when the
+/// descriptor omits them. (`mp4parse` maps the ASC frequency index
+/// through its standard-rate table, so standard rates are exact.)
+/// Every other audio codec, or AAC without a usable `esds`, maps to
+/// `Other`.
+fn audio_codec_config(audio: &mp4parse::AudioSampleEntry) -> TrackCodecConfig {
+    if audio.codec_type != mp4parse::CodecType::AAC {
+        return TrackCodecConfig::Other;
     }
-    let total = total as usize;
-    if total == 0 {
-        return Ok(Vec::new());
+    let mp4parse::AudioCodecSpecific::ES_Descriptor(esds) = &audio.codec_specific else {
+        return TrackCodecConfig::Other;
+    };
+    if esds.decoder_specific_data.is_empty() {
+        return TrackCodecConfig::Other;
     }
-    let mut times: Vec<(u64, u32)> = Vec::with_capacity(total);
-    let mut dts: u64 = 0;
-    for run in stts.samples.iter() {
-        for _ in 0..run.sample_count {
-            times.push((dts, run.sample_delta));
-            dts = dts
-                .checked_add(u64::from(run.sample_delta))
-                .ok_or(DemuxError::Malformed("decode timestamp overflows"))?;
+    let sample_rate = esds.audio_sample_rate.unwrap_or_else(|| {
+        if audio.samplerate.is_finite() && audio.samplerate > 0.0 {
+            audio.samplerate.round().min(f64::from(u32::MAX)) as u32
+        } else {
+            0
         }
+    });
+    let channels = esds
+        .audio_channel_count
+        .unwrap_or_else(|| audio.channelcount.min(u32::from(u16::MAX)) as u16);
+    TrackCodecConfig::Aac {
+        decoder_specific_config: esds.decoder_specific_data.iter().copied().collect(),
+        sample_rate,
+        channels,
     }
+}
 
-    // Sizes: either one uniform size or a per-sample table.
-    let sizes: Vec<u32> = if stsz.sample_size != 0 {
-        vec![stsz.sample_size; total]
-    } else {
-        stsz.sample_sizes.iter().copied().collect()
-    };
-    if sizes.len() != total {
-        return Err(DemuxError::Malformed(
-            "sample size table does not match time-to-sample table",
-        ));
-    }
-
-    // Byte offsets by walking chunks (`stco`) with the samples-per-
-    // chunk runs (`stsc`, first_chunk is 1-based). Tables are first
-    // copied into plain Vecs so this does not depend on how
-    // mp4parse's fallible Vec type exposes indexing.
-    let chunk_offsets: Vec<u64> = stco.offsets.iter().copied().collect();
-    let runs: Vec<(u32, u32)> = stsc
-        .samples
-        .iter()
-        .map(|s| (s.first_chunk, s.samples_per_chunk))
-        .collect();
+/// Verify that the `stsc`/`stco` tables describe at least the first
+/// `total` samples, without expanding anything. `runs` are the
+/// `(first_chunk, samples_per_chunk)` pairs in file order and
+/// `chunk_count` is the number of `stco`/`co64` entries.
+fn validate_chunk_tables(runs: &[(u32, u32)], chunk_count: usize, total: u64) -> Result<()> {
     if runs.first().is_some_and(|run| run.0 != 1) {
         return Err(DemuxError::Malformed(
             "first sample-to-chunk run does not start at chunk 1",
         ));
     }
-    let mut offsets: Vec<u64> = Vec::with_capacity(total);
-    for (run_index, &(first_chunk, per_chunk)) in runs.iter().enumerate() {
+    for (run_index, &(first_chunk, _)) in runs.iter().enumerate() {
         if run_index > 0 && first_chunk <= runs[run_index - 1].0 {
             return Err(DemuxError::Malformed(
                 "sample-to-chunk runs are not increasing",
@@ -551,88 +860,266 @@ fn build_samples(track: &mp4parse::Track) -> Result<Vec<SampleInfo>> {
                 "sample-to-chunk run starts at chunk 0",
             ));
         }
+    }
+    let chunk_count = chunk_count as u64;
+    let mut covered: u64 = 0;
+    for (run_index, &(first_chunk, per_chunk)) in runs.iter().enumerate() {
+        if covered >= total {
+            break;
+        }
         let next_first = runs
             .get(run_index + 1)
-            .map(|run| run.0)
-            .unwrap_or(chunk_offsets.len() as u32 + 1);
-        for chunk in first_chunk..next_first {
-            if offsets.len() >= total {
-                break;
-            }
-            let mut offset = *chunk_offsets
-                .get((chunk - 1) as usize)
-                .ok_or(DemuxError::Malformed("chunk offset out of range"))?;
-            for _ in 0..per_chunk {
-                if offsets.len() >= total {
-                    break;
-                }
-                offsets.push(offset);
-                offset = offset
-                    .checked_add(u64::from(sizes[offsets.len() - 1]))
-                    .ok_or(DemuxError::Malformed("sample offset overflows"))?;
-            }
+            .map(|run| u64::from(run.0))
+            .unwrap_or(chunk_count + 1);
+        let first_chunk = u64::from(first_chunk);
+        let per_chunk = u64::from(per_chunk);
+        // A run whose chunk range is empty (it starts past `stco`, or
+        // past the next run), or that packs zero samples per chunk,
+        // contributes no samples.
+        if next_first <= first_chunk || per_chunk == 0 {
+            continue;
         }
+        let chunks_in_run = next_first - first_chunk;
+        let samples_in_run = chunks_in_run
+            .checked_mul(per_chunk)
+            .ok_or(DemuxError::Malformed(
+                "sample-to-chunk runs cover too many samples",
+            ))?;
+        let needed = (total - covered).min(samples_in_run);
+        let needed_chunks = needed.div_ceil(per_chunk);
+        let last_chunk = first_chunk + needed_chunks - 1;
+        if last_chunk > chunk_count {
+            return Err(DemuxError::Malformed("chunk offset out of range"));
+        }
+        covered = covered.saturating_add(samples_in_run);
     }
-    if offsets.len() != total {
+    if covered < total {
         return Err(DemuxError::Malformed(
             "chunk tables do not cover every sample",
         ));
     }
+    Ok(())
+}
 
-    // Composition offsets (`ctts`) turn DTS into presentation time.
-    let mut composition: Vec<i64> = vec![0; total];
+/// Expand a track's `stbl` tables into per-sample locations/times.
+///
+/// Tracks whose samples live outside `stbl` (fragmented files) or
+/// that are missing a table are `Unsupported`, not empty: an empty
+/// success would be indistinguishable from a legitimately empty
+/// track, and the caller must fall back to another demuxer for the
+/// file instead of treating it as fully demuxed.
+///
+/// `budget` is how many samples all tracks of this file may expand to
+/// in total (derived from the bytes actually buffered, see
+/// [`sample_budget`]). Every table is validated against the sample
+/// count — and the sample count against the budget — *before* the
+/// output vector is allocated, and the samples are produced in a single
+/// pass without per-table intermediate vectors. A tiny hostile `moov`
+/// therefore cannot turn a handful of bytes into hundreds of megabytes
+/// of expansion.
+fn build_samples(track: &mp4parse::Track, budget: usize) -> Result<Vec<SampleInfo>> {
+    let (Some(stts), Some(stsc), Some(stsz), Some(stco)) =
+        (&track.stts, &track.stsc, &track.stsz, &track.stco)
+    else {
+        return Err(DemuxError::Unsupported(
+            "track has no sample tables (fragmented file?)",
+        ));
+    };
+
+    // Sample count from the `stts` run counts, checked before anything
+    // is allocated.
+    let total: u64 = stts
+        .samples
+        .iter()
+        .try_fold(0u64, |sum, run| {
+            sum.checked_add(u64::from(run.sample_count))
+        })
+        .ok_or(DemuxError::Unsupported("track has too many samples"))?;
+    if total > budget as u64 {
+        return Err(DemuxError::Unsupported("track has too many samples"));
+    }
+    let total = total as usize;
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+
+    // The size table must describe exactly `total` samples: a uniform
+    // `sample_size` covers all of them, otherwise the per-sample table
+    // must have one entry per sample. Validated before allocating.
+    let uniform_size = stsz.sample_size;
+    if uniform_size == 0 && stsz.sample_sizes.len() != total {
+        return Err(DemuxError::Malformed(
+            "sample size table does not match time-to-sample table",
+        ));
+    }
+
+    // The chunk tables are copied once (their size is bounded by the
+    // `moov` bytes mp4parse already parsed, never by an expanded
+    // count) and validated to cover `total` samples before allocation.
+    let chunk_offsets: Vec<u64> = stco.offsets.iter().copied().collect();
+    let runs: Vec<(u32, u32)> = stsc
+        .samples
+        .iter()
+        .map(|run| (run.first_chunk, run.samples_per_chunk))
+        .collect();
+    validate_chunk_tables(&runs, chunk_offsets.len(), total as u64)?;
+
+    // Composition offsets, when present, must cover every sample too;
+    // checked before allocating so a short or long `ctts` rejects
+    // cheaply.
     if let Some(ctts) = &track.ctts {
-        let ctts_total: u64 = ctts.samples.iter().map(|s| u64::from(s.sample_count)).sum();
+        let ctts_total = ctts
+            .samples
+            .iter()
+            .try_fold(0u64, |sum, run| {
+                sum.checked_add(u64::from(run.sample_count))
+            })
+            .ok_or(DemuxError::Malformed(
+                "composition offset table does not cover every sample",
+            ))?;
         if ctts_total != total as u64 {
             return Err(DemuxError::Malformed(
                 "composition offset table does not cover every sample",
             ));
         }
-        let mut index = 0;
-        for run in ctts.samples.iter() {
-            let offset = match run.time_offset {
-                mp4parse::TimeOffsetVersion::Version0(value) => i64::from(value),
-                mp4parse::TimeOffsetVersion::Version1(value) => i64::from(value),
-            };
-            for _ in 0..run.sample_count {
-                match composition.get_mut(index) {
-                    Some(slot) => *slot = offset,
-                    None => {
-                        return Err(DemuxError::Malformed(
-                            "composition offset table is longer than the sample table",
-                        ));
-                    },
-                }
-                index += 1;
-            }
-        }
     }
 
     // Sync samples (`stss`, 1-based and sorted); absent box = all sync.
-    let sync_samples: Option<Vec<u32>> = track
+    // Copying the box payload is bounded by the parsed `moov` bytes.
+    let has_sync_box = track.stss.is_some();
+    let sync_samples: Vec<u32> = track
         .stss
         .as_ref()
-        .map(|stss| stss.samples.iter().copied().collect());
+        .map(|stss| stss.samples.iter().copied().collect())
+        .unwrap_or_default();
 
-    let mut samples = Vec::with_capacity(total);
-    for (index, ((dts, duration), (&offset, &size))) in times
-        .iter()
-        .zip(offsets.iter().zip(sizes.iter()))
-        .enumerate()
-    {
-        let is_sync = match &sync_samples {
-            None => true,
-            Some(sync) => sync.binary_search(&(index as u32 + 1)).is_ok(),
+    // Single forward pass: the only allocation proportional to `total`
+    // is the result itself (40 bytes per `SampleInfo`).
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(total)
+        .map_err(|_| DemuxError::Unsupported("out of memory for sample table"))?;
+
+    let mut stts_runs = stts.samples.iter();
+    let mut stts_remaining: u32 = 0;
+    let mut stts_delta: u32 = 0;
+    let mut dts: u64 = 0;
+
+    let mut size_table = stsz.sample_sizes.iter().copied();
+
+    let mut ctts_runs = track.ctts.as_ref().map(|ctts| ctts.samples.iter());
+    let mut ctts_remaining: u32 = 0;
+    let mut ctts_offset: i64 = 0;
+
+    // Chunk walk state: `chunk_index` is the 1-based chunk whose samples
+    // are being emitted and `next_offset` the byte offset of the next
+    // sample within it (samples are stored back to back inside a chunk,
+    // so each starts right after the previous one ends).
+    let mut run_index = 0usize;
+    let mut chunk_index = 0usize;
+    let mut chunk_remaining: u32 = 0;
+    let mut next_offset: u64 = 0;
+    let chunk_count = chunk_offsets.len() as u64;
+
+    let mut sync_pos = 0usize;
+
+    for index in 0..total {
+        // Decode timestamp and duration from the `stts` runs.
+        while stts_remaining == 0 {
+            let run = stts_runs.next().ok_or(DemuxError::Malformed(
+                "time-to-sample table does not cover every sample",
+            ))?;
+            stts_remaining = run.sample_count;
+            stts_delta = run.sample_delta;
+        }
+        stts_remaining -= 1;
+        let sample_dts = dts;
+        dts = dts
+            .checked_add(u64::from(stts_delta))
+            .ok_or(DemuxError::Malformed("decode timestamp overflows"))?;
+
+        // Sample size: the uniform value or the next table entry.
+        let size = if uniform_size != 0 {
+            uniform_size
+        } else {
+            size_table.next().ok_or(DemuxError::Malformed(
+                "sample size table does not match time-to-sample table",
+            ))?
         };
+
+        // Composition offset from the `ctts` runs, if present.
+        let composition = match ctts_runs.as_mut() {
+            None => 0i64,
+            Some(runs) => {
+                while ctts_remaining == 0 {
+                    let run = runs.next().ok_or(DemuxError::Malformed(
+                        "composition offset table does not cover every sample",
+                    ))?;
+                    ctts_remaining = run.sample_count;
+                    ctts_offset = match run.time_offset {
+                        mp4parse::TimeOffsetVersion::Version0(value) => i64::from(value),
+                        mp4parse::TimeOffsetVersion::Version1(value) => i64::from(value),
+                    };
+                }
+                ctts_remaining -= 1;
+                ctts_offset
+            },
+        };
+
+        // Byte offset by walking chunks (`stsc` runs over `stco`).
+        while chunk_remaining == 0 {
+            let Some(&(first_chunk, per_chunk)) = runs.get(run_index) else {
+                return Err(DemuxError::Malformed(
+                    "chunk tables do not cover every sample",
+                ));
+            };
+            let next_first = runs
+                .get(run_index + 1)
+                .map(|run| u64::from(run.0))
+                .unwrap_or(chunk_count + 1);
+            let next_chunk = chunk_index + 1;
+            if next_first <= u64::from(first_chunk) || next_chunk as u64 >= next_first {
+                run_index += 1;
+                continue;
+            }
+            let offset = *chunk_offsets
+                .get(next_chunk - 1)
+                .ok_or(DemuxError::Malformed("chunk offset out of range"))?;
+            chunk_index = next_chunk;
+            chunk_remaining = per_chunk;
+            next_offset = offset;
+        }
+        let offset = next_offset;
+        next_offset = offset
+            .checked_add(u64::from(size))
+            .ok_or(DemuxError::Malformed("sample offset overflows"))?;
+        chunk_remaining -= 1;
+
+        // Sync flag: `stss` holds 1-based sample numbers in order.
+        let is_sync = if has_sync_box {
+            let one_based = index as u32 + 1;
+            while sync_pos < sync_samples.len() && sync_samples[sync_pos] < one_based {
+                sync_pos += 1;
+            }
+            sync_samples.get(sync_pos) == Some(&one_based)
+        } else {
+            true
+        };
+
+        let cts = i64::try_from(sample_dts)
+            .ok()
+            .and_then(|base| base.checked_add(composition))
+            .ok_or(DemuxError::Malformed("composition timestamp overflows"))?;
         samples.push(SampleInfo {
             offset,
             size,
-            dts: *dts,
-            cts: *dts as i64 + composition[index],
-            duration: *duration,
+            dts: sample_dts,
+            cts,
+            duration: stts_delta,
             is_sync,
         });
     }
+
     Ok(samples)
 }
 
@@ -823,5 +1310,501 @@ mod tests {
         let track = &demuxer.tracks().expect("tracks")[0];
         assert_eq!(track.width, 0);
         assert_eq!(track.height, 240);
+    }
+
+    /// 31.6 KB progressive MP4 in "faststart" layout: `ftyp` 0..24,
+    /// `moov` 24..2206, `mdat` 2206..31556, `free` 31556..31603.
+    /// Track 0: video `avc1` (H.264 Constrained Baseline, 320x240, 120
+    /// samples, first at 2214..2982 of 768 bytes). Track 1: audio
+    /// `mp4a` (AAC-LC, 22050 Hz mono, 111 samples, first at
+    /// 3130..3142, last at 31543..31556).
+    const MOVIE_5: &[u8] = include_bytes!("../../../tests/wpt/tests/media/movie_5.mp4");
+
+    /// The complete `AVCDecoderConfigurationRecord` (`avcC` payload) of
+    /// `MOVIE_5`'s video track: version 1, Constrained Baseline (0x42),
+    /// compatibility 0xc0, level 3.0 (0x1e), 4-byte NAL lengths (0xff),
+    /// one 23-byte SPS and one 5-byte PPS, length-prefixed.
+    const MOVIE_5_AVCC: [u8; 39] = [
+        0x01, 0x42, 0xc0, 0x1e, 0xff, 0xe1, 0x00, 0x17, 0x67, 0x42, 0xc0, 0x1e, 0x9a, 0x72, 0x02,
+        0x83, 0xf6, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x06, 0x11, 0xe2, 0xc5,
+        0xc9, 0x01, 0x00, 0x05, 0x68, 0xce, 0x06, 0xcb, 0x20,
+    ];
+
+    /// 13.9 KB MP4 with `moov` at the end: `ftyp` 0..32, `free` 32..40,
+    /// `mdat` 40..11465, `moov` 11465..13932.
+    /// Track 0: video `avc1` (H.264 High, 320x240, 31 samples, first at
+    /// 48..5523 of 5475 bytes). Track 1: audio `mp4a` (AAC-LC,
+    /// 44100 Hz stereo, 45 samples).
+    const TEST_1S: &[u8] = include_bytes!("../../../tests/wpt/tests/media/test-1s.mp4");
+
+    #[test]
+    fn faststart_moov_parses_as_soon_as_box_is_complete() {
+        let mut demuxer = Mp4Demuxer::new();
+        // 2048 bytes: still inside the `moov` box (24..2206).
+        demuxer.push(&MOVIE_5[..1024]);
+        assert!(!demuxer.is_ready());
+        assert_eq!(demuxer.try_parse(), Ok(false));
+        demuxer.push(&MOVIE_5[1024..2048]);
+        assert!(!demuxer.is_ready());
+        assert_eq!(demuxer.try_parse(), Ok(false));
+        assert!(matches!(demuxer.tracks(), Err(DemuxError::NotParsed)));
+        assert!(demuxer.metadata().is_err());
+        assert!(demuxer.context().is_none());
+
+        // The third 1024-byte chunk completes `moov` (ends at 2206)
+        // while almost all of `mdat` (2206..31556) is still missing.
+        demuxer.push(&MOVIE_5[2048..3072]);
+        assert!(demuxer.is_ready());
+        assert_eq!(demuxer.try_parse(), Ok(true));
+        assert_eq!(demuxer.buffered_len(), 3072);
+
+        let tracks = demuxer.tracks().expect("tracks after moov");
+        assert_eq!(tracks.len(), 2);
+
+        let video = &tracks[0];
+        assert_eq!(video.kind, TrackKind::Video);
+        assert_eq!(video.codec, "H264");
+        assert_eq!((video.width, video.height), (320, 240));
+        assert_eq!(video.sample_count, 120);
+        match &video.codec_config {
+            Some(TrackCodecConfig::Avc {
+                avcc,
+                width,
+                height,
+            }) => {
+                assert_eq!(avcc.as_slice(), &MOVIE_5_AVCC[..]);
+                assert_eq!(avcc[0], 0x01);
+                assert_eq!((*width, *height), (320, 240));
+            },
+            other => panic!("video track should carry Avc config, got {other:?}"),
+        }
+
+        let audio = &tracks[1];
+        assert_eq!(audio.kind, TrackKind::Audio);
+        assert_eq!(audio.codec, "AAC");
+        assert_eq!(audio.sample_count, 111);
+        // 13 88 56 e5 00 = AAC-LC (AOT 2), frequency index 7
+        // (22050 Hz), channel configuration 1 (mono). The mp4a sample
+        // entry header says samplerate 22050 too, so this checks the
+        // descriptor-derived values.
+        assert_eq!(
+            audio.codec_config,
+            Some(TrackCodecConfig::Aac {
+                decoder_specific_config: vec![0x13, 0x88, 0x56, 0xe5, 0x00],
+                sample_rate: 22_050,
+                channels: 1,
+            })
+        );
+
+        let metadata = demuxer.metadata().expect("metadata after moov");
+        assert_eq!((metadata.width, metadata.height), (320, 240));
+        assert_eq!(metadata.video_tracks, vec!["H264".to_owned()]);
+        assert_eq!(metadata.audio_tracks, vec!["AAC".to_owned()]);
+        assert!(metadata.duration.is_some());
+
+        let context = demuxer.context().expect("context after moov");
+        assert_eq!(context.tracks.len(), 2);
+    }
+
+    #[test]
+    fn moov_only_prefix_is_ready_but_samples_wait_for_mdat() {
+        let mut demuxer = Mp4Demuxer::new();
+        // Exactly through the end of `moov` (24 + 2182 = 2206): the
+        // `mdat` box header is not even buffered yet.
+        demuxer.push(&MOVIE_5[..2206]);
+        assert!(demuxer.is_ready());
+        assert_eq!(demuxer.buffered_len(), 2206);
+        assert_eq!(demuxer.tracks().expect("tracks").len(), 2);
+
+        for track in 0..2 {
+            assert!(matches!(
+                demuxer.next_sample_state(track),
+                Ok(NextSample::WaitingForData)
+            ));
+            // The legacy accessor maps waiting to Ok(None) without
+            // advancing the cursor.
+            assert!(demuxer.next_sample(track).expect("no error").is_none());
+        }
+        // `sample_at` is unchanged: an unbuffered sample is an error.
+        assert!(matches!(
+            demuxer.sample_at(0, 0),
+            Err(DemuxError::Malformed(
+                "sample lies outside the buffered data"
+            ))
+        ));
+
+        // Pushing more bytes keeps the existing parse (and cursors)
+        // and unlocks the samples as their byte ranges arrive.
+        demuxer.push(&MOVIE_5[2206..3000]);
+        assert!(demuxer.is_ready());
+        assert_eq!(demuxer.tracks().expect("tracks").len(), 2);
+        match demuxer.next_sample_state(0).expect("no error") {
+            NextSample::Sample(sample) => {
+                assert_eq!(sample.info.offset, 2214);
+                assert_eq!(sample.info.size, 768);
+                assert_eq!(sample.data, &MOVIE_5[2214..2982]);
+            },
+            other => panic!("expected video sample, got {other:?}"),
+        }
+        // Audio sample 0 at 3130..3142 is still unbuffered at 3000.
+        assert!(matches!(
+            demuxer.next_sample_state(1),
+            Ok(NextSample::WaitingForData)
+        ));
+    }
+
+    #[test]
+    fn next_sample_state_waits_for_mdat_and_streams_in_order() {
+        let mut demuxer = Mp4Demuxer::new();
+        // Through the end of `moov` (byte 2206) plus the first 866 bytes
+        // of `mdat`: the buffer ends at 3072.
+        demuxer.push(&MOVIE_5[..3072]);
+        assert!(demuxer.is_ready());
+
+        // Video sample 0 lives at 2214..2982 and is already buffered.
+        let first_video_offset = match demuxer.next_sample_state(0).expect("no error") {
+            NextSample::Sample(sample) => {
+                assert_eq!(sample.info.offset, 2214);
+                assert_eq!(sample.info.size, 768);
+                assert_eq!(sample.data, &MOVIE_5[2214..2982]);
+                sample.info.offset
+            },
+            other => panic!("expected video sample, got {other:?}"),
+        };
+
+        // Audio sample 0 lives at 3130..3142: past the buffered prefix.
+        assert!(matches!(
+            demuxer.next_sample_state(1),
+            Ok(NextSample::WaitingForData)
+        ));
+        // Waiting never advances the cursor.
+        assert!(matches!(
+            demuxer.next_sample_state(1),
+            Ok(NextSample::WaitingForData)
+        ));
+        assert!(demuxer.next_sample(1).expect("no error").is_none());
+
+        // Push the rest in 4096-byte chunks.
+        for chunk in MOVIE_5[3072..].chunks(4096) {
+            demuxer.push(chunk);
+        }
+        let counts: Vec<usize> = demuxer
+            .tracks()
+            .expect("tracks")
+            .iter()
+            .map(|track| track.sample_count)
+            .collect();
+        assert_eq!(counts, vec![120, 111]);
+
+        // The sample that was waiting is the first one returned now,
+        // unchanged (same offset, cursor did not move).
+        let first_audio_offset = match demuxer.next_sample_state(1).expect("no error") {
+            NextSample::Sample(sample) => {
+                assert_eq!(sample.info.offset, 3130);
+                assert_eq!(sample.info.size, 12);
+                assert_eq!(sample.data, &MOVIE_5[3130..3142]);
+                sample.info.offset
+            },
+            other => panic!("expected audio sample, got {other:?}"),
+        };
+
+        // Drain both tracks: decode order, byte ranges matching the
+        // file, never WaitingForData once the whole file is buffered.
+        for (track, (count, first_offset)) in [
+            (1usize, (counts[1], first_audio_offset)),
+            (0, (counts[0], first_video_offset)),
+        ] {
+            let mut seen = 1usize;
+            let mut last_offset = first_offset;
+            loop {
+                match demuxer.next_sample_state(track).expect("no error") {
+                    NextSample::Sample(sample) => {
+                        assert!(sample.info.offset > last_offset);
+                        assert_eq!(sample.data.len(), sample.info.size as usize);
+                        let start = sample.info.offset as usize;
+                        assert_eq!(
+                            sample.data,
+                            &MOVIE_5[start..start + sample.info.size as usize]
+                        );
+                        last_offset = sample.info.offset;
+                        seen += 1;
+                    },
+                    NextSample::End => break,
+                    NextSample::WaitingForData => panic!("whole file is buffered"),
+                }
+            }
+            assert_eq!(seen, count);
+            // End is sticky.
+            assert!(matches!(
+                demuxer.next_sample_state(track),
+                Ok(NextSample::End)
+            ));
+        }
+    }
+
+    #[test]
+    fn moov_at_end_parses_with_finish_after_full_file() {
+        let mut demuxer = Mp4Demuxer::new();
+        let mut pushed = 0usize;
+        // `moov` starts at 11465, after the whole `mdat`: while the
+        // file is incomplete, try_parse keeps saying "need more bytes".
+        while pushed + 4096 < TEST_1S.len() {
+            let end = pushed + 4096;
+            demuxer.push(&TEST_1S[pushed..end]);
+            pushed = end;
+            assert!(!demuxer.is_ready());
+            assert_eq!(demuxer.try_parse(), Ok(false));
+        }
+        demuxer.push(&TEST_1S[pushed..]);
+        assert_eq!(demuxer.buffered_len(), TEST_1S.len());
+        demuxer
+            .finish()
+            .expect("full file with moov at the end parses");
+
+        let tracks = demuxer.tracks().expect("tracks");
+        assert_eq!(tracks.len(), 2);
+        let video = &tracks[0];
+        assert_eq!(video.kind, TrackKind::Video);
+        assert_eq!(video.codec, "H264");
+        assert_eq!((video.width, video.height), (320, 240));
+        assert_eq!(video.sample_count, 31);
+        match &video.codec_config {
+            Some(TrackCodecConfig::Avc { avcc, .. }) => {
+                assert_eq!(avcc.len(), 39);
+                assert_eq!(avcc[0], 0x01);
+                // H.264 High profile (0x64), level 1.3 (0x0d).
+                assert_eq!(&avcc[..4], &[0x01u8, 0x64, 0x00, 0x0d]);
+            },
+            other => panic!("video track should carry Avc config, got {other:?}"),
+        }
+        let audio = &tracks[1];
+        assert_eq!(audio.kind, TrackKind::Audio);
+        assert_eq!(audio.codec, "AAC");
+        assert_eq!(audio.sample_count, 45);
+        // 12 10 56 e5 00 = AAC-LC, frequency index 4 (44100 Hz),
+        // channel configuration 2 (stereo).
+        assert_eq!(
+            audio.codec_config,
+            Some(TrackCodecConfig::Aac {
+                decoder_specific_config: vec![0x12, 0x10, 0x56, 0xe5, 0x00],
+                sample_rate: 44_100,
+                channels: 2,
+            })
+        );
+
+        // Every byte is buffered, so the video track streams straight
+        // through from its 5475-byte keyframe at offset 48.
+        let mut count = 0usize;
+        loop {
+            match demuxer.next_sample_state(0).expect("no error") {
+                NextSample::Sample(sample) => {
+                    if count == 0 {
+                        assert_eq!(sample.info.offset, 48);
+                        assert_eq!(sample.info.size, 5475);
+                        assert!(sample.info.is_sync);
+                        assert_eq!(sample.data, &TEST_1S[48..48 + 5475]);
+                    }
+                    count += 1;
+                },
+                NextSample::End => break,
+                NextSample::WaitingForData => panic!("whole file is buffered"),
+            }
+        }
+        assert_eq!(count, 31);
+    }
+
+    #[test]
+    fn complete_faststart_file_streams_through_next_sample() {
+        let mut demuxer = Mp4Demuxer::from_bytes(MOVIE_5).expect("movie_5 parses");
+        assert!(demuxer.is_ready());
+        assert_eq!(demuxer.try_parse(), Ok(true));
+
+        // The pre-existing pull API still works over the same state.
+        let counts: Vec<usize> = demuxer
+            .tracks()
+            .expect("tracks")
+            .iter()
+            .map(|track| track.sample_count)
+            .collect();
+        let mut total = 0usize;
+        for (track, count) in counts.iter().enumerate() {
+            for _ in 0..*count {
+                let sample = demuxer
+                    .next_sample(track)
+                    .expect("no error")
+                    .expect("sample available");
+                assert_eq!(sample.data.len(), sample.info.size as usize);
+                total += 1;
+            }
+            assert!(demuxer.next_sample(track).expect("no error").is_none());
+        }
+        assert_eq!(total, 120 + 111);
+    }
+
+    #[test]
+    fn next_sample_state_reports_not_parsed_and_invalid_track() {
+        let mut demuxer = Mp4Demuxer::new();
+        assert!(!demuxer.is_ready());
+        assert!(matches!(
+            demuxer.next_sample_state(0),
+            Err(DemuxError::NotParsed)
+        ));
+        assert!(matches!(demuxer.next_sample(0), Err(DemuxError::NotParsed)));
+        demuxer.push(&MOVIE_5[..2206]);
+        assert!(demuxer.is_ready());
+        assert!(matches!(
+            demuxer.next_sample_state(2),
+            Err(DemuxError::InvalidTrack(2))
+        ));
+    }
+
+    fn patch_u32(data: &mut [u8], at: usize, value: u32) {
+        data[at..at + 4].copy_from_slice(&value.to_be_bytes());
+    }
+
+    /// Build a variant of `FIXTURE` whose single track claims `total`
+    /// samples using only compact tables: one `stts` run (plus the
+    /// fixture's trailing one-sample run), a uniform `stsz` (no
+    /// per-sample table) and an `stsc` run packing every sample into
+    /// the single `stco` chunk. That is the layout that used to expand
+    /// into hundreds of MB from a ~1.2 KB file.
+    fn uniform_claim(total: u32) -> Vec<u8> {
+        assert!(total >= 1, "the fixture's second stts run adds one sample");
+        let mut bytes = FIXTURE.to_vec();
+        let stts = find_box(&bytes, b"stts");
+        patch_u32(&mut bytes, stts + 12, total - 1);
+        let stsc = find_box(&bytes, b"stsc");
+        patch_u32(&mut bytes, stsc + 16, total);
+        let stsz = find_box(&bytes, b"stsz");
+        patch_u32(&mut bytes, stsz + 8, 193); // uniform sample_size
+        patch_u32(&mut bytes, stsz + 12, 0); // no per-sample table
+        bytes
+    }
+
+    #[test]
+    fn hostile_tiny_moov_with_millions_of_samples_is_rejected_before_expansion() {
+        // Reviewer repro: ~1.2 KB file whose stts run claims 10M
+        // samples, uniform stsz and 10M samples per chunk over one
+        // stco entry. It used to allocate ~700 MB of intermediate
+        // vectors before validating; now it must fail up front.
+        let hostile = uniform_claim(10_000_000);
+        assert_eq!(hostile.len(), FIXTURE.len());
+        assert!(
+            matches!(
+                Mp4Demuxer::from_bytes(&hostile),
+                Err(DemuxError::Unsupported("track has too many samples"))
+            ),
+            "ten million samples claimed by a tiny moov must be rejected"
+        );
+
+        // Variant from the review: stts claims 10M samples with an
+        // empty per-sample stsz (sample_size = 0, count = 0), which
+        // used to allocate ~160 MB of timestamps before failing on the
+        // size table.
+        let mut hostile = FIXTURE.to_vec();
+        let stts = find_box(&hostile, b"stts");
+        patch_u32(&mut hostile, stts + 12, 9_999_999); // +1 = 10M
+        let stsz = find_box(&hostile, b"stsz");
+        patch_u32(&mut hostile, stsz + 12, 0); // empty per-sample table
+        assert!(
+            matches!(
+                Mp4Demuxer::from_bytes(&hostile),
+                Err(DemuxError::Unsupported("track has too many samples"))
+            ),
+            "a huge stts count must be rejected before the size table is read"
+        );
+    }
+
+    #[test]
+    fn hostile_sample_budget_scales_with_buffered_bytes() {
+        // 50k samples is far below any global cap, but a 1231-byte
+        // file may only expand to 4 * 1231 = 4924 samples: rejected
+        // before allocating.
+        let hostile = uniform_claim(50_000);
+        assert!(
+            matches!(
+                Mp4Demuxer::from_bytes(&hostile),
+                Err(DemuxError::Unsupported("track has too many samples"))
+            ),
+            "the budget must scale with the bytes actually buffered"
+        );
+
+        // The same tables are accepted once enough bytes are buffered
+        // (13000 * 4 = 52000 >= 50000), proving the budget — not a
+        // hardcoded small cap — is what rejected the tiny file, and
+        // that the single-pass expansion produces the expected table.
+        let mut padded = hostile;
+        padded.resize(13_000, 0);
+        let mut demuxer =
+            Mp4Demuxer::from_bytes(&padded).expect("50k samples fit a 13KB buffer's budget");
+        let tracks = demuxer.tracks().expect("tracks");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].sample_count, 50_000);
+        match demuxer.next_sample_state(0).expect("no error") {
+            NextSample::Sample(sample) => {
+                assert_eq!(sample.info.offset, 44);
+                assert_eq!(sample.info.size, 193);
+                assert_eq!(sample.info.dts, 0);
+                assert_eq!(sample.data, &FIXTURE[44..237]);
+            },
+            other => panic!("expected first sample, got {other:?}"),
+        }
+        match demuxer.next_sample_state(0).expect("no error") {
+            NextSample::Sample(sample) => {
+                assert_eq!(sample.info.offset, 44 + 193);
+                assert_eq!(sample.info.size, 193);
+                assert_eq!(sample.info.dts, 1024);
+            },
+            other => panic!("expected second sample, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hostile_size_table_mismatch_is_rejected_before_allocation() {
+        // 100 samples claimed by stts (inside the budget for this
+        // 1231-byte file) while stsz still describes only 2: the size
+        // table is checked against the expected count before any
+        // per-sample vector is allocated.
+        let mut hostile = FIXTURE.to_vec();
+        let stts = find_box(&hostile, b"stts");
+        patch_u32(&mut hostile, stts + 12, 99); // +1 = 100
+        assert!(matches!(
+            Mp4Demuxer::from_bytes(&hostile),
+            Err(DemuxError::Malformed(
+                "sample size table does not match time-to-sample table"
+            ))
+        ));
+    }
+
+    #[test]
+    fn zero_mdhd_duration_falls_back_to_stts() {
+        // Sanity: with the `mdhd` duration present (441 units @ 44100
+        // Hz) that is the reported track duration.
+        let normal = Mp4Demuxer::from_bytes(FIXTURE).expect("fixture parses");
+        assert_eq!(
+            normal.tracks().expect("tracks")[0].duration,
+            Some(Duration::from_nanos(10_000_000))
+        );
+        assert_eq!(
+            normal.metadata().expect("metadata").duration,
+            Some(Duration::from_nanos(10_000_000))
+        );
+
+        // A literal zero `mdhd` duration (left unset by some muxers)
+        // must not beat the `stts` sum (1024 + 441 = 1465 units @
+        // 44100 Hz => 33_219_954 ns), and `metadata().duration` must
+        // follow the same value.
+        let mut zeroed = FIXTURE.to_vec();
+        let mdhd_box = find_box(&zeroed, b"mdhd") - 4;
+        // Box header (8) + version/flags (4) + creation/modification
+        // (8) + timescale (4) = 24 bytes before the duration field.
+        patch_u32(&mut zeroed, mdhd_box + 24, 0);
+        let demuxer = Mp4Demuxer::from_bytes(&zeroed).expect("zeroed fixture parses");
+        let track = &demuxer.tracks().expect("tracks")[0];
+        assert_eq!(track.duration, Some(Duration::from_nanos(33_219_954)));
+        assert_eq!(
+            demuxer.metadata().expect("metadata").duration,
+            Some(Duration::from_nanos(33_219_954))
+        );
     }
 }

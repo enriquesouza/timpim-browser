@@ -464,6 +464,12 @@ pub struct Preferences {
     /// against the GStreamer monitor on the owner's Mac — the same five
     /// devices with the same names, only in another order.
     pub media_rust_device_monitor_enabled: bool,
+    /// Fork (timpim): play progressive MP4 (H.264 + AAC-LC) through the
+    /// pure-Rust player (`servo-media-demux` + VideoToolbox via objc2 +
+    /// Symphonia + cpal) instead of GStreamer. Anything outside that subset
+    /// falls back to the GStreamer player at runtime. Default off until it is
+    /// measured against GStreamer.
+    pub media_rust_player_enabled: bool,
     /// Fork (timpim): run WebRTC on the pure-Rust str0m spike in
     /// `components/webrtc` instead of the no-op stub controller. Default
     /// on since 2026-12-30, with the `str0m` feature built in;
@@ -612,6 +618,10 @@ impl Preferences {
             dom_fontface_enabled: true,
             dom_fullscreen_test: false,
             dom_gamepad_enabled: true,
+            // Fork default-on: the macOS shell installs a CoreLocation delegate
+            // (`ports/servoshell/geolocation.rs`) and both Info.plists carry
+            // `NSLocationWhenInUseUsageDescription`, so `navigator.geolocation` answers
+            // with real fixes behind the engine's permission prompt.
             dom_geolocation_enabled: true,
             dom_geolocation_test_position_enabled: false,
             dom_geolocation_test_accuracy: 0.0,
@@ -631,8 +641,17 @@ impl Preferences {
             dom_media_source_enabled: true,
             dom_microdata_testing_enabled: false,
             dom_navigator_protocol_handlers_enabled: false,
+            // Fork default-on: the Notification interface (constructor, static
+            // permission, requestPermission, attributes and close) is implemented in
+            // `components/script/dom/serviceworker/notification.rs` behind the engine's
+            // Notifications permission, so feature detection sees the API; the shell
+            // does not draw a system banner yet (the embedder hook is a no-op).
             dom_notification_enabled: true,
             dom_parallel_css_parsing_enabled: true,
+            // Fork default-on: OffscreenCanvas and its 2D context (getContext("2d"),
+            // transferToImageBitmap, convertToBlob) are implemented in
+            // `components/script/dom/canvas/offscreencanvas.rs` and
+            // `2d/offscreencanvasrenderingcontext2d.rs`, exposed in Window and Worker.
             dom_offscreen_canvas_enabled: true,
             dom_permissions_enabled: true,
             dom_permissions_testing_allowed_in_nonsecure_contexts: false,
@@ -792,6 +811,7 @@ impl Preferences {
             media_rust_audio_decoder_enabled: true,
             media_rust_audio_sink_enabled: true,
             media_rust_device_monitor_enabled: true,
+            media_rust_player_enabled: false,
             media_rust_webrtc_enabled: true,
             media_testing_enabled: false,
             network_connection_timeout: 15,

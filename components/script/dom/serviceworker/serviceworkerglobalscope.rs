@@ -26,7 +26,7 @@ use net_traits::image_cache::ImageCache;
 use net_traits::request::{
     CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer, RequestBuilder,
 };
-use net_traits::{CustomResponse, CustomResponseMediator};
+use net_traits::{CustomResponse, CustomResponseMediator, ReferrerPolicy};
 use rand::random;
 use script_bindings::interfaces::HasOrigin;
 use servo_base::generic_channel::{GenericReceiver, GenericSend, GenericSender, RoutedReceiver};
@@ -706,6 +706,7 @@ impl ServiceWorkerGlobalScope {
                     self.scope_url.clone(),
                     FrameType::None,
                     self.worker_id,
+                    msg.pipeline_id,
                     format!("{}", msg.pipeline_id).into(),
                     // The source of a message to a service worker is a
                     // window client in every case modelled today.
@@ -719,6 +720,7 @@ impl ServiceWorkerGlobalScope {
                         target,
                         scope.upcast(),
                         message.handle(),
+                        msg.origin.ascii_serialization().into(),
                         Some(&ClientOrServiceWorkerOrMessagePort::Client(client)),
                         ports,
                     );
@@ -783,9 +785,14 @@ impl ServiceWorkerGlobalScope {
             let _ = mediator.response_chan.send(None);
             return;
         };
-        let mut builder = RequestBuilder::new(global.webview_id(), url_claim, Referrer::NoReferrer);
+        // Keep the referrer and referrer policy the networking layer determined
+        // for the request, so `FetchEvent.request` is faithful and a
+        // `fetch(event.request)` issued by the worker sends the right referrer.
+        let mut builder =
+            RequestBuilder::new(global.webview_id(), url_claim, mediator.referrer.clone());
         builder.method = mediator.method.clone();
         builder.headers = mediator.headers.clone();
+        builder.referrer_policy = mediator.referrer_policy;
         let request = Request::from_net_request(cx, global, None, builder.build(), None);
         if let Some(body) = mediator.body.clone() {
             if request.set_body_bytes(cx, body).is_err() {
@@ -934,15 +941,19 @@ struct PendingFetchResponse {
     mediator: CustomResponseMediator,
     headers: http::HeaderMap,
     raw_status: (http::StatusCode, String),
+    /// Referrer metadata of the response the worker produced, forwarded to
+    /// the networking layer so a document loaded through a worker keeps
+    /// `document.referrer` (e.g. after a redirect the worker followed).
+    referrer: Option<ServoUrl>,
+    referrer_policy: ReferrerPolicy,
 }
 
 impl PendingFetchResponse {
     fn send(self, body: Vec<u8>) {
-        let _ = self.mediator.response_chan.send(Some(CustomResponse::new(
-            self.headers,
-            self.raw_status,
-            body,
-        )));
+        let _ = self.mediator.response_chan.send(Some(
+            CustomResponse::new(self.headers, self.raw_status, body)
+                .with_referrer(self.referrer, self.referrer_policy),
+        ));
     }
 
     fn fail(self) {
@@ -984,6 +995,8 @@ impl Callback for FetchEventResolveHandler {
                 status,
                 String::from_utf8_lossy(snapshot.status.message()).into_owned(),
             ),
+            referrer: snapshot.referrer.clone(),
+            referrer_policy: snapshot.referrer_policy,
         };
         let Some(stream) = cloned_body else {
             pending.send(Vec::new());

@@ -13,6 +13,7 @@ description = "A storage backend for the Storage Standard and the web storage AP
 path = "lib.rs"
 
 [dependencies]
+redb = { workspace = true }
 rusqlite = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 vedro-types = { workspace = true }

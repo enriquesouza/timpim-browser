@@ -24,6 +24,20 @@ below.
   `count`; a string key is ordered by its UTF-16 code units, as the
   specification says; a database can be deleted and created again with the
   same keys.
+- **Storage on redb.** The five SQLite databases — the HTTP disk cache
+  (`cache.redb`; its pref is off by default), the password vault
+  (`password-vault.redb`), WebStorage (`webstorage.redb` per origin), the
+  client-storage registry (`reg.redb`) and IndexedDB (`indexeddb.redb` per
+  origin) — run on redb 5.0.1, a pure-Rust store. Each engine migrates the
+  legacy SQLite file once on first open and leaves the old file untouched
+  beside it; for the vault, WebStorage, IndexedDB and the registry a
+  failed migration returns an error instead of opening an empty database
+  (the disk cache, refetchable, logs the failure and starts empty). Tests:
+  passwords 11/11, disk_cache 6/6, servo-storage 62/62 (combined run:
+  553 passed, 1 skipped). `rusqlite` remains in the build as the legacy
+  reader the migration uses, and
+  `sea-query`/`vedro-sql`/`vedro-sqlite` remain in the dependency graph
+  until the final cutover.
 - **CSS.** `-webkit-line-clamp` clamps, `text-overflow: ellipsis` shows its
   ellipsis, and an inline SVG takes the page's `color`, `visibility` and
   `opacity`. Stylo is vendored under `third_party/stylo` for the first.
@@ -41,12 +55,31 @@ below.
   same time and nothing reaches the GStreamer sink), but nobody has heard
   the result yet — the proof by ear is pending. Media devices are
   enumerated in Rust first: measured equal to the GStreamer monitor (5
-  devices, the same names). Camera and microphone capture goes through
-  AVFoundation on macOS; it compiles, and the capture itself has not been
-  exercised yet, because it waits on the macOS permission prompt. A
-  WebRTC backend with the str0m engine compiled in is on by default too,
-  but pages do not see WebRTC: `dom_webrtc_enabled` is off, and the
-  sketch loads data channels only, no audio or video.
+  devices, the same names). On macOS the camera list itself now comes from
+  AVFoundation in Rust as well — built-in, USB and Continuity cameras,
+  without opening a capture session or asking for camera access; other
+  systems still take video devices from GStreamer. Camera and microphone
+  capture goes through AVFoundation on macOS; it compiles, and the capture
+  itself has not been exercised yet, because it waits on the macOS
+  permission prompt. A WebRTC backend with the str0m engine compiled in is
+  on by default too, but pages do not see WebRTC: `dom_webrtc_enabled` is
+  off, and the sketch loads data channels only, no audio or video.
+- **A Rust video player, behind a preference** (01/01/2027). Progressive
+  MP4 (H.264 + AAC-LC) can play without GStreamer: `servo-media-demux`
+  parses faststart files incrementally (the `moov` in the prefix, samples
+  as their bytes arrive, with the avcC and AAC AudioSpecificConfig codec
+  configs), a VideoToolbox decoder hands back packed BGRA frames (5 tests
+  over 3 real H.264 fixtures), and `RustPlayer` runs the demux, Symphonia
+  audio decode, cpal output and a Rust A/V clock. Anything outside that
+  subset — VP9, Opus, WebM, fragmented MP4, HEVC, DRM, files over 32 MiB,
+  a `moov` past the first 4 MiB, no supported video track, or an
+  unsupported audio codec — falls back to GStreamer, replaying the bytes
+  already buffered. The pref `media_rust_player_enabled` is off by
+  default. Measured on the video probe with `test-1s.mp4`: 1.21 s
+  against GStreamer's 1.32 s without seek, and 0.72 s against 0.79 s
+  with seek. `movie_5.mp4` (moov at the end) is still in validation — it
+  hit a panic in the Speex resampler, under correction. Demux tests
+  15/15, media-gstreamer 35/35.
 - **Service Worker and Cache API.** On by default (266d919c127,
   30/12/2026) and measured on real sites, on versus off: YouTube,
   Facebook, Instagram and x.com load the same — none of them registers a

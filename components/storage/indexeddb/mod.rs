@@ -18,7 +18,6 @@ use profile_traits::mem::{
     ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, perform_memory_report,
 };
 use profile_traits::path;
-use rusqlite::Error as RusqliteError;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender, ReceiveError};
 use servo_base::threadpool::ThreadPool;
@@ -31,8 +30,9 @@ use storage_traits::indexeddb::{
 };
 use uuid::Uuid;
 
-use crate::indexeddb::engines::{KvsEngine, KvsOperation, KvsTransaction, SqliteEngine};
-use crate::shared::is_sqlite_disk_full_error;
+use crate::indexeddb::engines::{
+    KvsEngine, KvsOperation, KvsTransaction, RedbEngine, RedbEngineError, is_redb_disk_full_error,
+};
 
 pub trait IndexedDBThreadFactory {
     fn new(mem_profiler_chan: MemProfilerChan, reporter_name: String) -> Self;
@@ -849,8 +849,8 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     }
 }
 
-fn backend_error_from_sqlite_error(err: RusqliteError) -> BackendError {
-    if is_sqlite_disk_full_error(&err) {
+fn backend_error_from_redb_error(err: RedbEngineError) -> BackendError {
+    if is_redb_disk_full_error(&err) {
         BackendError::QuotaExceeded
     } else {
         BackendError::DbErr(format!("{err:?}"))
@@ -1058,7 +1058,7 @@ struct Connection {
 struct IndexedDBManager {
     port: GenericReceiver<IndexedDBThreadMsg>,
     manager_sender: GenericSender<IndexedDBThreadMsg>,
-    databases: HashMap<IndexedDBDescription, IndexedDBEnvironment<SqliteEngine>>,
+    databases: HashMap<IndexedDBDescription, IndexedDBEnvironment<RedbEngine>>,
     thread_pool: Arc<ThreadPool>,
 
     /// A global counter to produce unique transaction ids.
@@ -1111,6 +1111,11 @@ impl IndexedDBManager {
             trace!("got message: {:?}", message);
             match message {
                 IndexedDBThreadMsg::Sync(SyncOperation::Exit(sender)) => {
+                    // Drop the databases (and with them the RedbEngine instances holding the
+                    // exclusive locks of their indexeddb.redb files) before acknowledging
+                    // shutdown, so a storage thread started on the same directory right after
+                    // the exit can open them.
+                    self.databases.clear();
                     let _ = sender.send(());
                     break;
                 },
@@ -1611,7 +1616,7 @@ impl IndexedDBManager {
         &self,
         origin: ImmutableOrigin,
         db_name: String,
-    ) -> Option<&IndexedDBEnvironment<SqliteEngine>> {
+    ) -> Option<&IndexedDBEnvironment<RedbEngine>> {
         let idb_description = IndexedDBDescription {
             origin,
             name: db_name,
@@ -1624,7 +1629,7 @@ impl IndexedDBManager {
         &mut self,
         origin: ImmutableOrigin,
         db_name: String,
-    ) -> Option<&mut IndexedDBEnvironment<SqliteEngine>> {
+    ) -> Option<&mut IndexedDBEnvironment<RedbEngine>> {
         let idb_description = IndexedDBDescription {
             origin,
             name: db_name,
@@ -1877,11 +1882,10 @@ impl IndexedDBManager {
                         return;
                     },
                 };
-                let engine = match SqliteEngine::new(path, created, &key, self.thread_pool.clone())
-                {
+                let engine = match RedbEngine::new(path, created, &key, self.thread_pool.clone()) {
                     Ok(engine) => engine,
                     Err(err) => {
-                        let error = backend_error_from_sqlite_error(err);
+                        let error = backend_error_from_redb_error(err);
                         if let Err(e) = sender.send(ConnectionMsg::DatabaseError {
                             id: *id,
                             name: db_name.clone(),
@@ -1898,7 +1902,7 @@ impl IndexedDBManager {
                 let db_version = match db.version() {
                     Ok(version) => version,
                     Err(err) => {
-                        let error = backend_error_from_sqlite_error(err);
+                        let error = backend_error_from_redb_error(err);
                         if let Err(e) = sender.send(ConnectionMsg::DatabaseError {
                             id: *id,
                             name: db_name.clone(),
@@ -1924,7 +1928,7 @@ impl IndexedDBManager {
                 let db_version = match db.get().version() {
                     Ok(version) => version,
                     Err(err) => {
-                        let error = backend_error_from_sqlite_error(err);
+                        let error = backend_error_from_redb_error(err);
                         if let Err(e) = sender.send(ConnectionMsg::DatabaseError {
                             id: *id,
                             name: db_name.clone(),
@@ -2460,14 +2464,14 @@ impl IndexedDBManager {
                         let _ = db.set_version(version);
                     }
                     // erroring out if the version is not upgraded can be and non-replicable
-                    let _ = sender.send(db.version().map_err(backend_error_from_sqlite_error));
+                    let _ = sender.send(db.version().map_err(backend_error_from_redb_error));
                 } else {
                     let _ = sender.send(Err(BackendError::DbNotFound));
                 }
             },
             SyncOperation::Version(sender, origin, db_name) => {
                 if let Some(db) = self.get_database(origin, db_name) {
-                    let _ = sender.send(db.version().map_err(backend_error_from_sqlite_error));
+                    let _ = sender.send(db.version().map_err(backend_error_from_redb_error));
                 } else {
                     let _ = sender.send(Err(BackendError::DbNotFound));
                 }
@@ -2556,7 +2560,7 @@ mod tests {
     use url::Host;
 
     use super::{IndexedDBDescription, IndexedDBEnvironment};
-    use crate::indexeddb::engines::SqliteEngine;
+    use crate::indexeddb::engines::RedbEngine;
 
     fn test_origin() -> ImmutableOrigin {
         ImmutableOrigin::Tuple(
@@ -2574,7 +2578,7 @@ mod tests {
             name: "test_db".to_string(),
             origin: test_origin(),
         };
-        let engine = SqliteEngine::new(
+        let engine = RedbEngine::new(
             base_dir.path().to_path_buf(),
             true,
             &description,
@@ -2610,7 +2614,7 @@ mod tests {
             name: "test_db".to_string(),
             origin: test_origin(),
         };
-        let engine = SqliteEngine::new(
+        let engine = RedbEngine::new(
             base_dir.path().to_path_buf(),
             true,
             &description,

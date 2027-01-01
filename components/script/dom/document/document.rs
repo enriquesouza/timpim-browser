@@ -7837,12 +7837,10 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-document-getanimations>
     fn GetAnimations(&self) -> Vec<DomRoot<Animation>> {
-        // Servo does not yet represent CSS animations, CSS transitions, or
-        // script animations as DOM `Animation` objects (CSS animations and
-        // transitions are tracked in the style system by the document's
-        // `AnimationManager` instead), so there are no `Animation` objects to
-        // return yet.
-        Vec::new()
+        // Fork (timpim): script animations only; CSS animations and CSS
+        // transitions are tracked by the style system without DOM `Animation`
+        // objects behind them.
+        self.animation_manager.get_animations()
     }
 }
 

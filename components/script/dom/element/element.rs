@@ -5335,13 +5335,18 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
     }
 
     /// <https://drafts.csswg.org/web-animations-1/#dom-animatable-getanimations>
-    fn GetAnimations(&self, _options: &GetAnimationsOptions) -> Vec<DomRoot<Animation>> {
-        // Servo does not yet represent CSS animations, CSS transitions, or
-        // script animations as DOM `Animation` objects (CSS animations and
-        // transitions are tracked in the style system by the document's
-        // `AnimationManager` instead), so there are no `Animation` objects to
-        // return yet.
-        Vec::new()
+    fn GetAnimations(&self, options: &GetAnimationsOptions) -> Vec<DomRoot<Animation>> {
+        // Fork (timpim): CSS animations and CSS transitions are tracked by the
+        // style system without DOM `Animation` objects behind them, so only
+        // script animations (created from `Element.animate()` or
+        // `new Animation(effect)`) are returned here. A pseudo-element can only
+        // be targeted by CSS animations in this implementation.
+        if options.pseudoElement.is_some() {
+            return Vec::new();
+        }
+        self.owner_document()
+            .animation_manager()
+            .get_animations_for_element(self, options.subtree)
     }
 }
 

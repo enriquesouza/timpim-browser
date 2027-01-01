@@ -164,9 +164,6 @@ struct ServiceWorkerRegistration {
     /// Shutdown state of every worker thread spawned for this
     /// registration (one per register/update).
     worker_threads: Vec<WorkerThread>,
-    /// <https://w3c.github.io/ServiceWorker/#serviceworkercontainer-service-worker-client>
-    /// The client of the container to which this registration belongs.
-    client: GenericCallback<ServiceWorkerAlgorithmResult>,
     /// The last script URL registered for this registration, persisted so
     /// the registration can be restored (and reactivated by an update)
     /// after a restart, before any worker exists again.
@@ -179,16 +176,13 @@ struct ServiceWorkerRegistration {
 }
 
 impl ServiceWorkerRegistration {
-    pub(crate) fn new(
-        client: GenericCallback<ServiceWorkerAlgorithmResult>,
-    ) -> ServiceWorkerRegistration {
+    pub(crate) fn new() -> ServiceWorkerRegistration {
         ServiceWorkerRegistration {
             id: ServiceWorkerRegistrationId::new(),
             active_worker: None,
             waiting_worker: None,
             installing_worker: None,
             worker_threads: Vec::new(),
-            client,
             script_url: None,
             stored_script: None,
         }
@@ -539,10 +533,6 @@ impl ServiceWorkerManager {
             warn!("Failed to create service worker registrations database for {origin:?}");
             return;
         };
-        let Ok(client) = GenericCallback::new(|_| {}) else {
-            warn!("Failed to create callback for restored service worker registrations");
-            return;
-        };
         let mut stored_scripts: HashMap<(ServoUrl, ServoUrl), StoredWorkerScript> =
             load_scripts(&dir)
                 .into_iter()
@@ -557,7 +547,7 @@ impl ServiceWorkerManager {
             // spawn fetches as before.
             let stored_script = stored_scripts.remove(&(scope.clone(), script_url.clone()));
             self.registrations.entry(scope).or_insert_with(|| {
-                let mut registration = ServiceWorkerRegistration::new(client.clone());
+                let mut registration = ServiceWorkerRegistration::new();
                 registration.script_url = Some(script_url);
                 registration.stored_script = stored_script;
                 registration
@@ -946,36 +936,45 @@ impl ServiceWorkerManager {
             },
             ServiceWorkerMsg::ForwardWorkerMessage {
                 data,
-                url,
+                destination_pipeline_id,
                 source,
-                origin,
             } => {
-                let Some(registration) = self.registrations.get(&url) else {
-                    warn!("No registration found for scope URL when forwarding message to worker.");
+                // <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+                // The message must be delivered at the destination client's
+                // own script thread, not at the container that registered
+                // the worker. Find the registration of the sending worker so
+                // the destination can resolve the source ServiceWorker
+                // object, then let the constellation route it by pipeline.
+                let source_registration =
+                    self.registrations.iter().find_map(|(scope, registration)| {
+                        let worker = [
+                            registration.installing_worker.as_ref(),
+                            registration.waiting_worker.as_ref(),
+                            registration.active_worker.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .find(|worker| worker.id == source)?;
+                        Some((scope.clone(), worker.script_url.clone()))
+                    });
+                let Some((scope_url, script_url)) = source_registration else {
+                    warn!(
+                        "No registration found for service worker sending a message to a client."
+                    );
                     return true;
                 };
-                let script_url = if let Some(worker) = registration.active_worker.as_ref() {
-                    worker.script_url.clone()
-                } else if let Some(worker) = registration.waiting_worker.as_ref() {
-                    worker.script_url.clone()
-                } else if let Some(worker) = registration.installing_worker.as_ref() {
-                    worker.script_url.clone()
-                } else {
-                    warn!("No worker found for scope URL when forwarding message to worker.");
-                    return true;
-                };
-                if registration
-                    .client
-                    .send(ServiceWorkerAlgorithmResult::MessageFromWorker {
+                if self
+                    .constellation_sender
+                    .send(ServiceWorkerManagerMsg::DeliverClientMessage {
+                        pipeline_id: destination_pipeline_id,
                         message: data,
                         source,
-                        scope_url: url,
+                        scope_url,
                         script_url,
-                        origin,
                     })
                     .is_err()
                 {
-                    warn!("Failed to forward message from worker to script.");
+                    warn!("Failed to forward message from worker to client.");
                 }
             },
             ServiceWorkerMsg::HandleAlgorithm(algorithm) => match algorithm {
@@ -1432,7 +1431,7 @@ impl ServiceWorkerManager {
         } else {
             // Step 6: Else
             // Step 6.1: Invoke Set Registration algorithm with job’s storage key, job’s scope url, and job’s update via cache mode.
-            let new_registration = ServiceWorkerRegistration::new(job.client.clone());
+            let new_registration = ServiceWorkerRegistration::new();
             self.registrations
                 .insert(job.scope_url.clone(), new_registration);
         }

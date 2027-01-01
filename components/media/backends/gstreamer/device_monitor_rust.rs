@@ -4,14 +4,18 @@
 
 //! Fork (timpim): a Rust-first `MediaDeviceMonitor`.
 //!
-//! Audio devices are enumerated with cpal's default host. There is
-//! no Rust video enumeration yet: sysfs cannot tell capture nodes
-//! from metadata/output nodes of the same camera, so video always
-//! comes from the existing `GStreamerDeviceMonitor` for now. The
-//! GStreamer list also fills, per kind, anything the Rust path
-//! could not enumerate (host error in one direction, an empty
-//! result), so flipping this piece on never reports fewer kinds of
-//! devices than today.
+//! Audio devices are enumerated with cpal's default host. Video
+//! devices are enumerated with AVFoundation on macOS
+//! (`+[AVCaptureDevice devicesWithMediaType:]`), which lists
+//! built-in, USB and Continuity cameras without opening a capture
+//! session or requesting camera access, so it never triggers a TCC
+//! prompt. Other platforms still have no Rust video enumeration:
+//! sysfs cannot tell capture nodes from metadata/output nodes of the
+//! same camera, so `VideoInput` there comes from the existing
+//! `GStreamerDeviceMonitor`. The GStreamer list also fills, per kind,
+//! anything the Rust path could not enumerate (host error in one
+//! direction, an unavailable API, an empty result), so flipping this
+//! piece on never reports fewer kinds of devices than today.
 //!
 //! Parity with the GStreamer monitor is deliberate: `device_id` and
 //! `label` are both the device display name (capture selection never
@@ -89,9 +93,11 @@ fn union_missing_kinds(
 }
 
 /// Enumerate audio inputs/outputs through cpal. Returns `None` only
-/// when the host can enumerate neither direction, which the caller
-/// treats as "use the whole GStreamer result"; a single failing
-/// direction just contributes no devices of that kind.
+/// when the host can enumerate neither direction: the caller treats
+/// that as "no Rust audio" (both audio kinds are then refilled from
+/// the GStreamer fallback by `union_missing_kinds`, without dropping
+/// the Rust video enumeration); a single failing direction just
+/// contributes no devices of that kind.
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -163,25 +169,118 @@ fn enumerate_audio() -> Option<Vec<MediaDeviceInfo>> {
     None
 }
 
-/// No Rust video enumeration yet. On Linux, sysfs knows node names
-/// but not capabilities, so counting `/dev/video*` would list one
-/// camera's metadata/output nodes as extra cameras; a v4l2
-/// capability query (or AVCaptureDevice / MediaFoundation ports)
-/// is needed first. `None` makes the caller union the GStreamer
-/// monitor's `VideoInput` entries, exactly as today.
-fn enumerate_video() -> Option<Vec<MediaDeviceInfo>> {
-    None
+/// Convert localized device names to `VideoInput` entries, skipping
+/// blank names. Kept apart from the FFI so it can be tested without
+/// hardware.
+#[cfg(any(target_os = "macos", test))]
+fn video_inputs_from_names(names: impl IntoIterator<Item = String>) -> Vec<MediaDeviceInfo> {
+    names
+        .into_iter()
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| info(name, MediaDeviceKind::VideoInput))
+        .collect()
+}
+
+/// macOS camera enumeration through AVFoundation, driven via the
+/// objc2 runtime exactly like `media_capture_avfoundation.rs` (the
+/// workspace does not vendor the generated `objc2-av-foundation`
+/// bindings).
+#[cfg(target_os = "macos")]
+mod avfoundation {
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{msg_send, sel};
+    use objc2_foundation::NSString;
+    use servo_media_streams::device_monitor::MediaDeviceInfo;
+
+    use super::video_inputs_from_names;
+
+    // `AVMediaTypeVideo` is an `NSString` constant with this content.
+    const MEDIA_TYPE_VIDEO: &str = "vide";
+
+    // Bind the framework so the runtime class lookup resolves without
+    // generated bindings.
+    #[link(name = "AVFoundation", kind = "framework")]
+    unsafe extern "C" {}
+
+    /// Enumerate cameras with `+[AVCaptureDevice devicesWithMediaType:]`.
+    /// `None` when the class or the class method is missing, so the
+    /// caller can leave `VideoInput` to the GStreamer fallback; `Some`
+    /// (possibly empty) when the query ran. Only devices are listed: no
+    /// capture session is created and no camera access is requested, so
+    /// this does not trigger a TCC prompt.
+    pub(super) fn enumerate_video_devices() -> Option<Vec<MediaDeviceInfo>> {
+        let device_class = AnyClass::get(c"AVCaptureDevice")?;
+        // The class method is deprecated since macOS 14 but still
+        // present; check it exists before messaging so a future removal
+        // yields an empty list instead of raising an ObjC exception.
+        if device_class
+            .class_method(sel!(devicesWithMediaType:))
+            .is_none()
+        {
+            log::debug!("AVFoundation: devicesWithMediaType: is unavailable");
+            return None;
+        }
+        let media_type = NSString::from_str(MEDIA_TYPE_VIDEO);
+        let names = autoreleasepool(|_| {
+            let devices: Option<Retained<AnyObject>> =
+                unsafe { msg_send![device_class, devicesWithMediaType: &*media_type] };
+            let devices = devices?;
+            let count: usize = unsafe { msg_send![&*devices, count] };
+            let mut names = Vec::with_capacity(count);
+            for index in 0..count {
+                // `objectAtIndex:` and `localizedName` return
+                // autoreleased objects; `Option<Retained<_>>` retains
+                // them for the duration of this pool.
+                let device: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*devices, objectAtIndex: index] };
+                let Some(device) = device else {
+                    continue;
+                };
+                let name: Option<Retained<NSString>> =
+                    unsafe { msg_send![&*device, localizedName] };
+                if let Some(name) = name {
+                    names.push(name.to_string());
+                }
+            }
+            Some(names)
+        })?;
+        Some(video_inputs_from_names(names))
+    }
+}
+
+/// Enumerate cameras. On macOS this uses AVFoundation; an unavailable
+/// API or a failed query returns an empty list so `VideoInput` falls
+/// back to the GStreamer monitor.
+#[cfg(target_os = "macos")]
+fn enumerate_video() -> Vec<MediaDeviceInfo> {
+    match avfoundation::enumerate_video_devices() {
+        Some(devices) => devices,
+        None => {
+            log::debug!("AVFoundation video enumeration unavailable; using GStreamer fallback");
+            Vec::new()
+        },
+    }
+}
+
+/// No Rust video enumeration on other platforms yet. On Linux, sysfs
+/// knows node names but not capabilities, so counting `/dev/video*`
+/// would list one camera's metadata/output nodes as extra cameras; a
+/// v4l2 capability query (or MediaFoundation on Windows) is needed
+/// first. An empty list makes the caller union the GStreamer monitor's
+/// `VideoInput` entries, exactly as today.
+#[cfg(not(target_os = "macos"))]
+fn enumerate_video() -> Vec<MediaDeviceInfo> {
+    Vec::new()
 }
 
 impl MediaDeviceMonitor for RustDeviceMonitor {
     fn enumerate_devices(&self) -> Option<Vec<MediaDeviceInfo>> {
-        let Some(audio) = enumerate_audio() else {
-            return self.fallback.enumerate_devices();
-        };
-        let mut devices = audio;
-        if let Some(video) = enumerate_video() {
-            devices.extend(video);
-        }
+        // A cpal failure in both directions contributes no Rust audio,
+        // not "skip everything": keep the Rust video enumeration and let
+        // the GStreamer union below refill only the missing audio kinds.
+        let mut devices = enumerate_audio().unwrap_or_default();
+        devices.extend(enumerate_video());
         let missing_any = [
             MediaDeviceKind::AudioInput,
             MediaDeviceKind::AudioOutput,
@@ -202,7 +301,7 @@ impl MediaDeviceMonitor for RustDeviceMonitor {
 mod test {
     use servo_media_streams::device_monitor::MediaDeviceKind;
 
-    use super::{info, union_missing_kinds};
+    use super::{info, union_missing_kinds, video_inputs_from_names};
 
     #[test]
     fn info_id_equals_label_like_gstreamer() {
@@ -213,6 +312,28 @@ mod test {
         assert_eq!(device.device_id, "Built-in Microphone");
         assert_eq!(device.label, device.device_id);
         assert!(matches!(device.kind, MediaDeviceKind::AudioInput));
+    }
+
+    #[test]
+    fn video_names_become_video_inputs_with_id_equal_to_label() {
+        let devices = video_inputs_from_names([
+            "FaceTime HD Camera".to_owned(),
+            String::new(),
+            "   ".to_owned(),
+            "USB Camera".to_owned(),
+        ]);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].device_id, "FaceTime HD Camera");
+        assert_eq!(devices[0].label, "FaceTime HD Camera");
+        assert!(matches!(devices[0].kind, MediaDeviceKind::VideoInput));
+        assert_eq!(devices[1].device_id, "USB Camera");
+        assert_eq!(devices[1].label, "USB Camera");
+        assert!(matches!(devices[1].kind, MediaDeviceKind::VideoInput));
+    }
+
+    #[test]
+    fn video_names_skipping_only_blank_yields_no_devices() {
+        assert!(video_inputs_from_names(["".to_owned(), " \t".to_owned()]).is_empty());
     }
 
     #[test]

@@ -1036,7 +1036,31 @@ impl LayoutThread {
             necessary_phases,
             ReflowPhases::StackingContextTreeConstruction | ReflowPhases::DisplayListConstruction
         );
-        !self.need_new_display_list.get()
+        if self.need_new_display_list.get() {
+            return false;
+        }
+
+        // A script scroll that moves a scroll offset far enough from the offsets that the
+        // current display list was built with would reveal content that was culled out of
+        // it (see `DisplayPortState` in `display_list`). Do not take the fast path in that
+        // case: `handle_reflow` applies the new offset before building the display list, so
+        // the new list is culled to the new offset in this same reflow instead of letting
+        // the scrolled frame show the unpainted content until the next reflow.
+        if let ReflowGoal::UpdateScrollNode(external_scroll_id, offset) = reflow_request.reflow_goal
+            && self
+                .display_list_build_scroll_offsets
+                .borrow()
+                .as_ref()
+                .is_some_and(|build_offsets| {
+                    let mut changed_offsets = FxHashMap::default();
+                    changed_offsets.insert(external_scroll_id, offset);
+                    build_offsets.any_offset_moved_beyond_rebuild_threshold(&changed_offsets)
+                })
+        {
+            return false;
+        }
+
+        true
     }
 
     fn maybe_print_reflow_event(&self, reflow_request: &ReflowRequest) {
@@ -1196,13 +1220,27 @@ impl LayoutThread {
                     accessibility_damage.as_mut(),
                 );
 
+            // Apply a script scroll offset request before the stacking context tree and
+            // the display list are built. `set_scroll_offset_from_script` updates the
+            // scroll offsets of the scroll tree and flags a new display list when the
+            // offset moves beyond the display port margin, so doing it first means that a
+            // display list built in this reflow is culled to the new scroll offset (see
+            // `DisplayPortState` in `display_list`) instead of the previous one.
+            let scroll_offset_applied = self.handle_update_scroll_node_request(&reflow_request);
+
             if self.build_stacking_context_tree_for_reflow(&reflow_request) {
                 reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
             }
             if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
                 reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
             }
-            if self.handle_update_scroll_node_request(&reflow_request) {
+
+            // `handle_update_scroll_node_request` needs a scroll tree. If there was none yet
+            // (the very first layout) the offset could not be applied above; apply it now, as
+            // before, so that a scroll request is never lost.
+            let updated_scroll_node =
+                scroll_offset_applied || self.handle_update_scroll_node_request(&reflow_request);
+            if updated_scroll_node {
                 reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
             }
 

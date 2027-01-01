@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
 use std::ffi::CString;
 use std::ops::ControlFlow;
 use std::ptr::NonNull;
@@ -22,8 +23,9 @@ use js::rust::{
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::KeyframeEffectBinding::{
-    BaseKeyframe, CompositeOperationOrAuto,
+    BaseKeyframe, CompositeOperation, CompositeOperationOrAuto,
 };
+use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::codegen::GenericUnionTypes::UnrestrictedDoubleOrKeyframeEffectOptions;
 use script_bindings::conversions::StringificationBehavior;
@@ -37,9 +39,11 @@ use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use style::parser::ParserContext;
+use style::properties::animated_properties::AnimationValue;
 use style::properties::generated::PropertyDeclaration;
 use style::properties::{
-    Importance, LonghandId, NonCustomPropertyId, PropertyDeclarationBlock, PropertyId,
+    CSSWideKeyword, ComputedValues, Importance, LonghandId, NonCustomPropertyId,
+    OwnedPropertyDeclarationId, PropertyDeclarationBlock, PropertyDeclarationId, PropertyId,
     SourcePropertyDeclaration,
 };
 use style::stylesheets::CssRuleType;
@@ -47,6 +51,7 @@ use style_traits::{CssWriter, ParsingMode, ToCss};
 
 use crate::css::css::parser_context_for_document;
 use crate::dom::Document;
+use crate::dom::animation::Animation;
 use crate::dom::animationeffect::AnimationEffect;
 use crate::dom::bindings::codegen::Bindings::AnimationEffectBinding::OptionalEffectTiming;
 use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
@@ -55,6 +60,7 @@ use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
 use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::element::Element;
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
 
 /// <https://drafts.csswg.org/web-animations-1/#keyframeeffect>
@@ -72,6 +78,12 @@ pub(crate) struct KeyframeEffect {
 
     /// <https://drafts.csswg.org/web-animations-1/#keyframe>
     keyframes: DomRefCell<Vec<Keyframe>>,
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-composite>
+    ///
+    /// The composite mode used by keyframes which do not specify their own
+    /// (`auto`). Defaults to `replace`.
+    composite: Cell<CompositeOperation>,
 }
 
 impl KeyframeEffect {
@@ -80,6 +92,7 @@ impl KeyframeEffect {
             animationeffect: AnimationEffect::new_inherited(window),
             target_element: Default::default(),
             keyframes: Default::default(),
+            composite: Cell::new(CompositeOperation::Replace),
         }
     }
 
@@ -93,6 +106,96 @@ impl KeyframeEffect {
 
     pub(crate) fn new(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
         Self::new_with_proto(cx, window, None)
+    }
+
+    /// The element this effect targets, if any.
+    pub(crate) fn target_element(&self) -> Option<DomRoot<Element>> {
+        self.target_element.get()
+    }
+
+    /// The keyframe declarations declared by this effect at the current time
+    /// of `animation`, merged into a declaration block. Returns `None` when the
+    /// effect is not producing any output.
+    ///
+    /// This is a script-side approximation of the effect value calculation:
+    ///   * keyframe offsets are computed as the specification describes and
+    ///     missing from/to keyframes are constructed from the base value of the
+    ///     element;
+    ///   * CSS-wide keywords in keyframes (`inherit`, `initial`, `unset`) are
+    ///     resolved against the parent, default (initial) or base style;
+    ///   * when both keyframes of the interval explicitly use the `replace`
+    ///     composite mode, plain numbers, `px` lengths and integer-valued
+    ///     properties are interpolated linearly and extrapolated outside
+    ///     [0, 1];
+    ///   * any other property uses discrete interpolation, switching at the
+    ///     midpoint between the two keyframes, except `display` (`none` is only
+    ///     reached at progress 1 and left as soon as progress is greater than
+    ///     0);
+    ///   * keyframe-specific easing and the `add`/`accumulate` composite modes
+    ///     are not applied.
+    pub(crate) fn declarations_at_current_time(
+        &self,
+        animation: &Animation,
+    ) -> Option<PropertyDeclarationBlock> {
+        let local_time = animation.current_time_ms()?;
+        let playback_rate = animation.playback_rate();
+        let (progress, _current_iteration) =
+            self.animationeffect
+                .iteration_progress(local_time, playback_rate)?;
+        let keyframes = self.keyframes.borrow();
+        if keyframes.is_empty() {
+            return None;
+        }
+        let element = self.target_element.get()?;
+        let offsets = computed_keyframe_offsets(&keyframes);
+
+        // Styles used to resolve CSS-wide keywords in keyframes (`inherit`,
+        // `initial`, `unset`) and to build the implicit from/to keyframes from
+        // the base value of the element.
+        let window = self.animationeffect.window();
+        let base_style = element.style_without_reflow();
+        let parent_node = element.upcast::<Node>().GetParentNode();
+        let parent_element = parent_node
+            .as_deref()
+            .and_then(|node| node.downcast::<Element>());
+        let parent_style = parent_element.and_then(|parent| parent.style_without_reflow());
+        let default_values = {
+            let mut layout = window.layout_mut();
+            layout
+                .stylist_mut()
+                .device()
+                .default_computed_values_arc()
+                .clone()
+        };
+        let document = element.upcast::<Node>().owner_document();
+        let urlextradata = document.url().into_url().into();
+        let mut parser_context = parser_context_for_document(
+            &document,
+            CssRuleType::Style,
+            ParsingMode::DEFAULT,
+            &urlextradata,
+        );
+
+        let mut block = PropertyDeclarationBlock::new();
+        let effect_composite = self.composite.get();
+        for (property, entries) in collect_keyframe_entries(&keyframes, &offsets, effect_composite) {
+            let Some(declaration) = compute_property_value(
+                &property,
+                entries,
+                progress,
+                base_style.as_ref().map(|style| &**style),
+                parent_style.as_ref().map(|style| &**style),
+                &default_values,
+                &mut parser_context,
+            ) else {
+                continue;
+            };
+            block.push(declaration, Importance::Normal);
+        }
+        if block.declarations().is_empty() {
+            return None;
+        }
+        Some(block)
     }
 }
 
@@ -127,6 +230,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                 }
             },
             UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
+                effect.composite.set(options.composite);
                 let timing = options.parent;
                 OptionalEffectTiming {
                     delay: Some(timing.delay),
@@ -275,6 +379,415 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
             return;
         };
         *self.keyframes.safe_borrow_mut(cx.no_gc()) = keyframes;
+        if let Some(animation) = self.animationeffect.associated_animation() {
+            animation.on_effect_changed();
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-target>
+    fn GetTarget(&self) -> Option<DomRoot<Element>> {
+        self.target_element.get()
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-target>
+    fn SetTarget(&self, target: Option<&Element>) {
+        self.target_element.set(target);
+        if let Some(animation) = self.animationeffect.associated_animation() {
+            animation.on_effect_changed();
+        }
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-composite>
+    fn Composite(&self) -> CompositeOperation {
+        self.composite.get()
+    }
+
+    /// <https://drafts.csswg.org/web-animations-1/#dom-keyframeeffect-composite>
+    fn SetComposite(&self, value: CompositeOperation) {
+        if self.composite.get() == value {
+            return;
+        }
+        self.composite.set(value);
+        if let Some(animation) = self.animationeffect.associated_animation() {
+            animation.on_effect_changed();
+        }
+    }
+}
+
+/// Computes the missing keyframe offsets of `keyframes`, as described in
+/// <https://drafts.csswg.org/web-animations-1/#compute-missing-keyframe-offsets>.
+fn computed_keyframe_offsets(keyframes: &[Keyframe]) -> Vec<f64> {
+    let count = keyframes.len();
+    let mut offsets: Vec<f64> = keyframes
+        .iter()
+        .map(|keyframe| {
+            keyframe
+                .offset
+                .map(|offset| *offset)
+                .filter(|offset| offset.is_finite() && *offset >= 0.0 && *offset <= 1.0)
+                .unwrap_or(f64::NAN)
+        })
+        .collect();
+    if count == 0 {
+        return offsets;
+    }
+    // "If keyframes contains more than one keyframe and the computed keyframe
+    // offset of the first keyframe in keyframes is null, set the computed
+    // keyframe offset of the first keyframe to 0." A single keyframe with a
+    // null offset therefore gets offset 1, and the 0% keyframe is an implicit
+    // one built from the base value.
+    if count > 1 && offsets[0].is_nan() {
+        offsets[0] = 0.0;
+    }
+    if offsets[count - 1].is_nan() {
+        offsets[count - 1] = 1.0;
+    }
+    let mut index = 0;
+    while index < count {
+        if !offsets[index].is_nan() {
+            index += 1;
+            continue;
+        }
+        let start = index - 1;
+        let mut end = index;
+        while end < count && offsets[end].is_nan() {
+            end += 1;
+        }
+        let start_offset = offsets[start];
+        let end_offset = offsets[end];
+        let steps = (end - start) as f64;
+        for position in index..end {
+            offsets[position] =
+                start_offset + (end_offset - start_offset) * ((position - start) as f64 / steps);
+        }
+        index = end;
+    }
+    // Keyframes whose offset decreases are ignored (their offset is treated as
+    // missing); clamping keeps the offsets non-decreasing.
+    for index in 1..count {
+        if offsets[index] < offsets[index - 1] {
+            offsets[index] = offsets[index - 1];
+        }
+    }
+    offsets
+}
+
+/// One keyframe entry for a property: its offset, the declaration value (when
+/// the keyframe declares the property), and whether the keyframe effectively
+/// uses the `replace` composite mode (its own composite mode resolves to
+/// `replace`). Only intervals whose two keyframes use `replace` are
+/// interpolated here; other composite modes fall back to discrete selection.
+type KeyframeEntry = (f64, Option<PropertyDeclaration>, bool);
+
+/// Collects, per animated property, the keyframes declaring it in keyframe
+/// order, paired with the keyframe offset.
+fn collect_keyframe_entries(
+    keyframes: &[Keyframe],
+    offsets: &[f64],
+    effect_composite: CompositeOperation,
+) -> Vec<(OwnedPropertyDeclarationId, Vec<KeyframeEntry>)> {
+    let mut properties: Vec<(OwnedPropertyDeclarationId, Vec<KeyframeEntry>)> = Vec::new();
+    for (index, keyframe) in keyframes.iter().enumerate() {
+        let offset = offsets[index];
+        let replace = match &keyframe.composite {
+            CompositeOperationOrAuto::Replace => true,
+            // `auto` means the composite mode of the effect.
+            CompositeOperationOrAuto::Auto => effect_composite == CompositeOperation::Replace,
+            CompositeOperationOrAuto::Add | CompositeOperationOrAuto::Accumulate => false,
+        };
+        for declaration in &keyframe.declarations {
+            for declaration in declaration.block.declarations() {
+                let id = declaration.id().to_owned();
+                if let Some((_, entries)) =
+                    properties.iter_mut().find(|(existing, _)| *existing == id)
+                {
+                    entries.push((offset, Some(declaration.clone()), replace));
+                } else {
+                    properties.push((id, vec![(offset, Some(declaration.clone()), replace)]));
+                }
+            }
+        }
+    }
+    properties
+}
+
+/// Resolves a CSS-wide keyword (`inherit`, `initial`, `unset`, `revert`) in a
+/// keyframe declaration to a computed declaration.
+fn resolve_wide_keyword(
+    declaration: &PropertyDeclaration,
+    property: &OwnedPropertyDeclarationId,
+    parent_style: Option<&ComputedValues>,
+    default_values: &ComputedValues,
+) -> Option<PropertyDeclaration> {
+    let PropertyDeclaration::CSSWideKeyword(wide_keyword) = declaration else {
+        return None;
+    };
+    let OwnedPropertyDeclarationId::Longhand(longhand) = property else {
+        return None;
+    };
+    let style = match wide_keyword.keyword {
+        CSSWideKeyword::Inherit => parent_style?,
+        CSSWideKeyword::Initial => default_values,
+        CSSWideKeyword::Unset |
+        CSSWideKeyword::Revert |
+        CSSWideKeyword::RevertLayer |
+        CSSWideKeyword::RevertRule => {
+            if longhand.inherited() {
+                parent_style?
+            } else {
+                default_values
+            }
+        },
+    };
+    Some(
+        AnimationValue::from_computed_values(PropertyDeclarationId::Longhand(*longhand), style)?
+            .uncompute(),
+    )
+}
+
+/// The computed declaration of `property` in `style`, used as the value of
+/// implicit from/to keyframes.
+fn base_declaration(
+    property: &OwnedPropertyDeclarationId,
+    style: Option<&ComputedValues>,
+) -> Option<PropertyDeclaration> {
+    let style = style?;
+    Some(
+        AnimationValue::from_computed_values(property.as_borrowed(), style)?
+            .uncompute(),
+    )
+}
+
+/// Serializes the value of `declaration` to CSS.
+fn declaration_value_string(declaration: &PropertyDeclaration) -> String {
+    let mut value = String::new();
+    if declaration.to_css(&mut value).is_ok() {
+        value
+    } else {
+        String::new()
+    }
+}
+
+/// The keyframe interval `[from, to]` containing `progress` and the local
+/// progress within that interval. Local progress is not clamped: values
+/// outside [0, 1] extrapolate the first or last interval.
+fn keyframe_interval(entries: &[KeyframeEntry], progress: f64) -> (usize, usize, f64) {
+    let count = entries.len();
+    if count <= 1 {
+        return (0, 0, 0.0);
+    }
+    let last = count - 1;
+    if progress < entries[0].0 {
+        let start = entries[0].0;
+        let end = entries[1].0;
+        let local_progress = if end > start {
+            (progress - start) / (end - start)
+        } else {
+            0.0
+        };
+        return (0, 1, local_progress);
+    }
+    if progress >= entries[last].0 {
+        let start = entries[last - 1].0;
+        let end = entries[last].0;
+        let local_progress = if end > start {
+            (progress - start) / (end - start)
+        } else {
+            1.0
+        };
+        return (last - 1, last, local_progress);
+    }
+    let mut index = 0;
+    while index + 1 < count && entries[index + 1].0 <= progress {
+        index += 1;
+    }
+    let next = (index + 1).min(last);
+    let start = entries[index].0;
+    let end = entries[next].0;
+    let local_progress = if end > start {
+        (progress - start) / (end - start)
+    } else {
+        1.0
+    };
+    (index, next, local_progress)
+}
+
+/// Properties whose values are interpolated as integers.
+fn is_integer_property(name: &str) -> bool {
+    matches!(
+        name,
+        "z-index" | "order" | "orphans" | "widows" | "column-count"
+    )
+}
+
+fn parse_integer_value(value: &str) -> Option<i64> {
+    value.trim().parse::<i64>().ok()
+}
+
+fn parse_px_value(value: &str) -> Option<f64> {
+    let number = value.trim().strip_suffix("px")?;
+    number.parse::<f64>().ok()
+}
+
+fn parse_number_value(value: &str) -> Option<f64> {
+    let number = value.trim().parse::<f64>().ok()?;
+    if number.is_finite() { Some(number) } else { None }
+}
+
+/// Formats an interpolated number for parsing back as a CSS value, rounding
+/// away floating point noise.
+fn format_number(value: f64) -> String {
+    let rounded = (value * 1_000_000.0).round() / 1_000_000.0;
+    if rounded == 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{rounded}")
+    }
+}
+
+/// Parses `value` as a value for `property`, returning the declaration.
+fn parse_declaration_value(
+    property: &OwnedPropertyDeclarationId,
+    value: &str,
+    parser_context: &mut ParserContext<'_>,
+) -> Option<PropertyDeclaration> {
+    let OwnedPropertyDeclarationId::Longhand(longhand) = property else {
+        return None;
+    };
+    let property_id: NonCustomPropertyId = (*longhand).into();
+    let parsed = parse_single_property_declaration(property_id, value, parser_context)?;
+    parsed.block.declarations().first().cloned()
+}
+
+/// Computes the declaration of `property` at `progress` from its keyframe
+/// entries. Returns `None` when no declaration should be applied (the base
+/// value of the element is used).
+fn compute_property_value(
+    property: &OwnedPropertyDeclarationId,
+    entries: Vec<KeyframeEntry>,
+    progress: f64,
+    base_style: Option<&ComputedValues>,
+    parent_style: Option<&ComputedValues>,
+    default_values: &ComputedValues,
+    parser_context: &mut ParserContext<'_>,
+) -> Option<PropertyDeclaration> {
+    // Resolve CSS-wide keywords in the keyframe declarations.
+    let mut entries: Vec<KeyframeEntry> = entries
+        .into_iter()
+        .map(|(offset, declaration, replace)| {
+            let declaration = declaration.map(|declaration| {
+                resolve_wide_keyword(&declaration, property, parent_style, default_values)
+                    .unwrap_or(declaration)
+            });
+            (offset, declaration, replace)
+        })
+        .collect();
+
+    // Construct the implicit from/to keyframes, as described in "Calculating
+    // computed keyframes". Their value is the base value of the element, which
+    // is represented here by a keyframe without a declaration: when such a
+    // keyframe is selected no inline declaration is applied, so the base value
+    // shows through.
+    if entries.first().is_some_and(|(offset, _, _)| *offset > 0.0) {
+        entries.insert(0, (0.0, None, true));
+    }
+    if entries.last().is_some_and(|(offset, _, _)| *offset < 1.0) {
+        entries.push((1.0, None, true));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+
+    let (from_index, to_index, local_progress) = keyframe_interval(&entries, progress);
+    let from = &entries[from_index];
+    let to = &entries[to_index];
+
+    // Serializes the value of a keyframe (or of the base value of the element
+    // for an implicit keyframe) to CSS.
+    let entry_value_string = |entry: &KeyframeEntry| -> Option<String> {
+        if let Some(declaration) = entry.1.as_ref() {
+            return Some(declaration_value_string(declaration));
+        }
+        let base = base_declaration(property, base_style)?;
+        Some(declaration_value_string(&base))
+    };
+
+    let name_cow = property.as_borrowed().name();
+    let name: &str = &name_cow;
+
+    if name == "display" {
+        // `display` is animated specially: `none` is only reached at progress
+        // 1 and left as soon as progress is greater than 0.
+        if let (Some(from_value), Some(to_value)) =
+            (entry_value_string(from), entry_value_string(to))
+        {
+            if from_value == "none" && to_value != "none" {
+                return if local_progress > 0.0 {
+                    to.1.clone()
+                } else {
+                    from.1.clone()
+                };
+            }
+            if to_value == "none" && from_value != "none" {
+                return if local_progress < 1.0 {
+                    from.1.clone()
+                } else {
+                    to.1.clone()
+                };
+            }
+        }
+    } else if from.2 && to.2 {
+        if let (Some(from_value), Some(to_value)) =
+            (entry_value_string(from), entry_value_string(to))
+        {
+            if is_integer_property(name) {
+                if let (Some(from_number), Some(to_number)) =
+                    (parse_integer_value(&from_value), parse_integer_value(&to_value))
+                {
+                    // Integer interpolation rounds to the nearest integer,
+                    // using `floor(value + 0.5)` like layout's integer
+                    // animation.
+                    let value =
+                        (from_number as f64) + ((to_number - from_number) as f64) * local_progress;
+                    let rounded = (value + 0.5).floor();
+                    if let Some(declaration) =
+                        parse_declaration_value(property, &format!("{rounded}"), parser_context)
+                    {
+                        return Some(declaration);
+                    }
+                }
+            }
+            if let (Some(from_number), Some(to_number)) =
+                (parse_px_value(&from_value), parse_px_value(&to_value))
+            {
+                let value = from_number + (to_number - from_number) * local_progress;
+                let css_value = format!("{}px", format_number(value));
+                if let Some(declaration) =
+                    parse_declaration_value(property, &css_value, parser_context)
+                {
+                    return Some(declaration);
+                }
+            }
+            if let (Some(from_number), Some(to_number)) =
+                (parse_number_value(&from_value), parse_number_value(&to_value))
+            {
+                let value = from_number + (to_number - from_number) * local_progress;
+                let css_value = format_number(value);
+                if let Some(declaration) =
+                    parse_declaration_value(property, &css_value, parser_context)
+                {
+                    return Some(declaration);
+                }
+            }
+        }
+    }
+
+    // Discrete interpolation: switch at the midpoint between the two
+    // keyframes.
+    if local_progress < 0.5 {
+        from.1.clone()
+    } else {
+        to.1.clone()
     }
 }
 
@@ -579,9 +1092,20 @@ fn lookup_css_property_by_idl_attribute_name(attribute_name: &str) -> Option<Non
             })
             .collect()
     });
-    IDL_ATTRIBUTE_TO_ANIMATED_PROPERTY_LOOKUP_TABLE
+    if let Some(property) = IDL_ATTRIBUTE_TO_ANIMATED_PROPERTY_LOOKUP_TABLE
         .get(attribute_name)
         .copied()
+    {
+        return Some(property);
+    }
+
+    // Keyframe property names may also be given as CSS property names (for
+    // example `'z-index'` instead of `zIndex`), because "IDL attribute name to
+    // animation property name" leaves an already dashed name unchanged.
+    match PropertyId::parse_enabled_for_all_content(attribute_name) {
+        Ok(PropertyId::NonCustom(property)) if property.is_animatable() => Some(property),
+        _ => None,
+    }
 }
 
 /// <https://drafts.csswg.org/web-animations-1/#animation-property-name-to-idl-attribute-name>

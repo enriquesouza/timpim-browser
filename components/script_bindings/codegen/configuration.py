@@ -396,6 +396,7 @@ class Descriptor(DescriptorProvider):
             "NamedSetter": None,
             "NamedDeleter": None,
             "Stringifier": None,
+            "LegacyCaller": None,
         }
 
         self.hasDefaultToJSON = False
@@ -409,6 +410,8 @@ class Descriptor(DescriptorProvider):
         for m in self.interface.members:
             if m.isMethod() and m.isStringifier():
                 addOperation("Stringifier", m)
+            if m.isMethod() and m.isLegacycaller():
+                addOperation("LegacyCaller", m)
             if m.isMethod() and m.isDefaultToJSON():
                 self.hasDefaultToJSON = True
 

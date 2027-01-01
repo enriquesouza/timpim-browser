@@ -226,6 +226,36 @@ impl MessageEvent {
         messageevent.upcast::<Event>().fire(cx, target);
     }
 
+    /// Create and fire a `message` event whose `source` attribute is the
+    /// given `ServiceWorker`. Used for messages sent by a service worker to
+    /// one of its clients through `Client.postMessage`.
+    /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+    pub(crate) fn dispatch_jsval_with_service_worker_source(
+        cx: &mut JSContext,
+        target: &EventTarget,
+        scope: &GlobalScope,
+        message: HandleValue,
+        origin: DOMString,
+        source: &ServiceWorker,
+        ports: Vec<DomRoot<MessagePort>>,
+    ) {
+        let source =
+            WindowProxyOrMessagePortOrServiceWorker::ServiceWorker(DomRoot::from_ref(source));
+        let messageevent = MessageEvent::new(
+            cx,
+            scope,
+            atom!("message"),
+            false,
+            false,
+            message,
+            origin,
+            Some(&source),
+            DOMString::new(),
+            ports,
+        );
+        messageevent.upcast::<Event>().fire(cx, target);
+    }
+
     pub(crate) fn dispatch_error(cx: &mut JSContext, target: &EventTarget, scope: &GlobalScope) {
         let init = MessageEventInit::empty();
         let messageevent = MessageEvent::new(

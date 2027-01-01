@@ -8299,6 +8299,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redb"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9950,6 +9959,7 @@ dependencies = [
  "gstreamer-video",
  "log",
  "malloc_size_of_derive",
+ "mp4parse",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "servo-base",
@@ -9957,6 +9967,7 @@ dependencies = [
  "servo-malloc-size-of",
  "servo-media",
  "servo-media-audio",
+ "servo-media-demux",
  "servo-media-gstreamer-render",
  "servo-media-gstreamer-render-android",
  "servo-media-gstreamer-render-unix",
@@ -10143,6 +10154,7 @@ dependencies = [
  "postcard",
  "quick_cache",
  "rand 0.10.5",
+ "redb",
  "regex",
  "resvg",
  "rusqlite",
@@ -10314,6 +10326,7 @@ dependencies = [
  "chacha20poly1305",
  "getrandom 0.3.4",
  "log",
+ "redb",
  "rusqlite",
  "security-framework",
  "tempfile",
@@ -10686,6 +10699,7 @@ dependencies = [
  "log",
  "malloc_size_of_derive",
  "postcard",
+ "redb",
  "rusqlite",
  "rustc-hash 2.1.5",
  "sea-query",
@@ -12864,6 +12878,7 @@ checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 name = "vedro"
 version = "0.9.0"
 dependencies = [
+ "redb",
  "rusqlite",
  "uuid",
  "vedro-types",

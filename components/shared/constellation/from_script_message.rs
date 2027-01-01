@@ -150,6 +150,21 @@ pub enum ServiceWorkerManagerMsg {
         /// The script url origin.
         origin: ImmutableOrigin,
     },
+    /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+    /// Deliver a message sent by a service worker through `Client.postMessage`
+    /// to the script thread of the destination client's pipeline.
+    DeliverClientMessage {
+        /// The pipeline of the destination client.
+        pipeline_id: PipelineId,
+        /// The serialized message payload.
+        message: StructuredSerializedData,
+        /// The service worker that sent the message.
+        source: ServiceWorkerId,
+        /// The scope URL of the sending worker's registration.
+        scope_url: ServoUrl,
+        /// The script URL of the sending worker.
+        script_url: ServoUrl,
+    },
     /// <https://w3c.github.io/ServiceWorker/#clients-get>
     GetClient {
         /// The storage key of the requesting worker's registration;
@@ -433,11 +448,14 @@ pub enum ServiceWorkerMsg {
     Timeout(ServoUrl),
     /// Message sent by constellation to forward to a running service worker
     ForwardDOMMessage(DOMMessage, ServoUrl),
+    /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+    /// A service worker posted a message to one of its `Client` objects.
     ForwardWorkerMessage {
         data: StructuredSerializedData,
-        url: ServoUrl,
+        /// The pipeline of the destination client, whose script thread
+        /// delivers the message to its own `ServiceWorkerContainer`.
+        destination_pipeline_id: PipelineId,
         source: ServiceWorkerId,
-        origin: ImmutableOrigin,
     },
     /// <https://w3c.github.io/ServiceWorker/#algorithms>
     HandleAlgorithm(ServiceWorkerAlgorithm),
@@ -589,6 +607,9 @@ pub struct ServiceWorkerClientInfo {
     /// `PipelineId`, which is also what `FetchEvent.clientId` and
     /// `Client.id` are expected to carry.
     pub id: String,
+    /// The pipeline of the client, used to route `Client.postMessage`
+    /// to the client's own script thread and global object.
+    pub pipeline_id: PipelineId,
     /// <https://w3c.github.io/ServiceWorker/#client-url>
     pub url: ServoUrl,
     /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-frame-type>
@@ -648,16 +669,6 @@ pub enum ServiceWorkerAlgorithmResult {
     /// All registrations of a client's storage key, in creation order:
     /// <https://w3c.github.io/ServiceWorker/#navigator-service-worker-getRegistrations>
     MatchServiceWorkerRegistrations(Vec<ServiceWorkerRegistrationInfo>),
-
-    /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
-    /// Note: this is not algorithm; re-using algo channel for convenience.
-    MessageFromWorker {
-        message: StructuredSerializedData,
-        source: ServiceWorkerId,
-        scope_url: ServoUrl,
-        script_url: ServoUrl,
-        origin: ImmutableOrigin,
-    },
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]

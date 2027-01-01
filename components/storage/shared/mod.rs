@@ -25,6 +25,7 @@ pub const DB_PRAGMAS: [&str; 4] = [
 // These pragmas need to be run once per connection for in memory databases.
 pub const DB_IN_MEMORY_PRAGMAS: [&str; 1] = ["PRAGMA cache_size = 2000;"];
 
+#[allow(dead_code)] // only the legacy SQLite engines still map its error kind
 pub(crate) fn is_sqlite_disk_full_error(error: &RusqliteError) -> bool {
     fn has_enospc(mut source: Option<&(dyn StdError + 'static)>) -> bool {
         while let Some(err) = source {

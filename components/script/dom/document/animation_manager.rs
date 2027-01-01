@@ -24,6 +24,7 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::refcounted::Trusted;
 use serde::{Deserialize, Serialize};
+use servo_arc::Arc as ServoArc;
 use servo_base::id::PipelineId;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use style::animation::{
@@ -31,12 +32,15 @@ use style::animation::{
     KeyframesIterationState, Transition,
 };
 use style::dom::OpaqueNode;
+use style::properties::{Importance, OwnedPropertyDeclarationId, PropertyDeclarationBlock, PropertyId};
 use style::selector_parser::PseudoElement;
+use style::shared_lock::Locked;
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
 use timers::TimerId;
 
 use crate::dom::NodeFlags;
+use crate::dom::animation::Animation as ScriptAnimation;
 use crate::dom::animationevent::AnimationEvent;
 use crate::dom::bindings::codegen::Bindings::AnimationEventBinding::AnimationEventInit;
 use crate::dom::bindings::codegen::Bindings::EventBinding::EventInit;
@@ -46,7 +50,9 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
+use crate::dom::element::Element;
 use crate::dom::event::Event;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
 use crate::dom::transitionevent::TransitionEvent;
 use crate::dom::window::Window;
@@ -118,6 +124,47 @@ pub(crate) struct AnimationManager {
     /// The [`TimerId`] of the currently scheduled animated image update callback.
     #[no_trace]
     image_callback_timer_id: Cell<Option<TimerId>>,
+
+    /// The script `Animation` objects (created by `Element.animate()` or
+    /// `new Animation(effect)` with a `KeyframeEffect`) that target a node of
+    /// this document, in creation order. They are tracked here so that
+    /// `getAnimations()` can find them, so that the event loop keeps producing
+    /// animation frames while one of them is running, and so that their
+    /// keyframes are applied to the computed style of their target element.
+    script_animations: DomRefCell<Vec<Dom<ScriptAnimation>>>,
+
+    /// The inline style overrides applied for script animations, per target
+    /// element, used to restore the element's own `style` attribute when no
+    /// animation applies to it anymore.
+    script_animation_styles:
+        DomRefCell<FxHashMap<NoTrace<OpaqueNode>, ScriptAnimationStyleOverride>>,
+}
+
+/// The inline declarations injected into a target element's style attribute
+/// for the script animations that target it.
+#[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+struct ScriptAnimationStyleOverride {
+    /// The element whose style attribute this overrides.
+    element: Dom<Element>,
+
+    /// The author's inline style attribute declarations before the animation
+    /// began applying.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Stylo"]
+    original_style_attribute: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+
+    /// The last declaration block this override wrote to the element.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Stylo"]
+    last_applied: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+
+    /// The properties the animations targeted in the last application, used
+    /// to strip them from a style attribute changed by the page while
+    /// animating.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Stylo"]
+    animated_ids: Vec<OwnedPropertyDeclarationId>,
 }
 
 /// How many animation ticks pass between two looks at the positions of the
@@ -145,6 +192,8 @@ impl AnimationManager {
             timeline_value_at_last_query_refresh: Default::default(),
             queried_nodes_out_of_view: Default::default(),
             image_callback_timer_id: Default::default(),
+            script_animations: Default::default(),
+            script_animation_styles: Default::default(),
         }
     }
 
@@ -165,6 +214,239 @@ impl AnimationManager {
         self.queried_nodes_out_of_view.borrow_mut().clear();
         self.slice_to_check_after_reflow.set(None);
         self.pending_events.borrow_mut().clear();
+        self.script_animations.borrow_mut().clear();
+        self.script_animation_styles.borrow_mut().clear();
+    }
+
+    /// Adds a script `Animation` to the set of animations tracked for this
+    /// document. Called by `Animation` when it starts playing, is sought, or
+    /// one of its timing properties changes.
+    pub(crate) fn register_script_animation(&self, animation: &ScriptAnimation) {
+        let mut animations = self.script_animations.borrow_mut();
+        if animations.iter().any(|existing| *existing == animation) {
+            return;
+        }
+        animations.push(Dom::from_ref(animation));
+    }
+
+    /// The tracked script animations, rooted for the duration of the call.
+    fn rooted_script_animations(&self) -> Vec<DomRoot<ScriptAnimation>> {
+        self.script_animations
+            .borrow()
+            .iter()
+            .map(|animation| DomRoot::from_ref(&**animation))
+            .collect()
+    }
+
+    /// The script animations that are relevant for
+    /// `document.getAnimations()`, in creation (composite) order.
+    pub(crate) fn get_animations(&self) -> Vec<DomRoot<ScriptAnimation>> {
+        self.rooted_script_animations()
+            .into_iter()
+            .filter(|animation| animation.is_relevant())
+            .collect()
+    }
+
+    /// The script animations that are relevant for
+    /// `element.getAnimations(options)`: those targeting `element` itself, or
+    /// any of its inclusive descendants when `subtree` is set, in creation
+    /// (composite) order.
+    pub(crate) fn get_animations_for_element(
+        &self,
+        element: &Element,
+        subtree: bool,
+    ) -> Vec<DomRoot<ScriptAnimation>> {
+        let element_node = element.upcast::<Node>();
+        self.rooted_script_animations()
+            .into_iter()
+            .filter(|animation| animation.is_relevant())
+            .filter(|animation| {
+                let Some(target) = animation.effect_target_element() else {
+                    return false;
+                };
+                let target_node = target.upcast::<Node>();
+                if std::ptr::eq(target_node, element_node) {
+                    return true;
+                }
+                if !subtree {
+                    return false;
+                }
+                target_node
+                    .inclusive_ancestors(ShadowIncluding::No)
+                    .any(|ancestor| std::ptr::eq(&*ancestor, element_node))
+            })
+            .collect()
+    }
+
+    /// Updates the finished state of every tracked script animation. Called
+    /// once per animation frame, when the document advances its timeline.
+    fn update_script_animations(&self) {
+        let animations = self.rooted_script_animations();
+        if animations.is_empty() {
+            return;
+        }
+        for animation in &animations {
+            if animation.needs_animation_tick() {
+                animation.update_after_frame_tick();
+            }
+        }
+        // Stop tracking animations which are neither advancing nor relevant,
+        // so that they can be collected. An animation which becomes relevant
+        // again (play(), seeking, updateTiming(), ...) registers itself again.
+        self.script_animations
+            .borrow_mut()
+            .retain(|animation| animation.needs_animation_tick() || animation.is_relevant());
+    }
+
+    /// The keyframe declarations that apply to each element with a script
+    /// animation targeting it, at the animations' current times.
+    fn desired_script_animation_declarations(
+        &self,
+    ) -> FxHashMap<NoTrace<OpaqueNode>, (DomRoot<Element>, PropertyDeclarationBlock)> {
+        let mut desired: FxHashMap<
+            NoTrace<OpaqueNode>,
+            (DomRoot<Element>, PropertyDeclarationBlock),
+        > = FxHashMap::default();
+        for animation in self.rooted_script_animations() {
+            let Some((element, block)) = animation.current_keyframe_declarations() else {
+                continue;
+            };
+            let node = element.upcast::<Node>();
+            if !node.is_connected() {
+                continue;
+            }
+            let key = NoTrace(node.to_opaque());
+            if let Some((_, merged)) = desired.get_mut(&key) {
+                for declaration in block.declarations() {
+                    merged.push(declaration.clone(), Importance::Normal);
+                }
+            } else {
+                desired.insert(key, (element, block));
+            }
+        }
+        desired
+    }
+
+    /// Applies the keyframes of the script animations to the `style` attribute
+    /// of their target elements.
+    ///
+    /// This is the minimal way to make animated values visible to
+    /// `getComputedStyle()` and to layout: the keyframe declared values are
+    /// written as normal-importance inline declarations, merged with the
+    /// author's own inline declarations, and the author's original style
+    /// attribute is restored when no animation applies to the element anymore.
+    ///
+    /// FIXME: This does not go through the style system's animation cascade
+    /// (`self.sets`, where CSS animations and transitions live), so the values
+    /// are discrete (no interpolation) and `getAttribute("style")` does not
+    /// show them while the animation runs.
+    pub(crate) fn update_script_animation_styles(&self, no_gc: &NoGC) {
+        if self.script_animations.borrow().is_empty() &&
+            self.script_animation_styles.borrow().is_empty()
+        {
+            return;
+        }
+        let desired = self.desired_script_animation_declarations();
+        let mut overrides = self.script_animation_styles.borrow_mut();
+
+        // Restore elements which no longer have any script animation applying.
+        let stale_nodes: Vec<NoTrace<OpaqueNode>> = overrides
+            .keys()
+            .filter(|key| !desired.contains_key(*key))
+            .copied()
+            .collect();
+        for node in stale_nodes {
+            let Some(state) = overrides.remove(&node) else {
+                continue;
+            };
+            let element = &*state.element;
+            let document = element.upcast::<Node>().owner_document();
+            let lock = document.style_shared_author_lock();
+            let current = element.style_attribute().borrow().clone();
+            let restored = match (&state.last_applied, &current) {
+                (Some(last), Some(current_block))
+                    if !ServoArc::ptr_eq(current_block, last) =>
+                {
+                    // The page changed its inline style while the animation was
+                    // applying: keep the page's declarations but drop the ones
+                    // the animation injected.
+                    let mut block = current_block.read_with(&lock.read()).clone();
+                    remove_declarations(&mut block, &state.animated_ids);
+                    Some(ServoArc::new(lock.wrap(block)))
+                },
+                // The page removed its style attribute while animating.
+                (Some(_), None) => None,
+                _ => state.original_style_attribute.clone(),
+            };
+            *element.style_attribute().safe_borrow_mut(no_gc) = restored;
+            element.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
+        }
+
+        for (node, (element, block)) in desired {
+            let document = element.upcast::<Node>().owner_document();
+            let lock = document.style_shared_author_lock();
+            let current = element.style_attribute().borrow().clone();
+            let animated_ids: Vec<OwnedPropertyDeclarationId> = block
+                .declarations()
+                .iter()
+                .map(|declaration| declaration.id().to_owned())
+                .collect();
+            let state = overrides
+                .entry(node)
+                .or_insert_with(|| ScriptAnimationStyleOverride {
+                    element: Dom::from_ref(&element),
+                    original_style_attribute: current.clone(),
+                    last_applied: None,
+                    animated_ids: Vec::new(),
+                });
+
+            // If the page replaced its inline style attribute while we were
+            // applying, use the current block (minus our declarations) as the
+            // new base.
+            let author_changed = match (&current, &state.last_applied) {
+                (Some(current_block), Some(last_block)) => {
+                    !ServoArc::ptr_eq(current_block, last_block)
+                },
+                (Some(current_block), None) => !state
+                    .original_style_attribute
+                    .as_ref()
+                    .is_some_and(|original| ServoArc::ptr_eq(original, current_block)),
+                (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            if author_changed {
+                let mut base = match &current {
+                    Some(current_block) => current_block.read_with(&lock.read()).clone(),
+                    None => PropertyDeclarationBlock::new(),
+                };
+                remove_declarations(&mut base, &state.animated_ids);
+                state.original_style_attribute = if base.declarations().is_empty() {
+                    None
+                } else {
+                    Some(ServoArc::new(lock.wrap(base)))
+                };
+            }
+
+            let mut merged = match &state.original_style_attribute {
+                Some(original) => original.read_with(&lock.read()).clone(),
+                None => PropertyDeclarationBlock::new(),
+            };
+            for declaration in block.declarations() {
+                merged.push(declaration.clone(), Importance::Normal);
+            }
+            let unchanged = match &state.last_applied {
+                Some(last) if !author_changed => *last.read_with(&lock.read()) == merged,
+                _ => false,
+            };
+            if unchanged {
+                continue;
+            }
+            let merged = ServoArc::new(lock.wrap(merged));
+            *element.style_attribute().safe_borrow_mut(no_gc) = Some(merged.clone());
+            state.last_applied = Some(merged);
+            state.animated_ids = animated_ids;
+            element.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
+        }
     }
 
     // Mark all animations dirty, if they haven't been marked dirty since the
@@ -175,6 +457,7 @@ impl AnimationManager {
         no_gc: &NoGC,
         current_timeline_value: f64,
     ) -> bool {
+        self.update_script_animation_styles(no_gc);
         if current_timeline_value <= self.timeline_value_at_last_dirty.get() {
             return false;
         }
@@ -203,6 +486,29 @@ impl AnimationManager {
     /// is not being painted: mark its style dirty so the query's reflow
     /// computes it again.
     pub(crate) fn refresh_node_style_for_query(&self, cx: &mut JSContext, node: &Node) {
+        // Script animations apply their keyframes as inline declarations and
+        // resolve inherited/initial keyframe values from the computed style of
+        // the element: flush pending style changes first so the element and its
+        // parent have an up to date computed style. This is only needed for
+        // nodes targeted by a script animation.
+        let node_is_script_animated = self
+            .script_animation_styles
+            .borrow()
+            .contains_key(&NoTrace(node.to_opaque())) ||
+            self.rooted_script_animations().iter().any(|animation| {
+                animation.effect_target_element().is_some_and(|target| {
+                    std::ptr::eq(target.upcast::<Node>(), node)
+                })
+            });
+        if node_is_script_animated {
+            if let Some(element) = node.downcast::<Element>() {
+                let _ = element.style(cx);
+            }
+        }
+        // Script animations apply their keyframes as inline declarations: bring
+        // them up to date (and dirty their target) before the query reads the
+        // computed style.
+        self.update_script_animation_styles(cx.no_gc());
         if !node.get_flag(NodeFlags::HAS_EVER_ANIMATED) {
             return;
         }
@@ -279,6 +585,7 @@ impl AnimationManager {
         window: &Window,
         current_timeline_value: f64,
     ) -> bool {
+        self.update_script_animation_styles(cx.no_gc());
         if current_timeline_value <= self.timeline_value_at_last_dirty.get() {
             return false;
         }
@@ -464,6 +771,7 @@ impl AnimationManager {
         }
 
         self.unroot_unused_nodes(&sets);
+        self.update_script_animations();
     }
 
     /// Cancel animations for the given node, if any exist.
@@ -523,7 +831,11 @@ impl AnimationManager {
         // up space as soon as we are no longer tracking any animations for
         // a node.
         sets.retain(|_, state| !state.is_empty());
-        let have_running_animations = sets.values().any(|state| state.needs_animation_ticks());
+        let have_running_animations = sets.values().any(|state| state.needs_animation_ticks()) ||
+            self.script_animations
+                .borrow()
+                .iter()
+                .any(|animation| animation.needs_animation_tick());
 
         self.update_running_animations_presence(window, have_running_animations);
 
@@ -655,12 +967,19 @@ impl AnimationManager {
     }
 
     pub(crate) fn running_animation_count(&self) -> usize {
+        let script_animations = self
+            .script_animations
+            .borrow()
+            .iter()
+            .filter(|animation| animation.needs_animation_tick())
+            .count();
         self.sets
             .sets
             .read()
             .values()
             .map(|state| state.running_animation_and_transition_count())
-            .sum()
+            .sum::<usize>() +
+            script_animations
     }
 
     /// Walk through the list of pending animations and start all of the ones that
@@ -1096,6 +1415,24 @@ pub(crate) struct TransitionOrAnimationEvent {
     pub(crate) property_or_animation_name: Atom,
     /// The elapsed time property to send with this transition event.
     pub(crate) elapsed_time: f64,
+}
+
+/// The `PropertyId` of a declaration identifier.
+fn property_id_of(id: &OwnedPropertyDeclarationId) -> PropertyId {
+    match id {
+        OwnedPropertyDeclarationId::Longhand(longhand) => PropertyId::NonCustom((*longhand).into()),
+        OwnedPropertyDeclarationId::Custom(name) => PropertyId::Custom(name.clone()),
+    }
+}
+
+/// Removes every declaration of the given properties from `block`.
+fn remove_declarations(block: &mut PropertyDeclarationBlock, ids: &[OwnedPropertyDeclarationId]) {
+    for id in ids {
+        let property_id = property_id_of(id);
+        while let Some(index) = block.first_declaration_to_remove(&property_id) {
+            block.remove_property(&property_id, index);
+        }
+    }
 }
 
 /// Inserts [opaque_node] into [rooted_nodes], if it isn't already present. This should be

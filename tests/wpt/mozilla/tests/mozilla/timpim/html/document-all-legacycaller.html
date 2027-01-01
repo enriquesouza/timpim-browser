@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>document.all legacy caller ([[Call]])</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<a name="timpim-dup"></a>
+<a name="timpim-dup"></a>
+<div id="timpim-by-id"></div>
+<div id="undefined"></div>
+<div id="null"></div>
+<script>
+"use strict";
+
+test(function() {
+    assert_true(document.all instanceof HTMLAllCollection);
+}, "document.all is an HTMLAllCollection");
+
+test(function() {
+    assert_equals(document.all(0), document.documentElement);
+    assert_equals(document.all("0"), document.documentElement);
+    assert_equals(document.all("timpim-by-id"), document.getElementById("timpim-by-id"));
+    assert_equals(document.all("timpim-missing"), null);
+    assert_equals(document.all(), null);
+    assert_equals(document.all(undefined), null);
+    assert_equals(document.all(null), document.getElementById("null"));
+}, "document.all() calls item() with the first argument");
+
+test(function() {
+    var collection = document.all("timpim-dup");
+    assert_true(collection instanceof HTMLCollection);
+    assert_equals(collection.length, 2);
+    var called = Function.prototype.call.call(document.all, {}, "timpim-dup");
+    assert_true(called instanceof HTMLCollection);
+    assert_equals(called.length, 2);
+    assert_equals(called[0], document.querySelector("a[name=timpim-dup]"));
+}, "legacy caller with multiple matches returns an HTMLCollection and ignores this");
+
+test(function() {
+    assert_equals(
+        Function.prototype.call.call(document.all, undefined, "timpim-by-id"),
+        document.getElementById("timpim-by-id")
+    );
+    assert_equals(
+        Function.prototype.call.call(document.all, document.body, "timpim-by-id"),
+        document.getElementById("timpim-by-id")
+    );
+}, "legacy caller with arbitrary this value");
+
+test(function() {
+    assert_throws_js(TypeError, function() {
+        new document.all("timpim-by-id");
+    });
+}, "document.all is not a constructor");
+
+test(function() {
+    assert_equals(typeof document.all, "undefined");
+    assert_false(Boolean(document.all));
+    assert_true(document.all == null);
+    assert_true(document.all == undefined);
+    assert_false(document.all === undefined);
+    assert_false(document.all === null);
+}, "HTMLDDA semantics are preserved while document.all is callable");
+</script>

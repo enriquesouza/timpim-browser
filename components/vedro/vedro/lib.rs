@@ -10,8 +10,10 @@
 
 #![forbid(unsafe_code)]
 
+mod redb_registry;
 mod registry;
 
+pub use redb_registry::{RedbEngine, RedbRegistryError};
 pub use registry::{RegistryEngine, Shed, SqliteEngine};
 
 #[derive(Debug)]
@@ -24,6 +26,12 @@ pub enum ClientStorageError<T> {
     DirectoryDeletionFailed,
     SessionStorageRequiresWindow,
     Internal(T),
+}
+
+impl<T: std::fmt::Debug> std::fmt::Display for ClientStorageError<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{self:?}")
+    }
 }
 
 impl<T> From<T> for ClientStorageError<T> {

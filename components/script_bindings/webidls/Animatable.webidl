@@ -8,9 +8,11 @@ interface mixin Animatable {
     // Fork (timpim): not gated by `dom_web_animations_enabled` any more. The
     // UOL player (Svelte transitions) calls `element.animate()` and threw
     // `t.animate is not a function` while this method was hidden behind the
-    // preference. The animation runs and fires `finish` (see
-    // components/script/dom/animations/animation.rs); its keyframes are not
-    // applied to the style system yet.
+    // preference. The animation runs, fires `finish` and applies its keyframes
+    // to the computed style of the target element (discretely; see
+    // components/script/dom/animations/keyframeeffect.rs and
+    // AnimationManager::update_script_animation_styles), and `getAnimations()`
+    // returns the script animations that are current or in effect.
     Animation           animate(object? keyframes ,
                                 optional (unrestricted double or KeyframeAnimationOptions) options = {});
     sequence<Animation> getAnimations(optional GetAnimationsOptions options = {});

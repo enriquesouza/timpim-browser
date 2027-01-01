@@ -137,6 +137,19 @@ impl HTMLAllCollectionMethods<crate::DomTypeHolder> for HTMLAllCollection {
         self.NamedItem(cx, name_or_index)
     }
 
+    /// The `[[Call]]` internal method of an `HTMLAllCollection`: calling the
+    /// collection as a function returns the result of calling its `item()`
+    /// method with the first argument as `nameOrIndex`, if any.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/infrastructure.html#the-htmlallcollection-interface>
+    fn LegacyCaller(
+        &self,
+        cx: &mut JSContext,
+        name_or_index: Option<DOMString>,
+    ) -> Option<HTMLCollectionOrElement> {
+        self.Item(cx, name_or_index)
+    }
+
     /// <https://html.spec.whatwg.org/multipage/infrastructure.html#dom-htmlallcollection-nameditem>
     fn NamedItem(&self, cx: &mut JSContext, name: DOMString) -> Option<HTMLCollectionOrElement> {
         // Step 1. If name is the empty string, return null.

@@ -1378,6 +1378,7 @@ where
         };
         ServiceWorkerClientInfo {
             id: format!("{}", pipeline.id),
+            pipeline_id: pipeline.id,
             url: pipeline.url.clone(),
             frame_type,
         }
@@ -1635,6 +1636,36 @@ where
                     None => None,
                 };
                 let _ = response_callback.send(opened);
+            },
+            // <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+            ServiceWorkerManagerMsg::DeliverClientMessage {
+                pipeline_id,
+                message,
+                source,
+                scope_url,
+                script_url,
+            } => {
+                // Deliver the message to the client's own script thread,
+                // where it is dispatched at that client's
+                // ServiceWorkerContainer. The origin of the message event
+                // is the destination client's origin.
+                let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+                    warn!("DeliverClientMessage for unknown pipeline {pipeline_id}");
+                    return;
+                };
+                let origin = pipeline.url.origin();
+                self.send_message_to_pipeline(
+                    pipeline_id,
+                    ScriptThreadMessage::ServiceWorkerPostMessageToClient {
+                        pipeline_id,
+                        message: Box::new(message),
+                        source,
+                        scope_url,
+                        script_url,
+                        origin,
+                    },
+                    "DeliverClientMessage to closed pipeline",
+                );
             },
             // Step 7 of <https://w3c.github.io/ServiceWorker/#install>
             ServiceWorkerManagerMsg::UpdateFound {

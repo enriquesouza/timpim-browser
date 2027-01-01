@@ -49,7 +49,7 @@ use crate::fetch::headers::determine_nosniff;
 use crate::filemanager_thread::FileManagerThreadMsg;
 use crate::http_status::HttpStatus;
 use crate::mime_classifier::{ApacheBugFlag, MimeClassifier};
-use crate::request::{Request, RequestBuilder};
+use crate::request::{Referrer, Request, RequestBuilder};
 use crate::response::{
     OpaqueResponseBody, OpaqueResponseBodySender, Response, ResponseInit, opaque_response_body,
 };
@@ -114,6 +114,14 @@ pub struct CustomResponse {
     )]
     pub raw_status: (StatusCode, String),
     pub body: Vec<u8>,
+    /// The referrer of the response the service worker produced, if any.
+    /// The networking layer copies it onto its own `Response` so a document
+    /// loaded through a worker keeps the `document.referrer` a direct load
+    /// would have (e.g. after a redirect the worker followed).
+    pub referrer: Option<ServoUrl>,
+    /// The referrer policy in effect for the response the service worker
+    /// produced.
+    pub referrer_policy: ReferrerPolicy,
 }
 
 impl CustomResponse {
@@ -126,7 +134,22 @@ impl CustomResponse {
             headers,
             raw_status,
             body,
+            referrer: None,
+            referrer_policy: ReferrerPolicy::EmptyString,
         }
+    }
+
+    /// Attach the referrer metadata of the response produced by a service
+    /// worker (`FetchEvent.respondWith`), so the networking layer can build
+    /// the same `Response` metadata it builds for a network response.
+    pub fn with_referrer(
+        mut self,
+        referrer: Option<ServoUrl>,
+        referrer_policy: ReferrerPolicy,
+    ) -> CustomResponse {
+        self.referrer = referrer;
+        self.referrer_policy = referrer_policy;
+        self
     }
 }
 
@@ -148,6 +171,12 @@ pub struct CustomResponseMediator {
     /// request is offered to a service worker. `None` means the request
     /// has no body; `Some(vec![])` is an explicitly empty body.
     pub body: Option<Vec<u8>>,
+    /// The referrer of the request being offered, as `determine request's
+    /// referrer` left it (a URL or `no-referrer`), so `FetchEvent.request`
+    /// keeps it and a `fetch(event.request)` from the worker sends it on.
+    pub referrer: Referrer,
+    /// The referrer policy in effect for the request being offered.
+    pub referrer_policy: ReferrerPolicy,
 }
 
 /// [Policies](https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-states)

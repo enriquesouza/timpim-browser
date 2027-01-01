@@ -17,18 +17,18 @@ interface Animation : EventTarget {
            attribute AnimationEffect?         effect;
            attribute AnimationTimeline?       timeline;
            attribute double?                  startTime;
-           attribute double?                  currentTime;
+  [Throws] attribute double?                  currentTime;
            attribute double                   playbackRate;
   readonly attribute AnimationPlayState       playState;
   readonly attribute boolean                  pending;
            attribute EventHandler             onfinish;
            attribute EventHandler             oncancel;
   undefined cancel();
-  undefined finish();
-  undefined play();
-  undefined pause();
+  [Throws] undefined finish();
+  [Throws] undefined play();
+  [Throws] undefined pause();
   undefined updatePlaybackRate(double playbackRate);
-  undefined reverse();
+  [Throws] undefined reverse();
 };
 
 // https://drafts.csswg.org/web-animations-1/#the-animationplaystate-enumeration

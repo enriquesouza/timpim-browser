@@ -10,7 +10,7 @@ use script_bindings::error::ErrorResult;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
 use servo_base::generic_channel::GenericSender;
-use servo_base::id::ServiceWorkerId;
+use servo_base::id::{PipelineId, ServiceWorkerId};
 use servo_constellation_traits::ServiceWorkerMsg;
 use servo_url::ServoUrl;
 
@@ -19,7 +19,6 @@ use crate::dom::bindings::codegen::Bindings::ClientBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
 use crate::dom::bindings::error::Error;
-use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::structuredclone;
 use crate::dom::globalscope::GlobalScope;
@@ -42,6 +41,12 @@ pub(crate) struct Client {
     #[no_trace]
     worker_id: ServiceWorkerId,
 
+    /// The pipeline of the client this object represents. Messages sent
+    /// through `postMessage` are delivered to that client's own script
+    /// thread and global object.
+    #[no_trace]
+    pipeline_id: PipelineId,
+
     /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-id>
     /// The client's own opaque id (the `Display` form of its `PipelineId`),
     /// not the id of the service worker that obtained this object.
@@ -57,6 +62,7 @@ impl Client {
         url: ServoUrl,
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
+        pipeline_id: PipelineId,
         id: DOMString,
         client_type: ClientType,
     ) -> Client {
@@ -66,6 +72,7 @@ impl Client {
             url,
             frame_type,
             worker_id,
+            pipeline_id,
             id,
             client_type,
         }
@@ -78,6 +85,7 @@ impl Client {
         url: ServoUrl,
         frame_type: FrameType,
         worker_id: ServiceWorkerId,
+        pipeline_id: PipelineId,
         id: DOMString,
         client_type: ClientType,
     ) -> DomRoot<Client> {
@@ -88,6 +96,7 @@ impl Client {
                 url,
                 frame_type,
                 worker_id,
+                pipeline_id,
                 id,
                 client_type,
             )),
@@ -105,20 +114,15 @@ impl Client {
         // Step 1: Let contextObject be this.
         // Note: we're passing the worker id in the message to track contextObject.
 
-        // Step 2: Let sourceSettings be the contextObject’s relevant settings object.
-        let global = self.reflector_.global();
-
-        // Step 4.5.1: Let origin be sourceSettings’s origin.
-        // Note: done here and passing origin along in the message.
-        let origin = global.origin();
-
         let data = structuredclone::write(cx, message, Some(transfer))?;
+        // The message is delivered to the destination client's own script
+        // thread (by pipeline), where its ServiceWorkerContainer dispatches
+        // the message event in the client's global object.
         self.swmanager_sender
             .send(ServiceWorkerMsg::ForwardWorkerMessage {
                 data,
                 source: self.worker_id,
-                url: self.url.clone(),
-                origin: origin.immutable().clone(),
+                destination_pipeline_id: self.pipeline_id,
             })
             .map_err(|_| {
                 Error::Type(c"Failed to send message to service worker manager".to_owned())

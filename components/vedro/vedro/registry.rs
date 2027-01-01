@@ -20,7 +20,7 @@ use crate::ClientStorageError;
 /// The storage quota of a storage shelf is an implementation-defined conservative estimate of the
 /// total amount of bytes it can hold. We use 10 GiB per shelf, matching Firefox's documented
 /// limit (<https://developer.mozilla.org/en-US/docs/Web/API/Storage_API/Storage_quotas_and_eviction_criteria>).
-const STORAGE_SHELF_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+pub(crate) const STORAGE_SHELF_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 pub trait RegistryEngine {
     type Error: Debug;
@@ -198,7 +198,7 @@ pub enum Shed {
 }
 
 impl Shed {
-    fn storage_type(&self) -> StorageType {
+    pub(crate) fn storage_type(&self) -> StorageType {
         match self {
             Shed::Local => StorageType::Local,
             Shed::Session(_) => StorageType::Session,
@@ -420,7 +420,7 @@ fn storage_quota_for_bucket(_bucket_id: i64, _tx: &Transaction) -> Result<u64, S
 ///
 /// The storage usage of a storage shelf is an implementation-defined rough estimate of the amount
 /// of bytes used by it.
-fn directory_size(path: &PathBuf) -> Result<u64, String> {
+pub(crate) fn directory_size(path: &PathBuf) -> Result<u64, String> {
     let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
     if metadata.is_file() {
         return Ok(metadata.len());

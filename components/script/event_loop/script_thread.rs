@@ -1864,6 +1864,43 @@ impl ScriptThread {
             .queue(task);
     }
 
+    /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
+    ///
+    /// Dispatch a message sent by a service worker through
+    /// `Client.postMessage` at the destination client's own
+    /// `ServiceWorkerContainer`, in that client's global object.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_service_worker_post_message_to_client(
+        &self,
+        pipeline_id: PipelineId,
+        message: StructuredSerializedData,
+        source: ServiceWorkerId,
+        scope_url: ServoUrl,
+        script_url: ServoUrl,
+        origin: ImmutableOrigin,
+    ) {
+        let Some(global) = self.documents.borrow().find_global(pipeline_id) else {
+            log::warn!(
+                "Received service worker message for unknown pipeline: {:?}",
+                pipeline_id
+            );
+            return;
+        };
+        let trusted_global = Trusted::new(&*global);
+        let task = task!(dispatch_service_worker_message: move |cx| {
+            let global = trusted_global.root();
+            if let Some(container) = global.service_worker_container(cx) {
+                container.dispatch_message_from_worker(
+                    cx, message, source, scope_url, script_url, origin,
+                );
+            }
+        });
+        global
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task);
+    }
+
     fn handle_service_worker_update_found(
         &self,
         pipeline_id: PipelineId,
@@ -1917,6 +1954,23 @@ impl ScriptThread {
                 registration,
             } => {
                 self.handle_resolve_service_worker_ready(pipeline_id, registration);
+            },
+            ScriptThreadMessage::ServiceWorkerPostMessageToClient {
+                pipeline_id,
+                message,
+                source,
+                scope_url,
+                script_url,
+                origin,
+            } => {
+                self.handle_service_worker_post_message_to_client(
+                    pipeline_id,
+                    *message,
+                    source,
+                    scope_url,
+                    script_url,
+                    origin,
+                );
             },
             ScriptThreadMessage::StopDelayingLoadEventsMode(pipeline_id) => {
                 self.handle_stop_delaying_load_events_mode(pipeline_id)

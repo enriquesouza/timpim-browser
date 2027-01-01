@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::path::{Path, PathBuf};
+
 use profile::mem as profile_mem;
 use servo_base::generic_channel as base_channel;
 use servo_base::generic_channel::GenericSend;
@@ -76,6 +78,28 @@ impl WebStorageTest {
 
     pub(crate) fn threads(&self) -> StorageThreads {
         self.threads.clone()
+    }
+
+    fn data_directory(&self) -> &DataDirectory {
+        self.data_directory
+            .as_ref()
+            .expect("webstorage test should have a data directory")
+    }
+
+    /// Returns the directory where the storage thread keeps data for `origin`, mirroring
+    /// `WebStorageManager::get_origin_location`.
+    pub(crate) fn origin_location(&self, origin: &ImmutableOrigin) -> PathBuf {
+        const NAMESPACE_SERVO_WEBSTORAGE: uuid::Uuid = uuid::Uuid::from_bytes([
+            0x37, 0x9e, 0x56, 0xb0, 0x1a, 0x76, 0x44, 0xc5, 0xa4, 0xdb, 0xe2, 0x18, 0xc5, 0xc8,
+            0xa3, 0x5d,
+        ]);
+        let origin_uuid = uuid::Uuid::new_v5(
+            &NAMESPACE_SERVO_WEBSTORAGE,
+            origin.ascii_serialization().as_bytes(),
+        );
+        self.data_directory()
+            .subdirectory("webstorage")
+            .join(origin_uuid.to_string())
     }
 
     pub(crate) fn length(&self, storage_type: WebStorageType, origin: &ImmutableOrigin) -> usize {
@@ -454,4 +478,130 @@ fn no_storage_type_conflict() {
     // Get session storage item.
     let result = test.get_item(WebStorageType::Session, &url.origin(), "key".into());
     assert_eq!(result, None);
+}
+
+#[test]
+fn local_storage_persists_across_restart() {
+    let mut test = WebStorageTest::new();
+    let url = ServoUrl::parse("https://persist.example").unwrap();
+    let origin = url.origin();
+
+    assert_eq!(
+        test.set_item(WebStorageType::Local, &origin, "foo", "bar"),
+        Ok((true, None))
+    );
+    assert_eq!(
+        test.set_item(WebStorageType::Local, &origin, "baz", "qux"),
+        Ok((true, None))
+    );
+    assert_eq!(
+        test.remove_item(WebStorageType::Local, &origin, "baz"),
+        Some("qux".into())
+    );
+
+    // Restarting shuts down the old storage thread (dropping its environment, which saves the
+    // data to `webstorage.redb`) and starts a new thread that must load it back from disk.
+    test = test.restart();
+
+    assert_eq!(
+        test.get_item(WebStorageType::Local, &origin, "foo"),
+        Some("bar".into())
+    );
+    assert_eq!(test.get_item(WebStorageType::Local, &origin, "baz"), None);
+    assert_eq!(test.length(WebStorageType::Local, &origin), 1);
+
+    let origin_location = test.origin_location(&origin);
+    assert!(origin_location.join("webstorage.redb").exists());
+    assert!(!origin_location.join("webstorage.sqlite").exists());
+
+    // Updates are also persisted, and a second restart sees only the updated value.
+    assert_eq!(
+        test.set_item(WebStorageType::Local, &origin, "foo", "updated"),
+        Ok((true, Some("bar".into())))
+    );
+    test = test.restart();
+    assert_eq!(
+        test.get_item(WebStorageType::Local, &origin, "foo"),
+        Some("updated".into())
+    );
+    assert_eq!(test.length(WebStorageType::Local, &origin), 1);
+}
+
+fn create_legacy_webstorage_sqlite(path: &Path, entries: &[(&str, &str)]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE data (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, value TEXT);",
+        )
+        .unwrap();
+    for (key, value) in entries {
+        connection
+            .execute(
+                "INSERT INTO data (key, value) VALUES (?1, ?2);",
+                rusqlite::params![*key, *value],
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn migrates_legacy_sqlite_webstorage_to_redb() {
+    let mut test = WebStorageTest::new();
+    let url = ServoUrl::parse("https://legacy.example").unwrap();
+    let origin = url.origin();
+
+    let origin_location = test.origin_location(&origin);
+    let legacy_path = origin_location.join("webstorage.sqlite");
+    create_legacy_webstorage_sqlite(
+        &legacy_path,
+        &[("alpha", "1"), ("beta", "2"), ("gamma", "3")],
+    );
+    let legacy_bytes_before = std::fs::read(&legacy_path).unwrap();
+
+    // The first access migrates the rows from `webstorage.sqlite` into `webstorage.redb`.
+    assert_eq!(test.length(WebStorageType::Local, &origin), 3);
+    assert_eq!(
+        test.get_item(WebStorageType::Local, &origin, "beta"),
+        Some("2".into())
+    );
+    assert_eq!(
+        test.key(WebStorageType::Local, &origin, 0),
+        Some("alpha".into())
+    );
+    assert_eq!(
+        test.keys(WebStorageType::Local, &origin),
+        vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()]
+    );
+
+    // The legacy SQLite file is left intact next to the new redb file.
+    assert!(origin_location.join("webstorage.redb").exists());
+    assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes_before);
+
+    // New changes are written to redb, never to the legacy SQLite file.
+    assert_eq!(
+        test.set_item(WebStorageType::Local, &origin, "beta", "two"),
+        Ok((true, Some("2".into())))
+    );
+    assert_eq!(
+        test.remove_item(WebStorageType::Local, &origin, "gamma"),
+        Some("3".into())
+    );
+
+    // After a restart the redb file is reopened directly (migration runs only once) and the
+    // changes made after migration are preserved.
+    test = test.restart();
+    assert_eq!(test.length(WebStorageType::Local, &origin), 2);
+    assert_eq!(
+        test.get_item(WebStorageType::Local, &origin, "alpha"),
+        Some("1".into())
+    );
+    assert_eq!(
+        test.get_item(WebStorageType::Local, &origin, "beta"),
+        Some("two".into())
+    );
+    assert_eq!(test.get_item(WebStorageType::Local, &origin, "gamma"), None);
+    assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes_before);
 }

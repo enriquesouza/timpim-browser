@@ -10,7 +10,9 @@ taken by the coordinator on release builds of `266d919c127` ("the Rust
 paths and the Service Worker are on by default") and `b8fec07a00c` ("the
 user agent says 0.2.0 too") on `timpim/rust-gpu-media`. The assembled app
 (`~/Applications/timpim.app`, build `b8fec07a00c`) was validated
-separately: page load, canvas, and the APIs a page can see.
+separately: page load, canvas, and the APIs a page can see. Changes of
+01/01/2027 (the redb storage move and the first Rust video slice) are
+marked in place with that date.
 
 ## How this was verified
 
@@ -49,6 +51,21 @@ Standing rules for everything that follows, set by the project owner:
   macOS at all (A8, D40); Stylo, image decoding, text shaping (HarfRust),
   canvas (`vello_cpu`, now `vello_gpu` by default) and the HTTP/TLS
   protocol stack are already Rust (A10, D38, D40, D41, D35).
+- **SQLite is leaving the build** (01/01/2027). All five uses — HTTP disk
+  cache, password vault, WebStorage, client-storage registry and
+  IndexedDB — move from SQLite (C) to redb 5.0.1 (pure Rust):
+  `cache.redb`, `password-vault.redb`, `webstorage.redb` per origin,
+  `reg.redb` and `indexeddb.redb` per origin. Each engine migrates its
+  legacy `*.sqlite`/`*.sqlite3` file once on first open and leaves the
+  old file untouched; for the vault, WebStorage, IndexedDB and the
+  registry a failed migration returns an error and never publishes an
+  empty redb file (the disk cache, refetchable, logs the failure and
+  starts empty), and the new redb file is built in a temporary/staging
+  file and renamed into place. `rusqlite` stays in the build as the
+  legacy reader the migration uses, and `sea-query`/`vedro-sql`/
+  `vedro-sqlite` stay in the dependency graph until the final cutover.
+  Tests: passwords 11/11, disk_cache 6/6, servo-storage 62/62; the
+  combined run 553 passed and 1 skipped.
 - Measured again on the shipped 0.2.0 binary (30/12/2026): Rust 67.6 MiB
   (80.6%), C++ 11.6 MiB (13.9% — SpiderMonkey and ANGLE), C 4.6 MiB
   (5.5% — aws-lc, SQLite, jemalloc). The only dynamic libraries are
@@ -101,6 +118,14 @@ Standing rules for everything that follows, set by the project owner:
 - jemalloc's arena retention is real for discarded tabs (A4); the fork's
   purge fired once, 3 s after discard, and could miss a slow-closing
   script thread (A14) — it now retries.
+- A visited page stayed whole in memory after leaving it (01/01/2027,
+  `163583e23b9`): the session history kept up to 20 back/forward entries
+  alive and the heap was purged only when a hidden tab was discarded.
+  `session_history_max_length` is now 2 (older entries reload when
+  navigating back or forward) and a load that reaches Complete or
+  Stopped schedules the same `purge_freed_pages()` retries; measured
+  headless after five heavy pages and a return to `about:blank`, 821 MB
+  instead of 1,876 MB.
 - Process-per-site raises total RAM for the same tabs (E50); single
   process + tab discarding remains the memory-minimal design.
   Multiprocess stays available behind `-M`, off by default (A13).
@@ -269,11 +294,14 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    every operation rejects `NotSupported`
    (`components/script/dom/credentialmanagement/`). Plan, in slices:
    (a) **done** — the `servo-passwords` crate
-   (`components/passwords/`): per-origin credentials in a SQLite
-   database, XChaCha20-Poly1305-encrypted under a random vault key held
+   (`components/passwords/`): per-origin credentials in a redb 5.0.1
+   database (`password-vault.redb`; a legacy `password-vault.sqlite3`
+   beside it is migrated once on first open and left untouched),
+   XChaCha20-Poly1305-encrypted under a random vault key held
    in the macOS login Keychain (`security-framework`), never plaintext
-   on disk, with unit tests including a no-plaintext-on-disk check and
-   an (ignored-by-default) real-Keychain round trip; (b) **done** —
+   on disk, with unit tests (11/11, including a no-plaintext-on-disk
+   check, migration, and an ignored-by-default real-Keychain round
+   trip); (b) **done** —
    form detection in `HTMLFormElement::submit` notifies the embedder
    (`EmbedderMsg::NotifyLoginFormSubmitted` →
    `WebViewDelegate::notify_login_form_submitted`, gated by the
@@ -456,14 +484,43 @@ time, each flip gated by an A/B probe against the GStreamer path
    yet, so the proof by ear is pending. The device monitor
    (`device_monitor.rs`) rode along and is **the default** since
    `a03eccfa500`: measured equal to the GStreamer monitor — 5 devices,
-   the same names.
+   the same names. On 01/01/2027 Rust camera enumeration on macOS was
+   added in `device_monitor_rust.rs`: AVFoundation's
+   `devicesWithMediaType:` lists built-in, USB and Continuity cameras
+   without creating a capture session or triggering a permission prompt;
+   other platforms still take video devices from GStreamer, which also
+   fills any kind the Rust path cannot enumerate.
 3. **Progressive playback** (`player.rs`/`source.rs`) → demux with
    mp4parse (ISOBMFF) / a Matroska demuxer (WebM), decode with
    rav1d (AV1, already in-tree), VideoToolbox via objc2
    (H.264/HEVC), Symphonia (audio), and a Rust A/V clock; split by
    container×codec so each combination flips independently. Measured
    30/12/2026: the `servo-media-demux` crate exists but is not linked
-   into the 0.2.0 binary — the demux piece is still work to do.
+   into the 0.2.0 binary — the demux piece is still work to do. **First
+   slice, in the working tree on 01/01/2027, behind
+   `media_rust_player_enabled` (default off, so `GStreamerPlayer` is
+   built exactly as before):** `servo-media-demux` parses faststart MP4
+   incrementally (the `moov` in the prefix, samples as their bytes
+   arrive via `NextSample`, and the codec configurations exposed as
+   `TrackCodecConfig::Avc(avcc)` from `avcC` and
+   `TrackCodecConfig::Aac(decoder_specific_config)` from `esds`; a
+   `moov` at the end still goes through `finish()`), `video_toolbox.rs`
+   decodes H.264 to packed BGRA through VideoToolbox (5 tests with 3
+   real H.264 fixtures), and `RustPlayer` (`rust_player.rs`) plays
+   progressive MP4 H.264 + AAC-LC: demux, VideoToolbox video, Symphonia
+   audio and cpal output, one worker thread paced by the audio device
+   clock. Anything outside that subset — a non-MP4, a `moov` not in the
+   first 4 MiB, HEVC/VP9/AV1, Opus/HE-AAC, fragmented MP4 (`moof`),
+   encrypted files, over 32 MiB, no supported video track, an unsupported
+   audio codec, or a second video/audio track — replays the bytes already
+   buffered into `GStreamerPlayer` and proxies to it. Measured on the
+   video probe with `test-1s.mp4` (clip-h264): 1.21 s against GStreamer's
+   1.32 s without seek, and 0.72 s against 0.79 s with seek.
+   `movie_5.mp4` (`moov` at the end) is still **in validation**: its
+   worker hit a panic in the Speex resampler ("Empty input slice is not
+   allowed"), under correction. Demux tests 15/15, media-gstreamer 35/35.
+   The remaining
+   container×codec combinations (AV1, HEVC, WebM, MSE) are still to do.
 4. **MSE** (`mse.rs`) → incremental fragmented-MP4/WebM segment
    parsing on top of the same decode path (the YouTube piece).
 5. **Camera/microphone capture** (`media_capture.rs`) →

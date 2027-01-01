@@ -64,14 +64,26 @@ class CargoCommand(unittest.TestCase):
                 args, _ = self.run_cargo(cargo_args)
                 self.assertEqual(1, sum(arg.startswith("--manifest-path") for arg in args))
 
-    def test_production_leaves_out_the_storage_sql_conformance_check(self):
+    def test_shipped_builds_leave_out_the_storage_sql_conformance_check(self):
         feature = "storage-sql-conformance"
-        for build_type in [None, BuildType.dev(), BuildType.release(), BuildType.custom("checked-release")]:
+        # Development, CI and direct cargo commands (no build type) keep the check.
+        for build_type in [
+            None,
+            BuildType.dev(),
+            BuildType.custom("checked-release"),
+            BuildType.custom("coverage"),
+        ]:
             with self.subTest(build_type):
                 self.assertIn(feature, self.features([], build_type=build_type))
-        for profile in ["production", "production-stripped"]:
-            with self.subTest(profile):
-                self.assertNotIn(feature, self.features([], build_type=BuildType.custom(profile)))
+        # Shipped builds must not link vedro-sql/vedro-sqlite (and SQLite).
+        for build_type in [
+            BuildType.release(),
+            BuildType.prod(),
+            BuildType.custom("production-stripped"),
+            BuildType.custom("timpim"),
+        ]:
+            with self.subTest(build_type):
+                self.assertNotIn(feature, self.features([], build_type=build_type))
 
 
 def run_tests():

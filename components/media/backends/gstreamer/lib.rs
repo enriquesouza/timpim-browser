@@ -18,7 +18,9 @@ mod mse;
 pub mod player;
 mod registry_scanner;
 mod render;
+mod rust_player;
 mod source;
+mod video_toolbox;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -204,7 +206,6 @@ impl GStreamerBackend {
 }
 
 impl Backend for GStreamerBackend {
-    #[expect(clippy::redundant_clone, reason = "False positive")]
     fn create_player(
         &self,
         context_id: &ClientContextId,
@@ -215,19 +216,52 @@ impl Backend for GStreamerBackend {
         gl_context: Box<dyn PlayerGLContext>,
     ) -> Arc<Mutex<dyn Player>> {
         let id = self.next_instance_id.fetch_add(1, Ordering::Relaxed);
-        let player = Arc::new(Mutex::new(player::GStreamerPlayer::new(
-            id,
-            context_id,
-            self.backend_chan.clone(),
-            stream_type,
-            sender,
-            renderer,
-            audio_renderer,
-            gl_context,
-        )));
+        // Fork (timpim): progressive MP4 (H.264 + AAC-LC) player in Rust,
+        // behind `media_rust_player_enabled` (default off). It falls back to
+        // the GStreamer player at runtime for anything outside its scope,
+        // and with the pref off `GStreamerPlayer` is built exactly as before.
+        // A player created with an `AudioRenderer` (WebAudio
+        // `MediaElementAudioSourceNode`) needs the backend to feed that
+        // renderer; the Rust path plays through cpal directly, so keep those
+        // on GStreamer.
+        let (player, weak): (Arc<Mutex<dyn Player>>, Weak<Mutex<dyn MediaInstance>>) =
+            if servo_config::pref!(media_rust_player_enabled) &&
+                stream_type == StreamType::Seekable &&
+                audio_renderer.is_none()
+            {
+                let concrete = Arc::new(Mutex::new(rust_player::RustPlayer::new(
+                    id,
+                    context_id,
+                    self.backend_chan.clone(),
+                    stream_type,
+                    sender,
+                    renderer,
+                    audio_renderer,
+                    gl_context,
+                )));
+                let instance: Arc<Mutex<dyn MediaInstance>> = concrete.clone();
+                let weak = Arc::downgrade(&instance);
+                let player: Arc<Mutex<dyn Player>> = concrete;
+                (player, weak)
+            } else {
+                let concrete = Arc::new(Mutex::new(player::GStreamerPlayer::new(
+                    id,
+                    context_id,
+                    self.backend_chan.clone(),
+                    stream_type,
+                    sender,
+                    renderer,
+                    audio_renderer,
+                    gl_context,
+                )));
+                let instance: Arc<Mutex<dyn MediaInstance>> = concrete.clone();
+                let weak = Arc::downgrade(&instance);
+                let player: Arc<Mutex<dyn Player>> = concrete;
+                (player, weak)
+            };
         let mut instances = self.instances.lock().unwrap();
         let entry = instances.entry(*context_id).or_default();
-        entry.push((id, Arc::downgrade(&player).clone()));
+        entry.push((id, weak));
         player
     }
 

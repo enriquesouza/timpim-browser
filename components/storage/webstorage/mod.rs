@@ -30,7 +30,8 @@ use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, W
 use uuid::Uuid;
 
 use crate::webstorage::engines::WebStorageEngine;
-use crate::webstorage::engines::sqlite::SqliteEngine;
+use crate::webstorage::engines::WebStorageError;
+use crate::webstorage::engines::redb::RedbEngine;
 
 const QUOTA_SIZE_LIMIT: usize = 5 * 1024 * 1024;
 
@@ -212,7 +213,7 @@ struct WebStorageManager {
     session_data: FxHashMap<WebViewId, FxHashMap<ImmutableOrigin, OriginEntry>>,
     storage_directory: Option<PathBuf>,
     thread_pool: Arc<ThreadPool>,
-    environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment<SqliteEngine>>,
+    environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment<RedbEngine>>,
 }
 
 impl WebStorageManager {
@@ -291,7 +292,10 @@ impl WebStorageManager {
                     sender.send(ProcessReports::new(reports));
                 },
                 WebStorageThreadMsg::Exit(sender) => {
-                    // Nothing to do since we save localstorage set eagerly.
+                    // Drop the environments (which saves and closes their redb databases) before
+                    // acknowledging shutdown, so the database file locks are released by the time
+                    // the sender gets the reply.
+                    self.environments.clear();
                     let _ = sender.send(());
                     break;
                 },
@@ -348,10 +352,10 @@ impl WebStorageManager {
         }
     }
 
-    fn add_new_environment(&mut self, origin: &ImmutableOrigin) -> Result<(), rusqlite::Error> {
+    fn add_new_environment(&mut self, origin: &ImmutableOrigin) -> Result<(), WebStorageError> {
         let origin_location = self.get_origin_location(origin);
 
-        let engine = SqliteEngine::new(&origin_location, self.thread_pool.clone())?;
+        let engine = RedbEngine::new(&origin_location, self.thread_pool.clone())?;
         let environment = WebStorageEnvironment::new(engine);
         self.environments.insert(origin.clone(), environment);
         Ok(())
@@ -360,7 +364,7 @@ impl WebStorageManager {
     fn get_environment(
         &mut self,
         origin: &ImmutableOrigin,
-    ) -> Result<&WebStorageEnvironment<SqliteEngine>, rusqlite::Error> {
+    ) -> Result<&WebStorageEnvironment<RedbEngine>, WebStorageError> {
         if self.environments.contains_key(origin) {
             return Ok(self
                 .environments
@@ -379,7 +383,7 @@ impl WebStorageManager {
     fn get_environment_mut(
         &mut self,
         origin: &ImmutableOrigin,
-    ) -> Result<&mut WebStorageEnvironment<SqliteEngine>, rusqlite::Error> {
+    ) -> Result<&mut WebStorageEnvironment<RedbEngine>, WebStorageError> {
         if self.environments.contains_key(origin) {
             return Ok(self
                 .environments

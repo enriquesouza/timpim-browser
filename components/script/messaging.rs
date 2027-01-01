@@ -72,6 +72,9 @@ impl MixedMessage {
                 ScriptThreadMessage::ResolveServiceWorkerReady { pipeline_id, .. } => {
                     Some(*pipeline_id)
                 },
+                ScriptThreadMessage::ServiceWorkerPostMessageToClient { pipeline_id, .. } => {
+                    Some(*pipeline_id)
+                },
                 ScriptThreadMessage::StopDelayingLoadEventsMode(id) => Some(*id),
                 ScriptThreadMessage::SpawnPipeline(new_pipeline_info) => new_pipeline_info
                     .parent_info

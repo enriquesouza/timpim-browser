@@ -131,10 +131,15 @@ impl ServiceWorker {
         }
         // Step 7
         let data = structuredclone::write(cx, message, Some(transfer))?;
-        let incumbent = GlobalScope::incumbent().expect("no incumbent global?");
-        let pipeline_id = incumbent.pipeline_id();
+        // <https://w3c.github.io/ServiceWorker/#service-worker-postmessage>
+        // The source of the message is the service worker client of this
+        // service worker object's relevant global object: the global this
+        // object lives in, not the incumbent caller's global (which may be a
+        // different client, e.g. a parent frame posting to a child's worker).
+        let source_global = self.global();
+        let pipeline_id = source_global.pipeline_id();
         let msg_vec = DOMMessage {
-            origin: incumbent.origin().immutable().clone(),
+            origin: source_global.origin().immutable().clone(),
             pipeline_id,
             data,
         };

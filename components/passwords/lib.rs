@@ -4,10 +4,12 @@
 
 //! Fork (timpim): encrypted storage for the password manager.
 //!
-//! Credentials live in a SQLite database in the profile directory, one row
-//! per (origin, username). Passwords are encrypted with XChaCha20-Poly1305
-//! under a random 32-byte vault key; plaintext passwords never touch the
-//! disk. The vault key itself comes from a [`KeyProvider`]:
+//! Credentials live in a redb database (`password-vault.redb`) in the profile
+//! directory, one record per (origin, username). A legacy SQLite vault
+//! (`password-vault.sqlite3`) found next to it is migrated automatically on
+//! first open and left untouched on disk. Passwords are encrypted with
+//! XChaCha20-Poly1305 under a random 32-byte vault key; plaintext passwords
+//! never touch the disk. The vault key itself comes from a [`KeyProvider`]:
 //!
 //! * on macOS, [`KeychainKeyProvider`] keeps it in the login Keychain
 //!   (generated on first use), so the database file alone is useless;
@@ -23,19 +25,26 @@ use std::path::{Path, PathBuf};
 
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
-use rusqlite::{Connection, OptionalExtension, params};
+use redb::{
+    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
+};
+use rusqlite::Connection;
 
 /// Errors returned by the password vault.
 #[derive(Debug)]
 pub enum PasswordError {
-    /// The SQLite database could not be opened or queried.
-    Database(rusqlite::Error),
+    /// The vault database could not be opened, queried or written.
+    Database(String),
+    /// Reading a legacy SQLite vault or migrating it to redb failed.
+    Migration(String),
     /// The vault key could not be loaded or created.
     Key(String),
     /// Random bytes could not be generated.
     Random(String),
     /// A stored credential failed to decrypt (wrong key or corrupt row).
     Decrypt,
+    /// A stored credential record is malformed.
+    Corrupt(String),
     /// A filesystem operation failed.
     Io(std::io::Error),
 }
@@ -44,9 +53,15 @@ impl std::fmt::Display for PasswordError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PasswordError::Database(error) => write!(f, "password database error: {error}"),
+            PasswordError::Migration(message) => {
+                write!(f, "password vault migration error: {message}")
+            },
             PasswordError::Key(message) => write!(f, "password vault key error: {message}"),
             PasswordError::Random(message) => write!(f, "random generation failed: {message}"),
             PasswordError::Decrypt => write!(f, "stored credential could not be decrypted"),
+            PasswordError::Corrupt(message) => {
+                write!(f, "stored credential is corrupt: {message}")
+            },
             PasswordError::Io(error) => write!(f, "password vault I/O error: {error}"),
         }
     }
@@ -56,7 +71,43 @@ impl std::error::Error for PasswordError {}
 
 impl From<rusqlite::Error> for PasswordError {
     fn from(error: rusqlite::Error) -> Self {
-        PasswordError::Database(error)
+        PasswordError::Database(error.to_string())
+    }
+}
+
+impl From<redb::DatabaseError> for PasswordError {
+    fn from(error: redb::DatabaseError) -> Self {
+        PasswordError::Database(error.to_string())
+    }
+}
+
+impl From<redb::TransactionError> for PasswordError {
+    fn from(error: redb::TransactionError) -> Self {
+        PasswordError::Database(error.to_string())
+    }
+}
+
+impl From<redb::TableError> for PasswordError {
+    fn from(error: redb::TableError) -> Self {
+        PasswordError::Database(error.to_string())
+    }
+}
+
+impl From<redb::StorageError> for PasswordError {
+    fn from(error: redb::StorageError) -> Self {
+        PasswordError::Database(error.to_string())
+    }
+}
+
+impl From<redb::CommitError> for PasswordError {
+    fn from(error: redb::CommitError) -> Self {
+        PasswordError::Database(error.to_string())
+    }
+}
+
+impl From<redb::Error> for PasswordError {
+    fn from(error: redb::Error) -> Self {
+        PasswordError::Database(error.to_string())
     }
 }
 
@@ -222,47 +273,406 @@ pub struct Credential {
     pub password: String,
 }
 
+/// The redb table holding one record per (origin, username).
+const CREDENTIALS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("credentials");
+
+/// Format version stored as the first byte of every record value.
+const VALUE_VERSION: u8 = 1;
+/// `version` + `nonce` + `created_unix_ms` + `updated_unix_ms`.
+const VALUE_HEADER_LEN: usize = 1 + NONCE_LEN + 8 + 8;
+
+/// Stable redb key for a credential: `[origin_len: u64 BE][origin][username]`.
+/// The length prefix keeps origins with common prefixes unambiguous and gives
+/// `get_for_origin` a contiguous, username-ordered key range to scan.
+fn encode_key(origin: &str, username: &str) -> Vec<u8> {
+    let mut key = encode_origin_prefix(origin);
+    key.extend_from_slice(username.as_bytes());
+    key
+}
+
+/// The key prefix shared by every credential stored for `origin`.
+fn encode_origin_prefix(origin: &str) -> Vec<u8> {
+    let origin_bytes = origin.as_bytes();
+    let mut prefix = Vec::with_capacity(8 + origin_bytes.len());
+    prefix.extend_from_slice(&(origin_bytes.len() as u64).to_be_bytes());
+    prefix.extend_from_slice(origin_bytes);
+    prefix
+}
+
+/// Byte offset just past the origin part of a record key.
+fn origin_end(key: &[u8]) -> Result<usize> {
+    if key.len() < 8 {
+        return Err(PasswordError::Corrupt(
+            "credential key is shorter than its origin length prefix".to_owned(),
+        ));
+    }
+    let mut length_bytes = [0u8; 8];
+    length_bytes.copy_from_slice(&key[..8]);
+    let origin_len = usize::try_from(u64::from_be_bytes(length_bytes)).map_err(|_| {
+        PasswordError::Corrupt("credential key origin length overflows usize".to_owned())
+    })?;
+    let end = 8usize.checked_add(origin_len).ok_or_else(|| {
+        PasswordError::Corrupt("credential key origin length overflows".to_owned())
+    })?;
+    if end > key.len() {
+        return Err(PasswordError::Corrupt(
+            "credential key is shorter than its origin length prefix says".to_owned(),
+        ));
+    }
+    Ok(end)
+}
+
+fn decode_origin(key: &[u8]) -> Result<String> {
+    let end = origin_end(key)?;
+    String::from_utf8(key[8..end].to_vec())
+        .map_err(|error| PasswordError::Corrupt(format!("credential origin is not UTF-8: {error}")))
+}
+
+fn decode_username(key: &[u8]) -> Result<String> {
+    let end = origin_end(key)?;
+    String::from_utf8(key[end..].to_vec()).map_err(|error| {
+        PasswordError::Corrupt(format!("credential username is not UTF-8: {error}"))
+    })
+}
+
+struct StoredCredential {
+    nonce: [u8; NONCE_LEN],
+    ciphertext: Vec<u8>,
+    created_unix_ms: i64,
+}
+
+/// Record layout:
+/// `[version u8][nonce 24][created_unix_ms i64 BE][updated_unix_ms i64 BE][ciphertext]`.
+fn encode_value(
+    nonce: &[u8; NONCE_LEN],
+    ciphertext: &[u8],
+    created_unix_ms: i64,
+    updated_unix_ms: i64,
+) -> Vec<u8> {
+    let mut value = Vec::with_capacity(VALUE_HEADER_LEN + ciphertext.len());
+    value.push(VALUE_VERSION);
+    value.extend_from_slice(nonce);
+    value.extend_from_slice(&created_unix_ms.to_be_bytes());
+    value.extend_from_slice(&updated_unix_ms.to_be_bytes());
+    value.extend_from_slice(ciphertext);
+    value
+}
+
+fn decode_value(bytes: &[u8]) -> Result<StoredCredential> {
+    if bytes.len() < VALUE_HEADER_LEN {
+        return Err(PasswordError::Corrupt(format!(
+            "credential record is {} bytes long, shorter than its {VALUE_HEADER_LEN}-byte header",
+            bytes.len()
+        )));
+    }
+    if bytes[0] != VALUE_VERSION {
+        return Err(PasswordError::Corrupt(format!(
+            "unsupported credential record version {}",
+            bytes[0]
+        )));
+    }
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce.copy_from_slice(&bytes[1..1 + NONCE_LEN]);
+    let mut created_bytes = [0u8; 8];
+    created_bytes.copy_from_slice(&bytes[1 + NONCE_LEN..1 + NONCE_LEN + 8]);
+    Ok(StoredCredential {
+        nonce,
+        ciphertext: bytes[VALUE_HEADER_LEN..].to_vec(),
+        created_unix_ms: i64::from_be_bytes(created_bytes),
+    })
+}
+
+fn ensure_schema(db: &Database) -> Result<()> {
+    // Fast path: the table already exists, which is the common case for every
+    // open after the first one. Opening a missing table fails in a read
+    // transaction, so the write transaction (and its fsync) only runs when the
+    // table really has to be created. A table with a mismatched type also
+    // fails here and is reported by the write transaction below.
+    let read_txn = db.begin_read()?;
+    let table_exists = read_txn.open_table(CREDENTIALS_TABLE).is_ok();
+    drop(read_txn);
+    if table_exists {
+        return Ok(());
+    }
+
+    let write_txn = db.begin_write()?;
+    {
+        write_txn.open_table(CREDENTIALS_TABLE)?;
+    }
+    write_txn.commit()?;
+    Ok(())
+}
+
+fn create_redb(path: &Path) -> Result<Database> {
+    let db = Database::create(path)?;
+    ensure_schema(&db)?;
+    Ok(db)
+}
+
+fn open_redb(path: &Path) -> Result<Database> {
+    // Verify the file without writing to it. A writable open with
+    // `set_check_integrity_on_open(true)` repairs and commits the database
+    // (header write + fsync) on every open, even for a cleanly closed vault; a
+    // read-only checked open verifies the integrity without modifying the file.
+    match Database::builder()
+        .set_check_integrity_on_open(true)
+        .open_read_only(path)
+    {
+        Ok(read_only) => drop(read_only),
+        Err(error @ DatabaseError::Storage(StorageError::Corrupted(_))) => {
+            return Err(PasswordError::Database(format!(
+                "redb vault {} is corrupted: {error}",
+                path.display()
+            )));
+        },
+        // A database that needs recovery (for example after a crash) is refused
+        // read-only; fall through to the writable open below, which repairs it
+        // once. Other errors (not a database, locked, I/O) are reported by the
+        // writable open without modifying the file.
+        Err(_) => {},
+    }
+    let db = Database::open(path)?;
+    ensure_schema(&db)?;
+    Ok(db)
+}
+
+/// Path of the legacy SQLite vault replaced by `path`, next to it:
+/// `password-vault.redb` -> `password-vault.sqlite3`.
+fn legacy_sqlite_path(path: &Path) -> PathBuf {
+    path.with_extension("sqlite3")
+}
+
+/// Temporary file used while migrating so a failed migration never leaves a
+/// half-populated redb file at the real path.
+fn migration_temp_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".migrating");
+    PathBuf::from(os)
+}
+
+/// Whether a usable redb vault file exists at `path`. A zero-byte file is
+/// treated as absent: a crash between creating the file and writing its
+/// header/schema can leave one behind, and redb's `open` rejects an empty file.
+fn redb_vault_exists(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
+}
+
+/// Whether a legacy SQLite vault worth migrating exists at `path`. A zero-byte
+/// file is treated as absent: it cannot hold any credential (the old engine
+/// would simply have initialized its schema there), and reading it would fail
+/// with "no such table".
+fn legacy_vault_exists(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
+}
+
+/// One raw row read from the legacy SQLite vault.
+struct LegacyRow {
+    origin: String,
+    username: String,
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
+    created_unix_ms: i64,
+    updated_unix_ms: i64,
+}
+
+/// Run the legacy `SELECT` with the given connection flags. Only issues a
+/// `SELECT`; the caller decides which flags to try.
+fn query_legacy_rows(
+    legacy_path: &Path,
+    flags: rusqlite::OpenFlags,
+) -> std::result::Result<Vec<LegacyRow>, rusqlite::Error> {
+    let connection = Connection::open_with_flags(legacy_path, flags)?;
+    // Wait briefly for a writer that still holds the legacy database open
+    // (for example an older instance) instead of failing right away.
+    connection.busy_timeout(std::time::Duration::from_secs(2))?;
+    let mut statement = connection.prepare(
+        "SELECT origin, username, nonce, ciphertext, created_unix_ms, updated_unix_ms
+         FROM credentials
+         ORDER BY origin, username",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(LegacyRow {
+            origin: row.get(0)?,
+            username: row.get(1)?,
+            nonce: row.get(2)?,
+            ciphertext: row.get(3)?,
+            created_unix_ms: row.get(4)?,
+            updated_unix_ms: row.get(5)?,
+        })
+    })?;
+    let mut result = Vec::new();
+    for row in rows {
+        result.push(row?);
+    }
+    Ok(result)
+}
+
+/// Read every credential from the legacy SQLite vault. Only `SELECT` statements
+/// are issued and the legacy file is never removed. A read-only open keeps a
+/// clean legacy database byte-for-byte untouched; if the read fails (for
+/// example a WAL-mode database that still needs its `-wal` file recovered, or
+/// one locked by an older instance), retry once with read-write access so
+/// SQLite can recover the WAL/lock state while still only reading rows.
+/// Returns `(key, value)` pairs encoded for redb.
+fn read_legacy_rows(legacy_path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let read_only_flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let rows = match query_legacy_rows(legacy_path, read_only_flags) {
+        Ok(rows) => rows,
+        Err(read_only_error) => {
+            let read_write_flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            query_legacy_rows(legacy_path, read_write_flags).map_err(|read_write_error| {
+                PasswordError::Migration(format!(
+                    "could not read legacy SQLite vault {} read-only ({read_only_error}) or read-write ({read_write_error})",
+                    legacy_path.display()
+                ))
+            })?
+        },
+    };
+
+    let mut encoded = Vec::with_capacity(rows.len());
+    for LegacyRow {
+        origin,
+        username,
+        nonce,
+        ciphertext,
+        created_unix_ms,
+        updated_unix_ms,
+    } in rows
+    {
+        let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|nonce: Vec<u8>| {
+            PasswordError::Migration(format!(
+                "legacy credential for ({origin}, {username}) has a {}-byte nonce instead of {NONCE_LEN}",
+                nonce.len()
+            ))
+        })?;
+        encoded.push((
+            encode_key(&origin, &username),
+            encode_value(&nonce, &ciphertext, created_unix_ms, updated_unix_ms),
+        ));
+    }
+    Ok(encoded)
+}
+
+/// Copy the legacy SQLite vault at `legacy_path` into a new redb vault at
+/// `redb_path`, atomically: the database is built in a temporary file and
+/// renamed into place only after every row is committed. On any failure the
+/// temporary file is removed, no file appears at `redb_path`, and the legacy
+/// SQLite file is never modified or deleted.
+fn migrate_legacy_sqlite(legacy_path: &Path, redb_path: &Path) -> Result<Database> {
+    // Read the whole legacy vault before touching the redb path so that an
+    // unreadable legacy database fails without creating an empty redb file.
+    let rows = read_legacy_rows(legacy_path)?;
+
+    let temp_path = migration_temp_path(redb_path);
+    match std::fs::remove_file(&temp_path) {
+        Ok(()) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => {
+            return Err(PasswordError::Migration(format!(
+                "could not remove stale migration file {}: {error}",
+                temp_path.display()
+            )));
+        },
+    }
+
+    let db = Database::create(&temp_path).map_err(|error| {
+        PasswordError::Migration(format!(
+            "could not create redb vault {}: {error}",
+            temp_path.display()
+        ))
+    })?;
+    let fill = (|| -> Result<()> {
+        let write_txn = db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CREDENTIALS_TABLE)?;
+            for (key, value) in &rows {
+                table.insert(key.as_slice(), value.as_slice())?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = fill {
+        drop(db);
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(PasswordError::Migration(format!(
+            "could not write migrated credentials into {}: {error}",
+            redb_path.display()
+        )));
+    }
+    drop(db);
+    if let Err(error) = std::fs::rename(&temp_path, redb_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(PasswordError::Migration(format!(
+            "could not move migrated redb vault into {}: {error}",
+            redb_path.display()
+        )));
+    }
+    open_redb(redb_path).map_err(|error| {
+        PasswordError::Migration(format!(
+            "migrated redb vault {} could not be reopened: {error}",
+            redb_path.display()
+        ))
+    })
+}
+
 /// The encrypted credential vault.
 pub struct PasswordVault {
-    connection: Connection,
+    db: Database,
     cipher: XChaCha20Poly1305,
 }
 
 impl PasswordVault {
-    /// Open (creating if needed) the vault database at `path`, using the
-    /// key from `provider`.
+    /// Open (creating if needed) the redb vault at `path`, using the key from
+    /// `provider`.
+    ///
+    /// If `path` does not exist yet (or is a zero-byte leftover from an
+    /// interrupted creation) and a legacy SQLite vault exists next to it
+    /// (`<name>.sqlite3`, e.g. `password-vault.sqlite3` beside
+    /// `password-vault.redb`), its credentials are migrated first. The legacy
+    /// file is left untouched. A failed migration returns an error and never
+    /// creates an empty vault at `path`.
     pub fn open(path: &Path, provider: &dyn KeyProvider) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let connection = Connection::open(path)?;
-        Self::from_connection(connection, provider)
+        let has_redb_vault = redb_vault_exists(path);
+        let db = if has_redb_vault {
+            open_redb(path)?
+        } else {
+            // A zero-byte file is not a usable vault; remove the leftover so
+            // redb can initialize `path` (or the temp+rename migration can
+            // publish there on every platform, since rename does not replace an
+            // existing file on Windows).
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+            let legacy_path = legacy_sqlite_path(path);
+            if legacy_vault_exists(&legacy_path) {
+                migrate_legacy_sqlite(&legacy_path, path)?
+            } else {
+                create_redb(path)?
+            }
+        };
+        let key = provider.vault_key()?;
+        let cipher = XChaCha20Poly1305::new((&key).into());
+        Ok(Self { db, cipher })
     }
 
     /// Open an in-memory vault. Useful for tests and ephemeral profiles.
     pub fn open_in_memory(provider: &dyn KeyProvider) -> Result<Self> {
-        Self::from_connection(Connection::open_in_memory()?, provider)
-    }
-
-    fn from_connection(connection: Connection, provider: &dyn KeyProvider) -> Result<Self> {
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS credentials (
-                origin TEXT NOT NULL,
-                username TEXT NOT NULL,
-                nonce BLOB NOT NULL,
-                ciphertext BLOB NOT NULL,
-                created_unix_ms INTEGER NOT NULL,
-                updated_unix_ms INTEGER NOT NULL,
-                PRIMARY KEY (origin, username)
-            );",
-        )?;
+        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        ensure_schema(&db)?;
         let key = provider.vault_key()?;
         let cipher = XChaCha20Poly1305::new((&key).into());
-        Ok(Self { connection, cipher })
+        Ok(Self { db, cipher })
     }
 
     /// Store `password` for (`origin`, `username`), replacing any existing
-    /// password for the same pair.
+    /// password for the same pair. The original `created_unix_ms` is kept on
+    /// overwrite, matching the old upsert behaviour.
     pub fn put(&self, origin: &str, username: &str, password: &str) -> Result<()> {
         let nonce = random_bytes::<NONCE_LEN>()?;
         let ciphertext = self
@@ -270,38 +680,41 @@ impl PasswordVault {
             .encrypt((&nonce).into(), password.as_bytes())
             .map_err(|_| PasswordError::Decrypt)?;
         let now_ms = unix_now_ms();
-        self.connection.execute(
-            "INSERT INTO credentials
-                (origin, username, nonce, ciphertext, created_unix_ms, updated_unix_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-             ON CONFLICT(origin, username) DO UPDATE SET
-                nonce = excluded.nonce,
-                ciphertext = excluded.ciphertext,
-                updated_unix_ms = excluded.updated_unix_ms",
-            params![origin, username, nonce, ciphertext, now_ms],
-        )?;
+        let key = encode_key(origin, username);
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CREDENTIALS_TABLE)?;
+            let created_unix_ms = match table.get(key.as_slice())? {
+                Some(existing) => decode_value(existing.value())
+                    .map(|stored| stored.created_unix_ms)
+                    .unwrap_or(now_ms),
+                None => now_ms,
+            };
+            let value = encode_value(&nonce, &ciphertext, created_unix_ms, now_ms);
+            table.insert(key.as_slice(), value.as_slice())?;
+        }
+        write_txn.commit()?;
         Ok(())
     }
 
-    /// All credentials stored for `origin`, decrypted.
+    /// All credentials stored for `origin`, decrypted, ordered by username.
     pub fn get_for_origin(&self, origin: &str) -> Result<Vec<Credential>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT username, nonce, ciphertext FROM credentials WHERE origin = ?1 ORDER BY username")?;
-        let rows = statement.query_map(params![origin], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })?;
+        let prefix = encode_origin_prefix(origin);
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CREDENTIALS_TABLE)?;
         let mut credentials = Vec::new();
-        for row in rows {
-            let (username, nonce, ciphertext) = row?;
+        for entry in table.range(prefix.as_slice()..)? {
+            let (key, value) = entry?;
+            let key_bytes = key.value();
+            if !key_bytes.starts_with(prefix.as_slice()) {
+                break;
+            }
+            let username = decode_username(key_bytes)?;
+            let stored = decode_value(value.value())?;
             credentials.push(Credential {
                 origin: origin.to_owned(),
                 username,
-                password: self.decrypt(&nonce, &ciphertext)?,
+                password: self.decrypt(&stored.nonce, &stored.ciphertext)?,
             });
         }
         Ok(credentials)
@@ -309,52 +722,55 @@ impl PasswordVault {
 
     /// The password for (`origin`, `username`), if one is stored.
     pub fn get(&self, origin: &str, username: &str) -> Result<Option<String>> {
-        let row = self
-            .connection
-            .query_row(
-                "SELECT nonce, ciphertext FROM credentials WHERE origin = ?1 AND username = ?2",
-                params![origin, username],
-                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
-            )
-            .optional()?;
-        match row {
-            Some((nonce, ciphertext)) => Ok(Some(self.decrypt(&nonce, &ciphertext)?)),
-            None => Ok(None),
-        }
+        let key = encode_key(origin, username);
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CREDENTIALS_TABLE)?;
+        let Some(value) = table.get(key.as_slice())? else {
+            return Ok(None);
+        };
+        let stored = decode_value(value.value())?;
+        Ok(Some(self.decrypt(&stored.nonce, &stored.ciphertext)?))
     }
 
     /// Remove the credential for (`origin`, `username`). Returns whether
     /// one was stored.
     pub fn remove(&self, origin: &str, username: &str) -> Result<bool> {
-        let removed = self.connection.execute(
-            "DELETE FROM credentials WHERE origin = ?1 AND username = ?2",
-            params![origin, username],
-        )?;
-        Ok(removed > 0)
+        let key = encode_key(origin, username);
+        let write_txn = self.db.begin_write()?;
+        let removed = {
+            let mut table = write_txn.open_table(CREDENTIALS_TABLE)?;
+            table.remove(key.as_slice())?.is_some()
+        };
+        write_txn.commit()?;
+        Ok(removed)
     }
 
-    /// Origins that have at least one stored credential, without
+    /// Origins that have at least one stored credential, sorted, without
     /// decrypting anything. For management UIs.
     pub fn origins(&self) -> Result<Vec<String>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT DISTINCT origin FROM credentials ORDER BY origin")?;
-        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CREDENTIALS_TABLE)?;
+        let mut origins = std::collections::BTreeSet::new();
+        for entry in table.range(..)? {
+            let (key, _value) = entry?;
+            origins.insert(decode_origin(key.value())?);
+        }
+        Ok(origins.into_iter().collect())
     }
 
     /// Every stored `(origin, username)` pair, sorted, without decrypting any
     /// password. For the password-manager UI's list view.
     pub fn list_stored(&self) -> Result<Vec<(String, String)>> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT origin, username FROM credentials ORDER BY origin, username")?;
-        let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CREDENTIALS_TABLE)?;
+        let mut pairs = Vec::new();
+        for entry in table.range(..)? {
+            let (key, _value) = entry?;
+            let key_bytes = key.value();
+            pairs.push((decode_origin(key_bytes)?, decode_username(key_bytes)?));
+        }
+        pairs.sort();
+        Ok(pairs)
     }
 
     fn decrypt(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<String> {
@@ -452,7 +868,7 @@ mod test {
     #[test]
     fn passwords_are_not_plaintext_on_disk() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("passwords.sqlite");
+        let db_path = dir.path().join("passwords.redb");
         {
             let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
             vault
@@ -477,7 +893,7 @@ mod test {
     #[test]
     fn wrong_key_cannot_decrypt() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("passwords.sqlite");
+        let db_path = dir.path().join("passwords.redb");
         {
             let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
             vault.put("https://example.com", "alice", "secret").unwrap();
@@ -488,6 +904,356 @@ mod test {
             vault.get("https://example.com", "alice"),
             Err(PasswordError::Decrypt)
         ));
+    }
+
+    #[test]
+    fn reopen_preserves_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("passwords.redb");
+        {
+            let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
+            vault.put("https://example.com", "alice", "a-pass").unwrap();
+            vault.put("https://example.com", "bob", "b-pass").unwrap();
+            vault
+                .put("https://other.example", "alice", "x-pass")
+                .unwrap();
+        }
+        {
+            let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
+            assert_eq!(
+                vault.get("https://example.com", "alice").unwrap(),
+                Some("a-pass".to_owned())
+            );
+            assert_eq!(
+                vault.get_for_origin("https://example.com").unwrap(),
+                vec![
+                    Credential {
+                        origin: "https://example.com".to_owned(),
+                        username: "alice".to_owned(),
+                        password: "a-pass".to_owned(),
+                    },
+                    Credential {
+                        origin: "https://example.com".to_owned(),
+                        username: "bob".to_owned(),
+                        password: "b-pass".to_owned(),
+                    },
+                ]
+            );
+            assert_eq!(
+                vault.list_stored().unwrap(),
+                vec![
+                    ("https://example.com".to_owned(), "alice".to_owned()),
+                    ("https://example.com".to_owned(), "bob".to_owned()),
+                    ("https://other.example".to_owned(), "alice".to_owned()),
+                ]
+            );
+            assert!(vault.remove("https://example.com", "alice").unwrap());
+        }
+        let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
+        assert_eq!(vault.get("https://example.com", "alice").unwrap(), None);
+        assert_eq!(
+            vault.origins().unwrap(),
+            vec![
+                "https://example.com".to_owned(),
+                "https://other.example".to_owned()
+            ]
+        );
+    }
+
+    /// Write a legacy SQLite vault (the old schema) with the given rows,
+    /// encrypted with the same vault key the tests use for redb.
+    fn create_legacy_sqlite(path: &Path, provider: &FixedKeyProvider) {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE credentials (
+                    origin TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    nonce BLOB NOT NULL,
+                    ciphertext BLOB NOT NULL,
+                    created_unix_ms INTEGER NOT NULL,
+                    updated_unix_ms INTEGER NOT NULL,
+                    PRIMARY KEY (origin, username)
+                );",
+            )
+            .unwrap();
+        let cipher = XChaCha20Poly1305::new((&provider.0).into());
+        let rows = [
+            ("https://example.com", "alice", "legacy-a", 1000i64, 2000i64),
+            ("https://example.com", "bob", "legacy-b", 1001, 2001),
+            ("https://other.example", "alice", "legacy-x", 1002, 2002),
+        ];
+        for (origin, username, password, created_unix_ms, updated_unix_ms) in rows {
+            let nonce = [0x42u8; NONCE_LEN];
+            let ciphertext = cipher
+                .encrypt((&nonce).into(), password.as_bytes())
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO credentials
+                        (origin, username, nonce, ciphertext, created_unix_ms, updated_unix_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        origin,
+                        username,
+                        nonce.as_slice(),
+                        ciphertext,
+                        created_unix_ms,
+                        updated_unix_ms
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn migrates_legacy_sqlite_vault_and_keeps_it_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("passwords.sqlite3");
+        let redb_path = dir.path().join("passwords.redb");
+        create_legacy_sqlite(&legacy_path, &test_key());
+        let legacy_before = std::fs::read(&legacy_path).unwrap();
+
+        let vault = PasswordVault::open(&redb_path, &test_key()).unwrap();
+        assert_eq!(
+            vault.get("https://example.com", "alice").unwrap(),
+            Some("legacy-a".to_owned())
+        );
+        assert_eq!(
+            vault.get("https://example.com", "bob").unwrap(),
+            Some("legacy-b".to_owned())
+        );
+        assert_eq!(
+            vault.get("https://other.example", "alice").unwrap(),
+            Some("legacy-x".to_owned())
+        );
+        assert_eq!(vault.get("https://example.com", "carol").unwrap(), None);
+        assert_eq!(
+            vault.get_for_origin("https://example.com").unwrap(),
+            vec![
+                Credential {
+                    origin: "https://example.com".to_owned(),
+                    username: "alice".to_owned(),
+                    password: "legacy-a".to_owned(),
+                },
+                Credential {
+                    origin: "https://example.com".to_owned(),
+                    username: "bob".to_owned(),
+                    password: "legacy-b".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            vault.list_stored().unwrap(),
+            vec![
+                ("https://example.com".to_owned(), "alice".to_owned()),
+                ("https://example.com".to_owned(), "bob".to_owned()),
+                ("https://other.example".to_owned(), "alice".to_owned()),
+            ]
+        );
+        // Writes after the migration land in the redb vault.
+        vault
+            .put("https://example.com", "carol", "new-pass")
+            .unwrap();
+        drop(vault);
+
+        // The redb vault is in place, no temp file is left, and the legacy
+        // SQLite file is still next to it, untouched.
+        assert!(redb_path.exists());
+        assert!(!migration_temp_path(&redb_path).exists());
+        assert!(legacy_path.exists());
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_before);
+
+        // Reopening reads only redb (it must not re-migrate or overwrite the
+        // newly saved credential with legacy rows).
+        let vault = PasswordVault::open(&redb_path, &test_key()).unwrap();
+        assert_eq!(
+            vault.get("https://example.com", "alice").unwrap(),
+            Some("legacy-a".to_owned())
+        );
+        assert_eq!(
+            vault.get("https://example.com", "carol").unwrap(),
+            Some("new-pass".to_owned())
+        );
+        assert_eq!(
+            vault.get("https://other.example", "alice").unwrap(),
+            Some("legacy-x".to_owned())
+        );
+    }
+
+    #[test]
+    fn existing_redb_vault_ignores_legacy_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("passwords.sqlite3");
+        let redb_path = dir.path().join("passwords.redb");
+        {
+            let vault = PasswordVault::open(&redb_path, &test_key()).unwrap();
+            vault
+                .put("https://example.com", "alice", "redb-pass")
+                .unwrap();
+        }
+        create_legacy_sqlite(&legacy_path, &test_key());
+
+        let vault = PasswordVault::open(&redb_path, &test_key()).unwrap();
+        assert_eq!(
+            vault.get("https://example.com", "alice").unwrap(),
+            Some("redb-pass".to_owned())
+        );
+        assert_eq!(vault.get("https://example.com", "bob").unwrap(), None);
+        assert_eq!(vault.get("https://other.example", "alice").unwrap(), None);
+    }
+
+    #[test]
+    fn corrupt_legacy_sqlite_fails_without_creating_redb_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("passwords.sqlite3");
+        let redb_path = dir.path().join("passwords.redb");
+        let garbage =
+            b"this is not a sqlite database, just garbage bytes that fill the header area";
+        std::fs::write(&legacy_path, garbage).unwrap();
+
+        let error = PasswordVault::open(&redb_path, &test_key())
+            .err()
+            .expect("migrating a corrupt legacy vault must fail");
+        assert!(
+            matches!(&error, PasswordError::Migration(_)),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !redb_path.exists(),
+            "a failed migration must not create a redb vault"
+        );
+        assert!(!migration_temp_path(&redb_path).exists());
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), garbage);
+    }
+
+    #[test]
+    fn corrupt_redb_vault_fails_and_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("passwords.redb");
+        let garbage = b"not a redb database, just garbage bytes planted at the vault path";
+        std::fs::write(&db_path, garbage).unwrap();
+
+        let error = PasswordVault::open(&db_path, &test_key())
+            .err()
+            .expect("opening a corrupt redb vault must fail");
+        assert!(
+            matches!(&error, PasswordError::Database(_)),
+            "unexpected error: {error}"
+        );
+        assert_eq!(std::fs::read(&db_path).unwrap(), garbage);
+    }
+
+    #[test]
+    fn zero_byte_redb_with_legacy_sqlite_still_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("passwords.sqlite3");
+        let redb_path = dir.path().join("passwords.redb");
+        create_legacy_sqlite(&legacy_path, &test_key());
+        let legacy_before = std::fs::read(&legacy_path).unwrap();
+        // Simulate a crash between creating the redb file and writing its
+        // header/schema: an empty file must not shadow the legacy vault.
+        std::fs::write(&redb_path, b"").unwrap();
+        assert_eq!(std::fs::metadata(&redb_path).unwrap().len(), 0);
+
+        let vault = PasswordVault::open(&redb_path, &test_key()).unwrap();
+        assert_eq!(
+            vault.get("https://example.com", "alice").unwrap(),
+            Some("legacy-a".to_owned())
+        );
+        assert_eq!(
+            vault.get("https://other.example", "alice").unwrap(),
+            Some("legacy-x".to_owned())
+        );
+        assert_eq!(vault.list_stored().unwrap().len(), 3);
+        drop(vault);
+
+        assert!(std::fs::metadata(&redb_path).unwrap().len() > 0);
+        assert!(!migration_temp_path(&redb_path).exists());
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_before);
+
+        // And the migrated vault reopens normally.
+        let vault = PasswordVault::open(&redb_path, &test_key()).unwrap();
+        assert_eq!(
+            vault.get("https://example.com", "bob").unwrap(),
+            Some("legacy-b".to_owned())
+        );
+    }
+
+    #[test]
+    fn zero_byte_redb_without_legacy_initializes() {
+        let dir = tempfile::tempdir().unwrap();
+        let redb_path = dir.path().join("passwords.redb");
+        std::fs::write(&redb_path, b"").unwrap();
+
+        let vault = PasswordVault::open(&redb_path, &test_key()).unwrap();
+        vault.put("https://example.com", "alice", "a-pass").unwrap();
+        assert_eq!(
+            vault.get("https://example.com", "alice").unwrap(),
+            Some("a-pass".to_owned())
+        );
+    }
+
+    #[test]
+    fn zero_byte_legacy_sqlite_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("passwords.sqlite3");
+        let redb_path = dir.path().join("passwords.redb");
+        std::fs::write(&legacy_path, b"").unwrap();
+
+        let vault = PasswordVault::open(&redb_path, &test_key()).unwrap();
+        vault.put("https://example.com", "alice", "a-pass").unwrap();
+        assert_eq!(
+            vault.get("https://example.com", "alice").unwrap(),
+            Some("a-pass".to_owned())
+        );
+        drop(vault);
+
+        assert!(redb_path.exists());
+        // The empty legacy placeholder is left untouched.
+        assert_eq!(std::fs::metadata(&legacy_path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn wal_mode_legacy_sqlite_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("passwords.sqlite3");
+        let redb_path = dir.path().join("passwords.redb");
+        create_legacy_sqlite(&legacy_path, &test_key());
+        {
+            let connection = Connection::open(&legacy_path).unwrap();
+            let mode: String = connection
+                .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+        }
+
+        let vault = PasswordVault::open(&redb_path, &test_key()).unwrap();
+        assert_eq!(
+            vault.get("https://example.com", "alice").unwrap(),
+            Some("legacy-a".to_owned())
+        );
+        assert_eq!(vault.list_stored().unwrap().len(), 3);
+        assert!(legacy_path.exists());
+    }
+
+    #[test]
+    fn ensure_schema_is_read_only_when_table_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("passwords.redb");
+        let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
+        vault.put("https://example.com", "alice", "a-pass").unwrap();
+        let before = std::fs::read(&db_path).unwrap();
+        ensure_schema(&vault.db).unwrap();
+        let after = std::fs::read(&db_path).unwrap();
+        assert_eq!(
+            before, after,
+            "ensure_schema wrote to a vault that already has the credentials table"
+        );
+        assert_eq!(
+            vault.get("https://example.com", "alice").unwrap(),
+            Some("a-pass".to_owned())
+        );
     }
 
     #[test]

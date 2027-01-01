@@ -658,12 +658,18 @@ async fn try_service_worker_response(
         }
     })
     .ok()?;
+    // The request has already been through steps 8 and 9 of main fetch, so
+    // its referrer is the determined URL (or no-referrer) and its policy is
+    // the effective one. Forward both so `FetchEvent.request` is faithful and
+    // a `fetch(event.request)` issued by the worker sends the right referrer.
     let mediator = CustomResponseMediator {
         response_chan: callback,
         load_url: url.clone(),
         method: request.method.clone(),
         headers: request.headers.clone(),
         body,
+        referrer: request.referrer.clone(),
+        referrer_policy: request.referrer_policy,
     };
     sender.send(mediator).ok()?;
     let custom = match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
@@ -674,6 +680,11 @@ async fn try_service_worker_response(
     response.headers = custom.headers;
     response.status = HttpStatus::new(custom.raw_status.0, custom.raw_status.1.into_bytes());
     *response.body.lock() = ResponseBody::Done(custom.body);
+    // Carry the worker response's referrer metadata onto the network
+    // response, as `http_network_fetch` does for a direct response. Without
+    // it a document loaded through a worker loses `document.referrer`.
+    response.referrer = custom.referrer;
+    response.referrer_policy = custom.referrer_policy;
     Some(response)
 }
 

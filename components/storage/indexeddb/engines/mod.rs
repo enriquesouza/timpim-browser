@@ -10,8 +10,14 @@ use storage_traits::indexeddb::{
     AsyncOperation, CreateObjectResult, IndexedDBIndex, IndexedDBTxnMode, KeyPath,
 };
 
+pub use self::redb::{RedbEngine, RedbEngineError, is_redb_disk_full_error};
+#[cfg(test)]
 pub use self::sqlite::SqliteEngine;
 
+mod redb;
+// The legacy SQLite engine is kept as a reference/migrator; the live backend is
+// [`RedbEngine`]. Its own unit tests still exercise it.
+#[allow(dead_code)]
 mod sqlite;
 
 #[derive(MallocSizeOf)]
