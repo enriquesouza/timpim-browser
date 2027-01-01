@@ -7,7 +7,6 @@ pub mod audio_decoder_symphonia;
 pub mod audio_sink;
 pub mod audio_sink_cpal;
 pub mod audio_stream_reader;
-mod datachannel;
 mod device_monitor;
 mod device_monitor_rust;
 pub mod media_capture;
@@ -20,7 +19,6 @@ pub mod player;
 mod registry_scanner;
 mod render;
 mod source;
-pub mod webrtc;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

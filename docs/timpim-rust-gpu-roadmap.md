@@ -470,8 +470,9 @@ time, each flip gated by an A/B probe against the GStreamer path
    AVFoundation via objc2 on macOS — **on by default since
    `266d919c127`**; it compiles, and the capture itself has not been
    exercised (it waits on the macOS permission prompt).
-6. **WebRTC** (`webrtc.rs`/`datachannel.rs`) → a pure-Rust stack
-   (str0m or webrtc-rs): str0m is compiled in and the backend is on by
+6. **WebRTC** → a pure-Rust stack (str0m or webrtc-rs): the old
+   GStreamer `webrtc.rs`/`datachannel.rs` were removed on 01/01/2027
+   (nothing called them). str0m is compiled in and the backend is on by
    default since `266d919c127`, but pages do not see WebRTC —
    `dom_webrtc_enabled` is still off, because the sketch loads data
    channels only, no audio or video, and its one local candidate is a

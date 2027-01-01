@@ -23,15 +23,11 @@ GSTREAMER_BASE_LIBS = [
     "gstriff",
     "gstrtp",
     "gstrtsp",
-    "gstsctp",
-    "gstsdp",
     "gsttag",
     "gstvideo",
     # gst-plugins-bad
     "gstcodecparsers",
     "gstplayer",
-    "gstwebrtc",
-    "gstwebrtcnice",
 ]
 """
 These are the GStreamer base libraries used by both MacOS and Windows
@@ -60,7 +56,6 @@ GSTREAMER_WIN_DEPENDENCY_LIBS = [
     "libvorbis-0.dll",
     "libvorbisenc-2.dll",
     "libwinpthread-1.dll",
-    "nice-10.dll",
     "opus-0.dll",
     "orc-0.4-0.dll",
     "pcre2-8-0.dll",

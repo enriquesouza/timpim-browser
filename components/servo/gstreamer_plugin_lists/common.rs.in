@@ -4,7 +4,6 @@
 [
 // gstreamer
 "gstcoreelements",
-"gstnice",
 // gst-plugins-base
 "gstapp",
 "gstaudioconvert",
@@ -29,17 +28,14 @@
 "gstisomp4",
 "gstmatroska",
 "gstrtp",
-"gstrtpmanager",
 "gstvideofilter",
 "gstvpx",
 "gstwavparse",
 // gst-plugins-bad
 "gstaudiobuffersplit",
-"gstdtls",
 "gstid3tag",
 "gstproxy",
 "gstvideoparsersbad",
-"gstwebrtc",
 // gst-libav
 "gstlibav",
 ]
