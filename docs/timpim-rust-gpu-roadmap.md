@@ -491,6 +491,52 @@ transliteration). Servo has no EME/Widevine, so DRM costs nothing.
 glib/GStreamer links out of the binary only when the last
 delegated piece flips.
 
+## The four portals, measured (31/12/2026)
+
+Headless 1280×800, 1.0 device pixel ratio, a throwaway profile, CPU
+sampled over 10 s after the page settled (one reading each, so the
+numbers move by a few points from load to load):
+
+| page | loaded | CSS animations in loop | CPU before | CPU after |
+|---|---|---|---|---|
+| alugue.io | 0.35 s | 104 (`media-shimmer`, `media-spin`, in `.media-loader::after/::before`) | 48–53% of a core | 39% |
+| UOL | 2.6 s; crashed 1 load in 3 | ~19 | 50–60% | 34% |
+| Terra | 2.0 s | 4 spinners stuck (`.loading-app::after`) | 57–100% | 26% |
+| CNN Brasil | never fires `load` (readyState interactive at 34 s) | 10 (`ping`, `rfm-marquee`) | 50–61% | 43% |
+
+What was fixed that evening, all committed and each with a test:
+
+1. **Animations out of sight are not painted** (`ecd571ca215`): the tick
+   marks dirty only the animated nodes within one viewport of the
+   screen; the rest get one frame every 12 ticks (≈200 ms) so a node
+   that an animation brings into view is noticed; scrolling and
+   resizing look again at once; `getComputedStyle()` marks the node
+   dirty before reading it, so a style query is current. A 300-card
+   shimmer page measures 49% → 1% with the cards below the fold and
+   51% → 15% with six spinners in sight.
+2. **The UOL crash** (`3b2ff53b368`): a parser aborted in the middle of
+   a `document.write()` (a custom element reaction calling
+   `document.open()`) kept receiving the rest of the text; it ended in
+   a panic inside html5ever or on the `input.is_empty()` assertion.
+   `abort()` now empties the buffers of the writes in progress too.
+   6 loads of UOL afterwards, no crash.
+3. **HTTP/2 GOAWAY** (`8a446aa15a3`): a body-less request the server
+   refused with a remote GOAWAY (nothing of it read, RFC 9113 §5.4.1)
+   is sent once more. Six such errors per load of terra.com.br before;
+   none in the following loads.
+4. Checked and left alone: mixed content — `http://` images, audio and
+   video inside `https://` pages are already upgraded to `https://` as
+   the standard asks; the two "Blocked as mixed content" messages on
+   Terra are content Chrome blocks as well.
+
+Known and not done: `document.getAnimations()` still answers an empty
+list (the UOL player calls `t.animate is not a function`); CNN's load
+event never fires; two SVG/XHTML documents with scripts never finish
+loading (both also fail on the previous binary); `periodic-background-sync`
+and two other `PermissionName` values are not in the enum (Terra logs a
+TypeError, nothing breaks); the 29 px overflow of UOL's `flashFeedCard`
+carousel; `Registration has no active worker` on Terra.
+
 ## Verdict ledger (critic-final)
 
 Confirmed: A6, A7, A10, B19, C27\*, C29, C32, C33, D36, D38, E45, E47.

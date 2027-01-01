@@ -61,6 +61,24 @@ below.
   and answer an empty list (947f8f36155). x.com calls the first more
   than 300 times per page load; there is no animation engine behind
   these methods yet.
+- **Animations out of sight are not painted on every frame**
+  (ecd571ca215, 31/12/2026). A page with 300 looping placeholders below
+  the viewport cost 49% of a core before, 1% after; with six spinners
+  in sight, 51% before and 15% after. In the four portals measured that
+  evening: alugue.io 48–53% → 39%, UOL 50–60% → 34%, Terra 57–100% →
+  26%, CNN 50–61% → 43%. Their clock and their events keep going, and
+  `getComputedStyle()` sees the animation at the current time.
+- **An aborted parser stops in the middle of `document.write()`**
+  (3b2ff53b368, 31/12/2026). Custom element reactions run while the
+  written text is tokenized; one that calls `document.open()` aborted
+  the parser with text still queued, and the page crashed on UOL
+  (1 load in 3) or on any page doing the same. The rest of the
+  aborted text is now dropped, as the HTML standard asks; a regression
+  test covers it.
+- **A request the server refused with HTTP/2 `GOAWAY` is sent again**
+  (8a446aa15a3, 31/12/2026). terra.com.br failed six requests per load
+  this way; the request was not read, so sending it again is safe. A
+  request with a body is still not repeated.
 - **`<picture><source type="image/jxl">`** picks the JPEG XL source
   (ae42a19ef48); decoding itself is still partial (see below).
 - **Canvas 2D on the GPU** draws a stroke's outline the way the CPU
