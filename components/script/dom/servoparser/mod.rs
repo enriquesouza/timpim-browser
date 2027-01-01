@@ -1674,9 +1674,7 @@ impl ParserContext {
         timing: ResourceFetchTiming,
     ) {
         let parser = self.parser.as_ref().map(|parser| parser.root());
-        if parser.as_ref().is_some_and(|parser| parser.aborted.get()) ||
-            self.is_synthesized_document
-        {
+        if parser.as_ref().is_some_and(|parser| parser.aborted.get()) {
             return;
         }
 
@@ -1691,8 +1689,10 @@ impl ParserContext {
 
         // https://mimesniff.spec.whatwg.org/#read-the-resource-header
         //
-        // the end of the resource is reached.
-        if !self.has_loaded_document {
+        // the end of the resource is reached. A document already synthesized
+        // (the wrapper image document loaded in mid-stream) is finished below
+        // with the parser it brought, not loaded again.
+        if !self.has_loaded_document && !self.is_synthesized_document {
             self.load_document(cx, parser.as_deref(), &document);
         }
 
