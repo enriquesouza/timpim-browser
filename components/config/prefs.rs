@@ -820,7 +820,9 @@ impl Preferences {
             // RSTs like Akamai's; see the field docs above.
             network_send_browser_realistic_headers: true,
             perf_thread_boost_enabled: true,
-            session_history_max_length: 20,
+            // Fork: only two steps of back/forward cache stay alive; older entries
+            // reload, so a long session does not keep every visited page in memory.
+            session_history_max_length: 2,
             webview_discard_on_hide: true,
             shell_background_color_rgba: [1.0, 1.0, 1.0, 1.0],
             storage_enabled: true,

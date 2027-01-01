@@ -28,7 +28,11 @@ below.
   ellipsis, and an inline SVG takes the page's `color`, `visibility` and
   `opacity`. Stylo is vendored under `third_party/stylo` for the first.
 - **Tabs.** A tab hidden for a minute is discarded and its memory given back
-  to the system; it loads again when it is shown.
+  to the system; it loads again when it is shown. The back/forward cache
+  keeps two history entries (older ones reload), and the allocator is asked
+  for freed pages a few seconds after every load: after five heavy pages and
+  a return to `about:blank`, the process settles at 821 MB instead of
+  1,876 MB (measured 01/01/2027).
 - **Media.** Media Source Extensions play and seek, and audio reaches the
   speakers on macOS.
 - **The Rust media paths are on by default** (266d919c127, 30/12/2026).

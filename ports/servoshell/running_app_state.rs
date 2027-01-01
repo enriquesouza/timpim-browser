@@ -1206,6 +1206,11 @@ impl WebViewDelegate for RunningAppState {
             self.maybe_autofill_passwords(&webview);
         }
         if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
+            // Fork (timpim): a load leaves freed heap behind; ask the allocator to give
+            // those pages back once the page settles, as discarding a tab already does.
+            let purge_due = Instant::now() + PURGE_AFTER_DISCARD_DELAY;
+            self.purge_after_discard.set(Some(purge_due));
+            self.purge_attempts_left.set(3);
             self.maybe_request_screenshot(webview);
         }
     }
