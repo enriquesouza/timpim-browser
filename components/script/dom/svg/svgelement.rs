@@ -30,7 +30,7 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{ChildrenMutation, Node, NodeTraits};
 use crate::dom::svg::svgcircleelement::SVGCircleElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
@@ -85,6 +85,31 @@ impl SVGElement {
     fn as_element(&self) -> &Element {
         self.upcast::<Element>()
     }
+
+    /// The `<svg>` element that draws this element as part of its serialized image, if any.
+    /// An inline `<svg>` is painted from a snapshot of its whole subtree, so a mutation in
+    /// any descendant makes that snapshot stale. Only strict ancestors are considered: the
+    /// `<svg>` root invalidates its own cache in `SVGSVGElement::attribute_mutated`.
+    fn enclosing_svg_element(&self) -> Option<DomRoot<SVGSVGElement>> {
+        self.upcast::<Node>()
+            .ancestors()
+            .find_map(DomRoot::downcast::<SVGSVGElement>)
+    }
+
+    /// Invalidates the cached serialized image of the enclosing `<svg>` after a mutation in
+    /// its subtree (an attribute or a child of any element inside the `<svg>`).
+    fn invalidate_enclosing_svg(&self, no_gc: &NoGC) {
+        // A detached subtree cannot have a cached image, and the serialization clone
+        // (`SVGSVGElement::serialize_and_cache_subtree`) sets attributes on a detached
+        // copy: don't walk ancestors or take the image cache lock for those.
+        let node = self.upcast::<Node>();
+        if !node.is_connected() {
+            return;
+        }
+        if let Some(svg) = self.enclosing_svg_element() {
+            svg.invalidate_cached_serialized_subtree_and_rasterization_result(no_gc);
+        }
+    }
 }
 
 impl VirtualMethods for SVGElement {
@@ -113,6 +138,18 @@ impl VirtualMethods for SVGElement {
                 },
             }
         }
+        // Any attribute change inside an `<svg>` (a path's `d`, a `stroke-width`, a
+        // presentation attribute, ...) changes the XML snapshot drawn for the root.
+        self.invalidate_enclosing_svg(cx.no_gc());
+    }
+
+    fn children_changed(&self, cx: &mut JSContext, mutation: &ChildrenMutation) {
+        if let Some(super_type) = self.super_type() {
+            super_type.children_changed(cx, mutation);
+        }
+        // A child added to or removed from an element inside an `<svg>` changes the XML
+        // snapshot drawn for the root.
+        self.invalidate_enclosing_svg(cx.no_gc());
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {

@@ -37,7 +37,7 @@ use webrender_api::{DocumentId, ExternalScrollId, PropertyBindingKey, ScrollLoca
 use crate::paint::RepaintReason;
 use crate::painter::Painter;
 use crate::pinch_zoom::PinchZoom;
-use crate::pipeline_details::PipelineDetails;
+use crate::pipeline_details::{DeferredScroll, PipelineDetails};
 use crate::refresh_driver::BaseRefreshDriver;
 use crate::touch::{
     MoveDispatch, PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking,
@@ -100,6 +100,11 @@ pub(crate) struct WebViewRenderer {
     pub pipelines: FxHashMap<PipelineId, PipelineDetails>,
     /// Pending scroll/zoom events.
     pending_scroll_zoom_events: Vec<ScrollZoomEvent>,
+    /// Scroll deltas that were deferred because applying them would have moved a
+    /// scroll node outside the display port of the current display list (and
+    /// thus revealed content culled out of it). They are applied once a display
+    /// list built with newer offsets arrives (see `apply_deferred_scrolls`).
+    deferred_scrolls: Vec<DeferredScroll>,
     /// A map of pending wheel events. These are events that have been sent to script,
     /// but are waiting for processing. When they are handled by script, they may trigger
     /// scroll events depending on whether `preventDefault()` was called on the event.
@@ -159,6 +164,7 @@ impl WebViewRenderer {
             pipelines: Default::default(),
             touch_handler: TouchHandler::new(webview_id),
             pending_scroll_zoom_events: Default::default(),
+            deferred_scrolls: Default::default(),
             pending_wheel_events: Default::default(),
             page_zoom: DEFAULT_PAGE_ZOOM,
             pinch_zoom: PinchZoom::new(rect),
@@ -810,6 +816,139 @@ impl WebViewRenderer {
             }));
     }
 
+    /// Remember a scroll delta that could not be applied because it would have
+    /// moved `external_scroll_id` outside the display port of the current display
+    /// list (and thus revealed content culled out of it). It is applied once a
+    /// display list built with newer offsets arrives (see `apply_deferred_scrolls`).
+    fn defer_scroll(
+        &mut self,
+        external_scroll_id: ExternalScrollId,
+        delta: LayoutVector2D,
+        scroll_type: ScrollType,
+    ) {
+        if delta == LayoutVector2D::zero() {
+            return;
+        }
+        // Combine with an already deferred delta for the same node (there is at
+        // most one entry per node and scroll type) so that the list does not grow
+        // while a display list rebuild is in flight and opposite deltas cancel
+        // before being applied.
+        if let Some(index) = self.deferred_scrolls.iter().position(|deferred| {
+            deferred.external_scroll_id == external_scroll_id &&
+                deferred.scroll_type == scroll_type
+        }) {
+            self.deferred_scrolls[index].delta += delta;
+        } else {
+            self.deferred_scrolls.push(DeferredScroll {
+                external_scroll_id,
+                delta,
+                scroll_type,
+            });
+        }
+    }
+
+    /// Forget any deferred scroll delta for `external_scroll_id`, because an
+    /// explicit scroll (for instance from script) supersedes it.
+    pub(crate) fn clear_deferred_scrolls_for(&mut self, external_scroll_id: ExternalScrollId) {
+        self.deferred_scrolls
+            .retain(|deferred| deferred.external_scroll_id != external_scroll_id);
+    }
+
+    /// Keep Paint's scroll offsets within the display port of the display list
+    /// that was just installed and defer the excess until a newer display list is
+    /// built. Returns the `(pipeline_id, external_scroll_id)` pairs whose offset
+    /// changed so that they can be sent to layout.
+    pub(crate) fn clamp_scroll_offsets_to_display_port(
+        &mut self,
+    ) -> Vec<(PipelineId, ExternalScrollId)> {
+        let mut updated = Vec::new();
+        let mut deferred = Vec::new();
+        for (pipeline_id, details) in self.pipelines.iter_mut() {
+            for (external_scroll_id, deferred_scroll) in
+                details.clamp_scroll_offsets_to_display_port()
+            {
+                updated.push((*pipeline_id, external_scroll_id));
+                if let Some(deferred_scroll) = deferred_scroll {
+                    deferred.push(deferred_scroll);
+                }
+            }
+        }
+        for deferred_scroll in deferred {
+            self.defer_scroll(
+                deferred_scroll.external_scroll_id,
+                deferred_scroll.delta,
+                deferred_scroll.scroll_type,
+            );
+        }
+        updated
+    }
+
+    /// Apply scroll deltas that were waiting for a display list built with newer
+    /// offsets. Called after a new display list is installed. Returns the
+    /// `(pipeline_id, external_scroll_id)` pairs whose offset changed so that
+    /// they can be sent to layout.
+    pub(crate) fn apply_deferred_scrolls(&mut self) -> Vec<(PipelineId, ExternalScrollId)> {
+        let deferred_scrolls = std::mem::take(&mut self.deferred_scrolls);
+        let mut updated = Vec::new();
+        let mut still_deferred = Vec::new();
+        for deferred in deferred_scrolls {
+            // The scroll node can belong to any pipeline (e.g. a node of an
+            // iframe scrolled through its parent).
+            for (pipeline_id, details) in self.pipelines.iter_mut() {
+                let Some(previous_offset) =
+                    details.scroll_tree.scroll_offset(deferred.external_scroll_id)
+                else {
+                    continue;
+                };
+                let Some((external_scroll_id, offset)) =
+                    details.scroll_tree.scroll_node_or_ancestor(
+                        deferred.external_scroll_id,
+                        ScrollLocation::Delta(deferred.delta),
+                        deferred.scroll_type,
+                    )
+                else {
+                    // The node is gone or already at the end of its scroll range.
+                    break;
+                };
+                let clamped_offset =
+                    details.clamp_offset_to_display_port(external_scroll_id, offset);
+                let applied_offset = if clamped_offset != offset {
+                    match details
+                        .scroll_tree
+                        .set_scroll_offset_for_node_with_external_scroll_id(
+                            external_scroll_id,
+                            clamped_offset,
+                            deferred.scroll_type,
+                        ) {
+                        Some(applied) => applied,
+                        None => details
+                            .scroll_tree
+                            .scroll_offset(external_scroll_id)
+                            .unwrap_or(offset),
+                    }
+                } else {
+                    offset
+                };
+                let leftover = offset - applied_offset;
+                if leftover != LayoutVector2D::zero() {
+                    still_deferred.push(DeferredScroll {
+                        external_scroll_id,
+                        delta: leftover,
+                        scroll_type: deferred.scroll_type,
+                    });
+                }
+                if applied_offset != previous_offset {
+                    updated.push((*pipeline_id, external_scroll_id));
+                }
+                break;
+            }
+        }
+        for deferred in still_deferred {
+            self.defer_scroll(deferred.external_scroll_id, deferred.delta, deferred.scroll_type);
+        }
+        updated
+    }
+
     /// Process pending scroll events for this [`WebViewRenderer`]. Returns a tuple containing:
     ///
     ///  - A boolean that is true if a zoom occurred.
@@ -921,9 +1060,9 @@ impl WebViewRenderer {
         scroll: Scroll,
         scroll_type: ScrollType,
     ) -> Option<ScrollResult> {
+        let device_pixels_per_page = self.device_pixels_per_page_pixel();
         let scroll_location = match scroll {
             Scroll::Delta(delta) => {
-                let device_pixels_per_page = self.device_pixels_per_page_pixel();
                 let calculate_delta =
                     delta.as_device_vector(device_pixels_per_page) / device_pixels_per_page;
                 ScrollLocation::Delta(calculate_delta.cast_unit())
@@ -942,8 +1081,12 @@ impl WebViewRenderer {
         // This is needed to propagate the scroll events from a pipeline representing an iframe to
         // its ancestor pipelines.
         let mut previous_pipeline_id = None;
+        let mut result = None;
+        let mut deferred = None;
         for hit_test_result in hit_test_results {
-            let pipeline_details = self.pipelines.get_mut(&hit_test_result.pipeline_id)?;
+            let Some(pipeline_details) = self.pipelines.get_mut(&hit_test_result.pipeline_id) else {
+                return None;
+            };
             if previous_pipeline_id.replace(hit_test_result.pipeline_id) !=
                 Some(hit_test_result.pipeline_id)
             {
@@ -960,17 +1103,49 @@ impl WebViewRenderer {
                     // starts.
                     self.touch_handler.set_hit_test_result_cache_value(
                         hit_test_result.clone(),
-                        self.device_pixels_per_page_pixel(),
+                        device_pixels_per_page,
                     );
-                    return Some(ScrollResult {
+                    // The display list was culled to the display port of the offsets
+                    // it was built with. Keep the applied offset inside that display
+                    // port so WebRender never renders content that was culled out of
+                    // the display list (a blank band) while a rebuild is in flight;
+                    // apply the rest once a newer display list arrives.
+                    let clamped_offset =
+                        pipeline_details.clamp_offset_to_display_port(external_scroll_id, offset);
+                    let applied_offset = if clamped_offset != offset {
+                        match pipeline_details
+                            .scroll_tree
+                            .set_scroll_offset_for_node_with_external_scroll_id(
+                                external_scroll_id,
+                                clamped_offset,
+                                scroll_type,
+                            ) {
+                            Some(applied) => applied,
+                            None => pipeline_details
+                                .scroll_tree
+                                .scroll_offset(external_scroll_id)
+                                .unwrap_or(offset),
+                        }
+                    } else {
+                        offset
+                    };
+                    let leftover = offset - applied_offset;
+                    if leftover != LayoutVector2D::zero() {
+                        deferred = Some((external_scroll_id, leftover, scroll_type));
+                    }
+                    result = Some(ScrollResult {
                         hit_test_result,
                         external_scroll_id,
-                        offset,
+                        offset: applied_offset,
                     });
+                    break;
                 }
             }
         }
-        None
+        if let Some((external_scroll_id, leftover, scroll_type)) = deferred {
+            self.defer_scroll(external_scroll_id, leftover, scroll_type);
+        }
+        result
     }
 
     /// Scroll the viewport (root pipeline, root scroll node) of this WebView, but first
@@ -998,19 +1173,47 @@ impl WebViewRenderer {
         let Some(root_pipeline_id) = self.root_pipeline_id else {
             return (pinch_zoom_result, vec![]);
         };
-        let Some(root_pipeline) = self.pipelines.get_mut(&root_pipeline_id) else {
-            return (pinch_zoom_result, vec![]);
-        };
-
         let remaining = remaining / device_pixels_per_page_pixel;
-        let Some((external_scroll_id, offset)) = root_pipeline.scroll_tree.scroll_node_or_ancestor(
-            ExternalScrollId(0, root_pipeline_id.into()),
-            ScrollLocation::Delta(remaining.cast_unit()),
-            // These are initiated only by keyboard events currently.
-            ScrollType::InputEvents,
-        ) else {
-            return (pinch_zoom_result, vec![]);
+        let (external_scroll_id, offset, leftover) = {
+            let Some(root_pipeline) = self.pipelines.get_mut(&root_pipeline_id) else {
+                return (pinch_zoom_result, vec![]);
+            };
+            let Some((external_scroll_id, offset)) =
+                root_pipeline.scroll_tree.scroll_node_or_ancestor(
+                    ExternalScrollId(0, root_pipeline_id.into()),
+                    ScrollLocation::Delta(remaining.cast_unit()),
+                    // These are initiated only by keyboard events currently.
+                    ScrollType::InputEvents,
+                )
+            else {
+                return (pinch_zoom_result, vec![]);
+            };
+            // Keep the offset within the display port of the current display list;
+            // defer the rest until a display list built with newer offsets arrives.
+            let clamped_offset =
+                root_pipeline.clamp_offset_to_display_port(external_scroll_id, offset);
+            let applied_offset = if clamped_offset != offset {
+                match root_pipeline
+                    .scroll_tree
+                    .set_scroll_offset_for_node_with_external_scroll_id(
+                        external_scroll_id,
+                        clamped_offset,
+                        ScrollType::InputEvents,
+                    ) {
+                    Some(applied) => applied,
+                    None => root_pipeline
+                        .scroll_tree
+                        .scroll_offset(external_scroll_id)
+                        .unwrap_or(offset),
+                }
+            } else {
+                offset
+            };
+            (external_scroll_id, applied_offset, offset - applied_offset)
         };
+        if leftover != LayoutVector2D::zero() {
+            self.defer_scroll(external_scroll_id, leftover, ScrollType::InputEvents);
+        }
 
         let hit_test_result = PaintHitTestResult {
             pipeline_id: root_pipeline_id,

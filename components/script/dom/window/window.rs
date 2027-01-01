@@ -2994,6 +2994,7 @@ impl Window {
             reflow_result.pending_images,
             reflow_result.pending_rasterization_images,
             reflow_result.pending_svg_elements_for_serialization,
+            reflow_result.pending_svg_elements_for_style_check,
         );
 
         if let Some(candidate) = reflow_result.lcp_candidate {
@@ -4085,6 +4086,7 @@ impl Window {
         pending_images: Vec<PendingImage>,
         pending_rasterization_images: Vec<PendingRasterizationImage>,
         pending_svg_element_for_serialization: Vec<UntrustedNodeAddress>,
+        pending_svg_elements_for_style_check: Vec<UntrustedNodeAddress>,
     ) {
         let pipeline_id = self.pipeline_id();
         let image_cache = self.image_cache();
@@ -4141,6 +4143,22 @@ impl Window {
             let nodes = images.entry((image.id, image.size)).or_default();
             if !nodes.iter().any(|n| **n == *node) {
                 nodes.push(Dom::from_ref(&*node));
+            }
+        }
+
+        // Fork (timpim): an inline `<svg>`'s image bakes the computed styles of its subtree
+        // in, and a paint-only restyle (hover color inherited from a button, a toggled class
+        // that changes `fill`, ...) never rebuilds its box, so layout hands us every `<svg>`
+        // root a restyle visited to see whether the cached image went stale. Done before the
+        // serialization loop: an `<svg>` that has never been serialized is handled there
+        // with fresh styles and needs no comparison.
+        for node in pending_svg_elements_for_style_check.into_iter() {
+            let node = unsafe { from_untrusted_node_address(node) };
+            let Some(svg) = node.downcast::<SVGSVGElement>() else {
+                continue;
+            };
+            if svg.refresh_serialized_subtree_if_styles_changed(cx) {
+                node.dirty(cx.no_gc(), NodeDamage::Other);
             }
         }
 

@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use atomic_refcell::AtomicRefCell;
@@ -53,6 +52,56 @@ fn is_the_initial_value(name: &str, value: &str) -> bool {
         "visibility" => value == "visible",
         _ => value == "1",
     }
+}
+
+/// Appends to `key` the computed values that [`SVGSVGElement::copy_computed_style_to_clone`]
+/// bakes into the serialized image of an element: `color`, `visibility`, `opacity`, `fill`
+/// and `stroke`. The same key is computed before serializing and later compared with the
+/// one stored in [`SerializedSvg`] to detect a stale image (a `:hover` color inherited from
+/// an ancestor, a toggled class that changes `fill`, ...). Both sides go through this
+/// function so that they can never disagree on the format.
+fn push_computed_style_key(
+    key: &mut String,
+    color: &DOMString,
+    visibility: &DOMString,
+    opacity: &DOMString,
+    fill: &DOMString,
+    stroke: &DOMString,
+) {
+    for value in [color, visibility, opacity, fill, stroke] {
+        key.push_str(&value.str());
+        key.push('|');
+    }
+    key.push(';');
+}
+
+/// The width/height ratio of a `viewBox` attribute value, if it is a list of four numbers
+/// with a positive width and height and nothing else. See
+/// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>.
+fn parsed_view_box_ratio(view_box: &str) -> Option<f32> {
+    let mut iter = view_box
+        .split(|c| char_is_whitespace(c) || c == ',')
+        .filter(|part| !part.is_empty());
+    let _min_x = iter.next().and_then(|string| parse_double(string).ok())?;
+    let _min_y = iter.next().and_then(|string| parse_double(string).ok())?;
+    let width = iter.next().and_then(|string| parse_double(string).ok())?;
+    let height = iter.next().and_then(|string| parse_double(string).ok())?;
+    if width <= 0f64 || height <= 0f64 || iter.next().is_some() {
+        return None;
+    }
+    Some((width / height) as f32)
+}
+
+/// The cached rendering of an inline `<svg>`: the subtree serialized as an XML `data:` url
+/// with the document's computed styles baked in, together with the style values that were
+/// baked. See [`SVGSVGElement::serialize_and_cache_subtree`].
+#[derive(Clone, MallocSizeOf)]
+struct SerializedSvg {
+    url: ServoUrl,
+    /// The value of the computed-style key when this subtree was serialized. A restyle that
+    /// changes any of those styles makes the image stale; see
+    /// [`SVGSVGElement::refresh_serialized_subtree_if_styles_changed`].
+    style_key: String,
 }
 
 /// Whether `name` can be written verbatim as an attribute name in the XML document that
@@ -112,11 +161,17 @@ fn is_xml_name_char(c: char) -> bool {
 /// Removes from the cloned `<svg>` subtree (and only from it) the attributes whose names
 /// cannot be written as XML attribute names. See [`is_xml_attribute_name`]. The page's own
 /// DOM keeps them; only the copy serialized into the `data:` image drops them.
+///
+/// `xlink:href` is special-cased: it is the common form of `<use>` (icon sprites, YouTube's
+/// shadow paths) and its prefix has no `xmlns:xlink` declaration in the serialized XML, so
+/// the image parser would reject it. Its value is written to SVG 2's plain `href` attribute
+/// instead, which the image renderer understands and which needs no namespace declaration.
 fn strip_xml_invalid_attributes(cx: &mut JSContext, root: &Node) {
     for node in root.traverse_preorder(ShadowIncluding::No) {
         let Some(element) = node.downcast::<Element>() else {
             continue;
         };
+        let mut xlink_href = None;
         let invalid: Vec<_> = element
             .attrs()
             .borrow()
@@ -126,12 +181,20 @@ fn strip_xml_invalid_attributes(cx: &mut JSContext, root: &Node) {
                 if is_xml_attribute_name(local_name) {
                     None
                 } else {
+                    if attr.namespace() == &ns!(xlink) && local_name == &local_name!("href") {
+                        xlink_href = Some(String::from(&**attr.value()));
+                    }
                     Some((attr.namespace().clone(), local_name.clone()))
                 }
             })
             .collect();
         for (namespace, local_name) in invalid {
             let _ = element.remove_attribute(cx, &namespace, &local_name);
+        }
+        if let Some(href) = xlink_href &&
+            element.get_string_attribute(&local_name!("href")).is_empty()
+        {
+            element.set_attribute(cx, &local_name!("href"), AttrValue::String(href));
         }
     }
 }
@@ -141,12 +204,12 @@ pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
     #[no_trace]
     uuid: Uuid,
-    viewbox_ratio: Cell<Option<f32>>,
     // The XML source of subtree rooted at this SVG element, serialized into
-    // a base64 encoded `data:` url. This is cached to avoid recomputation
-    // on each layout and must be invalidated when the subtree changes.
+    // a base64 encoded `data:` url together with the computed styles that were
+    // baked into it. This is cached to avoid recomputation on each layout and
+    // must be invalidated when the subtree or the styles reaching it change.
     #[no_trace]
-    cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
+    cached_serialized_data_url: AtomicRefCell<Option<Result<SerializedSvg, ()>>>,
 }
 
 impl SVGSVGElement {
@@ -158,7 +221,6 @@ impl SVGSVGElement {
         SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4(),
-            viewbox_ratio: Default::default(),
             cached_serialized_data_url: Default::default(),
         }
     }
@@ -199,7 +261,10 @@ impl SVGSVGElement {
         }
 
         // The clone is drawn as an image, which leaves the style sheets of this document out.
-        self.copy_computed_style_to_clone(cx, self.upcast(), &cloned_node);
+        // Remember the values that were baked in so a later restyle can tell when the image
+        // became stale (hover color, toggled class, ...).
+        let mut style_key = String::new();
+        self.copy_computed_style_to_clone(cx, self.upcast(), &cloned_node, Some(&mut style_key));
 
         self.process_use_elements(cx, &cloned_node);
 
@@ -218,9 +283,66 @@ impl SVGSVGElement {
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
         match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
+            Ok(url) => {
+                *self.cached_serialized_data_url.borrow_mut() = Some(Ok(SerializedSvg {
+                    url,
+                    style_key,
+                }));
+            },
+            Err(error) => {
+                error!("Unable to parse serialized SVG data url: {error}");
+                *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
+            },
         };
+    }
+
+    /// Compare the computed styles baked into the cached serialized image with the styles
+    /// computed now and serialize the subtree again when they differ, returning whether it
+    /// did. Called by script after a reflow for every `<svg>` root that layout restyled: the
+    /// image is an XML snapshot drawn as a replaced element, so a paint-only style change (a
+    /// `:hover` color inherited from a button, a toggled class that changes `fill`, ...)
+    /// never rebuilds the `<svg>` box and the cached image would keep the old style. The
+    /// comparison happens here, with the same `getComputedStyle` calls the serialization
+    /// uses, because layout cannot read the styles of elements under a `display: none`
+    /// ancestor (the children of an `<svg>` are not styled until queried).
+    pub(crate) fn refresh_serialized_subtree_if_styles_changed(
+        &self,
+        cx: &mut JSContext,
+    ) -> bool {
+        let cached_style_key = match &*self.cached_serialized_data_url.borrow() {
+            Some(Ok(serialized)) => serialized.style_key.clone(),
+            Some(Err(())) | None => return false,
+        };
+        if cached_style_key == self.computed_style_key(cx) {
+            return false;
+        }
+        self.serialize_and_cache_subtree(cx);
+        true
+    }
+
+    /// The computed styles that [`Self::copy_computed_style_to_clone`] bakes into the
+    /// serialized image, for every element of this `<svg>` subtree in tree order.
+    fn computed_style_key(&self, cx: &mut JSContext) -> String {
+        let window = self.owner_window();
+        let mut key = String::new();
+        for node in self
+            .upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::No)
+        {
+            let Some(element) = node.downcast::<Element>() else {
+                continue;
+            };
+            let style = window.GetComputedStyle(cx, &element, None);
+            push_computed_style_key(
+                &mut key,
+                &style.Color(cx),
+                &style.Visibility(cx),
+                &style.Opacity(cx),
+                &style.Fill(cx),
+                &style.Stroke(cx),
+            );
+        }
+        key
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
@@ -239,7 +361,18 @@ impl SVGSVGElement {
         use_element: &Element,
         root_node: &Node,
     ) {
-        let href = use_element.get_string_attribute(&local_name!("href"));
+        // SVG 2 puts the reference in a plain `href`; older content (icon sprites, YouTube's
+        // shadow `<use>`) uses `xlink:href`. Accept both.
+        let href = use_element
+            .get_attribute_string_value_with_namespace(&ns!(), &local_name!("href"))
+            .or_else(|| {
+                use_element.get_attribute_string_value_with_namespace(
+                    &ns!(xlink),
+                    &local_name!("href"),
+                )
+            })
+            .map(DOMString::from)
+            .unwrap_or_default();
         let Some(id_string) = href.str().strip_prefix("#").map(DOMString::from) else {
             return;
         };
@@ -273,7 +406,7 @@ impl SVGSVGElement {
             CloneChildrenFlag::CloneChildren,
             None,
         );
-        self.copy_computed_style_to_clone(cx, referenced_node, &cloned_node);
+        self.copy_computed_style_to_clone(cx, referenced_node, &cloned_node, None);
         let _ = root_node.AppendChild(cx, &cloned_node);
     }
 
@@ -285,7 +418,15 @@ impl SVGSVGElement {
     /// `fill="currentColor"` are the commonest SVG on the web - a `fill` or `stroke` that
     /// comes from a style sheet is written where the element does not paint itself, and
     /// `visibility` and `opacity` are written only where they hide or fade the element.
-    fn copy_computed_style_to_clone(&self, cx: &mut JSContext, original: &Node, clone: &Node) {
+    /// `style_key` receives the values that were read, for the subtree of this `<svg>`
+    /// itself (not for the copies of `<use>` targets); see [`push_computed_style_key`].
+    fn copy_computed_style_to_clone(
+        &self,
+        cx: &mut JSContext,
+        original: &Node,
+        clone: &Node,
+        mut style_key: Option<&mut String>,
+    ) {
         let window = self.owner_window();
         for (original, clone) in original
             .traverse_preorder(ShadowIncluding::No)
@@ -297,12 +438,19 @@ impl SVGSVGElement {
                 continue;
             };
             let style = window.GetComputedStyle(cx, &original, None);
-            let values = [
-                ("color", style.Color(cx)),
-                ("visibility", style.Visibility(cx)),
-                ("opacity", style.Opacity(cx)),
-            ];
-            for (name, value) in values {
+            let color = style.Color(cx);
+            let visibility = style.Visibility(cx);
+            let opacity = style.Opacity(cx);
+            let fill = style.Fill(cx);
+            let stroke = style.Stroke(cx);
+            if let Some(key) = style_key.as_mut() {
+                push_computed_style_key(&mut **key, &color, &visibility, &opacity, &fill, &stroke);
+            }
+            for (name, value) in [
+                ("color", color),
+                ("visibility", visibility),
+                ("opacity", opacity),
+            ] {
                 if value.is_empty() || is_the_initial_value(name, &value.str()) {
                     continue;
                 }
@@ -319,8 +467,8 @@ impl SVGSVGElement {
             // would not survive the round trip through a computed value.
             if clone.get_string_attribute(&local_name!("style")).is_empty() {
                 for (name, value, initial) in [
-                    ("fill", style.Fill(cx), "rgb(0, 0, 0)"),
-                    ("stroke", style.Stroke(cx), "none"),
+                    ("fill", fill, "rgb(0, 0, 0)"),
+                    ("stroke", stroke, "none"),
                 ] {
                     if value.is_empty() ||
                         value.str() == initial ||
@@ -340,15 +488,25 @@ impl SVGSVGElement {
         }
     }
 
-    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
+    /// Drops the cached serialized image of this `<svg>` and makes the node dirty so it is
+    /// serialized again on the next reflow. Also called by [`SVGElement`] for mutations in a
+    /// descendant of this element, since the image is a snapshot of the whole subtree.
+    pub(crate) fn invalidate_cached_serialized_subtree_and_rasterization_result(
+        &self,
+        no_gc: &NoGC,
+    ) {
         let owner_window = self.owner_window();
         owner_window
             .image_cache()
             .evict_rasterized_image(&self.uuid);
-        if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
-            owner_window.layout_mut().remove_cached_image(url);
+        let cached_url = match &*self.cached_serialized_data_url.borrow() {
+            Some(Ok(serialized)) => Some(serialized.url.clone()),
+            Some(Err(())) | None => None,
+        };
+        if let Some(url) = cached_url {
+            owner_window.layout_mut().remove_cached_image(&url);
             owner_window.image_cache().evict_completed_image(
-                url,
+                &url,
                 owner_window.origin().immutable(),
                 &None,
             );
@@ -399,13 +557,23 @@ impl<'dom> LayoutDom<'dom, SVGSVGElement> {
         let element = self.upcast::<Element>();
         let width = element.get_attr_for_layout(&ns!(), &local_name!("width"));
         let height = element.get_attr_for_layout(&ns!(), &local_name!("height"));
-        let view_box_ratio = self.unsafe_get().viewbox_ratio.get();
+        // Read the ratio from the live `viewBox` attribute instead of caching it when the
+        // attribute is set: `Node::clone` copies attributes without going through
+        // `parse_plain_attribute` (see `copy_all_attributes_to_other_element`), so an
+        // `<svg>` built from a `<template>` (Alpine's `x-if`/`x-for`, etc.) used to report
+        // no `viewBox`, and layout drew its natural size instead of the CSS box, clipping
+        // the icon. Reading the attribute also follows `removeAttribute("viewBox")`.
+        let view_box_ratio = element
+            .get_attr_val_for_layout(&ns!(), &local_name!("viewBox"))
+            .and_then(parsed_view_box_ratio);
+        let source = self
+            .unsafe_get()
+            .cached_serialized_data_url
+            .borrow()
+            .clone()
+            .map(|result| result.map(|serialized| serialized.url));
         SVGElementData {
-            source: self
-                .unsafe_get()
-                .cached_serialized_data_url
-                .borrow()
-                .clone(),
+            source,
             width,
             height,
             view_box_ratio,
@@ -469,8 +637,9 @@ impl VirtualMethods for SVGSVGElement {
             },
 
             local_name!("viewBox") => {
-                let viewbox_ratio = self.ratio_from_view_box(Some(&value));
-                self.viewbox_ratio.set(viewbox_ratio);
+                // The ratio itself is read from the live attribute in `LayoutDom::data`;
+                // this call only keeps the diagnostic for a malformed size.
+                let _ = self.ratio_from_view_box(Some(&value));
                 self.super_type()
                     .unwrap()
                     .parse_plain_attribute(name, value)

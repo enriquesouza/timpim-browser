@@ -60,6 +60,7 @@ use wr_malloc_size_of::MallocSizeOfOps;
 
 use crate::Paint;
 use crate::paint::{RepaintReason, WebRenderDebugOption};
+use crate::pipeline_details::DISPLAY_PORT_MARGIN_VIEWPORTS;
 use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver};
 use crate::render_notifier::RenderNotifier;
 use crate::screenshot::ScreenshotTaker;
@@ -71,10 +72,13 @@ use crate::webview_renderer::{PinchZoomResult, ScrollResult, UnknownWebView, Web
 /// The distance (per axis) that a scroll offset may move from the offsets that a display
 /// list was built with before that display list must be rebuilt. This mirrors
 /// `display_port_rebuild_threshold` in `components/layout/display_list/mod.rs` (half of the
-/// display port margin, which is `DISPLAY_PORT_MARGIN_VIEWPORTS` = 1.0 viewport). Paint
-/// cannot use the layout crate's function directly, so both must be kept in sync.
+/// display port margin, which is `DISPLAY_PORT_MARGIN_VIEWPORTS` viewport). Paint cannot
+/// use the layout crate's function directly, so both must be kept in sync.
 fn display_port_rebuild_threshold(viewport_size: LayoutSize) -> LayoutSize {
-    LayoutSize::new(viewport_size.width / 2., viewport_size.height / 2.)
+    LayoutSize::new(
+        viewport_size.width * DISPLAY_PORT_MARGIN_VIEWPORTS / 2.,
+        viewport_size.height * DISPLAY_PORT_MARGIN_VIEWPORTS / 2.,
+    )
 }
 
 /// A [`Painter`] is responsible for all of the painting to a particular [`RenderingContext`].
@@ -986,6 +990,10 @@ impl Painter {
             return;
         };
 
+        // An explicit script scroll supersedes any deferred wheel/touch delta for
+        // this node (see `WebViewRenderer::defer_scroll`).
+        webview_renderer.clear_deferred_scrolls_for(external_scroll_id);
+
         let pipeline_id = pipeline_id.into();
         let Some(pipeline_details) = webview_renderer.pipelines.get_mut(&pipeline_id) else {
             return;
@@ -1088,17 +1096,18 @@ impl Painter {
         // `install_new_scroll_tree_and_iframes` restores below from Paint's scroll tree.
         // Those Paint-side offsets can be newer than the ones the display list was built
         // with when the renderer scrolled (e.g. with the mouse wheel) while the script
-        // thread was busy. If they moved further than the display port allows, the content
-        // visible at the Paint offset was culled out of this display list and would be
-        // presented as a blank frame until a new display list is built. Remember the first
-        // scroll node that moved too far so that, below, layout is told the current offsets
-        // and flags a new display list.
+        // thread was busy. Paint keeps those offsets inside the display port that the
+        // display list covers (see `clamp_scroll_offsets_to_display_port` below), so it is
+        // never rendered where content was culled. When they moved beyond
+        // `display_port_rebuild_threshold`, remember the first scroll node so that, below,
+        // layout is told the current offsets and flags a new display list.
         let build_offsets = display_list_info.scroll_tree.scroll_offsets();
-        let rebuild_threshold =
-            display_port_rebuild_threshold(display_list_info.viewport_details.layout_size());
+        let viewport_size = display_list_info.viewport_details.layout_size();
+        let rebuild_threshold = display_port_rebuild_threshold(viewport_size);
         details.install_new_scroll_tree_and_iframes(
             display_list_info.scroll_tree,
             display_list_info.iframes,
+            viewport_size,
         );
         let mut offset_stale_for_display_port = None;
         for (external_scroll_id, offset) in details.scroll_tree.scroll_offsets() {
@@ -1153,6 +1162,18 @@ impl Painter {
             display_list_info.caret_property_binding,
             &self.web_content_animator,
         );
+
+        // Keep Paint's scroll offsets inside the display port of this display list
+        // and apply any scroll deltas that were waiting for it. Both may change
+        // offsets, which are sent to layout (and are part of the transaction below).
+        let mut updated_scroll_nodes = webview_renderer.clamp_scroll_offsets_to_display_port();
+        updated_scroll_nodes.extend(webview_renderer.apply_deferred_scrolls());
+        for (updated_pipeline_id, external_scroll_id) in updated_scroll_nodes {
+            webview_renderer.send_scroll_positions_to_layout_for_pipeline(
+                updated_pipeline_id,
+                external_scroll_id,
+            );
+        }
 
         if let Some(external_scroll_id) = offset_stale_for_display_port {
             // The offsets Paint is rendering this display list at are too far from the ones

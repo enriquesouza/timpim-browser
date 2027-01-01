@@ -685,6 +685,10 @@ pub struct ReflowResult {
     /// This is needed to support inline SVGs as the serialization needs to happen on
     /// the script thread.
     pub pending_svg_elements_for_serialization: Vec<UntrustedNodeAddress>,
+    /// The list of `SVGSVGElement`s visited by this reflow's restyle that may need their
+    /// cached serialized image refreshed because the computed styles baked into it may
+    /// have changed (see `SVGSVGElement::refresh_serialized_subtree_if_styles_changed`).
+    pub pending_svg_elements_for_style_check: Vec<UntrustedNodeAddress>,
     /// The list of iframes in this layout and their sizes, used in order
     /// to communicate them with the Constellation and also the `Window`
     /// element of their content pages. Returning None if incremental reflow

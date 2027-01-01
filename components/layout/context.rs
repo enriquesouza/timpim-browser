@@ -129,6 +129,14 @@ pub(crate) struct ImageResolver {
     /// background images).
     pub pending_svg_elements_for_serialization: Mutex<Vec<UntrustedNodeAddress>>,
 
+    /// A list of `SVGSVGElement`s visited by this reflow's restyle that may need their
+    /// cached serialized image refreshed: the image bakes the computed styles of the
+    /// subtree in, and a paint-only restyle (a `:hover` color inherited from a button, a
+    /// toggled class that changes `fill`, ...) never rebuilds the `<svg>` box. Script
+    /// compares the styles baked into the cached image with the styles computed now and
+    /// serializes again when they differ. Shared with the script thread.
+    pub pending_svg_elements_for_style_check: Mutex<Vec<UntrustedNodeAddress>>,
+
     /// A shared reference to script's map of DOM nodes with animated images. This is used
     /// to manage image animations in script and inform the script about newly animating
     /// nodes.
@@ -149,6 +157,11 @@ impl Drop for ImageResolver {
             assert!(self.pending_rasterization_images.lock().is_empty());
             assert!(
                 self.pending_svg_elements_for_serialization
+                    .lock()
+                    .is_empty()
+            );
+            assert!(
+                self.pending_svg_elements_for_style_check
                     .lock()
                     .is_empty()
             );
@@ -298,7 +311,15 @@ impl ImageResolver {
     pub(crate) fn queue_svg_element_for_serialization(&self, element: ServoLayoutNode<'_>) {
         self.pending_svg_elements_for_serialization
             .lock()
-            .push(element.opaque().into())
+            .push(element.opaque().into());
+    }
+
+    /// Queue an inline `<svg>` element whose computed styles may have changed in this
+    /// restyle, so that script refreshes its cached serialized image after the reflow.
+    pub(crate) fn queue_svg_element_for_style_check(&self, element: ServoLayoutNode<'_>) {
+        self.pending_svg_elements_for_style_check
+            .lock()
+            .push(element.opaque().into());
     }
 
     pub(crate) fn resolve_image<'a>(
