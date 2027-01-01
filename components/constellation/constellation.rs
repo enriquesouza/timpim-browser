@@ -5209,9 +5209,23 @@ where
             return;
         };
 
+        let is_top_level = change.browsing_context_id == BrowsingContextId::from(webview_id);
+
+        // A subframe navigation that terminates without committing a document (e.g. a
+        // 204 or 205 response) still has to take the iframe out of the "delaying load
+        // events" mode. Tell the parent's script thread that the load finished aborted,
+        // so that `HTMLIFrameElement::load_finished` releases the iframe's `LoadBlocker`
+        // instead of leaving the parent document's load event pending forever. This has
+        // to happen before `close_pipeline`, because `handle_subframe_load_finished`
+        // looks up `new_pipeline_id` in `self.pipelines` to find the browsing context
+        // and its parent pipeline.
+        if !is_top_level {
+            self.handle_subframe_load_finished(new_pipeline_id, true /* aborted */, false);
+        }
+
         self.close_pipeline(new_pipeline_id, DiscardBrowsingContext::No);
 
-        if change.browsing_context_id == BrowsingContextId::from(webview_id) {
+        if is_top_level {
             self.finish_webview_navigation_if_idle(webview_id, true /* aborted */);
         }
 
