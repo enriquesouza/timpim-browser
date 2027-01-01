@@ -6,7 +6,9 @@
 
 use crate::data::ElementData;
 use crate::dom::{TElement, TNode};
-use crate::invalidation::element::element_wrapper::{ElementWrapper, Snapshots};
+use crate::invalidation::element::element_wrapper::{
+    ElementSnapshot, ElementWrapper, Snapshots,
+};
 use crate::invalidation::element::invalidation_map::{
     AdditionalRelativeSelectorInvalidationMap, Dependency, DependencyInvalidationKind,
     InvalidationMap, NormalDependencyInvalidationKind, RelativeDependencyInvalidationKind,
@@ -23,9 +25,11 @@ use crate::invalidation::element::state_and_attributes::{
     invalidated_sibling_subtree, push_invalidation, should_process_descendants,
 };
 use crate::stylist::{CascadeData, Stylist};
-use crate::{FxHashMap, FxHashSet};
+use crate::values::AtomIdent;
+use crate::{Atom, FxHashMap, FxHashSet};
 use dom::ElementState;
 use selectors::OpaqueElement;
+use selectors::attr::CaseSensitivity;
 use selectors::kleene_value::KleeneValue;
 use selectors::matching::{
     ElementSelectorFlags, MatchingContext, MatchingForInvalidation, MatchingMode,
@@ -34,6 +38,7 @@ use selectors::matching::{
 };
 use selectors::parser::SelectorKey;
 use smallvec::{SmallVec, smallvec};
+use std::cell::Cell;
 use std::ops::DerefMut;
 
 /// Kind of DOM mutation this relative selector invalidation is being carried out in.
@@ -252,6 +257,11 @@ where
     pub snapshots: Option<&'a Snapshots<'b>>,
     /// Callback to trigger when the subject element is invalidated.
     pub invalidated: fn(E, &InvalidationResult),
+    /// Whether the last invalidation pass actually invalidated any element's style.
+    /// Set by [`Self::handle_anchor`]; callers use it to decide whether the restyle
+    /// traversal root needs to grow to reach an invalidated anchor (which is an
+    /// ancestor or an earlier sibling of the element that changed).
+    pub did_invalidate: Cell<bool>,
     /// The traversal map that should be used to process invalidations.
     pub sibling_traversal_map: SiblingTraversalMap<E>,
 }
@@ -792,17 +802,127 @@ where
     }
 }
 
+/// Look up the relative selector dependencies in `map` that may be affected by the state or
+/// attribute changes recorded in `element`'s snapshot, and hand them to `collector`.
+fn gather_relative_selector_dependencies_for_snapshot<'a, 's, E>(
+    element: E,
+    scope: Option<OpaqueElement>,
+    map: &'a InvalidationMap,
+    quirks_mode: QuirksMode,
+    snapshots: &'a Snapshots<'s>,
+    collector: &mut RelativeSelectorDependencyCollector<'a, 's, E>,
+) where
+    E: TElement,
+{
+    let wrapper = ElementWrapper::new(element, snapshots);
+    let state_changes = wrapper.state_changes();
+    let Some(snapshot) = wrapper.snapshot() else {
+        return;
+    };
+    if !snapshot.has_attrs() && !snapshot.has_custom_states() && state_changes.is_empty() {
+        return;
+    }
+
+    let mut classes_removed = SmallVec::<[Atom; 8]>::new();
+    let mut classes_added = SmallVec::<[Atom; 8]>::new();
+    if snapshot.class_changed() {
+        snapshot.each_class(|c| {
+            if !element.has_class(c, CaseSensitivity::CaseSensitive) {
+                classes_removed.push(c.0.clone())
+            }
+        });
+        element.each_class(|c| {
+            if !snapshot.has_class(c, CaseSensitivity::CaseSensitive) {
+                classes_added.push(c.0.clone())
+            }
+        })
+    }
+
+    let mut custom_states_removed = SmallVec::<[AtomIdent; 8]>::new();
+    let mut custom_states_added = SmallVec::<[AtomIdent; 8]>::new();
+    if snapshot.has_custom_states() {
+        snapshot.each_custom_state(|s| {
+            if !element.has_custom_state(s) {
+                custom_states_removed.push(s.clone())
+            }
+        });
+        element.each_custom_state(|s| {
+            if !snapshot.has_custom_state(s) {
+                custom_states_added.push(s.clone())
+            }
+        })
+    }
+
+    let mut id_removed = None;
+    let mut id_added = None;
+    if snapshot.id_changed() {
+        let old_id = snapshot.id_attr();
+        let current_id = element.id();
+        if old_id != current_id {
+            id_removed = old_id;
+            id_added = current_id;
+        }
+    }
+
+    for id in id_removed.into_iter().chain(id_added) {
+        if let Some(deps) = map.id_to_selector.get(id, quirks_mode) {
+            for dependency in deps {
+                collector.add_dependency(dependency, element, scope);
+            }
+        }
+    }
+    for class in classes_added.iter().chain(classes_removed.iter()) {
+        if let Some(deps) = map.class_to_selector.get(class, quirks_mode) {
+            for dependency in deps {
+                collector.add_dependency(dependency, element, scope);
+            }
+        }
+    }
+    for state in custom_states_added.iter().chain(custom_states_removed.iter()) {
+        if let Some(deps) = map.custom_state_affecting_selectors.get(state) {
+            for dependency in deps {
+                collector.add_dependency(dependency, element, scope);
+            }
+        }
+    }
+    snapshot.each_attr_changed(|attribute| {
+        if let Some(deps) = map.other_attribute_affecting_selectors.get(attribute) {
+            for dependency in deps {
+                collector.add_dependency(dependency, element, scope);
+            }
+        }
+    });
+    if !state_changes.is_empty() {
+        map.state_affecting_selectors.lookup_with_additional(
+            element,
+            quirks_mode,
+            id_removed,
+            &classes_removed,
+            state_changes,
+            |dependency| {
+                if dependency.state.intersects(state_changes) {
+                    collector.add_dependency(&dependency.dep, element, scope);
+                }
+                true
+            },
+        );
+    }
+}
+
 impl<'a, 'b, E> RelativeSelectorInvalidator<'a, 'b, E>
 where
     E: TElement + 'a,
 {
     /// Gather relative selector dependencies for the given element, and invalidate as necessary.
+    ///
+    /// Returns whether any element's style was actually invalidated.
     #[inline(never)]
     pub fn invalidate_relative_selectors_for_this<F>(
         self,
         stylist: &'a Stylist,
         mut gather_dependencies: F,
-    ) where
+    ) -> bool
+    where
         F: FnMut(
             &E,
             Option<OpaqueElement>,
@@ -830,10 +950,38 @@ where
                 &mut collector,
             );
         });
-        if collector.is_empty() {
-            return;
+        if !collector.is_empty() {
+            self.invalidate_from_dependencies(collector.get());
         }
-        self.invalidate_from_dependencies(collector.get());
+        self.did_invalidate.get()
+    }
+
+    /// Gather and invalidate the relative selector (`:has(...)`) dependencies whose anchor may
+    /// be affected by the state or attribute change recorded in this element's snapshot.
+    ///
+    /// Returns whether any element's style was actually invalidated. The invalidated anchors
+    /// are ancestors or earlier siblings of this element, so when this returns `true` the
+    /// caller has to make sure the restyle traversal can reach them (they are outside the
+    /// subtree of this element).
+    #[inline(never)]
+    pub fn invalidate_relative_selectors_for_snapshot(self, stylist: &'a Stylist) -> bool {
+        let snapshots = self.snapshots;
+        self.invalidate_relative_selectors_for_this(
+            stylist,
+            |element, scope, data, quirks_mode, collector| {
+                let Some(snapshots) = snapshots else {
+                    return;
+                };
+                gather_relative_selector_dependencies_for_snapshot(
+                    *element,
+                    scope,
+                    data.relative_selector_invalidation_map(),
+                    quirks_mode,
+                    snapshots,
+                    collector,
+                );
+            },
+        )
     }
 
     /// Gather relative selector dependencies for the given element (And its subtree) that mutated, and invalidate as necessary.
@@ -1098,6 +1246,12 @@ where
             traversal_map: &self.sibling_traversal_map,
         };
         let result = TreeStyleInvalidator::new(element, None, &mut processor).invalidate();
+        if result.has_invalidated_self() ||
+            result.has_invalidated_descendants() ||
+            result.has_invalidated_siblings_or_sibling_descendants()
+        {
+            self.did_invalidate.set(true);
+        }
         (self.invalidated)(element, &result);
         true
     }

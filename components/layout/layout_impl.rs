@@ -54,6 +54,7 @@ use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
 use servo_url::ServoUrl;
+use selectors::matching::ElementSelectorFlags;
 use style::animation::DocumentAnimationSet;
 use style::context::{
     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
@@ -63,6 +64,8 @@ use style::device::servo::{FontMetricsProvider, MediaData};
 use style::dom::{OpaqueNode, ShowSubtreeDataAndPrimaryValues, TDocument, TElement, TNode};
 use style::font_metrics::FontMetrics;
 use style::global_style_data::GLOBAL_STYLE_DATA;
+use style::invalidation::element::element_wrapper::Snapshots;
+use style::invalidation::element::relative_selector::RelativeSelectorInvalidator;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::invalidation::stylesheets::StylesheetInvalidationSet;
 use style::media_queries::{MediaList, MediaType};
@@ -908,6 +911,18 @@ impl LayoutThread {
             keyword_info: KeywordInfo::medium(),
         };
 
+        // Fork (timpim): the CSS interaction media features. A desktop browser (even in a
+        // narrow window) has a fine pointer that can hover: `(hover: hover)` and
+        // `(pointer: fine)`, the same as Chromium on desktop. Touch emulation
+        // (`--pref=media_touch_emulation_enabled=true`, or `--simulate-touch-events`) reports
+        // a coarse pointer that cannot hover: `(hover: none)` and `(pointer: coarse)`, which
+        // is what Chromium reports with mobile emulation.
+        let pointer_capabilities = if pref!(media_touch_emulation_enabled) {
+            PointerCapabilities::COARSE
+        } else {
+            PointerCapabilities::default()
+        };
+
         // The device pixel ratio is incorrect (it does not have the hidpi value),
         // but it will be set correctly when the initial reflow takes place.
         let device = Device::new(
@@ -922,8 +937,8 @@ impl LayoutThread {
                 device_size: config.viewport_details.device_size.cast_unit(),
                 device_pixel_ratio: Scale::new(config.viewport_details.hidpi_scale_factor.get()),
                 prefers_color_scheme: config.theme.into(),
-                primary_pointer_capabilities: PointerCapabilities::default(),
-                all_pointer_capabilities: PointerCapabilities::default(),
+                primary_pointer_capabilities: pointer_capabilities,
+                all_pointer_capabilities: pointer_capabilities,
                 // TODO: Obtain these from the embedder via a delegate or preferences.
                 prefers_contrast: PrefersContrast::NoPreference,
                 prefers_reduced_motion: PrefersReducedMotion::NoPreference,
@@ -1390,7 +1405,7 @@ impl LayoutThread {
         mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
     ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
         let mut snapshot_map = SnapshotMap::new();
-        let _snapshot_setter = match reflow_request.restyle.as_mut() {
+        let snapshot_setter = match reflow_request.restyle.as_mut() {
             Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
             None => return Default::default(),
         };
@@ -1470,17 +1485,57 @@ impl LayoutThread {
             .as_ref()
             .expect("Should not get here if there is not restyle.");
 
+        // Fork (timpim): `:has()` relative selector invalidation for state and attribute
+        // changes. The regular invalidation pass only consults the normal invalidation map
+        // (the changed element itself, its descendants and later siblings). A relative
+        // selector such as `:has(.checkbox:checked)` depends on the state, classes or
+        // attributes of descendants or following siblings, recorded in a separate
+        // relative-selector invalidation map that nothing in the regular restyle path
+        // consults (the relative invalidation code in stylo had no callers). Run it here,
+        // for every element carrying a snapshot from a state or attribute change, before
+        // the traversal starts: the anchors it invalidates are ancestors or earlier
+        // siblings of the changed element, so the traversal root still has to grow to
+        // reach them.
+        let mut relative_invalidation_elements = Vec::new();
+        {
+            let shared = &layout_context.style_context;
+            let snapshots = Snapshots::new(shared.snapshot_map);
+            for layout_element in snapshot_setter.elements_with_snapshot() {
+                let element = unsafe { (*layout_element).dangerous_style_element() };
+                if !element.has_snapshot() {
+                    continue;
+                }
+                let invalidator = RelativeSelectorInvalidator {
+                    element,
+                    quirks_mode: shared.quirks_mode(),
+                    snapshots: Some(&snapshots),
+                    invalidated: ignore_invalidated_element,
+                    did_invalidate: Cell::new(false),
+                    sibling_traversal_map: Default::default(),
+                };
+                if invalidator.invalidate_relative_selectors_for_snapshot(shared.stylist) {
+                    relative_invalidation_elements.push(*layout_element);
+                }
+            }
+        }
+
         let recalc_style_traversal;
         let dirty_root;
         {
             let _span = profile_traits::trace_span!("Styling").entered();
 
-            let original_dirty_root = unsafe {
+            let mut original_dirty_root = unsafe {
                 ServoLayoutNode::new(&restyle.dirty_root.unwrap())
                     .as_element()
                     .unwrap()
                     .dangerous_style_element()
             };
+            if !relative_invalidation_elements.is_empty() {
+                original_dirty_root = grow_restyle_root_for_relative_selectors(
+                    original_dirty_root,
+                    &relative_invalidation_elements,
+                );
+            }
 
             recalc_style_traversal = RecalcStyle::new(&layout_context);
             let token = {
@@ -2196,7 +2251,7 @@ struct SnapshotSetter<'dom> {
     elements_with_snapshot: Vec<ServoLayoutElement<'dom>>,
 }
 
-impl SnapshotSetter<'_> {
+impl<'dom> SnapshotSetter<'dom> {
     fn new(restyle: &mut ReflowRequestRestyle, snapshot_map: &mut SnapshotMap) -> Self {
         debug!("Draining restyles: {}", restyle.pending_restyles.len());
         let restyles = std::mem::take(&mut restyle.pending_restyles);
@@ -2234,6 +2289,107 @@ impl SnapshotSetter<'_> {
             elements_with_snapshot,
         }
     }
+
+    /// The elements that had a pending restyle with a snapshot (a state or attribute
+    /// change) and already have style data.
+    fn elements_with_snapshot(&self) -> &[ServoLayoutElement<'dom>] {
+        &self.elements_with_snapshot
+    }
+}
+
+/// No-op callback for [`RelativeSelectorInvalidator`]: the invalidation hints are put
+/// directly on the affected elements by the invalidator, and the traversal root growth is
+/// handled by [`grow_restyle_root_for_relative_selectors`].
+fn ignore_invalidated_element(
+    _: ServoDangerousStyleElement<'_>,
+    _: &style::invalidation::element::invalidator::InvalidationResult,
+) {
+}
+
+/// Lowest common ancestor of two elements in the flat tree, including either element itself.
+fn common_traversal_ancestor<'dom>(
+    a: ServoDangerousStyleElement<'dom>,
+    b: ServoDangerousStyleElement<'dom>,
+) -> ServoDangerousStyleElement<'dom> {
+    if a == b {
+        return a;
+    }
+    let mut a_ancestors = Vec::new();
+    let mut current = Some(a);
+    while let Some(element) = current {
+        a_ancestors.push(element);
+        current = element.traversal_parent();
+    }
+    let mut current = Some(b);
+    while let Some(element) = current {
+        if a_ancestors.contains(&element) {
+            return element;
+        }
+        current = element.traversal_parent();
+    }
+    a
+}
+
+/// Grow the restyle traversal root to cover the ancestors whose `:has(...)` anchors were
+/// invalidated by [`RelativeSelectorInvalidator::invalidate_relative_selectors_for_snapshot`]
+/// for one of the snapshotted elements, and mark the paths from those elements up to the new
+/// root as having dirty descendants so the traversal actually visits them.
+///
+/// The invalidated anchors are ancestors of the changed element or earlier siblings of one
+/// of its ancestors, so they can lie above the dirty root computed by script (which does not
+/// know about relative selector dependencies). Dirty-descendant bits are only propagated up
+/// to the new root, preserving the invariant that nothing above the traversal root has them.
+fn grow_restyle_root_for_relative_selectors<'dom>(
+    dirty_root: ServoDangerousStyleElement<'dom>,
+    elements_with_snapshot: &[ServoLayoutElement<'dom>],
+) -> ServoDangerousStyleElement<'dom> {
+    let mut new_root = dirty_root;
+    let mut snapshot_elements = Vec::with_capacity(elements_with_snapshot.len());
+    for layout_element in elements_with_snapshot {
+        let element = unsafe { (*layout_element).dangerous_style_element() };
+        if !element.has_snapshot() {
+            continue;
+        }
+        snapshot_elements.push(element);
+
+        // Walk all ancestors: any ancestor carrying a relative-selector anchor flag may
+        // be the anchor that was invalidated (the search-direction flags are what
+        // `invalidate_upwards` uses to stop, but they can be absent on intermediate
+        // ancestors if a relative selector was fast-rejected, so don't rely on them to
+        // find the anchor). The parent of an element on a sibling search path is the
+        // common ancestor that covers a sibling anchor.
+        let mut current = Some(element);
+        while let Some(candidate) = current {
+            if candidate.has_selector_flags(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR) ||
+                candidate.has_selector_flags(
+                    ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
+                )
+            {
+                new_root = common_traversal_ancestor(new_root, candidate);
+            }
+            if candidate
+                .relative_selector_search_direction()
+                .intersects(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
+            {
+                if let Some(parent) = candidate.traversal_parent() {
+                    new_root = common_traversal_ancestor(new_root, parent);
+                }
+            }
+            current = candidate.traversal_parent();
+        }
+    }
+
+    for element in snapshot_elements {
+        let mut current = Some(element);
+        while let Some(candidate) = current {
+            unsafe { candidate.set_dirty_descendants() };
+            if candidate == new_root {
+                break;
+            }
+            current = candidate.traversal_parent();
+        }
+    }
+    new_root
 }
 
 impl Drop for SnapshotSetter<'_> {

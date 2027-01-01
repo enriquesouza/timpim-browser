@@ -106,6 +106,7 @@ use servo_arc::Arc as ServoArc;
 use servo_base::text::{Utf8CodeUnits, Utf32CodeUnits};
 use style::Zero;
 use style::computed_values::line_break::T as LineBreak;
+use style::computed_values::overflow_wrap::T as OverflowWrap;
 use style::computed_values::text_wrap_mode::T as TextWrapMode;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::computed_values::word_break::T as WordBreak;
@@ -2081,7 +2082,146 @@ impl InlineFormattingContextLayout<'_> {
                 false, /* for_block_level */
             );
         }
+        // Fork (alugue-main): after moving the segment to a fresh line it can still be
+        // wider than the line (a single word with `overflow-wrap: anywhere | break-word`).
+        // Break it inside the word instead of letting it overflow.
+        self.break_oversized_word_at_line_end();
         self.commit_current_segment_to_line();
+    }
+
+    /// Fork (alugue-main): whether the text of a text run may be broken inside a word when
+    /// it does not fit on a line: `overflow-wrap: anywhere | break-word`, and the legacy
+    /// `word-break: break-word` (which behaves as `overflow-wrap: anywhere` with
+    /// `word-break: normal`, see <https://drafts.csswg.org/css-text-4/#word-break-property>).
+    /// Read from the run's own style, inherited from the element that holds the text.
+    fn text_run_allows_breaking_inside_words(item: &TextRunLineItem) -> bool {
+        let inline_styles = item.text_fragment_run_data.inline_styles.style.borrow();
+        let text_style = inline_styles.get_inherited_text();
+        matches!(
+            text_style.overflow_wrap,
+            OverflowWrap::Anywhere | OverflowWrap::BreakWord
+        ) || text_style.word_break == WordBreak::BreakWord
+    }
+
+    /// Fork (alugue-main): emergency break inside a word (`overflow-wrap: anywhere |
+    /// break-word`, legacy `word-break: break-word`). Called once a segment is being put
+    /// on a line: while the current line is empty and the pending unbreakable word is
+    /// wider than the line, put the longest prefix of the word that fits on the line,
+    /// finish that line and leave the rest of the word in `current_line_segment` for the
+    /// next line (loop, in case the remainder still does not fit on a line of its own).
+    ///
+    /// Only a segment holding a single text run is split: that is the shape of a word in
+    /// a block's own inline content, and it avoids reopening/closing inline boxes or
+    /// redoing atomic and float placement across the break. Other shapes keep the old
+    /// behavior and let the word overflow. This also only runs for inline formatting
+    /// contexts without floats, where the available line width is the containing block's.
+    fn break_oversized_word_at_line_end(&mut self) {
+        if self.ifc.contains_floats {
+            return;
+        }
+        loop {
+            // Only the first content of a line can be broken this way; content already on
+            // the line is handled by the normal soft wrap opportunity above.
+            if self.current_line.has_content {
+                return;
+            }
+            let available_inline_size = self.available_line_space();
+            if self.hypothetical_line_size().inline <= available_inline_size {
+                return;
+            }
+            if self.current_line_segment.line_items.len() != 1 {
+                return;
+            }
+            let LineItem::TextRun(_, text_run_line_item) =
+                &self.current_line_segment.line_items[0]
+            else {
+                return;
+            };
+            if !Self::text_run_allows_breaking_inside_words(text_run_line_item) {
+                return;
+            }
+            let Some(slice) = text_run_line_item.shaped_text_slice.as_ref() else {
+                return;
+            };
+            // Only split plain words: a slice with trailing (hangable/removable) white
+            // space is not a single word, and the bookkeeping below assumes no white space.
+            if slice.hangable_advance() > Au::zero() || slice.removable_advance() > Au::zero() {
+                return;
+            }
+
+            // The whole word fits nowhere; the part that still fits the empty line is
+            // what remains after the line's own inline position (text-indent, cloned
+            // inline box padding) and its pending closing padding.
+            let max_advance = available_inline_size
+                - self.current_line.inline_position
+                - self.cloneable_inline_box_pbm_size.end;
+            let Some((prefix, remainder)) = slice.split_until_advance(max_advance) else {
+                // Not even the first glyph fits: let the word overflow as before.
+                return;
+            };
+
+            // Take the segment's single item apart; the borrows of the segment above end
+            // here.
+            let Some(LineItem::TextRun(inline_box_identifier, mut text_run_line_item)) =
+                self.current_line_segment.line_items.pop()
+            else {
+                unreachable!("The segment was checked above to hold a single text run");
+            };
+
+            let prefix_character_count = prefix.character_count();
+            let prefix_advance = prefix.total_advance();
+            let remainder_advance = remainder.total_advance();
+            let remainder_hangable_advance = remainder.hangable_advance();
+            let remainder_removable_advance = remainder.removable_advance();
+            let original_character_range = text_run_line_item.character_range_in_dom_node.clone();
+
+            // These stay the same for the prefix and have to be restored for the
+            // remainder after `commit_current_segment_to_line` resets the segment: the
+            // prefix has the same font and style as the whole word.
+            let segment_has_content = self.current_line_segment.has_content;
+            let segment_incorporates_trailing_white_space =
+                self.current_line_segment.incorporates_trailing_white_space;
+            let segment_max_block_size = self.current_line_segment.max_block_size.clone();
+
+            text_run_line_item.shaped_text_slice = Some(prefix);
+            text_run_line_item.character_range_in_dom_node = original_character_range.start
+                ..original_character_range.start + prefix_character_count;
+            let remainder_item = TextRunLineItem {
+                text_fragment_run_data: text_run_line_item.text_fragment_run_data.clone(),
+                font: text_run_line_item.font.clone(),
+                bidi_level: text_run_line_item.bidi_level,
+                orientation: text_run_line_item.orientation,
+                base_fragment_info: text_run_line_item.base_fragment_info,
+                shaped_text_slice: Some(remainder),
+                character_range_in_dom_node: original_character_range.start + prefix_character_count
+                    ..original_character_range.end,
+                is_empty_for_text_cursor: text_run_line_item.is_empty_for_text_cursor,
+            };
+            self.current_line_segment.inline_size = prefix_advance;
+            self.current_line_segment
+                .line_items
+                .push(LineItem::TextRun(inline_box_identifier, text_run_line_item));
+
+            // Commit the prefix to the line and finish it like a normal soft-wrapped line.
+            self.commit_current_segment_to_line();
+            self.process_line_break(
+                false, /* forced_line_break */
+                false, /* for_block_level */
+            );
+
+            // Put the rest of the word in the new segment and try again.
+            self.current_line_segment
+                .line_items
+                .push(LineItem::TextRun(inline_box_identifier, remainder_item));
+            self.current_line_segment.inline_size = remainder_advance;
+            self.current_line_segment.max_block_size = segment_max_block_size;
+            self.current_line_segment.has_content = segment_has_content;
+            self.current_line_segment.incorporates_trailing_white_space =
+                segment_incorporates_trailing_white_space;
+            self.current_line_segment.trailing_hangable_white_space = remainder_hangable_advance;
+            self.current_line_segment.trailing_removable_white_space =
+                remainder_removable_advance;
+        }
     }
 
     /// Commit the current unbreakable segment to the current line. In addition, this will

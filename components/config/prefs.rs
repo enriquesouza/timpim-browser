@@ -119,6 +119,18 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_display_webkit_box_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.text-wrap-style.balance.enabled",
+        preferences.layout_css_text_wrap_style_balance_enabled
+    );
+    stylo_static_prefs::set_pref!(
+        "layout.css.text-wrap-style.pretty.enabled",
+        preferences.layout_css_text_wrap_style_pretty_enabled
+    );
+    stylo_static_prefs::set_pref!(
+        "layout.css.word-break.break-word.enabled",
+        preferences.layout_css_word_break_break_word_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.text-combine-upright.enabled",
         preferences.layout_css_writing_mode_enabled
     );
@@ -401,6 +413,13 @@ pub struct Preferences {
     pub layout_css_line_clamp_enabled: bool,
     // feature: display: -webkit-box | Web/CSS/display (laid out as a block container)
     pub layout_css_display_webkit_box_enabled: bool,
+    // feature: text-wrap: balance/pretty | Web/CSS/text-wrap. Stylo gates parsing and
+    // computing of `text-wrap-style: balance|pretty` behind these prefs; layout wraps
+    // such text as `wrap` (the value is accepted, the balancing itself is not done yet).
+    pub layout_css_text_wrap_style_balance_enabled: bool,
+    pub layout_css_text_wrap_style_pretty_enabled: bool,
+    // feature: word-break: break-word (compat value, behaves as overflow-wrap: anywhere)
+    pub layout_css_word_break_break_word_enabled: bool,
     // feature: CSS writing modes | #2560 | Web/CSS/Guides/Writing_modes
     pub layout_css_writing_mode_enabled: bool,
     pub layout_style_sharing_cache_enabled: bool,
@@ -479,6 +498,16 @@ pub struct Preferences {
     pub media_rust_webrtc_enabled: bool,
     /// Enable a non-standard event handler for verifying behavior of media elements during tests.
     pub media_testing_enabled: bool,
+    /// Fork (timpim): report the pointer capabilities of a touchscreen-only device in the
+    /// CSS interaction media features: `(hover: none)`, `(any-hover: none)`, `(pointer: coarse)`
+    /// and `(any-pointer: coarse)` instead of the desktop `(hover: hover)` / `(pointer: fine)`.
+    /// That is what Chromium reports with mobile/touch emulation (`isMobile` + `hasTouch`), and
+    /// sites use it to keep controls usable without a hover state (alugue.io:
+    /// `@media (hover: none) { .listing-card__photo-button { opacity: 1 } }` and
+    /// `@media (pointer: coarse)` hiding the iOS QR code). It only changes what the media
+    /// queries report; touch input itself comes from the embedder (WebDriver
+    /// `pointerType: touch`) or servoshell's `--simulate-touch-events`, which turns this on.
+    pub media_touch_emulation_enabled: bool,
     /// The default timeout set for establishing a network connection in seconds. This amount
     /// if for the entire process of connecting to an address. For instance, if a particular host is
     /// associated with multiple IP addresses, this timeout will be divided equally among
@@ -798,6 +827,18 @@ impl Preferences {
             // Fork default-on: `display: -webkit-box` is laid out as a regular block
             // container, which is what `-webkit-line-clamp` sites expect.
             layout_css_display_webkit_box_enabled: true,
+            // Fork default-on: Stylo only gates parsing/computing of the
+            // `text-wrap-style: balance|pretty` keywords behind these prefs, and layout
+            // treats them as `wrap`. Accepting the declaration keeps `CSS.supports()`
+            // and `getComputedStyle()` honest for sites (alugue.io: hero titles and
+            // subtitles) that specify it; the line breaking is unchanged for now.
+            layout_css_text_wrap_style_balance_enabled: true,
+            layout_css_text_wrap_style_pretty_enabled: true,
+            // Fork default-on: `word-break: break-word` is the legacy spelling of
+            // `overflow-wrap: anywhere` (it parses to `word-break: normal`); layout breaks
+            // an oversized word inside the word (see `break_oversized_word_at_line_end`
+            // in components/layout/flow/inline/mod.rs).
+            layout_css_word_break_break_word_enabled: true,
             layout_css_writing_mode_enabled: false,
             layout_style_sharing_cache_enabled: true,
             // TODO(mrobinson): This should likely be based on the number of processors.
@@ -814,6 +855,10 @@ impl Preferences {
             media_rust_player_enabled: false,
             media_rust_webrtc_enabled: true,
             media_testing_enabled: false,
+            // Fork default-off: a desktop browser has a fine pointer that can hover. Touch
+            // emulation is opt-in for automation (`--pref=media_touch_emulation_enabled=true`
+            // or `--simulate-touch-events`).
+            media_touch_emulation_enabled: false,
             network_connection_timeout: 15,
             // Fork default-on (secure by default): block web content from connecting to
             // local, private, or reserved addresses (SSRF / Local Network Access

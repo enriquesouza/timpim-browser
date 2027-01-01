@@ -10,7 +10,7 @@ use style::computed_values::font_optical_sizing::T as FontOpticalSizing;
 use style::computed_values::font_variant_caps::T as FontVariantCaps;
 use style::font_face::{
     ComputedFontStyleRange, ComputedFontWeightRange, ComputedFontWidthRange, Descriptors,
-    FontStyleRange, FontWeightRange, FontWidthRange,
+    FontStyleRange, FontWeightRange, FontWidthRange, MetricsOverride,
 };
 use style::properties::style_structs::Font as FontStyleStruct;
 use style::stylesheets::FontFaceRule;
@@ -79,6 +79,19 @@ pub struct CSSFontFaceDescriptors {
     pub width: Option<ComputedFontWidthRange>,
     pub style: Option<ComputedFontStyleRange>,
     pub unicode_range: Option<Vec<RangeInclusive<u32>>>,
+    /// The `size-adjust` descriptor as a multiplier in 1/10000 units (10000 = 100%, the
+    /// initial value). `None` means the descriptor was not specified.
+    #[serde(default)]
+    pub size_adjust: Option<u32>,
+    /// The `ascent-override`, `descent-override` and `line-gap-override` descriptors, each
+    /// as a fraction of the size-adjusted font size in 1/10000 units (9020 = 90.2%).
+    /// `None` means `normal`, i.e. use the metrics from the font data.
+    #[serde(default)]
+    pub ascent_override: Option<u32>,
+    #[serde(default)]
+    pub descent_override: Option<u32>,
+    #[serde(default)]
+    pub line_gap_override: Option<u32>,
 }
 
 impl CSSFontFaceDescriptors {
@@ -114,6 +127,23 @@ impl From<&Descriptors> for CSSFontFaceDescriptors {
             .unicode_range
             .as_ref()
             .map(|ranges| ranges.iter().map(|range| range.start..=range.end).collect());
+        // `size-adjust` and the metric overrides are computed percentages (1.0 = 100%).
+        // `MetricsOverride::compute()` returns -1.0 for `normal`, which means no override.
+        let size_adjust = descriptors
+            .size_adjust
+            .as_ref()
+            .and_then(|size_adjust| size_adjust.compute())
+            .map(|percentage| (percentage.0 * 10_000.0).round() as u32);
+        let metric_override = |value: &Option<MetricsOverride>| {
+            value
+                .as_ref()
+                .and_then(|value| value.compute())
+                .filter(|percentage| percentage.0 >= 0.0)
+                .map(|percentage| (percentage.0 * 10_000.0).round() as u32)
+        };
+        let ascent_override = metric_override(&descriptors.ascent_override);
+        let descent_override = metric_override(&descriptors.descent_override);
+        let line_gap_override = metric_override(&descriptors.line_gap_override);
 
         CSSFontFaceDescriptors {
             family_name: family_name.into(),
@@ -121,6 +151,10 @@ impl From<&Descriptors> for CSSFontFaceDescriptors {
             width,
             style,
             unicode_range,
+            size_adjust,
+            ascent_override,
+            descent_override,
+            line_gap_override,
         }
     }
 }

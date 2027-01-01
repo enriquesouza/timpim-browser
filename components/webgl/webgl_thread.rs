@@ -1793,6 +1793,40 @@ impl WebGLImpl {
                     Cow::Borrowed(data),
                 );
 
+                let (internal_format, format, effective_data_type, unpacking_alignment, pixels) =
+                    if needs_legacy_format_emulation(state, gl) {
+                        match expand_legacy_format_to_rgba(
+                            format,
+                            data_type,
+                            size,
+                            unpacking_alignment,
+                            &pixels,
+                        ) {
+                            Some(rgba) => (
+                                TexFormat::RGBA8,
+                                TexFormat::RGBA,
+                                gl::UNSIGNED_BYTE,
+                                4,
+                                Cow::Owned(rgba),
+                            ),
+                            None => (
+                                internal_format,
+                                format,
+                                effective_data_type,
+                                unpacking_alignment,
+                                pixels,
+                            ),
+                        }
+                    } else {
+                        (
+                            internal_format,
+                            format,
+                            effective_data_type,
+                            unpacking_alignment,
+                            pixels,
+                        )
+                    };
+
                 unsafe {
                     gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
                     gl.tex_image_2d(
@@ -1857,6 +1891,22 @@ impl WebGLImpl {
                     pixel_format,
                     Cow::Borrowed(data),
                 );
+
+                let (format, effective_data_type, unpacking_alignment, pixels) =
+                    if needs_legacy_format_emulation(state, gl) {
+                        match expand_legacy_format_to_rgba(
+                            format,
+                            data_type,
+                            size,
+                            unpacking_alignment,
+                            &pixels,
+                        ) {
+                            Some(rgba) => (TexFormat::RGBA, gl::UNSIGNED_BYTE, 4, Cow::Owned(rgba)),
+                            None => (format, effective_data_type, unpacking_alignment, pixels),
+                        }
+                    } else {
+                        (format, effective_data_type, unpacking_alignment, pixels)
+                    };
 
                 unsafe {
                     gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, unpacking_alignment as i32);
@@ -3142,6 +3192,71 @@ fn map_dot_separated<F: Fn(&str, &mut String)>(s: &str, f: F) -> String {
         f(s, &mut mapped);
     }
     mapped
+}
+
+/// WebGL 2 keeps accepting the legacy unsized formats (`ALPHA`, `LUMINANCE` and
+/// `LUMINANCE_ALPHA`), but on a desktop OpenGL core profile — which is what a
+/// WebGL 2 context is on desktop GL — `GL_ALPHA`, `GL_LUMINANCE` and
+/// `GL_LUMINANCE_ALPHA` are not valid texture formats. The texture is left
+/// incomplete and every sample reads back as `(0, 0, 0, 1)`: MapLibre's glyph
+/// atlas is uploaded as `ALPHA`, so every text label is drawn as a solid block
+/// (its SDF `texture(...).a` is 1 everywhere) instead of the glyphs.
+fn needs_legacy_format_emulation(state: &GLState, gl: &Gl) -> bool {
+    state.webgl_version == WebGLVersion::WebGL2 && !gl.version().is_embedded
+}
+
+/// Rewrites an `UNSIGNED_BYTE` upload in one of the legacy unsized formats as
+/// the equivalent RGBA8 upload. Sampling those formats in WebGL yields:
+///   * `ALPHA`           -> `(0, 0, 0, a)`
+///   * `LUMINANCE`       -> `(l, l, l, 255)`
+///   * `LUMINANCE_ALPHA` -> `(l, l, l, a)`
+/// which an RGBA8 texture holding the expanded pixels reproduces exactly.
+///
+/// `pixels` is expected in the layout left by `prepare_pixels`: rows padded to
+/// `unpacking_alignment`. Returns `None` when the upload should be left as is.
+fn expand_legacy_format_to_rgba(
+    format: TexFormat,
+    data_type: TexDataType,
+    size: Size2D<u32>,
+    unpacking_alignment: u32,
+    pixels: &[u8],
+) -> Option<Vec<u8>> {
+    if data_type != TexDataType::UnsignedByte {
+        return None;
+    }
+    let source_components = match format {
+        TexFormat::Alpha | TexFormat::Luminance => 1,
+        TexFormat::LuminanceAlpha => 2,
+        _ => return None,
+    };
+    let width = size.width as usize;
+    let height = size.height as usize;
+    if width == 0 || height == 0 {
+        return Some(Vec::new());
+    }
+    let source_row_bytes = width * source_components;
+    let alignment = unpacking_alignment.max(1) as usize;
+    let source_stride = (source_row_bytes + alignment - 1) & !(alignment - 1);
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for row_index in 0..height {
+        let row_start = row_index * source_stride;
+        let row = pixels
+            .get(row_start..row_start + source_row_bytes)
+            .unwrap_or(&[]);
+        for x in 0..width {
+            let (luminance, alpha) = match format {
+                TexFormat::Alpha => (0, row.get(x).copied().unwrap_or(0)),
+                TexFormat::Luminance => (row.get(x).copied().unwrap_or(0), u8::MAX),
+                TexFormat::LuminanceAlpha => (
+                    row.get(2 * x).copied().unwrap_or(0),
+                    row.get(2 * x + 1).copied().unwrap_or(0),
+                ),
+                _ => unreachable!(),
+            };
+            rgba.extend_from_slice(&[luminance, luminance, luminance, alpha]);
+        }
+    }
+    Some(rgba)
 }
 
 #[expect(clippy::too_many_arguments)]

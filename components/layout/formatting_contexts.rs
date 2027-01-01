@@ -12,6 +12,7 @@ use style::context::SharedStyleContext;
 use style::logical_geometry::{LogicalAxis, WritingMode};
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
+use style::Zero;
 
 use crate::containing_block::{
     ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock,
@@ -485,6 +486,24 @@ impl IndependentFormattingContext {
                     &self.base,
                     lazy_block_size,
                 );
+                // Fork (alugue-main): a replaced box exports its bottom margin edge as its
+                // baseline, as browsers synthesize it (CSS Align 3, "replaced elements").
+                // Line layout already falls back to the bottom edge when there is no
+                // baseline, but flex/grid/inline-flex baseline derivation needs a value:
+                // without it an `inline-flex` button whose only child is an `<svg>` icon
+                // (alugue.io: `li.item_menu > a.header-instagram-link`, 44px tall) has no
+                // baseline and the line box adds the strut descent below it (+4.9px).
+                let pbm = self
+                    .layout_style()
+                    .padding_border_margin(containing_block_for_children);
+                let bottom_margin_edge = replaced_layout.content_block_size
+                    + pbm.padding.block_end
+                    + pbm.border.block_end
+                    + pbm.margin.block_end.auto_is(Au::zero);
+                replaced_layout.baselines = Baselines {
+                    first: Some(bottom_margin_edge),
+                    last: Some(bottom_margin_edge),
+                };
                 // Widget should know the size of the replaced contents.
                 let resolved_block_size =
                     lazy_block_size.resolve(|| replaced_layout.content_block_size);

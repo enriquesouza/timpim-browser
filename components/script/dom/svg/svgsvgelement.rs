@@ -55,6 +55,87 @@ fn is_the_initial_value(name: &str, value: &str) -> bool {
     }
 }
 
+/// Whether `name` can be written verbatim as an attribute name in the XML document that
+/// represents an inline `<svg>` as an image. The serializer writes attribute names as they
+/// are stored, so a name that is not a valid XML `Name`, or a qualified name whose prefix
+/// is not bound to any namespace in the serialized subtree, makes the XML parser used for
+/// SVG images reject the whole document. HTML pages leave such names behind as framework
+/// bindings (for example Alpine's `:aria-label`, `x-bind:class`, `x-on:click` or `@click`):
+/// they are valid HTML attribute names, but not valid XML.
+fn is_xml_attribute_name(name: &str) -> bool {
+    // A colon turns the name into a qualified name with a prefix. The serializer writes
+    // the local name verbatim and never declares a prefix for these HTML attributes, so
+    // the XML parser sees an unbound prefix (`x-bind:class`) or an empty one (`:aria-label`,
+    // which also collides with the plain `aria-label` attribute).
+    if name.is_empty() || name.contains(':') {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_xml_name_start_char(first) && chars.all(is_xml_name_char)
+}
+
+/// <https://www.w3.org/TR/xml/#NT-NameStartChar>
+fn is_xml_name_start_char(c: char) -> bool {
+    matches!(c,
+        'A'..='Z' |
+        '_' |
+        'a'..='z' |
+        '\u{C0}'..='\u{D6}' |
+        '\u{D8}'..='\u{F6}' |
+        '\u{F8}'..='\u{2FF}' |
+        '\u{370}'..='\u{37D}' |
+        '\u{37F}'..='\u{1FFF}' |
+        '\u{200C}'..='\u{200D}' |
+        '\u{2070}'..='\u{218F}' |
+        '\u{2C00}'..='\u{2FEF}' |
+        '\u{3001}'..='\u{D7FF}' |
+        '\u{F900}'..='\u{FDCF}' |
+        '\u{FDF0}'..='\u{FFFD}' |
+        '\u{10000}'..='\u{EFFFF}')
+}
+
+/// <https://www.w3.org/TR/xml/#NT-NameChar>
+fn is_xml_name_char(c: char) -> bool {
+    is_xml_name_start_char(c) ||
+        matches!(c,
+            '-' |
+            '.' |
+            '0'..='9' |
+            '\u{B7}' |
+            '\u{300}'..='\u{36F}' |
+            '\u{203F}'..='\u{2040}')
+}
+
+/// Removes from the cloned `<svg>` subtree (and only from it) the attributes whose names
+/// cannot be written as XML attribute names. See [`is_xml_attribute_name`]. The page's own
+/// DOM keeps them; only the copy serialized into the `data:` image drops them.
+fn strip_xml_invalid_attributes(cx: &mut JSContext, root: &Node) {
+    for node in root.traverse_preorder(ShadowIncluding::No) {
+        let Some(element) = node.downcast::<Element>() else {
+            continue;
+        };
+        let invalid: Vec<_> = element
+            .attrs()
+            .borrow()
+            .iter()
+            .filter_map(|attr| {
+                let local_name = attr.local_name();
+                if is_xml_attribute_name(local_name) {
+                    None
+                } else {
+                    Some((attr.namespace().clone(), local_name.clone()))
+                }
+            })
+            .collect();
+        for (namespace, local_name) in invalid {
+            let _ = element.remove_attribute(cx, &namespace, &local_name);
+        }
+    }
+}
+
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
     svggraphicselement: SVGGraphicsElement,
@@ -121,6 +202,12 @@ impl SVGSVGElement {
         self.copy_computed_style_to_clone(cx, self.upcast(), &cloned_node);
 
         self.process_use_elements(cx, &cloned_node);
+
+        // The clone is serialized into an XML image below. Attributes that are valid in an
+        // HTML document but not in XML (Alpine bindings such as `:aria-label` or
+        // `x-bind:class`, or `@click`) would make the XML parser reject the whole image, so
+        // drop them from the clone before serializing it. The live DOM is not touched.
+        strip_xml_invalid_attributes(cx, &cloned_node);
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
@@ -409,5 +496,44 @@ impl VirtualMethods for SVGSVGElement {
         }
 
         self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_xml_attribute_name;
+
+    #[test]
+    fn xml_attribute_names_keep_plain_html_attributes() {
+        assert!(is_xml_attribute_name("aria-label"));
+        assert!(is_xml_attribute_name("viewBox"));
+        assert!(is_xml_attribute_name("x-cloak"));
+        assert!(is_xml_attribute_name("x-data"));
+        assert!(is_xml_attribute_name("x-show"));
+        assert!(is_xml_attribute_name("data-foo.bar"));
+        assert!(is_xml_attribute_name("ação"));
+    }
+
+    #[test]
+    fn xml_attribute_names_reject_framework_bindings() {
+        // Valid HTML attribute names that the XML parser for the serialized `<svg>` image
+        // rejects: the serializer writes them verbatim, with an unbound or empty prefix.
+        assert!(!is_xml_attribute_name(":aria-label"));
+        assert!(!is_xml_attribute_name(":class"));
+        assert!(!is_xml_attribute_name("x-bind:class"));
+        assert!(!is_xml_attribute_name("x-on:click"));
+        assert!(!is_xml_attribute_name("xml:space"));
+        assert!(!is_xml_attribute_name("@click"));
+        assert!(!is_xml_attribute_name("@click.prevent"));
+    }
+
+    #[test]
+    fn xml_attribute_names_reject_invalid_xml_names() {
+        assert!(!is_xml_attribute_name(""));
+        assert!(!is_xml_attribute_name("1abc"));
+        assert!(!is_xml_attribute_name("-leading-dash"));
+        assert!(!is_xml_attribute_name("has space"));
+        assert!(!is_xml_attribute_name("a:b:c"));
+        assert!(!is_xml_attribute_name("foo$bar"));
     }
 }

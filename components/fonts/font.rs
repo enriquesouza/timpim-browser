@@ -344,8 +344,19 @@ impl Font {
         data: Option<FontData>,
         skrifa_font_cache: &SkrifaFontCache,
     ) -> Result<Font, &'static str> {
-        let mut handle =
-            PlatformFont::new_from_template(template.clone(), Some(descriptor.pt_size), &data)?;
+        // <https://drafts.csswg.org/css-fonts/#size-adjust-desc>: the `size-adjust` descriptor
+        // scales the font's outlines and metrics as a percentage of the computed font size, so
+        // the platform font is created at the adjusted size.
+        let size_adjust = template
+            .descriptor()
+            .size_adjust
+            .map_or(1.0, |size_adjust| size_adjust as f32 / 10_000.0);
+        let pt_size = if (size_adjust - 1.0).abs() < f32::EPSILON {
+            descriptor.pt_size
+        } else {
+            Au::from_f64_px(descriptor.pt_size.to_f64_px() * size_adjust as f64)
+        };
+        let mut handle = PlatformFont::new_from_template(template.clone(), Some(pt_size), &data)?;
 
         let data_and_index = data
             .map(|data| OnceLock::from(FontDataAndIndex { data, index: 0 }))
@@ -509,6 +520,26 @@ impl Font {
         self.template.identifier()
     }
 
+    /// The `size-adjust` multiplier of the font face that defined this font (1.0 when the
+    /// descriptor is not specified).
+    pub fn size_adjust(&self) -> f32 {
+        self.template
+            .descriptor()
+            .size_adjust
+            .map_or(1.0, |size_adjust| size_adjust as f32 / 10_000.0)
+    }
+
+    /// The point size used to measure and rasterize this font: the computed font size scaled
+    /// by the `size-adjust` descriptor of the font face that defined this font, if any.
+    pub fn effective_pt_size(&self) -> Au {
+        let size_adjust = self.size_adjust();
+        if (size_adjust - 1.0).abs() < f32::EPSILON {
+            self.descriptor.pt_size
+        } else {
+            Au::from_f64_px(self.descriptor.pt_size.to_f64_px() * size_adjust as f64)
+        }
+    }
+
     /// Return either the horizontal or vertical metrics for this font.
     pub fn metrics(&self, typographic_mode: TypographicMode) -> &Arc<FontMetrics> {
         match typographic_mode {
@@ -520,8 +551,36 @@ impl Font {
     /// Return the horizontal metrics of this font. The ascent and descent are measured from the
     /// alphabetic baseline of the font.
     pub fn horizontal_metrics(&self) -> &Arc<FontMetrics> {
-        self.horizontal_metrics
-            .get_or_init(|| Arc::new(self.handle.metrics()))
+        self.horizontal_metrics.get_or_init(|| {
+            let mut metrics = self.handle.metrics();
+            let (ascent_override, descent_override, line_gap_override) = {
+                let template_descriptor = self.template.descriptor();
+                (
+                    template_descriptor.ascent_override,
+                    template_descriptor.descent_override,
+                    template_descriptor.line_gap_override,
+                )
+            };
+            if ascent_override.is_some() ||
+                descent_override.is_some() ||
+                line_gap_override.is_some()
+            {
+                // <https://drafts.csswg.org/css-fonts/#font-metrics-override-desc>: the
+                // override percentages are relative to the used (size-adjusted) font size.
+                let font_size = self.effective_pt_size().to_f64_px();
+                if let Some(value) = ascent_override {
+                    metrics.ascent = Au::from_f64_px(font_size * value as f64 / 10_000.0);
+                }
+                if let Some(value) = descent_override {
+                    metrics.descent = Au::from_f64_px(font_size * value as f64 / 10_000.0);
+                }
+                if let Some(value) = line_gap_override {
+                    metrics.leading = Au::from_f64_px(font_size * value as f64 / 10_000.0);
+                }
+                metrics.line_height = metrics.ascent + metrics.descent + metrics.leading;
+            }
+            Arc::new(metrics)
+        })
     }
 
     /// Return the vertical metrics of this font, synthesizing when necessary. The ascent and
@@ -682,7 +741,7 @@ impl Font {
         self.horizontal_baselines.get_or_init(|| {
             let metrics = self.horizontal_metrics();
             let table_baselines =
-                FontTableBaselines::horizontal(&self.skrifa_font, self.descriptor.pt_size);
+                FontTableBaselines::horizontal(&self.skrifa_font, self.effective_pt_size());
 
             // From <https://drafts.csswg.org/css-inline-3/#baseline-synthesis-fonts>:
             // > Some fonts might not contain the metrics information necessary to align text properly as

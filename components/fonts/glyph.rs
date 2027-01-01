@@ -722,7 +722,15 @@ impl ShapedTextSlice {
         })
     }
 
-    fn split_off_count(&mut self, trimmed_glyph_count: usize) -> Arc<Self> {
+    /// Remove the last `trimmed_glyph_count` glyphs (in logical order) from this slice and
+    /// return them as a new [`ShapedTextSlice`]. `removed_all_white_space` is the
+    /// `all_white_space` value for the returned slice; callers know whether what they split
+    /// off is all white space.
+    fn split_off_count(
+        &mut self,
+        trimmed_glyph_count: usize,
+        removed_all_white_space: bool,
+    ) -> Arc<Self> {
         let glyph_range = if self.shaped_text.is_rtl {
             self.glyph_range.start + trimmed_glyph_count..self.glyph_range.end
         } else {
@@ -784,10 +792,7 @@ impl ShapedTextSlice {
                     removable_advance_to_trim,
                 ),
             },
-            // TODO: This is only correct because this function only splits off removable
-            // white space. Once that changes this should be calculated based on what is
-            // split off.
-            all_white_space: true,
+            all_white_space: removed_all_white_space,
         })
     }
 
@@ -795,7 +800,8 @@ impl ShapedTextSlice {
     /// does except for the removable portion of the slice.
     pub fn without_removable_white_space(&self) -> Arc<Self> {
         let mut new = self.clone();
-        new.split_off_count(self.trailing_white_space.removable.count);
+        // Only removable white space is split off here.
+        new.split_off_count(self.trailing_white_space.removable.count, true);
         Arc::new(new)
     }
 
@@ -836,8 +842,46 @@ impl ShapedTextSlice {
             return None;
         }
         let mut truncated = self.clone();
-        truncated.split_off_count(removed_glyph_count);
+        truncated.split_off_count(removed_glyph_count, self.all_white_space);
         Some(Arc::new(truncated))
+    }
+
+    /// Fork (alugue-main): split this slice into the longest logical prefix of its glyphs
+    /// whose total advance fits within `max_advance` and the remainder. This is the
+    /// primitive for `overflow-wrap: anywhere | break-word` (and the legacy
+    /// `word-break: break-word`), which break an otherwise unbreakable word when it does
+    /// not fit on a line. Returns `None` when the prefix would be empty (not even the first
+    /// glyph fits) or when the whole slice fits (there is nothing to split).
+    pub fn split_until_advance(&self, max_advance: Au) -> Option<(Arc<Self>, Arc<Self>)> {
+        let mut total_advance = Au::zero();
+        let mut kept_glyph_count = 0;
+
+        // Same logical-order walk as `take_until_advance`: glyphs are stored in physical
+        // left-to-right order, so right-to-left text starts at the end of the glyph range.
+        let glyphs = self.glyphs();
+        let logical_order = if self.is_rtl() {
+            Either::Left(glyphs.rev())
+        } else {
+            Either::Right(glyphs)
+        };
+        for glyph in logical_order {
+            let glyph_advance = glyph.advance();
+            if total_advance + glyph_advance > max_advance {
+                break;
+            }
+            total_advance += glyph_advance;
+            kept_glyph_count += 1;
+        }
+
+        let removed_glyph_count = self.glyph_count() - kept_glyph_count;
+        if kept_glyph_count == 0 || removed_glyph_count == 0 {
+            return None;
+        }
+        let mut prefix = self.clone();
+        // A mid-text split keeps the white-space nature of the original slice: the caller
+        // (overflow-wrap) only splits words without trailing white space.
+        let remainder = prefix.split_off_count(removed_glyph_count, self.all_white_space);
+        Some((Arc::new(prefix), remainder))
     }
 }
 

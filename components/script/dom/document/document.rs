@@ -1929,6 +1929,13 @@ impl Document {
     /// These are the shared steps 3 and 4 from all scroll targets listed in the
     /// first section of the specification.
     pub(crate) fn finish_handle_scroll_event(&self, event_target: &EventTarget) {
+        // Fork (timpim): scrolling moves the content under a stationary pointer without any
+        // mouse move event, so the hovered element has to be recomputed after the next layout
+        // update (Chromium does this after scrolling as well: `:hover` and the boundary events
+        // follow the element now under the pointer). Every scroll — wheel, touch pan,
+        // keyboard, script `scrollTo`/`scrollTop` — goes through here.
+        self.event_handler().mark_hover_dirty();
+
         // Step 3.
         // > If the element is already in doc’s pending scroll event targets, abort these steps.
         let event = "scroll".into();
@@ -3609,6 +3616,12 @@ impl Document {
             pipeline_id,
             current_rendering_epoch,
         );
+
+        // Fork (timpim): layout now reflects any scroll that happened since the last mouse
+        // move, so recompute the hovered element for the (stationary) pointer if a scroll
+        // asked for it. This is what keeps `:hover` on the element actually under the
+        // pointer while the page scrolls, like Chromium.
+        self.event_handler().flush_pending_hover_refresh(cx);
 
         (phases, statistics)
     }

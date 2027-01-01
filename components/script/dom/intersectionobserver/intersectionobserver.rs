@@ -47,6 +47,17 @@ use crate::dom::window::Window;
 /// 600px on every side is the value Firefox uses.
 const LAZY_LOAD_SCROLL_MARGIN: &str = "600px";
 
+/// Blink's `lazyLoadingImageMarginPx4G` default: Chromium starts loading a
+/// `loading=lazy` image once it is within 1250 CSS px below the viewport (the
+/// margin grows on slower connections). The scroll margin above cannot do this
+/// job for the implicit root: the viewport is the intersection root and only
+/// `rootMargin` expands its rectangle, so with the default `0px` root margin an
+/// image below the fold is only fetched once it already intersects the
+/// viewport. Measured on alugue.io (1440x900, 35 images): timpim had 6 loaded
+/// at rest against 18 in Chromium, which had preloaded every lazy image within
+/// 1250px below the fold.
+const LAZY_LOAD_ROOT_MARGIN: &str = "0px 0px 1250px 0px";
+
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 #[derive(JSTraceable, MallocSizeOf)]
 pub(crate) enum UnrootedElementOrDocument {
@@ -232,6 +243,7 @@ impl IntersectionObserver {
     pub(crate) fn new_lazy_load(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
         let mut init = IntersectionObserverInit::empty();
         init.scrollMargin = Some(DOMString::from(LAZY_LOAD_SCROLL_MARGIN));
+        init.rootMargin = Some(DOMString::from(LAZY_LOAD_ROOT_MARGIN));
 
         Self::new(
             cx,
@@ -240,7 +252,7 @@ impl IntersectionObserver {
             IntersectionObserverCallbackKind::LazyLoad,
             &init,
         )
-        .expect("Parsing shouldn't fail as the lazy load scroll margin is a valid constant")
+        .expect("Parsing shouldn't fail as the lazy load margins are valid constants")
     }
 
     /// Step 5-13 of <https://w3c.github.io/IntersectionObserver/#initialize-new-intersection-observer>

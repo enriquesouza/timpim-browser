@@ -116,7 +116,7 @@ impl Shaper {
     pub(crate) fn new(font: &Font) -> Self {
         Self {
             // Set points-per-em. If zero, performs no hinting in that direction.
-            ppem: font.descriptor.pt_size.to_f64_px(),
+            ppem: font.effective_pt_size().to_f64_px(),
             skrifa_font: font.skrifa_font().clone(),
         }
     }

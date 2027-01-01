@@ -272,12 +272,27 @@ pub(super) fn truncate_line_for_text_overflow(
     let at_clamp_line = truncation_style
         .clamp_max_lines
         .is_some_and(|max_lines| layout.line_count_so_far + 1 >= max_lines);
-    let clamping = at_clamp_line &&
-        has_remaining_in_flow_content(
-            layout.ifc,
-            layout.current_inline_item_index,
-            layout.current_inline_item_finished,
-        );
+    // Fork (alugue-main): the content after the clamp point can also be only what the
+    // pending unbreakable segment holds. That happens when the last allowed line ends
+    // because the next word does not fit and the inline items of the formatting context
+    // are already exhausted: `finish_last_line` then triggers the soft wrap opportunity
+    // (and so this truncation) *after* the item loop, with
+    // `current_inline_item_finished == true`, so the items-based check below sees no
+    // remaining content. Without looking at the segment, the clamp was skipped and the
+    // last word laid out on an extra line (alugue.io: `.ios-phone-card__title` showed 3
+    // lines instead of 2).
+    let has_content_in_pending_segment = layout
+        .current_line_segment
+        .line_items
+        .iter()
+        .any(LineItem::is_in_flow_content);
+    let clamping = at_clamp_line
+        && (has_content_in_pending_segment
+            || has_remaining_in_flow_content(
+                layout.ifc,
+                layout.current_inline_item_index,
+                layout.current_inline_item_finished,
+            ));
     if clamping {
         layout.line_clamp_stop = true;
         // Discard any content collected for the next line, so that finishing the

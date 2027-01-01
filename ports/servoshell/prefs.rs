@@ -617,6 +617,17 @@ fn update_preferences_from_command_line_arguments(
         }
     }
 
+    // Fork (timpim): simulating touch input means there is no hovering pointer, so the CSS
+    // interaction media features have to report a coarse pointer that cannot hover
+    // (`(hover: none)`, `(any-hover: none)`, `(pointer: coarse)`, `(any-pointer: coarse)`),
+    // the same as Chromium with mobile/touch emulation. An explicit
+    // `--pref=media_touch_emulation_enabled=...` below still takes precedence. This also
+    // applies to headless runs (`--headless --simulate-touch-events`), where the flag has
+    // no mouse-to-touch conversion to do but still describes the emulated device.
+    if cmd_args.simulate_touch_events {
+        preferences.media_touch_emulation_enabled = true;
+    }
+
     for pref in &cmd_args.pref {
         let split: Vec<&str> = pref.splitn(2, '=').collect();
         let pref_name = split[0];

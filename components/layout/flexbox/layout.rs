@@ -405,8 +405,13 @@ struct FlexItemBoxInlineContentSizesInfo {
     outer_flex_base_size: Au,
     outer_min_main_size: Au,
     outer_max_main_size: Option<Au>,
-    min_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
     max_flex_factors: DesiredFlexFractionAndGrowOrShrinkFactor,
+    /// The item's min-content contribution (outer size) used for single-line
+    /// (`flex-wrap: nowrap`) row containers. This mirrors Chromium's
+    /// `FlexLayoutAlgorithm::ComputeMinMaxSizeOfRowContainer`: an item that cannot flex
+    /// (flex-grow/shrink is 0 in the direction needed) with a definite flex basis
+    /// contributes its hypothetical main size instead.
+    min_content_main_size_for_nowrap_container: Au,
     min_content_main_size_for_multiline_container: Au,
     depends_on_block_constraints: bool,
 }
@@ -480,7 +485,6 @@ impl FlexContainer {
         // > 1. For each flex item, subtract its outer flex base size from its max-content
         // > contribution size.
         let mut chosen_max_flex_fraction = f32::NEG_INFINITY;
-        let mut chosen_min_flex_fraction = f32::NEG_INFINITY;
         let mut sum_of_flex_grow_factors = 0.0;
         let mut sum_of_flex_shrink_factors = 0.0;
         let mut item_infos = vec![];
@@ -504,8 +508,6 @@ impl FlexContainer {
                     // > fraction.
                     chosen_max_flex_fraction =
                         chosen_max_flex_fraction.max(info.max_flex_factors.desired_flex_fraction);
-                    chosen_min_flex_fraction =
-                        chosen_min_flex_fraction.max(info.min_flex_factors.desired_flex_fraction);
 
                     item_infos.push(info)
                 },
@@ -529,7 +531,6 @@ impl FlexContainer {
             }
         };
 
-        let chosen_min_flex_fraction = normalize_flex_fraction(chosen_min_flex_fraction);
         let chosen_max_flex_fraction = normalize_flex_fraction(chosen_max_flex_fraction);
 
         let main_gap = match self.config.flex_axis {
@@ -555,8 +556,8 @@ impl FlexContainer {
             outer_flex_base_size,
             outer_min_main_size,
             outer_max_main_size,
-            min_flex_factors,
             max_flex_factors,
+            min_content_main_size_for_nowrap_container,
             min_content_main_size_for_multiline_container,
             depends_on_block_constraints,
         } in item_infos.iter()
@@ -572,22 +573,25 @@ impl FlexContainer {
                 ))
             .clamp_between_extremums(*outer_min_main_size, *outer_max_main_size);
 
-            // > The min-content main size of a single-line flex container is calculated
-            // > identically to the max-content main size, except that the flex items’
-            // > min-content contributions are used instead of their max-content contributions.
-            //
             // > However, for a multi-line container, the min-content main size is simply the
             // > largest min-content contribution of all the non-collapsed flex items in the
             // > flex container. For this purpose, each item’s contribution is capped by the
             // > item’s flex base size if the item is not growable, floored by the item’s flex
             // > base size if the item is not shrinkable, and then further clamped by the item’s
             // > min and max main sizes.
+            //
+            // For single-line containers we follow Chromium's
+            // `FlexLayoutAlgorithm::ComputeMinMaxSizeOfRowContainer` and simply sum each
+            // item's min-content contribution (see `main_content_size_info`). The "desired
+            // flex fraction" algorithm from the spec yields the flex base size instead of
+            // the min-content contribution whenever any item has a zero desired flex
+            // fraction (e.g. a fixed-size item that can't shrink/grow): `max(0, negative)`
+            // picks 0, so every item stays at its flex base size and min-content becomes
+            // max-content. A flex container inside a grid `auto` track (alugue.io
+            // `.ios-app-showcase__list`, mobile) then blows the implicit column up to
+            // max-content (435.88px instead of 358px) and the items never wrap.
             if self.config.flex_wrap == FlexWrap::NOWRAP {
-                container_min_content_size += (*outer_flex_base_size +
-                    Au::from_f32_px(
-                        min_flex_factors.flex_grow_or_shrink_factor * chosen_min_flex_fraction,
-                    ))
-                .clamp_between_extremums(*outer_min_main_size, *outer_max_main_size);
+                container_min_content_size += *min_content_main_size_for_nowrap_container;
             } else {
                 container_min_content_size
                     .max_assign(*min_content_main_size_for_multiline_container);
@@ -2549,6 +2553,8 @@ impl FlexItemBox {
         // we compute the base sizes of the items twice. We should consider caching.
         let FlexItem {
             flex_base_size,
+            flex_base_size_is_definite,
+            hypothetical_main_size,
             content_min_main_size,
             content_max_main_size,
             pbm_auto_is_zero,
@@ -2606,14 +2612,22 @@ impl FlexItemBox {
             outer_flex_base_size,
         );
 
-        // > The min-content main size of a single-line flex container is calculated
-        // > identically to the max-content main size, except that the flex items’
-        // > min-content contributions are used instead of their max-content contributions.
-        let min_flex_factors = self.desired_flex_factors_for_preferred_width(
-            content_contribution_sizes.min_content,
-            flex_base_size,
-            outer_flex_base_size,
-        );
+        let style_position = &self.style().get_position();
+
+        // Min-content contribution for single-line row containers, matching Chromium's
+        // `FlexLayoutAlgorithm::ComputeMinMaxSizeOfRowContainer`: use the item's
+        // min-content contribution, or its hypothetical main size when the item cannot
+        // flex in the needed direction and its flex basis is definite.
+        let min_content_contribution = content_contribution_sizes.min_content;
+        let cant_move = (min_content_contribution > outer_flex_base_size &&
+            style_position.flex_grow.is_zero()) ||
+            (min_content_contribution < outer_flex_base_size &&
+                style_position.flex_shrink.is_zero());
+        let nowrap_min_content_size = if cant_move && flex_base_size_is_definite {
+            hypothetical_main_size + pbm_auto_is_zero.main
+        } else {
+            min_content_contribution
+        };
 
         // > However, for a multi-line container, the min-content main size is simply the
         // > largest min-content contribution of all the non-collapsed flex items in the
@@ -2621,9 +2635,7 @@ impl FlexItemBox {
         // > item’s flex base size if the item is not growable, floored by the item’s flex
         // > base size if the item is not shrinkable, and then further clamped by the item’s
         // > min and max main sizes.
-        let mut min_content_main_size_for_multiline_container =
-            content_contribution_sizes.min_content;
-        let style_position = &self.style().get_position();
+        let mut min_content_main_size_for_multiline_container = min_content_contribution;
         if style_position.flex_grow.is_zero() {
             min_content_main_size_for_multiline_container.min_assign(outer_flex_base_size);
         }
@@ -2638,8 +2650,8 @@ impl FlexItemBox {
             outer_flex_base_size,
             outer_min_main_size,
             outer_max_main_size,
-            min_flex_factors,
             max_flex_factors,
+            min_content_main_size_for_nowrap_container: nowrap_min_content_size,
             min_content_main_size_for_multiline_container,
             depends_on_block_constraints,
         }

@@ -51,11 +51,17 @@
 #   rule_types_allowed          - Which rule types allow this property
 #   servo_restyle_damage        - Valid values are "repaint", "rebuild_stacking_context", "recalculate_overflow", "rebuild_box".
 
+# Fork (alugue-main): the legacy `-webkit-box-*` longhands (flex, ordinal-group, align,
+# direction, orient, pack) are generated for Servo too, so stylesheets that use them parse,
+# `CSS.supports()` answers true and `getComputedStyle()` returns their value, as Chromium
+# does. Servo does not implement the legacy `-webkit-box` layout: layout treats
+# `display: -webkit-box` as a block container and only uses `-webkit-line-clamp` (which
+# does not need `-webkit-box-orient`; see `LayoutBoxBase`'s display mapping in
+# components/layout/style_ext.rs).
 [-moz-box-flex]
 type = "NonNegativeNumber"
 initial = "From::from(0.)"
 struct = "xul"
-engine = "gecko"
 gecko_ffi_name = "mBoxFlex"
 aliases = ["-webkit-box-flex"]
 spec = "Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-flex)"
@@ -66,7 +72,6 @@ affects = "layout"
 type = "Integer"
 initial = "1"
 struct = "xul"
-engine = "gecko"
 parse_method = "parse_non_negative"
 aliases = ["-webkit-box-ordinal-group"]
 gecko_ffi_name = "mBoxOrdinal"
@@ -343,6 +348,10 @@ vector = { simple_bindings = true, separator = "Space", animation_type = "with_z
 gecko_ffi_name = "mBackdropFilters"
 gecko_pref = "layout.css.backdrop-filter.enabled"
 servo_pref = "layout.css.backdrop-filter.enabled"
+# Fork (alugue-main): the legacy `-webkit-backdrop-filter` spelling is what older
+# stylesheets (and many current ones, next to the unprefixed property) ship; Chromium
+# supports both. The alias shares this longhand, so `backdrop-filter` already works.
+extra_prefixes = ["webkit"]
 spec = "https://drafts.fxtf.org/filter-effects-2/#propdef-backdrop-filter"
 affects = "overflow"
 
@@ -4271,7 +4280,6 @@ initial = "computed::FieldSizing::Fixed"
 
 [-moz-box-align]
 struct = "xul"
-engine = "gecko"
 spec = "Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-align)"
 animation_type = "discrete"
 affects = "layout"
@@ -4282,7 +4290,6 @@ initial = "computed::BoxAlign::Stretch"
 
 [-moz-box-direction]
 struct = "xul"
-engine = "gecko"
 spec = "Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-direction)"
 animation_type = "discrete"
 affects = "layout"
@@ -4293,7 +4300,6 @@ initial = "computed::BoxDirection::Normal"
 
 [-moz-box-orient]
 struct = "xul"
-engine = "gecko"
 spec = "Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-orient)"
 animation_type = "discrete"
 affects = "layout"
@@ -4304,7 +4310,6 @@ initial = "computed::BoxOrient::Horizontal"
 
 [-moz-box-pack]
 struct = "xul"
-engine = "gecko"
 spec = "Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-pack)"
 animation_type = "discrete"
 affects = "layout"

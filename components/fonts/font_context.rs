@@ -322,9 +322,22 @@ impl FontContext {
         font_template: FontTemplateRef,
         font_descriptor: &FontDescriptor,
     ) -> Option<FontRef> {
+        let (size_adjust, ascent_override, descent_override, line_gap_override) = {
+            let template_descriptor = font_template.descriptor();
+            (
+                template_descriptor.size_adjust,
+                template_descriptor.ascent_override,
+                template_descriptor.descent_override,
+                template_descriptor.line_gap_override,
+            )
+        };
         let cache_key = FontCacheKey {
             font_identifier: font_template.identifier().to_owned(),
             font_descriptor: font_descriptor.clone(),
+            size_adjust,
+            ascent_override,
+            descent_override,
+            line_gap_override,
         };
 
         if let Some(font) = self.fonts.read().get(&cache_key).cloned() {
@@ -449,7 +462,7 @@ impl FontContext {
         match &*font_template_identifier {
             FontIdentifier::Local(_) => self.system_font_service_proxy.get_system_font_instance(
                 font.template.identifier().to_owned(),
-                font.descriptor.pt_size,
+                font.effective_pt_size(),
                 font.webrender_font_instance_options(extra_font_instance_flags),
                 font.webrender_font_instance_platform_options(),
                 font.webrender_variations(),
@@ -458,7 +471,7 @@ impl FontContext {
             FontIdentifier::Web(_) | FontIdentifier::ArrayBuffer(_) => self
                 .create_web_font_instance(
                     font.template.clone(),
-                    font.descriptor.pt_size,
+                    font.effective_pt_size(),
                     font.webrender_font_instance_options(extra_font_instance_flags),
                     font.webrender_font_instance_platform_options(),
                     font.webrender_variations(),
@@ -1498,6 +1511,15 @@ impl RemoteWebFontDownloader {
 pub(crate) struct FontCacheKey {
     font_identifier: FontIdentifier,
     font_descriptor: FontDescriptor,
+    /// The `size-adjust` and metric override descriptors of the template that created the
+    /// font. Two `@font-face` rules that alias the same local font (for example fallback faces
+    /// declaring `local('Arial')` with different `size-adjust` values) share a
+    /// [`FontIdentifier`], but produce differently adjusted fonts, so they need separate cache
+    /// entries.
+    size_adjust: Option<u32>,
+    ascent_override: Option<u32>,
+    descent_override: Option<u32>,
+    line_gap_override: Option<u32>,
 }
 
 #[derive(Debug, MallocSizeOf)]

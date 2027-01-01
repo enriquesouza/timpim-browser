@@ -46,6 +46,17 @@ pub struct FontTemplateDescriptor {
     pub width: ComputedFontWidthRange,
     pub style: ComputedFontStyleRange,
     pub unicode_range: Option<Vec<RangeInclusive<u32>>>,
+    /// `size-adjust` in 1/10000 units (10000 = 100%). `None` means 100%.
+    #[serde(default)]
+    pub size_adjust: Option<u32>,
+    /// `ascent-override`, `descent-override` and `line-gap-override` in 1/10000 of the
+    /// size-adjusted font size. `None` means `normal` (use the font data's own metrics).
+    #[serde(default)]
+    pub ascent_override: Option<u32>,
+    #[serde(default)]
+    pub descent_override: Option<u32>,
+    #[serde(default)]
+    pub line_gap_override: Option<u32>,
 }
 
 impl Default for FontTemplateDescriptor {
@@ -99,6 +110,10 @@ impl FontTemplateDescriptor {
             width: ComputedFontWidthRange(width, width),
             style: ComputedFontStyleRange(style, style),
             unicode_range: None,
+            size_adjust: None,
+            ascent_override: None,
+            descent_override: None,
+            line_gap_override: None,
         }
     }
 
@@ -167,6 +182,18 @@ impl FontTemplateDescriptor {
         }
         if let Some(ref unicode_range) = css_font_template_descriptors.unicode_range {
             self.unicode_range = Some(unicode_range.clone());
+        }
+        if let Some(size_adjust) = css_font_template_descriptors.size_adjust {
+            self.size_adjust = Some(size_adjust);
+        }
+        if let Some(ascent_override) = css_font_template_descriptors.ascent_override {
+            self.ascent_override = Some(ascent_override);
+        }
+        if let Some(descent_override) = css_font_template_descriptors.descent_override {
+            self.descent_override = Some(descent_override);
+        }
+        if let Some(line_gap_override) = css_font_template_descriptors.line_gap_override {
+            self.line_gap_override = Some(line_gap_override);
         }
     }
 }

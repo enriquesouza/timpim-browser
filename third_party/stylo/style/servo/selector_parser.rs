@@ -74,10 +74,27 @@ pub enum PseudoElement {
     ServoAnonymousTableRow,
     ServoTableGrid,
     ServoTableWrapper,
+
+    // Fork (alugue-main): vendor pseudo-elements that Servo does not paint a box for, but
+    // that Chromium accepts, so the rule must be kept in the CSSOM instead of being
+    // dropped for having an invalid selector. They never match: the stylist discards
+    // selectors that use them before building the cascade data (see
+    // `is_unknown_webkit_pseudo_element` in stylist.rs).
+    WebkitScrollbar,
+    WebkitScrollbarThumb,
+    WebkitScrollbarTrack,
+    WebkitScrollbarTrackPiece,
+    WebkitScrollbarCorner,
+    WebkitScrollbarButton,
+    WebkitInnerSpinButton,
+    WebkitOuterSpinButton,
+    WebkitSearchCancelButton,
+    WebkitSearchDecoration,
+    PickerIcon,
 }
 
 /// The count of all pseudo-elements.
-pub const PSEUDO_COUNT: usize = PseudoElement::ServoTableWrapper as usize + 1;
+pub const PSEUDO_COUNT: usize = PseudoElement::PickerIcon as usize + 1;
 
 impl ToCss for PseudoElement {
     fn to_css<W>(&self, dest: &mut W) -> fmt::Result
@@ -110,6 +127,17 @@ impl ToCss for PseudoElement {
             ServoAnonymousTableRow => "::-servo-anonymous-table-row",
             ServoTableGrid => "::-servo-table-grid",
             ServoTableWrapper => "::-servo-table-wrapper",
+            WebkitScrollbar => "::-webkit-scrollbar",
+            WebkitScrollbarThumb => "::-webkit-scrollbar-thumb",
+            WebkitScrollbarTrack => "::-webkit-scrollbar-track",
+            WebkitScrollbarTrackPiece => "::-webkit-scrollbar-track-piece",
+            WebkitScrollbarCorner => "::-webkit-scrollbar-corner",
+            WebkitScrollbarButton => "::-webkit-scrollbar-button",
+            WebkitInnerSpinButton => "::-webkit-inner-spin-button",
+            WebkitOuterSpinButton => "::-webkit-outer-spin-button",
+            WebkitSearchCancelButton => "::-webkit-search-cancel-button",
+            WebkitSearchDecoration => "::-webkit-search-decoration",
+            PickerIcon => "::picker-icon",
         })
     }
 }
@@ -139,7 +167,7 @@ impl PseudoElement {
 
     /// An array of `None`, one per pseudo-element.
     pub fn pseudo_none_array<T>() -> [Option<T>; PSEUDO_COUNT] {
-        Default::default()
+        std::array::from_fn(|_| None)
     }
 
     /// Creates a pseudo-element from an eager index.
@@ -159,9 +187,26 @@ impl PseudoElement {
     }
 
     /// Whether this is an unknown ::-webkit- pseudo-element.
+    ///
+    /// Fork (alugue-main): also true for the other accepted-but-never-matching vendor
+    /// pseudo-elements (`::picker-icon`); the stylist uses this to drop their selectors
+    /// from the cascade data while the rule stays in the CSSOM, as Chromium does.
     #[inline]
     pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
-        false
+        matches!(
+            self,
+            PseudoElement::WebkitScrollbar
+                | PseudoElement::WebkitScrollbarThumb
+                | PseudoElement::WebkitScrollbarTrack
+                | PseudoElement::WebkitScrollbarTrackPiece
+                | PseudoElement::WebkitScrollbarCorner
+                | PseudoElement::WebkitScrollbarButton
+                | PseudoElement::WebkitInnerSpinButton
+                | PseudoElement::WebkitOuterSpinButton
+                | PseudoElement::WebkitSearchCancelButton
+                | PseudoElement::WebkitSearchDecoration
+                | PseudoElement::PickerIcon
+        )
     }
 
     /// Whether this pseudo-element is the ::marker pseudo.
@@ -264,7 +309,20 @@ impl PseudoElement {
             | PseudoElement::MozMeterBar
             | PseudoElement::MozProgressBar
             | PseudoElement::ServoTextControlInnerContainer
-            | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
+            | PseudoElement::ServoTextControlInnerEditor
+            // Fork (alugue-main): never matched; the stylist discards them before the
+            // cascade maps are filled, so any non-precomputed category works.
+            | PseudoElement::WebkitScrollbar
+            | PseudoElement::WebkitScrollbarThumb
+            | PseudoElement::WebkitScrollbarTrack
+            | PseudoElement::WebkitScrollbarTrackPiece
+            | PseudoElement::WebkitScrollbarCorner
+            | PseudoElement::WebkitScrollbarButton
+            | PseudoElement::WebkitInnerSpinButton
+            | PseudoElement::WebkitOuterSpinButton
+            | PseudoElement::WebkitSearchCancelButton
+            | PseudoElement::WebkitSearchDecoration
+            | PseudoElement::PickerIcon => PseudoElementCascadeType::Lazy,
             PseudoElement::ServoAnonymousBox
             | PseudoElement::ServoAnonymousTable
             | PseudoElement::ServoAnonymousTableCell
@@ -721,6 +779,23 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "details-content" => DetailsContent,
             "color-swatch" => ColorSwatch,
             "placeholder" => Placeholder,
+            // Fork (alugue-main): `::-webkit-details-marker` is the legacy spelling of the
+            // details marker that Chromium still supports; map it to `::marker` so rules
+            // like `summary::-webkit-details-marker { display: none }` apply as they do there.
+            "-webkit-details-marker" => Marker,
+            // Fork (alugue-main): vendor pseudo-elements with no Servo box: accepted so the
+            // rule survives in the CSSOM (Chromium accepts all of these), never matched.
+            "-webkit-scrollbar" => WebkitScrollbar,
+            "-webkit-scrollbar-thumb" => WebkitScrollbarThumb,
+            "-webkit-scrollbar-track" => WebkitScrollbarTrack,
+            "-webkit-scrollbar-track-piece" => WebkitScrollbarTrackPiece,
+            "-webkit-scrollbar-corner" => WebkitScrollbarCorner,
+            "-webkit-scrollbar-button" => WebkitScrollbarButton,
+            "-webkit-inner-spin-button" => WebkitInnerSpinButton,
+            "-webkit-outer-spin-button" => WebkitOuterSpinButton,
+            "-webkit-search-cancel-button" => WebkitSearchCancelButton,
+            "-webkit-search-decoration" => WebkitSearchDecoration,
+            "picker-icon" => PickerIcon,
             "-servo-text-control-inner-container" => {
                 if !self.in_user_agent_stylesheet() {
                     return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
