@@ -733,6 +733,69 @@ fn test_load_doesnt_send_request_body_on_any_redirect() {
 }
 
 #[test]
+fn test_post_request_with_body_carries_its_headers() {
+    // A request with a body goes out through a branch of its own in
+    // `obtain_response`, and the headers have to be put on it there too:
+    // the YouTube player, for one, is a POST whose headers say which client
+    // is asking.
+    let seen: Arc<std::sync::Mutex<Option<(Method, HeaderMap)>>> = Arc::new(Default::default());
+    let handler = {
+        let seen = seen.clone();
+        move |request: HyperRequest<Incoming>,
+              response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
+            *seen.lock().unwrap() = Some((request.method().clone(), request.headers().clone()));
+            *response.body_mut() = make_body(b"Yay!".to_vec());
+        }
+    };
+    let (server, url) = make_server(handler);
+
+    let content = "Body on POST!";
+    let request_body = create_request_body_with_content(content.to_string());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-test-client"),
+        HeaderValue::from_static("timpim"),
+    );
+
+    let request = RequestBuilder::new(None, url.clone(), Referrer::NoReferrer)
+        .body(Some(request_body))
+        .method(Method::POST)
+        .headers(headers)
+        .destination(Destination::Document)
+        .origin(mock_origin())
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .policy_container(Default::default())
+        .build();
+
+    let response = fetch(request, None);
+    let _ = server.close();
+
+    assert!(response.to_actual().status.code().is_success());
+    let (method, headers) = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the server was never reached");
+    assert_eq!(method, Method::POST);
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json")
+    );
+    assert_eq!(
+        headers
+            .get("x-test-client")
+            .and_then(|value| value.to_str().ok()),
+        Some("timpim")
+    );
+}
+
+#[test]
 fn test_load_doesnt_add_host_to_hsts_list_when_url_is_http_even_if_hsts_headers_are_present() {
     let handler =
         move |_: HyperRequest<Incoming>,

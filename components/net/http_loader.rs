@@ -808,7 +808,7 @@ async fn obtain_response(
                     .body(body)
                     .map_err(|error| NetworkError::HttpError(error.to_string()))?
             } else {
-                let mut request = HyperRequest::builder()
+                HyperRequest::builder()
                     .method(method)
                     .uri(encoded_url.as_str())
                     .body(
@@ -816,10 +816,12 @@ async fn obtain_response(
                             .map_err(|_| unreachable!())
                             .boxed(),
                     )
-                    .map_err(|error| NetworkError::HttpError(error.to_string()))?;
-                *request.headers_mut() = headers.clone();
-                request
+                    .map_err(|error| NetworkError::HttpError(error.to_string()))?
             };
+            // The headers go on the request in both branches; a request with a
+            // body is the one that needs them most.
+            let mut request = request;
+            *request.headers_mut() = headers.clone();
 
             #[cfg(feature = "devtools")]
             let (request_id, closure_url, closure_method, send_start, headers) = (
