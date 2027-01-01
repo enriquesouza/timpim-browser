@@ -5,7 +5,12 @@
 // https://drafts.csswg.org/web-animations-1/#the-animatable-interface-mixin
 
 interface mixin Animatable {
-    [Pref="dom_web_animations_enabled"]
+    // Fork (timpim): not gated by `dom_web_animations_enabled` any more. The
+    // UOL player (Svelte transitions) calls `element.animate()` and threw
+    // `t.animate is not a function` while this method was hidden behind the
+    // preference. The animation runs and fires `finish` (see
+    // components/script/dom/animations/animation.rs); its keyframes are not
+    // applied to the style system yet.
     Animation           animate(object? keyframes ,
                                 optional (unrestricted double or KeyframeAnimationOptions) options = {});
     sequence<Animation> getAnimations(optional GetAnimationsOptions options = {});

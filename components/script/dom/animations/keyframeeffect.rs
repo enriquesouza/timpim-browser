@@ -48,9 +48,11 @@ use style_traits::{CssWriter, ParsingMode, ToCss};
 use crate::css::css::parser_context_for_document;
 use crate::dom::Document;
 use crate::dom::animationeffect::AnimationEffect;
+use crate::dom::bindings::codegen::Bindings::AnimationEffectBinding::OptionalEffectTiming;
 use crate::dom::bindings::codegen::Bindings::KeyframeEffectBinding::{
     BaseComputedKeyframe, KeyframeEffectMethods,
 };
+use crate::dom::bindings::codegen::UnionTypes::UnrestrictedDoubleOrString;
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::element::Element;
 use crate::dom::window::Window;
@@ -102,7 +104,7 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         _: Option<HandleObject>,
         target: Option<&Element>,
         keyframes: *mut JSObject,
-        _options: UnrestrictedDoubleOrKeyframeEffectOptions,
+        options: UnrestrictedDoubleOrKeyframeEffectOptions,
     ) -> DomRoot<KeyframeEffect> {
         // Step 1. Create a new KeyframeEffect object, effect.
         let effect = KeyframeEffect::new(cx, window);
@@ -113,12 +115,39 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
         // TODO: Step 3. Set the target pseudo-selector to the result corresponding to
         // the first matching condition below:
 
-        // TODO: Step 4. Let timing input be the result corresponding to the first matching
+        // Step 4. Let timing input be the result corresponding to the first matching
         // condition below:
+        //   options is a number: a new EffectTiming with duration = options;
+        //   options is an object: the timing members of options.
+        let timing = match options {
+            UnrestrictedDoubleOrKeyframeEffectOptions::UnrestrictedDouble(duration) => {
+                OptionalEffectTiming {
+                    duration: Some(UnrestrictedDoubleOrString::UnrestrictedDouble(duration)),
+                    ..Default::default()
+                }
+            },
+            UnrestrictedDoubleOrKeyframeEffectOptions::KeyframeEffectOptions(options) => {
+                let timing = options.parent;
+                OptionalEffectTiming {
+                    delay: Some(timing.delay),
+                    direction: Some(timing.direction),
+                    duration: Some(timing.duration),
+                    easing: Some(timing.easing),
+                    endDelay: Some(timing.endDelay),
+                    fill: Some(timing.fill),
+                    iterationStart: Some(timing.iterationStart),
+                    iterations: Some(timing.iterations),
+                }
+            },
+        };
 
         // Step 5. Call the procedure to update the timing properties of an animation effect of
         // effect from timing input.
         // If that procedure causes an exception to be thrown, propagate the exception and abort this procedure.
+        // The constructor is not `[Throws]` in the IDL, so an invalid value (a
+        // negative duration, an unparsable easing) is ignored and the effect
+        // keeps the default timing instead of aborting the constructor.
+        let _ = effect.animationeffect.update_the_timing_properties(&timing);
 
         // TODO: Step 6. If options is a KeyframeEffectOptions object, assign the composite property of effect
         // to the corresponding value from options.

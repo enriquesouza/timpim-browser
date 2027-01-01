@@ -35,6 +35,12 @@ impl AnimationTimeline {
         self.current_time.get().as_seconds_f64()
     }
 
+    /// The current time of this timeline as a [`Duration`] since the document's
+    /// time origin, as last stored by its owner.
+    pub(crate) fn current_time_duration(&self) -> Duration {
+        self.current_time.get()
+    }
+
     pub(crate) fn set_current_time(&self, duration: Duration) {
         self.current_time.set(duration);
     }

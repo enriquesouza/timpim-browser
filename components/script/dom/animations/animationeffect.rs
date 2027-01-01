@@ -90,6 +90,27 @@ impl AnimationEffect {
         &self.window
     }
 
+    /// <https://drafts.csswg.org/web-animations-1/#end-time>
+    ///
+    /// The end time of this effect in milliseconds: its start delay plus its
+    /// active duration (the iteration duration times the iteration count) plus
+    /// its end delay, clamped to zero. Infinite if the iteration count is
+    /// infinite.
+    pub(crate) fn end_time_ms(&self) -> f64 {
+        let timing = self.specified_timing_properties.borrow();
+        let duration = timing.iteration_duration.computed_value();
+        let iterations = timing.iteration_count;
+        let active_duration = if duration == 0.0 || iterations == 0.0 {
+            0.0
+        } else if iterations.is_infinite() {
+            f64::INFINITY
+        } else {
+            duration * iterations
+        };
+        let end_time = *timing.start_delay + active_duration + *timing.end_delay;
+        if end_time > 0.0 { end_time } else { 0.0 }
+    }
+
     /// <https://drafts.csswg.org/web-animations-1/#update-the-timing-properties-of-an-animation-effect>
     pub(crate) fn update_the_timing_properties(
         &self,

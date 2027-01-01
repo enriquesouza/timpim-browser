@@ -80,6 +80,12 @@ impl DocumentTimeline {
     pub(crate) fn advance_specific(&self, by: Duration) {
         self.animation_timeline.advance_specific(by);
     }
+
+    /// The offset from the document's time origin given when this timeline was
+    /// constructed (the `originTime` option).
+    pub(crate) fn origin_offset(&self) -> Duration {
+        self.origin_offset
+    }
 }
 
 impl DocumentTimelineMethods<crate::DomTypeHolder> for DocumentTimeline {

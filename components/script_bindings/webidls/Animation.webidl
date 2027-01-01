@@ -4,31 +4,32 @@
 
 // https://drafts.csswg.org/web-animations-1/#animation
 
-[Exposed=Window, Pref="dom_web_animations_enabled"]
+// Fork (timpim): exposed without the `dom_web_animations_enabled` preference
+// (see Animatable.webidl). The members below are implemented in
+// components/script/dom/animations/animation.rs. `finished`, `ready`,
+// `replaceState`, `onremove`, `persist()` and `commitStyles()` are still
+// missing.
+[Exposed=Window]
 interface Animation : EventTarget {
   constructor(optional AnimationEffect? effect = null,
               optional AnimationTimeline? timeline);
-  //          attribute DOMString                id;
-              attribute AnimationEffect?         effect;
-              attribute AnimationTimeline?       timeline;
-  //          attribute double?                  startTime;
-  //          attribute double?                  currentTime;
-  //          attribute double                   playbackRate;
-  // readonly attribute AnimationPlayState       playState;
-  // readonly attribute AnimationReplaceState    replaceState;
-  // readonly attribute boolean                  pending;
-  // readonly attribute Promise<Animation>       ready;
-  // readonly attribute Promise<Animation>       finished;
-  //          attribute EventHandler             onfinish;
-  //          attribute EventHandler             oncancel;
-  //          attribute EventHandler             onremove;
-  // undefined cancel();
-  // undefined finish();
-  // undefined play();
-  // undefined pause();
-  // undefined updatePlaybackRate(double playbackRate);
-  // undefined reverse();
-  // undefined persist();
-  // [CEReactions]
-  // undefined commitStyles();
+           attribute DOMString                id;
+           attribute AnimationEffect?         effect;
+           attribute AnimationTimeline?       timeline;
+           attribute double?                  startTime;
+           attribute double?                  currentTime;
+           attribute double                   playbackRate;
+  readonly attribute AnimationPlayState       playState;
+  readonly attribute boolean                  pending;
+           attribute EventHandler             onfinish;
+           attribute EventHandler             oncancel;
+  undefined cancel();
+  undefined finish();
+  undefined play();
+  undefined pause();
+  undefined updatePlaybackRate(double playbackRate);
+  undefined reverse();
 };
+
+// https://drafts.csswg.org/web-animations-1/#the-animationplaystate-enumeration
+enum AnimationPlayState { "idle", "running", "paused", "finished" };
