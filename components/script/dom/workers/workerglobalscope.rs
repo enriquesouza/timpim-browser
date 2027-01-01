@@ -29,7 +29,8 @@ use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
-    CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RequestBuilder, RequestId,
+    CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, RequestBuilder,
+    RequestId, ServiceWorkersMode,
 };
 use net_traits::{FetchMetadata, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming};
 use pixels::ImageCodec;
@@ -91,6 +92,7 @@ use crate::dom::promise::RootedPromise;
 use crate::dom::reporting::reportingendpoint::{ReportingEndpoint, SendReportsToEndpoints};
 use crate::dom::reporting::reportingobserver::ReportingObserver;
 use crate::dom::serviceworker::cachestorage::CacheStorage;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::trustedtypes::trustedtypepolicyfactory::TrustedTypePolicyFactory;
@@ -934,13 +936,23 @@ impl WorkerGlobalScopeMethods<crate::DomTypeHolder> for WorkerGlobalScope {
 
         for url in urls {
             let global_scope = self.upcast::<GlobalScope>();
-            let request =
+            let mut request =
                 RequestBuilder::new(global_scope.webview_id(), url, global_scope.get_referrer())
                     .destination(Destination::Script)
                     .credentials_mode(CredentialsMode::Include)
                     .parser_metadata(ParserMetadata::NotParserInserted)
                     .use_url_credentials(true)
                     .with_global_scope(global_scope);
+            // A service worker must not intercept its own imported scripts. If the
+            // request is offered to the service worker manager, it is forwarded to
+            // the registration's active worker (which is this very worker, blocked
+            // evaluating the script that called importScripts()); nothing can
+            // answer until the fetch times out. fetch() applies the same rule
+            // (service-workers mode "none" when the global is a
+            // ServiceWorkerGlobalScope).
+            if global_scope.is::<ServiceWorkerGlobalScope>() {
+                request = request.service_workers_mode(ServiceWorkersMode::None);
+            }
 
             // https://html.spec.whatwg.org/multipage/#fetch-a-classic-worker-imported-script
             let (url, bytes, muted_errors) = match load_whole_resource(
