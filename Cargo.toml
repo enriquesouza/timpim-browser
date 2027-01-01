@@ -123,10 +123,8 @@ gstreamer-gl-egl = "0.25"
 gstreamer-gl-wayland = "0.25"
 gstreamer-gl-x11 = "0.25"
 gstreamer-play = "0.25"
-gstreamer-sdp = "0.25"
 gstreamer-sys = "0.25"
 gstreamer-video = "0.25"
-gstreamer-webrtc = { version = "0.25", features = ["v1_18"] }
 half = "2"
 hashlink = "0.12"
 h2 = "0.4"
@@ -244,6 +242,7 @@ rustc-hash = "2.1.2"
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "1.14"
 rustls-platform-verifier = "0.7.0"
+ruzstd = "0.9"
 sea-query = { version = "1.0.1", default-features = false, features = ["backend-sqlite", "derive"] }
 security-framework = "3.7"
 selectors = { git = "https://github.com/servo/stylo", rev = "6eb34ea2550e30902a2f8d321a7523d59853caf0" }

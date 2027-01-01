@@ -13,7 +13,7 @@ The decompressed bytes aren't guaranteed to align to the compressed ones.
 If the response is plaintext then no additional work is carried out.
 Bytes are just passed along.
 
-If the response is gzip, deflate or brotli then the bytes are decompressed.
+If the response is gzip, deflate, brotli or zstd then the bytes are decompressed.
 */
 
 use std::error::Error;
@@ -21,7 +21,7 @@ use std::fmt;
 use std::io::{self};
 use std::pin::Pin;
 
-use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
+use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder};
 use bytes::Bytes;
 use futures::stream::Peekable;
 use futures::task::{Context, Poll};
@@ -32,6 +32,9 @@ use http_body_util::BodyExt;
 use hyper::Response;
 use hyper::body::Body;
 use hyper::header::{CONTENT_ENCODING, HeaderValue, TRANSFER_ENCODING};
+use ruzstd::decoding::FrameDecoder;
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio_util::codec::{BytesCodec, FramedRead};
 use tokio_util::io::StreamReader;
 
@@ -101,7 +104,7 @@ enum Inner {
     /// A `Brotli` decoder will uncompress the brotli-encoded response content before returning it.
     Brotli(FramedRead<BrotliDecoder<StreamReader<Peekable<BodyStream>, Bytes>>, BytesCodec>),
     /// A `Zstd` decoder will uncompress the zstd-encoded response content before returning it.
-    Zstd(FramedRead<ZstdDecoder<StreamReader<Peekable<BodyStream>, Bytes>>, BytesCodec>),
+    Zstd(FramedRead<RuzstdDecoder<StreamReader<Peekable<BodyStream>, Bytes>>, BytesCodec>),
     /// A decoder that doesn't have a value yet.
     Pending(Pending),
 }
@@ -278,10 +281,247 @@ impl Future for Pending {
                 DECODER_BUFFER_SIZE,
             )))),
             DecoderType::Zstd => Poll::Ready(Ok(Inner::Zstd(FramedRead::with_capacity(
-                ZstdDecoder::new(StreamReader::new(body)),
+                RuzstdDecoder::new(StreamReader::new(body)),
                 BytesCodec::new(),
                 DECODER_BUFFER_SIZE,
             )))),
+        }
+    }
+}
+
+/// A streaming zstd decoder built on ruzstd's low-level `FrameDecoder`.
+///
+/// `FrameDecoder::decode_from_to` decodes complete blocks from a slice and leaves the bytes of
+/// an incomplete block unconsumed, so this adapter keeps the compressed bytes that were not
+/// consumed yet, pulls more from the inner async reader when needed and drains decoded bytes
+/// incrementally. Like the previous single-member `async-compression` decoder, it stops after
+/// the first frame and ignores any trailing bytes.
+struct RuzstdDecoder<R> {
+    inner: R,
+    decoder: Option<FrameDecoder>,
+    /// Compressed bytes received from `inner`, with bytes before `input_pos` already consumed.
+    input: Vec<u8>,
+    input_pos: usize,
+    /// Decoded bytes waiting to be handed to the caller.
+    output: Vec<u8>,
+    output_pos: usize,
+    /// Buffer passed as the output slice to `FrameDecoder::decode_from_to`.
+    scratch: Vec<u8>,
+    /// Payload bytes of a skippable frame that still have to be discarded.
+    skip_remaining: usize,
+    /// `inner` reached EOF.
+    eof: bool,
+    /// The zstd frame finished and everything was drained.
+    done: bool,
+}
+
+impl<R> RuzstdDecoder<R> {
+    fn new(inner: R) -> Self {
+        RuzstdDecoder {
+            inner,
+            decoder: None,
+            input: Vec::new(),
+            input_pos: 0,
+            output: Vec::new(),
+            output_pos: 0,
+            scratch: vec![0; DECODER_BUFFER_SIZE * 4],
+            skip_remaining: 0,
+            eof: false,
+            done: false,
+        }
+    }
+
+    /// Drops the compressed bytes that were already consumed.
+    fn compact_input(&mut self) {
+        if self.input_pos == self.input.len() {
+            self.input.clear();
+            self.input_pos = 0;
+        } else if self.input_pos >= DECODER_BUFFER_SIZE {
+            self.input.drain(..self.input_pos);
+            self.input_pos = 0;
+        }
+    }
+}
+
+impl<R: AsyncRead + Unpin> RuzstdDecoder<R> {
+    /// Polls the inner reader for more compressed bytes, appending them to `input`.
+    fn poll_more(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let start = self.input.len();
+        self.input.resize(start + DECODER_BUFFER_SIZE, 0);
+        let mut read_buf = ReadBuf::new(&mut self.input[start..]);
+        let poll = Pin::new(&mut self.inner).poll_read(cx, &mut read_buf);
+        let filled = read_buf.filled().len();
+        drop(read_buf);
+        self.input.truncate(start + filled);
+        match poll {
+            Poll::Ready(Ok(())) => {
+                if filled == 0 {
+                    self.eof = true;
+                }
+                Poll::Ready(Ok(()))
+            },
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn zstd_truncated_error() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "zstd stream did not finish")
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for RuzstdDecoder<R> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let me = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        loop {
+            // Deliver already decoded bytes first.
+            if me.output_pos < me.output.len() {
+                let n = buf.remaining().min(me.output.len() - me.output_pos);
+                buf.put_slice(&me.output[me.output_pos..me.output_pos + n]);
+                me.output_pos += n;
+                if me.output_pos == me.output.len() {
+                    me.output.clear();
+                    me.output_pos = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            if me.done {
+                return Poll::Ready(Ok(()));
+            }
+
+            // Discard the payload of a skippable frame, if any.
+            if me.skip_remaining > 0 {
+                let avail = me.input.len() - me.input_pos;
+                let take = avail.min(me.skip_remaining);
+                me.input_pos += take;
+                me.skip_remaining -= take;
+                me.compact_input();
+                if me.skip_remaining == 0 {
+                    continue;
+                }
+                if me.eof {
+                    return Poll::Ready(Err(zstd_truncated_error()));
+                }
+                match me.poll_more(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(())) => continue,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                }
+            }
+
+            // Initialize the frame decoder once there are bytes to parse a frame header from.
+            if me.decoder.is_none() {
+                let avail = me.input.len() - me.input_pos;
+                if avail == 0 {
+                    if me.eof {
+                        me.done = true;
+                        continue;
+                    }
+                    match me.poll_more(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Ok(())) => continue,
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    }
+                }
+
+                let mut decoder = FrameDecoder::new();
+                let mut slice: &[u8] = &me.input[me.input_pos..];
+                let init = decoder.init(&mut slice);
+                let consumed = avail - slice.len();
+                match init {
+                    Ok(()) => {
+                        me.input_pos += consumed;
+                        me.compact_input();
+                        me.decoder = Some(decoder);
+                        continue;
+                    },
+                    Err(FrameDecoderError::ReadFrameHeaderError(
+                        ReadFrameHeaderError::SkipFrame { length, .. },
+                    )) => {
+                        // `consumed` is the skippable frame header; `length` is its payload size.
+                        me.input_pos += consumed;
+                        me.compact_input();
+                        me.skip_remaining = length as usize;
+                        continue;
+                    },
+                    Err(err) => {
+                        // If the slice could still be an incomplete frame header, wait for more
+                        // bytes; report the error once the header could not have been shorter.
+                        if !me.eof && avail < 18 {
+                            match me.poll_more(cx) {
+                                Poll::Pending => return Poll::Pending,
+                                Poll::Ready(Ok(())) => continue,
+                                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            }
+                        }
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                    },
+                }
+            }
+
+            // Decode from the buffered compressed bytes.
+            let (consumed, written) = {
+                let decoder = me.decoder.as_mut().expect("decoder initialized above");
+                let before = decoder.bytes_read_from_source();
+                let result = decoder.decode_from_to(&me.input[me.input_pos..], &mut me.scratch);
+                match result {
+                    Ok((_, written)) => {
+                        let consumed = decoder.bytes_read_from_source() - before;
+                        (consumed as usize, written)
+                    },
+                    Err(err) => {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, err)));
+                    },
+                }
+            };
+
+            if consumed > 0 {
+                me.input_pos = (me.input_pos + consumed).min(me.input.len());
+                me.compact_input();
+            }
+
+            if written > 0 {
+                me.output.extend_from_slice(&me.scratch[..written]);
+                me.output_pos = 0;
+                continue;
+            }
+
+            let decoder = me.decoder.as_ref().expect("decoder initialized above");
+            if decoder.is_finished() && decoder.can_collect() == 0 {
+                // ruzstd does not verify the content checksum itself; do it before reporting EOF.
+                if let Some(expected) = decoder.get_checksum_from_data() {
+                    if let Some(calculated) = decoder.get_calculated_checksum() {
+                        if expected != calculated {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "zstd checksum mismatch",
+                            )));
+                        }
+                    }
+                }
+                me.done = true;
+                continue;
+            }
+
+            if consumed == 0 {
+                if me.eof {
+                    return Poll::Ready(Err(zstd_truncated_error()));
+                }
+                match me.poll_more(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(())) => continue,
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                }
+            }
         }
     }
 }
