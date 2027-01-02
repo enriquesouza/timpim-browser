@@ -257,8 +257,8 @@ impl ExtensionsPanel {
 
                     if !item.permissions.is_empty() {
                         ui.add(Label::new(RichText::new("·").small().weak()).extend());
-                        let perms_summary =
-                            truncate_with_ellipsis(&item.permissions.join(", "), 48);
+                        let perms_joined = item.permissions.join(", ");
+                        let perms_summary = truncate_with_ellipsis(&perms_joined, 48);
                         ui.add(
                             Label::new(
                                 RichText::new(format!("Permissões: {perms_summary}"))

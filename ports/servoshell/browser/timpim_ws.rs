@@ -1354,10 +1354,18 @@ impl TimpimWsClientInner {
             // Dropping a Tokio runtime inside another Tokio runtime panics; hand off to
             // a short-lived OS thread tracked so `shutdown()` joins it cleanly with bounded wait.
             let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            let runtime_slot = Arc::new(Mutex::new(Some(runtime)));
+            let runtime_for_thread = Arc::clone(&runtime_slot);
             match std::thread::Builder::new()
                 .name("timpim-ai-ws-drop".to_owned())
                 .spawn(move || {
-                    runtime.shutdown_timeout(SHUTDOWN_WAIT_TIMEOUT);
+                    if let Some(rt) = runtime_for_thread
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        rt.shutdown_timeout(SHUTDOWN_WAIT_TIMEOUT);
+                    }
                     let _ = done_tx.send(());
                 }) {
                 Ok(handle) => {
@@ -1377,7 +1385,13 @@ impl TimpimWsClientInner {
                 },
                 Err(err) => {
                     warn!("Failed to spawn WebSocket runtime shutdown helper: {err}");
-                    runtime.shutdown_background();
+                    if let Some(rt) = runtime_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        rt.shutdown_background();
+                    }
                 },
             }
         } else {

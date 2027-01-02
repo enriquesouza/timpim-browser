@@ -2402,12 +2402,12 @@ impl RunningAppState {
             }
         });
 
-        if !spawned {
+        if let Err(err) = spawned {
             *self
                 .update_status
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                UpdateStatus::Error("Could not start background runtime for update check".into());
+                UpdateStatus::Error(format!("Could not start background runtime for update check: {err}"));
             self.mark_all_windows_needs_update();
         }
     }

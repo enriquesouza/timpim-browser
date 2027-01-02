@@ -692,13 +692,14 @@ impl AiSidebarPanel {
 
     fn render_header(&mut self, ui: &mut Ui, actions: &mut Vec<AiPanelAction>) -> bool {
         let mut close_clicked = false;
+        let connection_status = self.state.connection_status.clone();
         Sides::new().shrink_left().show(
             ui,
             |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("timpim AI").strong());
-                    render_connection_pill(ui, &self.state.connection_status);
+                    render_connection_pill(ui, &connection_status);
                 });
             },
             |ui| {
