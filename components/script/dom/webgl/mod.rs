@@ -3,6 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 pub(crate) mod extensions;
+#[cfg(feature = "webgl-naga")]
+pub(crate) mod naga_translator;
 pub(crate) mod validations;
 pub(crate) mod vertexarrayobject;
 pub(crate) mod webgl2renderingcontext;
