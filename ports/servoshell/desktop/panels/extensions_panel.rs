@@ -4,7 +4,7 @@
 
 //! Pure-Rust `egui` Extensions & UserScripts panel (`about:extensions`).
 
-use egui::{Align, Button, Context, Id, Layout, RichText, ScrollArea, TextEdit, Ui, Vec2, Window};
+use egui::{Button, Context, Id, Label, RichText, ScrollArea, Sides, TextEdit, Ui, Vec2, Window};
 
 use super::{
     BadgeTone, danger_color, section_frame, status_badge, toggle_switch, truncate_with_ellipsis,
@@ -97,22 +97,26 @@ impl ExtensionsPanel {
             .min_size(Vec2::new(440.0, 300.0))
             .show(ctx, |ui| {
                 // Header actions: Install + Reload all + count badge
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Instalar extensão / script...").clicked() {
-                        actions.push(ExtensionAction::InstallFromPicker);
-                    }
-                    if ui.button("Recarregar todas").clicked() {
-                        actions.push(ExtensionAction::ReloadAll);
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Instalar extensão / script...").clicked() {
+                                actions.push(ExtensionAction::InstallFromPicker);
+                            }
+                            if ui.button("Recarregar todas").clicked() {
+                                actions.push(ExtensionAction::ReloadAll);
+                            }
+                        });
+                    },
+                    |ui| {
                         status_badge(
                             ui,
                             &format!("{enabled_count} de {} ativas", extensions.len()),
                             BadgeTone::Neutral,
                         );
-                    });
-                });
+                    },
+                );
 
                 ui.add_space(6.0);
 
@@ -191,18 +195,26 @@ impl ExtensionsPanel {
 
         section_frame(ui).show(ui, |ui| {
             // Row 1: Name + version + kind badge + Enable/Disable switch
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(truncate_with_ellipsis(&item.name, 42)).strong());
-                if !item.version.trim().is_empty() {
-                    ui.label(
-                        RichText::new(format!("v{}", item.version.trim()))
-                            .small()
-                            .weak(),
+            Sides::new().shrink_left().truncate().show(
+                ui,
+                |ui| {
+                    ui.add(
+                        Label::new(RichText::new(truncate_with_ellipsis(&item.name, 42)).strong())
+                            .truncate(),
                     );
-                }
-                status_badge(ui, item.kind.badge_label(), item.kind.badge_tone());
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !item.version.trim().is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(format!("v{}", item.version.trim()))
+                                    .small()
+                                    .weak(),
+                            )
+                            .extend(),
+                        );
+                    }
+                    status_badge(ui, item.kind.badge_label(), item.kind.badge_tone());
+                },
+                |ui| {
                     let mut enabled = item.enabled;
                     let label = format!("Ativar ou desativar {}", item.name);
                     if toggle_switch(ui, &mut enabled, &label).changed() {
@@ -216,8 +228,8 @@ impl ExtensionsPanel {
                             .small()
                             .weak(),
                     );
-                });
-            });
+                },
+            );
 
             ui.add_space(4.0);
 
@@ -232,26 +244,32 @@ impl ExtensionsPanel {
             ui.add_space(6.0);
 
             // Row 3: script count / permissions metadata + Uninstall action
-            ui.horizontal(|ui| {
-                let scripts_label = if item.script_count == 1 {
-                    "1 script".to_owned()
-                } else {
-                    format!("{} scripts", item.script_count)
-                };
-                ui.label(RichText::new(scripts_label).small().weak());
+            Sides::new().shrink_left().truncate().show(
+                ui,
+                |ui| {
+                    let scripts_label = if item.script_count == 1 {
+                        "1 script".to_owned()
+                    } else {
+                        format!("{} scripts", item.script_count)
+                    };
+                    ui.add(Label::new(RichText::new(scripts_label).small().weak()).extend());
 
-                if !item.permissions.is_empty() {
-                    ui.label(RichText::new("·").small().weak());
-                    let perms_summary = truncate_with_ellipsis(&item.permissions.join(", "), 48);
-                    ui.label(
-                        RichText::new(format!("Permissões: {perms_summary}"))
-                            .small()
-                            .weak(),
-                    )
-                    .on_hover_text(item.permissions.join("\n"));
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !item.permissions.is_empty() {
+                        ui.add(Label::new(RichText::new("·").small().weak()).extend());
+                        let perms_summary =
+                            truncate_with_ellipsis(&item.permissions.join(", "), 48);
+                        ui.add(
+                            Label::new(
+                                RichText::new(format!("Permissões: {perms_summary}"))
+                                    .small()
+                                    .weak(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(item.permissions.join("\n"));
+                    }
+                },
+                |ui| {
                     if confirming_this {
                         if ui.small_button("Cancelar").clicked() {
                             self.confirm_uninstall_id = None;
@@ -274,8 +292,8 @@ impl ExtensionsPanel {
                     } else if ui.small_button("Desinstalar").clicked() {
                         self.confirm_uninstall_id = Some(item.id.clone());
                     }
-                });
-            });
+                },
+            );
         });
     }
 }

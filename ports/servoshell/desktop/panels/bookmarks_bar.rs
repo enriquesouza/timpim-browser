@@ -6,10 +6,11 @@
 
 use std::collections::BTreeSet;
 
+use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::{
     Align, Button, ComboBox, Context, CornerRadius, Frame, Id, Key, Label, Layout, Margin,
-    Modifiers, Panel, Response, RichText, Role, ScrollArea, TextEdit, TextStyle, Ui, Vec2,
-    WidgetInfo, Window,
+    Modifiers, Panel, PopupCloseBehavior, Response, RichText, Role, ScrollArea, Sides, TextEdit,
+    TextStyle, Ui, Vec2, WidgetInfo, Window,
 };
 
 use super::{BadgeTone, extract_domain, section_frame, status_badge, truncate_with_ellipsis};
@@ -144,24 +145,28 @@ impl BookmarksBar {
 
                     if !overflow.is_empty() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let overflow_resp = ui.menu_button(RichText::new("»").strong(), |ui| {
-                                ui.set_min_width(220.0);
-                                ScrollArea::vertical()
-                                    .max_height(320.0)
-                                    .id_salt("bookmarks_bar_overflow_scroll")
-                                    .show(ui, |ui| {
-                                        for item in overflow {
-                                            self.render_overflow_item(ui, item, &mut actions);
-                                        }
-                                    });
-                            });
-                            overflow_resp.response.widget_info(|| {
+                            let (overflow_resp, _) = MenuButton::new(RichText::new("»").strong())
+                                .config(
+                                    MenuConfig::new()
+                                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside),
+                                )
+                                .ui(ui, |ui| {
+                                    ui.set_min_width(220.0);
+                                    ScrollArea::vertical()
+                                        .max_height(320.0)
+                                        .id_salt("bookmarks_bar_overflow_scroll")
+                                        .show(ui, |ui| {
+                                            for item in overflow {
+                                                self.render_overflow_item(ui, item, &mut actions);
+                                            }
+                                        });
+                                });
+                            overflow_resp.widget_info(|| {
                                 let mut info = WidgetInfo::new(Role::Button);
                                 info.label = Some(format!("Mais favoritos ({})", overflow.len()));
                                 info
                             });
                             overflow_resp
-                                .response
                                 .on_hover_text(format!("Mais {} favorito(s)", overflow.len()));
                         });
                     }
@@ -353,7 +358,7 @@ impl BookmarksBar {
 }
 
 /// Full `about:bookmarks` manager window with search, folder filter, inline rename,
-/// delete, "Add current page", and Netscape HTML export.
+/// folder move, delete, "Add current page", and Netscape HTML export.
 #[derive(Clone, Debug, Default)]
 pub struct BookmarksManagerWindow {
     pub search_query: String,
@@ -361,6 +366,9 @@ pub struct BookmarksManagerWindow {
     /// Currently edited bookmark row: `(url, draft_title)`.
     editing: Option<(String, String)>,
     edit_focus_requested: bool,
+    /// Currently moving bookmark row to another folder: `(url, draft_folder)`.
+    moving_folder: Option<(String, String)>,
+    move_focus_requested: bool,
 }
 
 impl BookmarksManagerWindow {
@@ -431,38 +439,40 @@ impl BookmarksManagerWindow {
                 ui.add_space(6.0);
 
                 // Action toolbar: Add current page + Export HTML + counter
-                ui.horizontal(|ui| {
-                    let can_add_current =
-                        current_page.is_some_and(|(url, _)| !url.trim().is_empty());
-                    let add_button = ui
-                        .add_enabled(can_add_current, Button::new("★ Adicionar página atual"))
-                        .on_hover_text(
-                            current_page
-                                .map(|(url, _)| url.to_owned())
-                                .unwrap_or_else(|| "Nenhuma página ativa".to_owned()),
-                        );
-                    if add_button.clicked() {
-                        actions.push(BookmarkAction::AddCurrentPage {
-                            folder: self.selected_folder.clone(),
-                        });
-                    }
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        let can_add_current =
+                            current_page.is_some_and(|(url, _)| !url.trim().is_empty());
+                        let add_button = ui
+                            .add_enabled(can_add_current, Button::new("★ Adicionar página atual"))
+                            .on_hover_text(
+                                current_page
+                                    .map(|(url, _)| url.to_owned())
+                                    .unwrap_or_else(|| "Nenhuma página ativa".to_owned()),
+                            );
+                        if add_button.clicked() {
+                            actions.push(BookmarkAction::AddCurrentPage {
+                                folder: self.selected_folder.clone(),
+                            });
+                        }
 
-                    if ui
-                        .button("Exportar HTML")
-                        .on_hover_text("Exportar todos os favoritos em formato Netscape HTML")
-                        .clicked()
-                    {
-                        actions.push(BookmarkAction::ExportHtml);
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button("Exportar HTML")
+                            .on_hover_text("Exportar todos os favoritos em formato Netscape HTML")
+                            .clicked()
+                        {
+                            actions.push(BookmarkAction::ExportHtml);
+                        }
+                    },
+                    |ui| {
                         status_badge(
                             ui,
                             &format!("{} favorito(s)", bookmarks.len()),
                             BadgeTone::Neutral,
                         );
-                    });
-                });
+                    },
+                );
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -493,7 +503,7 @@ impl BookmarksManagerWindow {
                     .show(ui, |ui| {
                         for item in filtered {
                             ui.push_id(item.id, |ui| {
-                                self.render_manager_row(ui, item, &mut actions);
+                                self.render_manager_row(ui, item, &folders, &mut actions);
                             });
                             ui.add_space(4.0);
                         }
@@ -503,6 +513,7 @@ impl BookmarksManagerWindow {
         if !window_open {
             *open = false;
             self.editing = None;
+            self.moving_folder = None;
             actions.push(BookmarkAction::CloseManager);
         }
 
@@ -513,12 +524,17 @@ impl BookmarksManagerWindow {
         &mut self,
         ui: &mut Ui,
         item: &BookmarkItem,
+        folders: &[String],
         actions: &mut Vec<BookmarkAction>,
     ) {
         let is_editing = self
             .editing
             .as_ref()
             .is_some_and(|(editing_url, _)| editing_url == &item.url);
+        let is_moving = self
+            .moving_folder
+            .as_ref()
+            .is_some_and(|(moving_url, _)| moving_url == &item.url);
 
         section_frame(ui).show(ui, |ui| {
             if is_editing {
@@ -569,60 +585,144 @@ impl BookmarksManagerWindow {
                 return;
             }
 
+            if is_moving {
+                if let Some((url, mut draft_folder)) = self.moving_folder.take() {
+                    let mut commit = false;
+                    let mut cancel = false;
+
+                    ui.horizontal_wrapped(|ui| {
+                        let edit_resp = ui.add(
+                            TextEdit::singleline(&mut draft_folder)
+                                .desired_width(180.0)
+                                .hint_text("Nome da pasta"),
+                        );
+                        if self.move_focus_requested {
+                            edit_resp.request_focus();
+                            self.move_focus_requested = false;
+                        }
+                        if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            commit = true;
+                        }
+                        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                            cancel = true;
+                        }
+
+                        if !folders.is_empty() {
+                            ComboBox::from_id_salt(("bookmark_move_folder_pick", item.id))
+                                .selected_text("Pastas existentes")
+                                .width(130.0)
+                                .show_ui(ui, |ui| {
+                                    for folder in folders {
+                                        if ui
+                                            .selectable_label(
+                                                draft_folder.trim() == folder.as_str(),
+                                                folder.as_str(),
+                                            )
+                                            .clicked()
+                                        {
+                                            draft_folder = folder.clone();
+                                        }
+                                    }
+                                });
+                        }
+
+                        if ui
+                            .add_enabled(!draft_folder.trim().is_empty(), Button::new("Mover"))
+                            .clicked()
+                        {
+                            commit = true;
+                        }
+                        if ui.button("Cancelar").clicked() {
+                            cancel = true;
+                        }
+                    });
+                    ui.label(RichText::new(&url).small().weak());
+
+                    if commit {
+                        let trimmed = draft_folder.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            actions.push(BookmarkAction::MoveToFolder {
+                                url,
+                                folder: trimmed,
+                            });
+                        }
+                    } else if !cancel {
+                        self.moving_folder = Some((url, draft_folder));
+                    }
+                }
+                return;
+            }
+
             let full_title = item.display_title();
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
+            let (left_action, right_action) = Sides::new().shrink_left().truncate().show(
+                ui,
+                |ui| {
+                    let mut action = None;
+                    ui.vertical(|ui| {
                         let title_btn = ui
                             .add(
                                 Button::new(
                                     RichText::new(truncate_with_ellipsis(&full_title, 48)).strong(),
                                 )
-                                .frame(false),
+                                .frame(false)
+                                .truncate(),
                             )
                             .on_hover_text(&item.url);
 
                         let cmd = ui.input(|i| i.modifiers.command);
                         if title_btn.middle_clicked() || (title_btn.clicked() && cmd) {
-                            actions.push(BookmarkAction::Open {
+                            action = Some(BookmarkAction::Open {
                                 url: item.url.clone(),
                                 in_new_tab: true,
                             });
                         } else if title_btn.clicked() {
-                            actions.push(BookmarkAction::Open {
+                            action = Some(BookmarkAction::Open {
                                 url: item.url.clone(),
                                 in_new_tab: false,
                             });
                         }
 
-                        if !item.folder.trim().is_empty() {
-                            status_badge(ui, item.folder.trim(), BadgeTone::Accent);
-                        }
+                        ui.horizontal(|ui| {
+                            if !item.folder.trim().is_empty() {
+                                status_badge(ui, item.folder.trim(), BadgeTone::Accent);
+                            }
+                            ui.add(
+                                Label::new(
+                                    RichText::new(truncate_with_ellipsis(&item.url, 64))
+                                        .small()
+                                        .weak(),
+                                )
+                                .truncate(),
+                            );
+                        });
                     });
-
-                    ui.add(
-                        Label::new(
-                            RichText::new(truncate_with_ellipsis(&item.url, 64))
-                                .small()
-                                .weak(),
-                        )
-                        .truncate(),
-                    );
-                });
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    action
+                },
+                |ui| {
+                    let mut action = None;
                     let remove_btn = ui
                         .small_button("Remover")
                         .on_hover_text("Remover este favorito");
                     if remove_btn.clicked() {
-                        actions.push(BookmarkAction::Remove {
+                        action = Some(BookmarkAction::Remove {
                             url: item.url.clone(),
                         });
                     }
 
                     if ui.small_button("Renomear").clicked() {
                         self.editing = Some((item.url.clone(), full_title.clone()));
+                        self.moving_folder = None;
                         self.edit_focus_requested = true;
+                    }
+
+                    if ui
+                        .small_button("Pasta")
+                        .on_hover_text("Mover para outra pasta")
+                        .clicked()
+                    {
+                        self.moving_folder = Some((item.url.clone(), item.folder.clone()));
+                        self.editing = None;
+                        self.move_focus_requested = true;
                     }
 
                     if ui
@@ -630,13 +730,20 @@ impl BookmarksManagerWindow {
                         .on_hover_text("Abrir em nova aba")
                         .clicked()
                     {
-                        actions.push(BookmarkAction::Open {
+                        action = Some(BookmarkAction::Open {
                             url: item.url.clone(),
                             in_new_tab: true,
                         });
                     }
-                });
-            });
+                    action
+                },
+            );
+            if let Some(action) = left_action {
+                actions.push(action);
+            }
+            if let Some(action) = right_action {
+                actions.push(action);
+            }
         });
     }
 }

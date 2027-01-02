@@ -96,13 +96,24 @@ impl From<OmniboxAction> for PanelAction {
     }
 }
 
+/// Returns `true` when `pos` lies over any floating `egui` chrome layer (`Window`, `Area`,
+/// `Popup`, `ComboBox`, or context menu) above `Order::Background`.
+///
+/// Excluding `Order::Background` avoids `egui 0.38`'s `root_ui_available_rect` background-layer
+/// hit-test bug when deciding whether pointer/scroll events belong to floating chrome or to the
+/// underlying `WebView`.
+#[allow(dead_code)]
+pub fn is_pointer_over_floating_chrome(ctx: &egui::Context, pos: egui::Pos2) -> bool {
+    ctx.layer_id_at(pos)
+        .is_some_and(|layer| layer.order != egui::Order::Background)
+}
+
 /// Visual tone for compact status pills and badges, automatically adapted to light/dark themes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BadgeTone {
     Neutral,
     Accent,
     Success,
-    Warning,
     Danger,
 }
 
@@ -171,15 +182,6 @@ pub(crate) fn status_badge(ui: &mut Ui, text: &str, tone: BadgeTone) {
             };
             (color, bg)
         },
-        BadgeTone::Warning => {
-            let color = warning_color(visuals);
-            let bg = if visuals.dark_mode {
-                Color32::from_rgba_unmultiplied(245, 158, 11, 48)
-            } else {
-                Color32::from_rgba_unmultiplied(217, 119, 6, 28)
-            };
-            (color, bg)
-        },
         BadgeTone::Danger => {
             let color = danger_color(visuals);
             let bg = if visuals.dark_mode {
@@ -197,7 +199,9 @@ pub(crate) fn status_badge(ui: &mut Ui, text: &str, tone: BadgeTone) {
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(RichText::new(text).small().strong().color(fg)).selectable(false),
+                egui::Label::new(RichText::new(text).small().strong().color(fg))
+                    .selectable(false)
+                    .extend(),
             );
         });
 }
@@ -224,13 +228,22 @@ pub(crate) fn toggle_switch(ui: &mut Ui, on: &mut bool, accessible_label: &str) 
         let radius = 0.5 * track_rect.height();
         let corner = CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
 
+        let dark_mode = ui.visuals().dark_mode;
+        // Ensure WCAG 1.4.11 (>= 3.0:1) non-text contrast in both light and dark themes:
+        // light OFF uses gray(144) (~3.14:1 on #FDFDFD card, ~3.19:1 under white thumb);
+        // dark OFF uses a visible stroke on the inactive track; dark ON pairs #60A5FA with
+        // a slate-900 (#0F172A) thumb (7.02:1, matching `download_toolbar_badge`).
         let track_fill = if *on {
             accent_color(ui.visuals())
-        } else {
+        } else if dark_mode {
             ui.visuals().widgets.inactive.bg_fill
+        } else {
+            Color32::from_gray(144)
         };
         let track_stroke = if response.hovered() || response.has_focus() {
             visuals.bg_stroke
+        } else if !*on && dark_mode {
+            Stroke::new(1.0, Color32::from_gray(118))
         } else {
             Stroke::NONE
         };
@@ -248,8 +261,12 @@ pub(crate) fn toggle_switch(ui: &mut Ui, on: &mut bool, accessible_label: &str) 
             how_on,
         );
         let center = Pos2::new(circle_x, track_rect.center().y);
-        let thumb_color = if ui.visuals().dark_mode {
-            Color32::from_rgb(245, 247, 250)
+        let thumb_color = if dark_mode {
+            if *on {
+                Color32::from_rgb(15, 23, 42)
+            } else {
+                Color32::from_rgb(245, 247, 250)
+            }
         } else {
             Color32::WHITE
         };

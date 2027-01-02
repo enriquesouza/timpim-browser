@@ -5,16 +5,16 @@
 //! Pure-Rust `egui` Settings window (`about:settings` / `Cmd+,`).
 
 use egui::{
-    Align, Button, ComboBox, Context, Id, Key, Layout, RichText, ScrollArea, Slider, TextEdit, Ui,
-    Vec2, Window,
+    Button, ComboBox, Context, Id, Key, RichText, ScrollArea, Sides, Slider, TextEdit, Ui, Vec2,
+    Window,
 };
 
 use super::{BadgeTone, danger_color, section_frame, status_badge, toggle_switch};
 
 /// Minimum allowed default page zoom percentage in Settings.
-pub const MIN_DEFAULT_ZOOM_PERCENT: u16 = 50;
+pub const MIN_DEFAULT_ZOOM_PERCENT: u16 = 25;
 /// Maximum allowed default page zoom percentage in Settings.
-pub const MAX_DEFAULT_ZOOM_PERCENT: u16 = 200;
+pub const MAX_DEFAULT_ZOOM_PERCENT: u16 = 300;
 /// Increment used by the `-` / `+` zoom stepper buttons.
 pub const ZOOM_STEP_PERCENT: u16 = 10;
 
@@ -141,7 +141,7 @@ impl Default for SettingsViewModel {
     fn default() -> Self {
         Self {
             is_default_browser: false,
-            search_engine: SearchEngineChoice::Google,
+            search_engine: SearchEngineChoice::DuckDuckGo,
             startup_behavior: StartupBehaviorChoice::RestoreSession,
             home_page: "about:blank".to_owned(),
             show_bookmarks_bar: true,
@@ -275,28 +275,30 @@ impl SettingsPanel {
     ) {
         // Default Browser card
         section_frame(ui).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Navegador padrão").strong());
-                    ui.label(
-                        RichText::new(if view.is_default_browser {
-                            "O timpim já está definido como o navegador padrão do sistema."
-                        } else {
-                            "Abra links do sistema automaticamente no timpim."
-                        })
-                        .small()
-                        .weak(),
-                    );
-                });
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Navegador padrão").strong());
+                        ui.label(
+                            RichText::new(if view.is_default_browser {
+                                "O timpim já está definido como o navegador padrão do sistema."
+                            } else {
+                                "Abra links do sistema automaticamente no timpim."
+                            })
+                            .small()
+                            .weak(),
+                        );
+                    });
+                },
+                |ui| {
                     if view.is_default_browser {
                         status_badge(ui, "Padrão ativo", BadgeTone::Success);
                     } else if ui.button("Definir timpim como navegador padrão").clicked() {
                         actions.push(SettingsAction::SetAsDefaultBrowser);
                     }
-                });
-            });
+                },
+            );
         });
 
         ui.add_space(8.0);
@@ -543,23 +545,26 @@ impl SettingsPanel {
             ui.separator();
             ui.add_space(8.0);
 
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Cofre de senhas").strong());
-                    ui.label(
-                        RichText::new(
-                            "Gerencie credenciais salvas no cofre criptografado (about:passwords).",
-                        )
-                        .small()
-                        .weak(),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Cofre de senhas").strong());
+                        ui.label(
+                            RichText::new(
+                                "Gerencie credenciais salvas no cofre criptografado (about:passwords).",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                    });
+                },
+                |ui| {
                     if ui.button("Abrir about:passwords").clicked() {
                         actions.push(SettingsAction::OpenPasswords);
                     }
-                });
-            });
+                },
+            );
         });
     }
 
@@ -617,17 +622,19 @@ impl SettingsPanel {
         actions: &mut Vec<SettingsAction>,
     ) {
         section_frame(ui).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("timpim").strong());
-                    ui.label(
-                        RichText::new(format!("Versão atual: {}", view.current_version))
-                            .small()
-                            .weak(),
-                    );
-                });
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("timpim").strong());
+                        ui.label(
+                            RichText::new(format!("Versão atual: {}", view.current_version))
+                                .small()
+                                .weak(),
+                        );
+                    });
+                },
+                |ui| {
                     let checking = matches!(view.update_status, UpdateStateView::Checking);
                     if ui
                         .add_enabled(!checking, Button::new("Verificar atualizações"))
@@ -635,8 +642,8 @@ impl SettingsPanel {
                     {
                         actions.push(SettingsAction::CheckForUpdates);
                     }
-                });
-            });
+                },
+            );
 
             ui.add_space(8.0);
             ui.separator();
@@ -709,17 +716,20 @@ impl SettingsPanel {
 
 fn setting_toggle_row(ui: &mut Ui, title: &str, subtitle: &str, value: &mut bool) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title).strong());
-            ui.label(RichText::new(subtitle).small().weak());
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    Sides::new().shrink_left().wrap().show(
+        ui,
+        |ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).strong());
+                ui.label(RichText::new(subtitle).small().weak());
+            });
+        },
+        |ui| {
             if toggle_switch(ui, value, title).changed() {
                 changed = true;
             }
-        });
-    });
+        },
+    );
     changed
 }
 
@@ -741,12 +751,21 @@ mod tests {
 
     #[test]
     fn zoom_clamping_and_stepping() {
-        assert_eq!(clamp_zoom_percent(10), 50);
+        assert_eq!(clamp_zoom_percent(10), 25);
+        assert_eq!(clamp_zoom_percent(25), 25);
         assert_eq!(clamp_zoom_percent(100), 100);
-        assert_eq!(clamp_zoom_percent(400), 200);
+        assert_eq!(clamp_zoom_percent(300), 300);
+        assert_eq!(clamp_zoom_percent(400), 300);
         assert_eq!(step_zoom_percent(100, 10), 110);
-        assert_eq!(step_zoom_percent(50, -10), 50);
-        assert_eq!(step_zoom_percent(200, 10), 200);
+        assert_eq!(step_zoom_percent(25, -10), 25);
+        assert_eq!(step_zoom_percent(300, 10), 300);
+    }
+
+    #[test]
+    fn settings_view_model_defaults_match_browser_settings() {
+        let view = SettingsViewModel::default();
+        assert_eq!(view.search_engine, SearchEngineChoice::DuckDuckGo);
+        assert_eq!(view.default_zoom_percent, 100);
     }
 
     #[test]

@@ -7,8 +7,8 @@
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
-    Align, Align2, Area, Button, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Modifiers,
-    Order, Pos2, Rect, RichText, Role, TextEdit, Vec2, WidgetInfo,
+    Align, Align2, Area, Button, Context, CornerRadius, EventFilter, Frame, Id, Key, Layout,
+    Margin, Modifiers, Order, Popup, Pos2, Rect, RichText, Role, TextEdit, Vec2, WidgetInfo,
 };
 
 use super::danger_color;
@@ -83,23 +83,38 @@ impl FindBar {
         let input_id = Id::unique("find_bar_input");
         let had_focus = ctx.memory(|memory| memory.has_focus(input_id));
 
-        // Escape always closes the find bar immediately.
-        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+        // Gate Escape so FindBar never steals Esc from active modals (`dialog.rs`), popups,
+        // combo boxes, context menus, or other focused widgets (e.g. Omnibox / rename dialogs).
+        let no_modal_or_popup =
+            ctx.memory(|memory| memory.top_modal_layer().is_none()) && !Popup::is_any_open(ctx);
+        let can_handle_escape =
+            no_modal_or_popup && (had_focus || ctx.memory(|memory| memory.focused().is_none()));
+        if can_handle_escape
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
             self.close();
             actions.push(FindAction::Close);
             return actions;
         }
 
-        // Intercept Shift+Enter before Enter while the search input is focused so pressing
-        // Enter repeatedly keeps keyboard focus inside the find bar.
+        // Intercept Shift+Enter and Enter whenever the search input is focused so pressing
+        // Enter keeps keyboard focus inside the find bar (even when the query is empty),
+        // emitting FindNext/FindPrevious only when the query is non-empty.
         let mut keyboard_nav = None;
-        if had_focus && !self.query.is_empty() {
+        let mut enter_consumed = false;
+        if had_focus {
             let shift_enter =
                 ctx.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::Enter));
             if shift_enter {
-                keyboard_nav = Some(FindAction::FindPrevious);
+                enter_consumed = true;
+                if !self.query.is_empty() {
+                    keyboard_nav = Some(FindAction::FindPrevious);
+                }
             } else if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
-                keyboard_nav = Some(FindAction::FindNext);
+                enter_consumed = true;
+                if !self.query.is_empty() {
+                    keyboard_nav = Some(FindAction::FindNext);
+                }
             }
         }
 
@@ -119,12 +134,24 @@ impl FindBar {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
 
+                        let find_event_filter = EventFilter {
+                            escape: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            ..Default::default()
+                        };
                         let text_resp = ui.add(
                             TextEdit::singleline(&mut self.query)
                                 .id(input_id)
+                                .event_filter(find_event_filter)
                                 .desired_width(196.0)
                                 .hint_text("Buscar na página..."),
                         );
+                        if text_resp.has_focus() {
+                            ui.ctx().memory_mut(|memory| {
+                                memory.set_focus_lock_filter(text_resp.id, find_event_filter);
+                            });
+                        }
 
                         if self.focus_requested {
                             text_resp.request_focus();
@@ -153,16 +180,20 @@ impl FindBar {
                         if let Some(nav_action) = keyboard_nav.take() {
                             actions.push(nav_action);
                             text_resp.request_focus();
-                        } else if text_resp.lost_focus() && !self.query.is_empty() {
+                        } else if enter_consumed {
+                            text_resp.request_focus();
+                        } else if text_resp.lost_focus() {
                             let (enter, shift) = ui.input(|input| {
                                 (input.key_pressed(Key::Enter), input.modifiers.shift)
                             });
                             if enter {
-                                actions.push(if shift {
-                                    FindAction::FindPrevious
-                                } else {
-                                    FindAction::FindNext
-                                });
+                                if !self.query.is_empty() {
+                                    actions.push(if shift {
+                                        FindAction::FindPrevious
+                                    } else {
+                                        FindAction::FindNext
+                                    });
+                                }
                                 text_resp.request_focus();
                             }
                         }

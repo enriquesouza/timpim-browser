@@ -7,8 +7,8 @@
 use std::path::PathBuf;
 
 use egui::{
-    Align, Button, Color32, Context, CornerRadius, Id, Layout, ProgressBar, Response, RichText,
-    Role, ScrollArea, TextEdit, Ui, Vec2, WidgetInfo, Window,
+    Button, Color32, Context, CornerRadius, Id, Label, ProgressBar, Response, RichText, Role,
+    ScrollArea, Sides, TextEdit, Ui, Vec2, WidgetInfo, Window,
 };
 
 use super::{
@@ -184,17 +184,24 @@ impl DownloadsPanel {
             .min_size(Vec2::new(420.0, 280.0))
             .show(ctx, |ui| {
                 // Header bar: search + summary + Clear finished
-                ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.search_query)
-                            .desired_width(220.0)
-                            .hint_text("Filtrar downloads..."),
-                    );
-                    if !self.search_query.is_empty() && ui.small_button("×").clicked() {
-                        self.search_query.clear();
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        let clear_reserve = if self.search_query.is_empty() {
+                            0.0
+                        } else {
+                            24.0
+                        };
+                        ui.add(
+                            TextEdit::singleline(&mut self.search_query)
+                                .desired_width((ui.available_width() - clear_reserve).max(140.0))
+                                .hint_text("Filtrar downloads..."),
+                        );
+                        if !self.search_query.is_empty() && ui.small_button("×").clicked() {
+                            self.search_query.clear();
+                        }
+                    },
+                    |ui| {
                         if ui
                             .add_enabled(finished_count > 0, Button::new("Limpar concluídos"))
                             .clicked()
@@ -208,8 +215,8 @@ impl DownloadsPanel {
                                 BadgeTone::Accent,
                             );
                         }
-                    });
-                });
+                    },
+                );
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -279,13 +286,17 @@ fn render_download_card(ui: &mut Ui, entry: &DownloadEntry, actions: &mut Vec<Do
 
     section_frame(ui).show(ui, |ui| {
         // Row 1: filename + status badge
-        ui.horizontal(|ui| {
-            let name = if entry.filename.trim().is_empty() {
-                "download"
-            } else {
-                entry.filename.trim()
-            };
-            ui.label(RichText::new(truncate_with_ellipsis(name, 48)).strong())
+        Sides::new().shrink_left().truncate().show(
+            ui,
+            |ui| {
+                let name = if entry.filename.trim().is_empty() {
+                    "download"
+                } else {
+                    entry.filename.trim()
+                };
+                ui.add(
+                    Label::new(RichText::new(truncate_with_ellipsis(name, 48)).strong()).truncate(),
+                )
                 .on_hover_ui(|ui| {
                     ui.label(name);
                     ui.label(
@@ -295,11 +306,11 @@ fn render_download_card(ui: &mut Ui, entry: &DownloadEntry, actions: &mut Vec<Do
                     );
                     ui.label(RichText::new(&entry.url).small().weak());
                 });
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            },
+            |ui| {
                 status_badge(ui, entry.status.badge_label(), entry.status.badge_tone());
-            });
-        });
+            },
+        );
 
         ui.add_space(4.0);
 
@@ -359,39 +370,43 @@ fn render_download_card(ui: &mut Ui, entry: &DownloadEntry, actions: &mut Vec<Do
         ui.add_space(6.0);
 
         // Row 3: contextual actions
-        ui.horizontal(|ui| {
-            match &entry.status {
-                DownloadStatus::InProgress => {
-                    if ui.small_button("Cancelar").clicked() {
-                        actions.push(DownloadAction::Cancel { id: entry.id });
-                    }
-                },
-                DownloadStatus::Completed => {
-                    if ui.small_button("Abrir").clicked() {
-                        actions.push(DownloadAction::OpenFile {
-                            id: entry.id,
-                            path: entry.save_path.clone(),
-                        });
-                    }
-                    if ui.small_button(reveal_label).clicked() {
-                        actions.push(DownloadAction::RevealInFinder {
-                            id: entry.id,
-                            path: entry.save_path.clone(),
-                        });
-                    }
-                },
-                DownloadStatus::Failed(_) | DownloadStatus::Cancelled => {
-                    if ui.small_button("Tentar novamente").clicked() {
-                        actions.push(DownloadAction::Retry {
-                            id: entry.id,
-                            url: entry.url.clone(),
-                        });
-                    }
-                },
-            }
-
-            if !entry.status.is_active() {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let (left_action, right_action) = Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                let mut action = None;
+                match &entry.status {
+                    DownloadStatus::InProgress => {
+                        if ui.small_button("Cancelar").clicked() {
+                            action = Some(DownloadAction::Cancel { id: entry.id });
+                        }
+                    },
+                    DownloadStatus::Completed => {
+                        if ui.small_button("Abrir").clicked() {
+                            action = Some(DownloadAction::OpenFile {
+                                id: entry.id,
+                                path: entry.save_path.clone(),
+                            });
+                        }
+                        if ui.small_button(reveal_label).clicked() {
+                            action = Some(DownloadAction::RevealInFinder {
+                                id: entry.id,
+                                path: entry.save_path.clone(),
+                            });
+                        }
+                    },
+                    DownloadStatus::Failed(_) | DownloadStatus::Cancelled => {
+                        if ui.small_button("Tentar novamente").clicked() {
+                            action = Some(DownloadAction::Retry {
+                                id: entry.id,
+                                url: entry.url.clone(),
+                            });
+                        }
+                    },
+                }
+                action
+            },
+            |ui| {
+                if !entry.status.is_active() {
                     let rm = ui
                         .add(
                             Button::new("×")
@@ -400,11 +415,18 @@ fn render_download_card(ui: &mut Ui, entry: &DownloadEntry, actions: &mut Vec<Do
                         )
                         .on_hover_text("Remover da lista");
                     if rm.clicked() {
-                        actions.push(DownloadAction::Remove { id: entry.id });
+                        return Some(DownloadAction::Remove { id: entry.id });
                     }
-                });
-            }
-        });
+                }
+                None
+            },
+        );
+        if let Some(action) = left_action {
+            actions.push(action);
+        }
+        if let Some(action) = right_action {
+            actions.push(action);
+        }
     });
 }
 

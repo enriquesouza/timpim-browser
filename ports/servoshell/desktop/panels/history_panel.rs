@@ -5,7 +5,7 @@
 //! Pure-Rust `egui` Browsing History panel (`about:history`).
 
 use egui::{
-    Align, Button, ComboBox, Context, Id, Layout, RichText, Role, ScrollArea, TextEdit, Ui, Vec2,
+    Button, ComboBox, Context, Id, Label, RichText, Role, ScrollArea, Sides, TextEdit, Ui, Vec2,
     WidgetInfo, Window,
 };
 
@@ -166,19 +166,27 @@ impl HistoryPanel {
             .min_size(Vec2::new(440.0, 320.0))
             .show(ctx, |ui| {
                 // Search bar + count
-                ui.horizontal(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut self.search_query)
-                            .desired_width((ui.available_width() - 140.0).max(180.0))
-                            .hint_text("Buscar no histórico por título ou domínio..."),
-                    );
-                    if !self.search_query.is_empty() && ui.small_button("×").clicked() {
-                        self.search_query.clear();
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                Sides::new().shrink_left().show(
+                    ui,
+                    |ui| {
+                        let clear_reserve = if self.search_query.is_empty() {
+                            0.0
+                        } else {
+                            24.0
+                        };
+                        ui.add(
+                            TextEdit::singleline(&mut self.search_query)
+                                .desired_width((ui.available_width() - clear_reserve).max(160.0))
+                                .hint_text("Buscar no histórico por título ou domínio..."),
+                        );
+                        if !self.search_query.is_empty() && ui.small_button("×").clicked() {
+                            self.search_query.clear();
+                        }
+                    },
+                    |ui| {
                         status_badge(ui, &format!("{} itens", entries.len()), BadgeTone::Neutral);
-                    });
-                });
+                    },
+                );
 
                 ui.add_space(6.0);
 
@@ -306,50 +314,62 @@ fn render_history_section(
     for (index, item) in items.iter().enumerate() {
         ui.push_id((group as u8, index, &item.url), |ui| {
             section_frame(ui).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let full_title = item.display_title();
-                    let domain = extract_domain(&item.url);
+                let full_title = item.display_title();
+                let domain = extract_domain(&item.url);
 
-                    ui.vertical(|ui| {
-                        let title_btn = ui
-                            .add(
-                                Button::new(
-                                    RichText::new(truncate_with_ellipsis(&full_title, 54)).strong(),
+                let (left_action, right_action) = Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| {
+                        let mut action = None;
+                        ui.vertical(|ui| {
+                            let title_btn = ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(truncate_with_ellipsis(&full_title, 54))
+                                            .strong(),
+                                    )
+                                    .frame(false)
+                                    .truncate(),
                                 )
-                                .frame(false),
-                            )
-                            .on_hover_text(&item.url);
+                                .on_hover_text(&item.url);
 
-                        let cmd = ui.input(|i| i.modifiers.command);
-                        if title_btn.middle_clicked() || (title_btn.clicked() && cmd) {
-                            actions.push(HistoryAction::Open {
-                                url: item.url.clone(),
-                                in_new_tab: true,
-                            });
-                        } else if title_btn.clicked() {
-                            actions.push(HistoryAction::Open {
-                                url: item.url.clone(),
-                                in_new_tab: false,
-                            });
-                        }
+                            let cmd = ui.input(|i| i.modifiers.command);
+                            if title_btn.middle_clicked() || (title_btn.clicked() && cmd) {
+                                action = Some(HistoryAction::Open {
+                                    url: item.url.clone(),
+                                    in_new_tab: true,
+                                });
+                            } else if title_btn.clicked() {
+                                action = Some(HistoryAction::Open {
+                                    url: item.url.clone(),
+                                    in_new_tab: false,
+                                });
+                            }
 
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(truncate_with_ellipsis(&domain, 42))
-                                    .small()
-                                    .weak(),
-                            );
-                            ui.label(RichText::new("·").small().weak());
-                            let visits_label = if item.visit_count == 1 {
-                                "1 visita".to_owned()
-                            } else {
-                                format!("{} visitas", item.visit_count)
-                            };
-                            ui.label(RichText::new(visits_label).small().weak());
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(truncate_with_ellipsis(&domain, 42))
+                                            .small()
+                                            .weak(),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(Label::new(RichText::new("·").small().weak()).extend());
+                                let visits_label = if item.visit_count == 1 {
+                                    "1 visita".to_owned()
+                                } else {
+                                    format!("{} visitas", item.visit_count)
+                                };
+                                ui.add(
+                                    Label::new(RichText::new(visits_label).small().weak()).extend(),
+                                );
+                            });
                         });
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        action
+                    },
+                    |ui| {
+                        let mut action = None;
                         let delete_btn = ui
                             .add(
                                 Button::new("×")
@@ -363,7 +383,7 @@ fn render_history_section(
                             info
                         });
                         if delete_btn.clicked() {
-                            actions.push(HistoryAction::DeleteUrl {
+                            action = Some(HistoryAction::DeleteUrl {
                                 url: item.url.clone(),
                             });
                         }
@@ -372,8 +392,15 @@ fn render_history_section(
                         if !time_label.is_empty() {
                             ui.label(RichText::new(time_label).small().weak());
                         }
-                    });
-                });
+                        action
+                    },
+                );
+                if let Some(action) = left_action {
+                    actions.push(action);
+                }
+                if let Some(action) = right_action {
+                    actions.push(action);
+                }
             });
         });
         ui.add_space(4.0);

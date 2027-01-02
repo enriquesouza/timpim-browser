@@ -89,14 +89,27 @@ impl OmniboxDropdown {
     /// `Enter` (when a suggestion is highlighted). Calling this before rendering the location
     /// `TextEdit` prevents arrow keys from moving the text cursor and suppresses duplicate
     /// navigation on `Enter`.
+    ///
+    /// Callers should also set `EventFilter { escape: true, .. }` on the location `TextEdit`
+    /// while the dropdown is open, although `Escape` is handled whenever `self.open` even if
+    /// `egui`'s `Memory::begin_pass` already cleared `TextEdit` focus.
     pub fn handle_keyboard(
         &mut self,
         ctx: &Context,
         location_has_focus: bool,
         suggestions: &[OmniboxSuggestionItem],
     ) -> Option<OmniboxAction> {
+        if !self.open {
+            return None;
+        }
+
+        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.dismiss();
+            return Some(OmniboxAction::Dismiss);
+        }
+
         let count = suggestions.len().min(MAX_OMNIBOX_SUGGESTIONS);
-        if !self.open || !location_has_focus || count == 0 {
+        if !location_has_focus || count == 0 {
             return None;
         }
 
@@ -105,11 +118,6 @@ impl OmniboxDropdown {
             && idx >= count
         {
             self.selected_index = Some(count - 1);
-        }
-
-        if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.dismiss();
-            return Some(OmniboxAction::Dismiss);
         }
 
         if ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown)) {
@@ -155,17 +163,25 @@ impl OmniboxDropdown {
         suggestions: &[OmniboxSuggestionItem],
     ) -> Vec<OmniboxAction> {
         let mut actions = Vec::new();
-        let visible = &suggestions[..suggestions.len().min(MAX_OMNIBOX_SUGGESTIONS)];
-
-        if !self.open || visible.is_empty() {
+        if !self.open {
             return actions;
         }
+
+        let visible = &suggestions[..suggestions.len().min(MAX_OMNIBOX_SUGGESTIONS)];
 
         if let Some(action) = self.handle_keyboard(ctx, location_has_focus, visible) {
             actions.push(action);
             if !self.open {
                 return actions;
             }
+        }
+
+        if visible.is_empty() {
+            if !location_has_focus {
+                self.dismiss();
+                actions.push(OmniboxAction::Dismiss);
+            }
+            return actions;
         }
 
         let dropdown_width = anchor_rect.width().max(280.0);
@@ -201,18 +217,36 @@ impl OmniboxDropdown {
             })
             .response;
 
-        // Dismiss on click outside both the address bar and the dropdown popup.
+        // Dismiss on click outside both the address bar and the dropdown popup, or when the
+        // address bar no longer has focus and the pointer is neither hovering nor pressing inside
+        // the dropdown (so clicking a suggestion row completes before dismissal, while Tab / raw
+        // Enter / focus loss closes the popup cleanly).
         if self.open && actions.is_empty() {
-            let clicked_outside = ctx.input(|input| {
-                if !input.pointer.any_pressed() {
+            let should_dismiss = ctx.input(|input| {
+                let clicked_outside = input.pointer.any_pressed()
+                    && input.pointer.interact_pos().is_some_and(|pos| {
+                        !anchor_rect.contains(pos) && !area_response.rect.contains(pos)
+                    });
+                if clicked_outside {
+                    return true;
+                }
+                if location_has_focus {
                     return false;
                 }
-                match input.pointer.interact_pos() {
-                    Some(pos) => !anchor_rect.contains(pos) && !area_response.rect.contains(pos),
-                    None => false,
-                }
+                let pointer_over_dropdown = input
+                    .pointer
+                    .hover_pos()
+                    .is_some_and(|pos| area_response.rect.contains(pos));
+                let pointer_pressing_dropdown = (input.pointer.any_down()
+                    || input.pointer.any_pressed())
+                    && input
+                        .pointer
+                        .interact_pos()
+                        .or_else(|| input.pointer.press_origin())
+                        .is_some_and(|pos| area_response.rect.contains(pos));
+                !pointer_over_dropdown && !pointer_pressing_dropdown
             });
-            if clicked_outside {
+            if should_dismiss {
                 self.dismiss();
                 actions.push(OmniboxAction::Dismiss);
             }
@@ -282,16 +316,23 @@ fn render_suggestion_row(
     );
     child_ui.style_mut().interaction.selectable_labels = false;
 
-    let icon_color = match item.kind {
-        SuggestionKind::Bookmark => warning_color(child_ui.visuals()),
-        SuggestionKind::History | SuggestionKind::Search => child_ui.visuals().weak_text_color(),
+    let selected_fg = child_ui.visuals().selection.stroke.color;
+    let icon_color = if is_selected {
+        selected_fg
+    } else {
+        match item.kind {
+            SuggestionKind::Bookmark => warning_color(child_ui.visuals()),
+            SuggestionKind::History | SuggestionKind::Search => {
+                child_ui.visuals().weak_text_color()
+            },
+        }
     };
     child_ui.add(Label::new(RichText::new(item.kind.icon()).color(icon_color)).selectable(false));
     child_ui.add_space(4.0);
 
     let primary_text = truncate_with_ellipsis(primary_label, 46);
     let primary_color = if is_selected {
-        child_ui.visuals().selection.stroke.color
+        selected_fg
     } else {
         child_ui.visuals().strong_text_color()
     };
@@ -310,15 +351,19 @@ fn render_suggestion_row(
         });
 
     if !secondary.is_empty() {
-        child_ui.add(Label::new(RichText::new("—").small().weak()).selectable(false));
-        child_ui.add(
-            Label::new(
-                RichText::new(truncate_with_ellipsis(&secondary, 36))
-                    .small()
-                    .weak(),
-            )
-            .selectable(false),
-        );
+        let dash = if is_selected {
+            RichText::new("—").small().color(selected_fg)
+        } else {
+            RichText::new("—").small().weak()
+        };
+        let secondary_text = truncate_with_ellipsis(&secondary, 36);
+        let secondary_rich = if is_selected {
+            RichText::new(secondary_text).small().color(selected_fg)
+        } else {
+            RichText::new(secondary_text).small().weak()
+        };
+        child_ui.add(Label::new(dash).selectable(false));
+        child_ui.add(Label::new(secondary_rich).selectable(false));
     }
 
     let cmd = ui.input(|input| input.modifiers.command);
