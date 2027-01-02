@@ -326,13 +326,8 @@ impl Utf8CodeUnits {
 impl Utf16CodeUnits {
     /// Returns the length of `string` in UTF-16 code units
     pub fn length_of(_: AssumeUnder4GB, string: &str) -> Self {
-        Self(string.bytes().map(len_utf16_for_utf8_byte).sum())
-
-        // TODO: after upgrading to a Rust version (1.99?) that includes that PR,
-        // replace the above with:
-
-        // // `EncodeUtf16::count` is optimized in https://github.com/rust-lang/rust/pull/159467
-        // Self(string.encode_utf16().count())
+        // `EncodeUtf16::count` is optimized in https://github.com/rust-lang/rust/pull/159467
+        Self(string.encode_utf16().count() as u32)
     }
 
     pub fn length_of_char(char: char) -> Self {

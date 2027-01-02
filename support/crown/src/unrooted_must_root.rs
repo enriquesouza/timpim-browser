@@ -4,9 +4,9 @@
 
 use rustc_hir::{self as hir, intravisit as visit, AmbigArg, ExprKind};
 use rustc_lint::{LateContext, LateLintPass, Lint, LintContext, LintPass, LintStore};
+use rustc_lint_defs::declare_tool_lint;
 use rustc_macros::Diagnostic;
 use rustc_middle::ty::{self, Ty};
-use rustc_session::declare_tool_lint;
 use rustc_span::def_id::{DefId, LocalDefId};
 use rustc_span::symbol::{sym, Symbol};
 use rustc_type_ir::AliasTy;
@@ -76,7 +76,7 @@ fn associated_type_has_attr<'tcx>(
             ty::Adt(did, _substs) => {
                 return cx
                     .tcx
-                    .get_attrs_by_path(did.did(), &[sym.crown, sym.unrooted_must_root_lint, attr])
+                    .tool_attrs(did.did(), &[sym.crown, sym.unrooted_must_root_lint, attr])
                     .next()
                     .is_some();
             },
@@ -92,7 +92,7 @@ fn associated_type_has_attr<'tcx>(
             ) => {
                 return cx
                     .tcx
-                    .get_attrs_by_path(*def_id, &[sym.crown, sym.unrooted_must_root_lint, attr])
+                    .tool_attrs(*def_id, &[sym.crown, sym.unrooted_must_root_lint, attr])
                     .next()
                     .is_some();
             },
@@ -156,7 +156,7 @@ fn is_unrooted_ty<'tcx>(
         };
         let has_attr = |did, name| {
             cx.tcx
-                .get_attrs_by_path(did, &[sym.crown, sym.unrooted_must_root_lint, name])
+                .tool_attrs(did, &[sym.crown, sym.unrooted_must_root_lint, name])
                 .next()
                 .is_some()
         };
@@ -289,7 +289,7 @@ impl<'tcx> LateLintPass<'tcx> for UnrootedPass {
         let sym = &self.symbols;
         let has_attr = |symbol| {
             cx.tcx
-                .get_attrs_by_path(
+                .tool_attrs(
                     item.hir_id().expect_owner().to_def_id(),
                     &[sym.crown, sym.unrooted_must_root_lint, symbol],
                 )
@@ -321,7 +321,7 @@ impl<'tcx> LateLintPass<'tcx> for UnrootedPass {
         let sym = &self.symbols;
         if !cx
             .tcx
-            .get_attrs_by_path(
+            .tool_attrs(
                 parent_item.hir_id().expect_owner().to_def_id(),
                 &[sym.crown, sym.unrooted_must_root_lint, sym.must_root],
             )
@@ -360,7 +360,7 @@ impl<'tcx> LateLintPass<'tcx> for UnrootedPass {
         let sym = &self.symbols;
         let has_attr = |did, name| {
             cx.tcx
-                .get_attrs_by_path(did, &[sym.crown, sym.unrooted_must_root_lint, name])
+                .tool_attrs(did, &[sym.crown, sym.unrooted_must_root_lint, name])
                 .next()
                 .is_some()
         };

@@ -496,10 +496,14 @@ opt-level = "s"
 inherits = "production"
 strip = true
 
+[profile.release.build-override]
+opt-level = 2
+
 [profile.profiling]
 inherits = "release"
 debug-assertions = false
-debug = true
+debug = "line-tables-only"
+split-debuginfo = "packed"
 lto = "thin"
 codegen-units = 1
 
@@ -516,6 +520,9 @@ debug-assertions = false
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[profile.timpim.build-override]
+opt-level = 2
 
 [patch.crates-io]
 # If you need to temporarily test Servo with a local fork of some upstream

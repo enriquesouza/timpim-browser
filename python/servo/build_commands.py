@@ -136,6 +136,13 @@ class MachCommands(CommandBase):
                 )
             env["RUSTC_WORKSPACE_WRAPPER"] = str(coverage_workspace_wrapper)
 
+        if self.pgo_generate:
+            print(f"Building with LLVM PGO instrumentation (profiles -> {self.pgo_generate})...")
+            self.configure_pgo_env(env, kwargs, target_triple)
+        elif self.pgo_use:
+            print(f"Building with LLVM PGO profile data ({self.pgo_use})...")
+            self.configure_pgo_env(env, kwargs, target_triple)
+
         if sanitizer.is_some():
             self.build_sanitizer_env(env, opts, kwargs, target_triple, sanitizer)
         build_start = time()
@@ -258,8 +265,8 @@ class MachCommands(CommandBase):
         # We need to always set the target triple, even when building for host.
         kwargs["target_override"] = target_triple
         # When sanitizers are used we also want framepointers to help with backtraces.
-        if "force-frame-pointers" not in env["RUSTFLAGS"]:
-            env["RUSTFLAGS"] += " -C force-frame-pointers=yes"
+        if "force-frame-pointers" not in env.get("RUSTFLAGS", ""):
+            self.append_rustflags(env, ["-C", "force-frame-pointers=yes"])
 
         # Note: We want to use the same clang/LLVM version as rustc.
         rustc_llvm_version = get_rustc_llvm_version()
@@ -294,7 +301,6 @@ class MachCommands(CommandBase):
         cxxflags_target_var = f"CXXFLAGS_{triple}"
         env.setdefault(cflags_target_var, "")
         env.setdefault(cxxflags_target_var, "")
-        env.setdefault("RUSTFLAGS", "")
 
         if sanitizer.is_asan():
             if target_triple not in SUPPORTED_ASAN_TARGETS:
@@ -305,7 +311,7 @@ class MachCommands(CommandBase):
                 sys.exit(1)
 
             # Enable asan
-            env["RUSTFLAGS"] += " -Zsanitizer=address"
+            self.append_rustflags(env, ["-Zsanitizer=address"])
             env[cflags_target_var] += " -fsanitize=address"
             env[cxxflags_target_var] += " -fsanitize=address"
 
@@ -316,7 +322,7 @@ class MachCommands(CommandBase):
                     "See https://doc.rust-lang.org/beta/unstable-book/compiler-flags/sanitizer.html",
                 )
                 sys.exit(1)
-            env["RUSTFLAGS"] += " -Zsanitizer=thread"
+            self.append_rustflags(env, ["-Zsanitizer=thread"])
             env[cflags_target_var] += " -fsanitize=thread"
             env[cxxflags_target_var] += " -fsanitize=thread"
 

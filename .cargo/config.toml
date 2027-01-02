@@ -47,6 +47,11 @@ SERVO_STYLE_THREAD_STACK_SIZE_KB = "8192"
 # Note: `tikv-jemalloc-sys` will along ready this variable on the platform specified in the
 # variable name.
 AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
+# Apple Silicon macOS (16 KiB pages = 2^14): tune jemalloc compile-time defaults to bound arena
+# and tcache retention on high-core-count Macs and return dirty pages promptly. Still overridable
+# at runtime via `_RJEM_MALLOC_CONF` (`background_thread` is unsupported on Darwin).
+AARCH64_APPLE_DARWIN_JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0,oversize_threshold:2097152,tcache_max:4096"
+AARCH64_APPLE_DARWIN_JEMALLOC_SYS_WITH_LG_PAGE = "14"
 # mozjs builds with clang by default on Windows, so ensure that Windows builds use clang
 # when building all C++ code.
 CC_x86_64_pc_windows_msvc = "clang-cl.exe"

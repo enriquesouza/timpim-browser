@@ -86,6 +86,10 @@ class BuildType:
         """
         return self.is_release() or self.is_prod() or (self.is_custom() and self.profile == "timpim")
 
+    def is_profiling(self) -> bool:
+        """Whether this build type is the `profiling` Cargo profile."""
+        return self.is_custom() and self.profile == "profiling"
+
     def is_custom(self) -> bool:
         return self.kind == BuildType.Kind.CUSTOM
 
@@ -284,6 +288,9 @@ class CommandBase(object):
         self.use_gstreamer = False
         self.media_stack = "rust"
         self.enable_code_coverage = False
+        self.pgo_generate: Optional[str] = None
+        self.pgo_use: Optional[str] = None
+        self.native_cpu = False
         self.features = []
 
         # Default to native build target. This will later be overriden
@@ -362,7 +369,13 @@ class CommandBase(object):
 
     def get_binary_path(self, build_type: BuildType, sanitizer: SanitizerKind = SanitizerKind.NONE) -> str:
         base_path = util.get_target_dir()
-        if sanitizer.is_some() or self.target.is_cross_build() or self.enable_code_coverage:
+        if (
+            sanitizer.is_some()
+            or self.target.is_cross_build()
+            or self.enable_code_coverage
+            or self.pgo_generate
+            or self.pgo_use
+        ):
             base_path = path.join(base_path, self.target.triple())
         binary_name = self.target.binary_name()
         binary_path = path.join(base_path, build_type.directory_name(), binary_name)
@@ -374,6 +387,102 @@ class CommandBase(object):
 
     def msvc_package_dir(self, package: str) -> str:
         return servo.platform.windows.get_dependency_dir(package)
+
+    def _cargo_config_rustflags(self) -> list[str]:
+        """Return rustflags configured in .cargo/config.toml for the active target, if any.
+
+        Cargo ignores .cargo/config.toml rustflags whenever RUSTFLAGS is set in the
+        environment, so mach merges them before exporting RUSTFLAGS.
+        """
+        config_path = path.join(self.context.topdir, ".cargo", "config.toml")
+        if not path.exists(config_path):
+            return []
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                cargo_config = toml.loads(f.read())
+        except Exception:
+            return []
+
+        target_cfg = cargo_config.get("target", {}).get(self.target.triple(), {})
+        raw_flags = target_cfg.get("rustflags")
+        if raw_flags is None:
+            raw_flags = cargo_config.get("build", {}).get("rustflags")
+        if isinstance(raw_flags, str):
+            return raw_flags.split()
+        if isinstance(raw_flags, list):
+            return [str(flag) for flag in raw_flags]
+        return []
+
+    def append_rustflags(self, env: dict[str, str], extra_flags: list[str]) -> None:
+        """Append rustc flags to env["RUSTFLAGS"] while preserving existing & config flags."""
+        cleaned_extra = [flag.strip() for flag in extra_flags if flag and flag.strip()]
+        if not cleaned_extra:
+            return
+        existing = env.get("RUSTFLAGS", "").split()
+        if not existing:
+            existing = self._cargo_config_rustflags()
+        env["RUSTFLAGS"] = " ".join(existing + cleaned_extra)
+
+    @staticmethod
+    def _append_c_flag(env: dict[str, str], key: str, flag: str, prefix: str) -> None:
+        """Append a C/C++ compiler flag to env[key] unless a flag with `prefix` is already present."""
+        existing = env.get(key, "").split()
+        if not any(tok.startswith(prefix) for tok in existing):
+            existing.append(flag)
+        env[key] = " ".join(existing)
+
+    def _apply_native_cpu_env(self, env: dict[str, str]) -> None:
+        """Enable host-native CPU codegen (-C target-cpu=native, plus -mcpu=native on macOS ARM64)."""
+        if self.target.is_cross_build():
+            return
+        if "target-cpu=" not in env.get("RUSTFLAGS", ""):
+            self.append_rustflags(env, ["-C", "target-cpu=native"])
+        if self.target.triple() == "aarch64-apple-darwin":
+            for base_var in ("CFLAGS", "CXXFLAGS"):
+                target_var = f"{base_var}_aarch64_apple_darwin"
+                if target_var not in env and env.get(base_var, "").strip():
+                    env[target_var] = env[base_var]
+                self._append_c_flag(env, base_var, "-mcpu=native", "-mcpu=")
+                self._append_c_flag(env, target_var, "-mcpu=native", "-mcpu=")
+
+    def configure_pgo_env(
+        self,
+        env: dict[str, str],
+        kwargs: dict[str, Any],
+        target_triple: str,
+        pgo_generate: Optional[str] = None,
+        pgo_use: Optional[str] = None,
+    ) -> None:
+        """Configure host-isolated LLVM PGO flags (--pgo-generate / --pgo-use)."""
+        generate_dir = pgo_generate or self.pgo_generate
+        use_profdata = pgo_use or self.pgo_use
+        if generate_dir and use_profdata:
+            print("Error: `--pgo-generate` and `--pgo-use` are mutually exclusive.", file=sys.stderr)
+            sys.exit(1)
+
+        if generate_dir:
+            pgo_dir = os.path.abspath(generate_dir)
+            # Isolate PGO instrumentation to the target triple so host build-scripts and
+            # proc-macros are not instrumented.
+            kwargs["target_override"] = target_triple
+            if "profile-generate=" not in env.get("RUSTFLAGS", ""):
+                self.append_rustflags(env, ["-C", f"profile-generate={pgo_dir}", "--cfg=llvm_pgo"])
+            env["LLVM_PROFILE_FILE"] = os.path.join(pgo_dir, "timpim-%p-%8m.profraw")
+        elif use_profdata:
+            pgo_data = os.path.abspath(use_profdata)
+            # Isolate PGO profile usage to the target triple so host build-scripts and
+            # proc-macros do not look up target profile data.
+            kwargs["target_override"] = target_triple
+            if "profile-use=" not in env.get("RUSTFLAGS", ""):
+                pgo_use_flags = [
+                    "-C",
+                    f"profile-use={pgo_data}",
+                    "-C",
+                    "llvm-args=-pgo-warn-missing-function",
+                ]
+                if not isinstance(self.target, (AndroidTarget, OpenHarmonyTarget)):
+                    pgo_use_flags.append("--cfg=llvm_pgo")
+                self.append_rustflags(env, pgo_use_flags)
 
     def build_env(self) -> dict[str, str]:
         """Return an extended environment dictionary."""
@@ -398,24 +507,38 @@ class CommandBase(object):
         elif self.config["build"]["incremental"] is not None:
             env["CARGO_INCREMENTAL"] = "0"
 
-        env["RUSTFLAGS"] = env.get("RUSTFLAGS", "")
+        had_parent_rustflags = bool(env.get("RUSTFLAGS", "").strip())
+        rustflags = env.get("RUSTFLAGS", "").split()
 
         if self.config["build"]["rustflags"]:
-            env["RUSTFLAGS"] += " " + self.config["build"]["rustflags"]
+            if not rustflags and not had_parent_rustflags:
+                rustflags = self._cargo_config_rustflags()
+            rustflags.extend(self.config["build"]["rustflags"].split())
 
         if not (self.config["build"]["ccache"] == ""):
             env["CCACHE"] = self.config["build"]["ccache"]
 
         env["CARGO_TARGET_DIR"] = util.get_target_dir()
 
-        # Work around https://github.com/servo/servo/issues/24446
-        # Argument-less str.split normalizes leading, trailing, and double spaces
-        env["RUSTFLAGS"] = " ".join(env["RUSTFLAGS"].split())
-
         # Suppress known false-positives during memory leak sanitizing.
         env["LSAN_OPTIONS"] = f"{env.get('LSAN_OPTIONS', '')}:suppressions={ASAN_LEAK_SUPPRESSION_FILE}"
 
+        # Target handlers (e.g. OpenHarmonyTarget) append directly to env["RUSTFLAGS"].
+        env["RUSTFLAGS"] = " ".join(rustflags)
         self.target.configure_build_environment(env, self.config, self.context.topdir)
+
+        # Work around https://github.com/servo/servo/issues/24446 by normalizing whitespace,
+        # and remove RUSTFLAGS when empty so Cargo still reads .cargo/config.toml rustflags.
+        final_rustflags = env.get("RUSTFLAGS", "").split()
+        if final_rustflags:
+            if not rustflags and not had_parent_rustflags:
+                final_rustflags = self._cargo_config_rustflags() + final_rustflags
+            env["RUSTFLAGS"] = " ".join(final_rustflags)
+        else:
+            env.pop("RUSTFLAGS", None)
+
+        if self.native_cpu or env.get("TIMPIM_HOST_CPU") == "1":
+            self._apply_native_cpu_env(env)
 
         if sys.platform == "win32" and "windows" not in self.target.triple():
             # aws-lc-rs only supports the Ninja Generator when cross-compiling on windows hosts to non-windows.
@@ -537,6 +660,13 @@ class CommandBase(object):
                 CommandArgument(
                     "--use-crown", default=False, action="store_true", help="Enable Servo's `crown` linter tool"
                 ),
+                CommandArgument(
+                    "--native-cpu",
+                    default=False,
+                    group="Feature Selection",
+                    action="store_true",
+                    help="Optimize codegen for the host CPU (-C target-cpu=native; also enabled by TIMPIM_HOST_CPU=1).",
+                ),
             ]
         if package_configuration:
             decorators += [
@@ -563,6 +693,18 @@ class CommandBase(object):
                     action="store_true",
                     help="Build / Run with code coverage instrumentation",
                 ),
+                CommandArgument(
+                    "--pgo-generate",
+                    default=None,
+                    metavar="DIR",
+                    help="Build / Run with LLVM PGO instrumentation writing raw profiles to DIR",
+                ),
+                CommandArgument(
+                    "--pgo-use",
+                    default=None,
+                    metavar="PROFDATA",
+                    help="Build / Run using a merged LLVM PGO profile file (PROFDATA)",
+                ),
             ]
 
         def decorator_function(original_function: Callable) -> Callable:
@@ -587,17 +729,34 @@ class CommandBase(object):
                     self.media_stack = self.resolve_media_stack(kwargs["media_stack"])
                     self.use_gstreamer = self.media_stack == "gstreamer"
                     self.enable_media = self.media_stack != "dummy"
+                    self.native_cpu = bool(kwargs.pop("native_cpu", False))
 
                 if build_configuration or binary_selection:
                     self.enable_code_coverage = kwargs.pop("coverage", False)
                     # In coverage report mode force-enable, so that the user doesn't need to
                     # additionally specify `--coverage`.
                     self.enable_code_coverage |= coverage_report
+                    self.pgo_generate = kwargs.pop("pgo_generate", None)
+                    self.pgo_use = kwargs.pop("pgo_use", None)
+                    if self.pgo_generate and self.pgo_use:
+                        print("Error: `--pgo-generate` and `--pgo-use` are mutually exclusive.", file=sys.stderr)
+                        sys.exit(1)
+                    if self.enable_code_coverage and (self.pgo_generate or self.pgo_use):
+                        print(
+                            "Error: `--coverage` cannot be combined with `--pgo-generate` or `--pgo-use`.",
+                            file=sys.stderr,
+                        )
+                        sys.exit(1)
                     if self.enable_code_coverage:
                         target_dir = get_target_dir()
                         # See `cargo llvm-cov show-env`. We only need the profile file environment variable
                         # The other variables are only required when creating a coverage report.
                         os.environ["LLVM_PROFILE_FILE"] = f"{target_dir}/servo-%p-%14m.profraw"
+                    if self.pgo_generate:
+                        self.pgo_generate = os.path.abspath(self.pgo_generate)
+                        os.environ["LLVM_PROFILE_FILE"] = os.path.join(self.pgo_generate, "timpim-%p-%8m.profraw")
+                    if self.pgo_use:
+                        self.pgo_use = os.path.abspath(self.pgo_use)
 
                 if binary_selection:
                     if "servo_binary" not in kwargs:
@@ -756,9 +915,26 @@ class CommandBase(object):
         target_override: Optional[str] = None,
         subcommand: str | None = None,
         build_type: Optional[BuildType] = None,
+        native_cpu: bool = False,
+        pgo_generate: Optional[str] = None,
+        pgo_use: Optional[str] = None,
         **_kwargs: Any,
     ) -> CompletedProcess[bytes] | int:
         env = cast(dict[str, str], env or self.build_env())
+
+        effective_pgo_generate = pgo_generate or self.pgo_generate
+        effective_pgo_use = pgo_use or self.pgo_use
+        if effective_pgo_generate or effective_pgo_use:
+            pgo_kwargs: dict[str, Any] = {}
+            self.configure_pgo_env(
+                env,
+                pgo_kwargs,
+                self.target.triple(),
+                pgo_generate=effective_pgo_generate,
+                pgo_use=effective_pgo_use,
+            )
+            if target_override is None and "target_override" in pgo_kwargs:
+                target_override = pgo_kwargs["target_override"]
 
         # NB: On non-Linux platforms we cannot check whether GStreamer is installed until
         # environment variables are set via `self.build_env()`.
@@ -829,27 +1005,34 @@ class CommandBase(object):
             if self.config["build"]["debug-mozjs"] or debug_mozjs:
                 features.append("debugmozjs")
 
-            if with_frame_pointer:
+            if with_frame_pointer or (build_type is not None and build_type.is_profiling()):
                 features.append("profilemozjs")
             if self.config["build"]["webgl-backtrace"]:
                 features.append("webgl-backtrace")
             if self.config["build"]["dom-backtrace"]:
                 features.append("js_backtrace")
-            # Builds that are shipped leave out the conformance check of the
-            # storage SQL implementation, which is only for development and CI.
+            # Builds that are shipped (and profiling builds, which must mirror shipped
+            # behavior without shadow SQLite writes) leave out the conformance check of
+            # the storage SQL implementation, which is only for development and CI.
             # The check pulls in vedro-sql/vedro-sqlite (and with them SQLite),
-            # so release and the shipped `timpim` profile must not enable it.
-            if build_type is None or not build_type.is_shipping():
+            # so release, profiling, and the shipped `timpim` profile must not enable it.
+            if build_type is None or not (build_type.is_shipping() or build_type.is_profiling()):
                 features.append("storage-sql-conformance")
 
         if features:
             args += ["--features", " ".join(features)]
 
-        if with_frame_pointer:
-            env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C force-frame-pointers=yes"
+        if with_frame_pointer and "force-frame-pointers" not in env.get("RUSTFLAGS", ""):
+            self.append_rustflags(env, ["-C", "force-frame-pointers=yes"])
 
         if with_debug_assertions or self.config["build"]["debug-assertions"]:
-            env["RUSTFLAGS"] = env.get("RUSTFLAGS", "") + " -C debug_assertions"
+            self.append_rustflags(env, ["-C", "debug_assertions"])
+
+        if native_cpu or self.native_cpu or env.get("TIMPIM_HOST_CPU") == "1":
+            self._apply_native_cpu_env(env)
+
+        if "RUSTFLAGS" in env and not env["RUSTFLAGS"].strip():
+            env.pop("RUSTFLAGS", None)
 
         # mozjs gets its Python from `env['PYTHON3']`, which defaults to `python3`,
         # but uv venv on Windows only provides a `python`, not `python3`.

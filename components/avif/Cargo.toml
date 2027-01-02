@@ -19,5 +19,8 @@ libc = { workspace = true }
 log = { workspace = true }
 rav1d = { workspace = true }
 
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rav1d = { workspace = true, features = ["asm", "asm_arm64_dotprod", "asm_arm64_i8mm"] }
+
 [lints]
 workspace = true

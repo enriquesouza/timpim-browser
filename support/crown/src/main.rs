@@ -2,12 +2,14 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+#![feature(default_field_values)]
 #![feature(rustc_private)]
 #![warn(rustc::internal)]
 #![allow(rustc::potential_query_instability)]
 
 // This rustc crates are private so they must be manually imported.
 extern crate rustc_ast;
+extern crate rustc_attr_ir;
 extern crate rustc_driver;
 extern crate rustc_error_messages;
 extern crate rustc_errors;
@@ -15,11 +17,13 @@ extern crate rustc_hir;
 extern crate rustc_infer;
 extern crate rustc_interface;
 extern crate rustc_lint;
+extern crate rustc_lint_defs;
 extern crate rustc_log;
 extern crate rustc_macros;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
 extern crate rustc_trait_selection;
 extern crate rustc_type_ir;
 
@@ -51,7 +55,7 @@ impl Callbacks for MyCallbacks {
             if sess
                 .opts
                 .crate_types
-                .contains(&rustc_session::config::CrateType::ProcMacro)
+                .contains(&rustc_structures::CrateType::ProcMacro)
             {
                 return;
             }
@@ -91,5 +95,5 @@ fn main() {
     // Pass cfg(crown) to rustc
     args.extend(["--cfg".to_owned(), "crown".to_owned()]);
 
-    rustc_driver::run_compiler(&args, &mut MyCallbacks)
+    rustc_driver::compiler_entrypoint(&args, &mut MyCallbacks)
 }

@@ -6,8 +6,8 @@ use rustc_ast::ast::{Ty, TyKind};
 use rustc_ast::node_id::NodeId;
 use rustc_ast::visit::FnKind;
 use rustc_lint::{EarlyContext, EarlyLintPass, Lint, LintContext, LintPass, LintStore};
+use rustc_lint_defs::declare_tool_lint;
 use rustc_macros::Diagnostic;
-use rustc_session::declare_tool_lint;
 use rustc_span::symbol::Symbol;
 use rustc_span::Span;
 
@@ -72,10 +72,10 @@ impl LintPass for JSContextFirstArgPass {
 
 impl JSContextFirstArgPass {
     fn is_jscontext_type(&self, ty: &Ty) -> bool {
-        let TyKind::Ref(_, ref inner) = ty.kind else {
+        let TyKind::Ref(_, ref inner, _) = ty.kind else {
             return false;
         };
-        let TyKind::Path(_, ref path) = inner.ty.kind else {
+        let TyKind::Path(_, ref path) = inner.kind else {
             return false;
         };
         path.segments

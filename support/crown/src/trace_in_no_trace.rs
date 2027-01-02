@@ -4,13 +4,14 @@
 
 use rustc_ast::token::TokenKind;
 use rustc_ast::tokenstream::TokenTree;
+use rustc_attr_ir::AttrArgs;
 use rustc_error_messages::MultiSpan;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_hir::{self as hir};
 use rustc_lint::{LateContext, LateLintPass, Lint, LintContext, LintPass, LintStore};
+use rustc_lint_defs::declare_tool_lint;
 use rustc_macros::Diagnostic;
 use rustc_middle::ty;
-use rustc_session::declare_tool_lint;
 use rustc_span::symbol::Symbol;
 
 use crate::common::{find_first_crate, implements_trait, trait_in_crate};
@@ -79,19 +80,20 @@ impl LintPass for NotracePass {
     }
 }
 
-fn get_must_not_have_traceable(sym: &Symbols, attrs: &[hir::Attribute]) -> Option<usize> {
-    attrs
-        .iter()
-        .find(|attr| {
-            attr.path_matches(&[
+fn get_must_not_have_traceable(sym: &Symbols, cx: &LateContext<'_>, did: DefId) -> Option<usize> {
+    cx.tcx
+        .tool_attrs(
+            did,
+            &[
                 sym.crown,
                 sym.trace_in_no_trace_lint,
                 sym.must_not_have_traceable,
-            ])
-        })
-        .map(|x| match &x.get_normal_item().args {
-            hir::AttrArgs::Empty => 0,
-            hir::AttrArgs::Delimited(a) => match a
+            ],
+        )
+        .next()
+        .map(|attr| match &attr.args {
+            AttrArgs::Empty => 0,
+            AttrArgs::Delimited(a) => match a
                 .tokens
                 .iter()
                 .next()
@@ -145,11 +147,7 @@ fn incorrect_no_trace<'tcx, I: Into<MultiSpan> + Copy>(
         };
         let recur_into_subtree = match t.kind() {
             ty::Adt(did, substs) => {
-                // get_all_attrs is deprecated, but the suggested alternative (rustc_hir::find_attr!) doesn't work for us,
-                // because crown annotations are unparsed attributes. The deprecation warning admits that's a valid use case.
-                #[expect(deprecated)]
-                if let Some(pos) = get_must_not_have_traceable(sym, cx.tcx.get_all_attrs(did.did()))
-                {
+                if let Some(pos) = get_must_not_have_traceable(sym, cx, did.did()) {
                     let inner = substs.type_at(pos);
                     if inner.is_primitive_ty() {
                         cx.emit_span_lint(
