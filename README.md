@@ -16,27 +16,32 @@ below.
 ## Feature status
 
 This table reflects what has been built, wired, and verified as of
-02/01/2027 (pure-Rust default-browser wave + C/C++ elimination wave;
-signed 132 MB Apple Silicon `timpim.app` built with zero Homebrew/GStreamer
-dylibs) alongside what remains absent or off by default.
+02/01/2027 (Rust `1.101.0` + `-C target-cpu=native` + profiling/leak-fix
+wave + Timpim AI WebSocket sidebar + Native Pure-Rust MCP Browser & Apple
+Passwords importer; signed 131 MB Apple Silicon `/Applications/timpim.app`
+built with zero Homebrew/GStreamer/SQLite/ANGLE/libz dylibs) alongside what
+remains absent or off by default.
 
 | Feature | In code | Default | Status |
 |---|---|---|---|
 | Local-network guard (`components/lan_guard`) | Yes | On | Built, tested, fuzzed, Kani + Lean 4 proofs |
-| `redb 5.0.1` engine & shell storage (vault, WebStorage, registry, IndexedDB, disk cache, bookmarks, history) | Yes | On (`cache.redb` off) | Built and verified (`02/01/2027`); `libsqlite3-sys`/`rusqlite` removed from default builds (legacy migration opt-in behind `legacy-sqlite-migration`) |
-| Pure-Rust HTTP `zstd` (`ruzstd 0.9`) & SIMD `zlib-rs` (`flate2 1.2` + `libz-rs-sys 0.6`) | Yes | On | Built and verified (`02/01/2027`); `zstd-sys` and macOS `libz-sys` removed |
-| GPU Canvas 2D (`vello_gpu`, Metal) & AVIF / partial JXL | Yes | On | Built and verified (`servo-avif` 8/8); JXL wide-gamut/animation partial |
-| Pure-Rust `naga 31.0.1` WebGL GLSL validator & translator (`components/script/dom/webgl/naga_translator.rs`) | Yes | On | Built and verified (`naga_translator` 21/21 + live macOS GL 4.1 Core smoke test); C++ `mozangle` removed from `servo-script` |
+| `redb 5.0.1` engine & shell storage (vault, WebStorage, registry, IndexedDB, disk cache, bookmarks, history) | Yes | On (`cache.redb` off) | Built and verified (`servo-storage` 30/30 pure-Rust `redb`); caches bounded (1–2 MiB) & `libsqlite3-sys`/`rusqlite` removed from default builds |
+| Pure-Rust HTTP `zstd` (`ruzstd 0.9`) & SIMD `zlib-rs` (`flate2 1.2` + `libz-rs-sys 0.6`) | Yes | On | Built and verified; `zstd-sys` and macOS `libz-sys` removed |
+| GPU Canvas 2D (`vello_gpu`, Metal) & AVIF / partial JXL | Yes | On | Built and verified (30 frames × 200 circles in `4.2 ms` / `0.14 ms/frame`, `2×` faster); JXL wide-gamut/animation partial |
+| Pure-Rust `naga 31.0.1` WebGL GLSL validator & translator (`components/script/dom/webgl/naga_translator.rs`) | Yes | On | Built and verified (20 full MapLibre VS+FS compiles+links in `46.1 ms`, `20/20 OK`); C++ `mozangle` removed |
 | Pure-Rust `servo-media-rust` backend (`VideoToolbox` H.264/HEVC/VP9/AV1, `rav1d` AV1, `servo-media-demux` MP4/WebM/fMP4, W3C MSE, Symphonia, `cpal`, AVFoundation) | Yes | On | Default media backend (`media-rust`); 51/51 macOS tests + 40/40 demux tests passed; GStreamer & GLib removed from default builds (Opus decode still unimplemented in Symphonia 0.6) |
-| Service Worker & Cache API (+ C1–C5 fixes & panic removal) | Yes | On | Built and wired (`02/01/2027`); full `/service-workers/` WPT re-run still pending |
-| Built-in pure-Rust Ad & Tracker Blocker + `Sec-GPC: 1` (`components/net/adblock.rs`) | Yes | On | Built, wired (network + cosmetic CSS + UI shield + DuckDuckGo default search) and verified (`servo-net` 19/19) |
-| Password Manager (`password-vault.redb`, `navigator.credentials`, Touch ID) | Yes | On | Built, wired (`PasswordCredential(form)`, persistent `preventSilentAccess`, chooser & macOS `LocalAuthentication` Touch ID) and verified (`servo-passwords` 15/15) |
-| Private Browsing Mode (`Cmd+Shift+N`) | Yes | Opt-in window | Built and wired across engine, Constellation, net SW/BroadcastChannel, private downloads/credentials & tinted chrome |
-| Pure-Rust `redb` Bookmarks (`bookmarks.redb`), History (`history.redb`), Session Restore, Settings (`about:settings`), Auto-Updater | Yes | On | Built, wired and verified (`servoshell` 98/98 + live `bookmarks.redb`/`history.redb` creation) |
-| Pure-Rust Streaming Downloads Manager (`about:downloads`) | Yes | On | Built, wired (engine `RequestDownload`, `<a download>`, `blob:`/`data:`, HTTP/S streaming) and verified (`servoshell` 98/98) |
-| Pure-Rust MV3 Content-Script Extensions & UserScripts (`about:extensions`) | Yes | On | Built, wired (Rust-side URL gating + isolated CSS/IIFE + `chrome.storage.local`/`chrome.runtime`) and verified (`servoshell` 98/98) |
-| macOS Default Browser (`kAEGetURL`, LaunchServices, `--notarize`, `--dmg`) | Yes | On | Built, wired, tested (`url_handler` 7/7) and Developer-ID signed (`timpim.app`); notarization requires Apple credentials |
-| Pure-Rust `egui` chrome panels (`about:*`, Find `Cmd+F`, Omnibox, Print PDF `Cmd+P`, context menu) | Yes | On | Built, wired and verified (`servoshell` 98/98) |
+| Service Worker & Cache API (+ GC cycle & idle-timeout fixes) | Yes | On | Built and wired; full `/service-workers/` WPT re-run still pending |
+| Built-in pure-Rust Ad & Tracker Blocker + `Sec-GPC: 1` (`components/net/adblock.rs`) | Yes | On | Built, wired (network + cosmetic CSS + UI shield + Optimizely/edigitalsurvey rules + DuckDuckGo default search) and verified (`servo-net` 22/22) |
+| Password Manager + Apple Passwords CSV Importer + RFC 6238 TOTP (`password-vault.redb`, `navigator.credentials`, Touch ID) | Yes | On | Built, wired (`--import-passwords <csv>` + 1-click Settings button for Apple Passwords/Chrome/Bitwarden/1Password/Firefox CSV with `OTPAuth` 2FA + PSL site matching + Touch ID) and verified (`servo-passwords` 30/30) |
+| Timpim AI Always-On WebSocket Sidebar (`timpim-browser-ws/v1`, `Cmd+Shift+I`) | Yes | On (HLG default) | Built, wired (pure-Rust `async-tungstenite` client, 14 `browser__*` tools, §6 privacy/confirmation guards, `PasswordVault` token storage, live HLG TLS/WS fail-closed verified, `servoshell` 165/165) |
+| Native Pure-Rust MCP Browser Server (`--mcp`, `--mcp-socket`, `2025-03-26`) | Yes | On (0700 Unix socket) | Built, wired (24 agentic tools, zero-popup live-browser stdio proxy + standalone mode, zero-secret `browser_login` with multi-step & RFC 6238 TOTP, `browser_logout` with public HttpOnly cookie clear, strict CAPTCHA refusal) and verified E2E on signed `timpim.app` |
+| Private Browsing Mode (`Cmd+Shift+N`) | Yes | Opt-in window | Built and wired across engine, Constellation, net SW/BroadcastChannel, private downloads/credentials, MCP/AI isolation & tinted chrome |
+| Pure-Rust `redb` Bookmarks (`bookmarks.redb`), History (`history.redb`), Session Restore, Settings (`about:settings`), Auto-Updater | Yes | On | Built, wired and verified (`servoshell` 165/165) |
+| Pure-Rust Streaming Downloads Manager (`about:downloads`) | Yes | On | Built, wired and verified (`servoshell` 165/165) |
+| Pure-Rust MV3 Content-Script Extensions & UserScripts (`about:extensions`) | Yes | On | Built, wired and verified (`servoshell` 165/165) |
+| macOS Default Browser (`kAEGetURL`, LaunchServices, `--notarize`, `--dmg`) | Yes | On | Built, wired, tested (`url_handler` 7/7) and Developer-ID signed (`/Applications/timpim.app`, `131 MB`) |
+| Pure-Rust `egui` chrome panels (`about:*`, Find `Cmd+F`, Omnibox, Print PDF `Cmd+P`, Timpim AI `Cmd+Shift+I`, context menu) | Yes | On | Built, wired and verified (`servoshell` 165/165) |
+| Rust `1.101.0` Profiling & Memory Release (Apple `xctrace` Time Profiler, `leaks`, `heap`, `vmmap`, `footprint`) | Yes | On | **0 bytes leaked in Rust** (`leaks`: 8 leaks / 256 B total, all in upstream SpiderMonkey `jsglue.cpp`); idle CPU `0.0%`; closing 6 heavy tabs returns `776 MB` (`1,607 MB → 831 MB` phys, `-184 MB` vs baseline `1,015 MB`); BBC `4.04s → 1.88s` (`2.15×`), GitHub `4.39s → 2.19s` (`2.0×`, initial layout `70.8ms → 15.6ms` = `4.5×`), Wikipedia `2.38s → 1.33s` (`1.8×`) |
 | WebRTC (`str0m` with pure-Rust `str0m-rust-crypto`) | Sketch | **Off** | Built and tested (`servo-webrtc` 6/6, `str0m-aws-lc-rs` removed), `dom_webrtc_enabled` off; data channels only |
 | Multiprocess mode (`-M`) | Upstream | **Off** | Single-process stays the default |
 | Incremental layout | Upstream | — | Tracks upstream Servo; relayout is still full-document |
