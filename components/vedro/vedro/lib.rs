@@ -14,7 +14,9 @@ mod redb_registry;
 mod registry;
 
 pub use redb_registry::{RedbEngine, RedbRegistryError};
-pub use registry::{RegistryEngine, Shed, SqliteEngine};
+#[cfg(feature = "legacy-sqlite-migration")]
+pub use registry::SqliteEngine;
+pub use registry::{RegistryEngine, Shed};
 
 #[derive(Debug)]
 pub enum ClientStorageError<T> {

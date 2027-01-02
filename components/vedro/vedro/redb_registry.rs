@@ -22,7 +22,9 @@ use redb::{
     Builder, Database, DatabaseError, ReadableDatabase, ReadableTable, Table, TableDefinition,
     TransactionError, WriteTransaction,
 };
+#[cfg(feature = "legacy-sqlite-migration")]
 use rusqlite::types::ValueRef;
+#[cfg(feature = "legacy-sqlite-migration")]
 use rusqlite::{Connection, OpenFlags};
 use uuid::Uuid;
 use vedro_types::{BucketMode, StorageIdentifier, StorageType};
@@ -74,6 +76,7 @@ pub enum RedbRegistryError {
     Storage(redb::StorageError),
     Commit(redb::CommitError),
     Io(std::io::Error),
+    #[cfg(feature = "legacy-sqlite-migration")]
     LegacySqlite(rusqlite::Error),
     /// A row the registry expected to find is missing.
     MissingRow(&'static str),
@@ -121,6 +124,7 @@ impl From<std::io::Error> for RedbRegistryError {
     }
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 impl From<rusqlite::Error> for RedbRegistryError {
     fn from(error: rusqlite::Error) -> Self {
         RedbRegistryError::LegacySqlite(error)
@@ -862,6 +866,7 @@ impl RegistryEngine for RedbEngine {
 }
 
 /// Reads a legacy column that may hold any SQLite type as text.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn legacy_optional_text(value: ValueRef<'_>) -> Option<String> {
     match value {
         ValueRef::Null => None,
@@ -874,6 +879,7 @@ fn legacy_optional_text(value: ValueRef<'_>) -> Option<String> {
 }
 
 /// Reads a legacy BOOLEAN column, which SQLite may store as any type.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn legacy_boolean(value: ValueRef<'_>) -> bool {
     match value {
         ValueRef::Null => false,
@@ -885,10 +891,12 @@ fn legacy_boolean(value: ValueRef<'_>) -> bool {
 }
 
 /// Converts a legacy row id into a redb key.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn legacy_id(id: i64) -> Result<u64, RedbRegistryError> {
     u64::try_from(id).map_err(|_| RedbRegistryError::InvalidLegacyId(id))
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 fn table_exists(connection: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
     let count: i64 = connection.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;",
@@ -900,10 +908,12 @@ fn table_exists(connection: &Connection, table: &str) -> Result<bool, rusqlite::
 
 /// How long the legacy registry reads wait for a writer that still has the database open (for
 /// example an older instance of the application).
+#[cfg(feature = "legacy-sqlite-migration")]
 const LEGACY_SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Reads the legacy registry through a SQLite connection opened with `flags` and copies its rows
 /// into a new redb database at `redb_path`, preserving every id.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn read_legacy_registry(
     sqlite_path: &Path,
     redb_path: &Path,
@@ -926,6 +936,7 @@ fn read_legacy_registry(
 /// exist. The legacy database is never deleted and no registry rows are ever written to it; the
 /// read-write connection used as a fallback only lets SQLite roll back a hot journal or replay a
 /// WAL file so the committed rows can be read.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn migrate_legacy_sqlite(
     sqlite_path: &Path,
     redb_path: &Path,
@@ -953,8 +964,25 @@ fn migrate_legacy_sqlite(
     result
 }
 
+#[cfg(not(feature = "legacy-sqlite-migration"))]
+fn migrate_legacy_sqlite(
+    sqlite_path: &Path,
+    redb_path: &Path,
+    _base_dir: &Path,
+) -> Result<(), RedbRegistryError> {
+    log::warn!(
+        "Legacy SQLite storage registry {} found without {}, but the `legacy-sqlite-migration` \
+         feature is disabled; starting a fresh redb registry and leaving the legacy file \
+         untouched.",
+        sqlite_path.display(),
+        redb_path.display(),
+    );
+    Ok(())
+}
+
 /// Copies every table of the legacy SQLite registry into a new redb database at `redb_path`,
 /// preserving the row ids. Tables missing from the legacy database are left empty.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn copy_legacy_registry(
     connection: &Connection,
     redb_path: &Path,

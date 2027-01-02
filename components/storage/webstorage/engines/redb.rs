@@ -8,17 +8,21 @@ use std::sync::Arc;
 
 use ::redb::{Builder, Database, ReadableDatabase, ReadableTable, TableDefinition, TableError};
 use log::error;
+#[cfg(not(feature = "legacy-sqlite-migration"))]
+use log::warn;
 use servo_base::threadpool::ThreadPool;
 
 use crate::webstorage::OriginEntry;
 use crate::webstorage::engines::WebStorageEngine;
 use crate::webstorage::engines::WebStorageError;
+#[cfg(feature = "legacy-sqlite-migration")]
 use crate::webstorage::engines::sqlite::load_legacy_webstorage;
 
 const DATA_TABLE: TableDefinition<&str, &str> = TableDefinition::new("data");
 
 const REDB_FILENAME: &str = "webstorage.redb";
 const LEGACY_SQLITE_FILENAME: &str = "webstorage.sqlite";
+#[cfg(feature = "legacy-sqlite-migration")]
 const MIGRATING_FILENAME: &str = "webstorage.redb.migrating";
 
 /// Mirrors the legacy SQLite `PRAGMA cache_size = 2000` (~8 MiB) so that each open origin
@@ -76,6 +80,7 @@ impl RedbEngine {
     /// The legacy SQLite file is only read and is never modified or deleted. The redb file is
     /// built in a temporary file and renamed into place, so a failed migration never leaves an
     /// empty or partial `webstorage.redb` that would hide the legacy data.
+    #[cfg(feature = "legacy-sqlite-migration")]
     fn migrate_legacy_sqlite(
         legacy_path: &Path,
         redb_path: &Path,
@@ -120,6 +125,21 @@ impl RedbEngine {
             return Err(error.into());
         }
 
+        Self::create_database(redb_path)
+    }
+
+    #[cfg(not(feature = "legacy-sqlite-migration"))]
+    fn migrate_legacy_sqlite(
+        legacy_path: &Path,
+        redb_path: &Path,
+    ) -> Result<Database, WebStorageError> {
+        warn!(
+            "Legacy SQLite webstorage database {} found without {}, but the \
+             `legacy-sqlite-migration` feature is disabled; creating a fresh redb database and \
+             leaving the legacy file untouched.",
+            legacy_path.display(),
+            redb_path.display(),
+        );
         Self::create_database(redb_path)
     }
 

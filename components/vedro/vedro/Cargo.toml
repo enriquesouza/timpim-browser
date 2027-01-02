@@ -12,9 +12,13 @@ description = "A storage backend for the Storage Standard and the web storage AP
 [lib]
 path = "lib.rs"
 
+[features]
+legacy-sqlite-migration = ["dep:rusqlite"]
+
 [dependencies]
+log = { workspace = true }
 redb = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"] }
 vedro-types = { workspace = true }
 

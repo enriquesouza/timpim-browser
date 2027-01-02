@@ -8,11 +8,16 @@
 use std::fmt::Debug;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(feature = "legacy-sqlite-migration")]
 use std::str::FromStr;
 
+#[cfg(feature = "legacy-sqlite-migration")]
 use rusqlite::{Connection, OptionalExtension, Transaction};
+#[cfg(feature = "legacy-sqlite-migration")]
 use uuid::Uuid;
-use vedro_types::{BucketMode, StorageIdentifier, StorageType};
+#[cfg(feature = "legacy-sqlite-migration")]
+use vedro_types::BucketMode;
+use vedro_types::{StorageIdentifier, StorageType};
 
 use crate::ClientStorageError;
 
@@ -57,11 +62,13 @@ pub trait RegistryEngine {
     fn estimate(&mut self, origin: &str) -> Result<(u64, u64), String>;
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 pub struct SqliteEngine {
     connection: Connection,
     base_dir: PathBuf,
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 impl SqliteEngine {
     pub fn new(base_dir: PathBuf) -> rusqlite::Result<Self> {
         let db_path = base_dir.join("reg.sqlite");
@@ -206,6 +213,7 @@ impl Shed {
     }
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 fn ensure_storage_shed(shed: &Shed, tx: &Transaction) -> rusqlite::Result<i64> {
     let storage_type = shed.storage_type();
     match shed {
@@ -237,6 +245,7 @@ fn ensure_storage_shed(shed: &Shed, tx: &Transaction) -> rusqlite::Result<i64> {
 }
 
 /// <https://storage.spec.whatwg.org/#create-a-storage-bucket>
+#[cfg(feature = "legacy-sqlite-migration")]
 fn create_a_storage_bucket(
     shelf_id: i64,
     storage_type: StorageType,
@@ -293,6 +302,7 @@ fn create_a_storage_bucket(
 }
 
 /// <https://storage.spec.whatwg.org/#create-a-storage-shelf>
+#[cfg(feature = "legacy-sqlite-migration")]
 fn create_a_storage_shelf(
     shed: i64,
     origin: &str,
@@ -317,6 +327,7 @@ fn create_a_storage_shelf(
 }
 
 /// <https://storage.spec.whatwg.org/#obtain-a-storage-shelf>
+#[cfg(feature = "legacy-sqlite-migration")]
 fn obtain_a_storage_shelf(
     shed: i64,
     origin: &str,
@@ -330,6 +341,7 @@ fn obtain_a_storage_shelf(
 ///
 /// A storage shelf exists for each storage key within a storage shed. It holds a bucket map, which
 /// is a map of strings to storage buckets.
+#[cfg(feature = "legacy-sqlite-migration")]
 struct StorageShelf {
     default_bucket_id: i64,
 }
@@ -339,6 +351,7 @@ struct StorageShelf {
 /// To obtain a local storage shelf, given an environment settings object environment, return the
 /// result of running obtain a storage shelf with the user agent’s storage shed, environment, and
 /// "local".
+#[cfg(feature = "legacy-sqlite-migration")]
 fn obtain_a_local_storage_shelf(origin: &str, tx: &Transaction) -> Result<StorageShelf, String> {
     let shed = ensure_storage_shed(&Shed::Local, tx).map_err(|error| error.to_string())?;
     obtain_a_storage_shelf(shed, origin, StorageType::Local, tx).map_err(|error| error.to_string())
@@ -348,6 +361,7 @@ fn obtain_a_local_storage_shelf(origin: &str, tx: &Transaction) -> Result<Storag
 ///
 /// A local storage bucket has a mode, which is "best-effort" or "persistent". It is initially
 /// "best-effort".
+#[cfg(feature = "legacy-sqlite-migration")]
 fn bucket_mode(bucket_id: i64, tx: &Transaction) -> rusqlite::Result<BucketMode> {
     let mode: String = tx.query_row(
         "SELECT mode FROM buckets WHERE id = ?1;",
@@ -360,6 +374,7 @@ fn bucket_mode(bucket_id: i64, tx: &Transaction) -> rusqlite::Result<BucketMode>
 /// <https://storage.spec.whatwg.org/#dom-storagemanager-persist>
 ///
 /// Set bucket’s mode to "persistent".
+#[cfg(feature = "legacy-sqlite-migration")]
 fn set_bucket_mode(bucket_id: i64, mode: BucketMode, tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE buckets SET mode = ?1, persisted = ?2 WHERE id = ?3;",
@@ -379,6 +394,7 @@ fn set_bucket_mode(bucket_id: i64, mode: BucketMode, tx: &Transaction) -> rusqli
 ///
 /// This cannot be an exact amount as user agents might, and are encouraged to, use deduplication,
 /// compression, and other techniques that obscure exactly how much bytes a storage shelf uses.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn storage_usage_for_bucket(bucket_id: i64, tx: &Transaction) -> Result<u64, String> {
     let mut stmt = tx
         .prepare(
@@ -412,6 +428,7 @@ fn storage_usage_for_bucket(bucket_id: i64, tx: &Transaction) -> Result<u64, Str
 ///
 /// Directly or indirectly revealing available storage space can lead to fingerprinting and leaking
 /// information outside the scope of the origin involved.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn storage_quota_for_bucket(_bucket_id: i64, _tx: &Transaction) -> Result<u64, String> {
     Ok(STORAGE_SHELF_QUOTA_BYTES)
 }
@@ -438,6 +455,7 @@ pub(crate) fn directory_size(path: &PathBuf) -> Result<u64, String> {
     Ok(size)
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 impl RegistryEngine for SqliteEngine {
     type Error = rusqlite::Error;
 

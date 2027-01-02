@@ -5,7 +5,8 @@
 //! Fork (timpim): encrypted storage for the password manager.
 //!
 //! Credentials live in a redb database (`password-vault.redb`) in the profile
-//! directory, one record per (origin, username). A legacy SQLite vault
+//! directory, one record per (origin, username). When built with the optional
+//! `legacy-sqlite-migration` feature, a legacy SQLite vault
 //! (`password-vault.sqlite3`) found next to it is migrated automatically on
 //! first open and left untouched on disk. Passwords are encrypted with
 //! XChaCha20-Poly1305 under a random 32-byte vault key; plaintext passwords
@@ -28,6 +29,7 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use redb::{
     Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
 };
+#[cfg(feature = "legacy-sqlite-migration")]
 use rusqlite::Connection;
 
 pub mod biometric;
@@ -81,6 +83,7 @@ impl std::fmt::Display for PasswordError {
 
 impl std::error::Error for PasswordError {}
 
+#[cfg(feature = "legacy-sqlite-migration")]
 impl From<rusqlite::Error> for PasswordError {
     fn from(error: rusqlite::Error) -> Self {
         PasswordError::Database(error.to_string())
@@ -484,6 +487,7 @@ fn legacy_sqlite_path(path: &Path) -> PathBuf {
 
 /// Temporary file used while migrating so a failed migration never leaves a
 /// half-populated redb file at the real path.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn migration_temp_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".migrating");
@@ -506,6 +510,7 @@ fn legacy_vault_exists(path: &Path) -> bool {
 }
 
 /// One raw row read from the legacy SQLite vault.
+#[cfg(feature = "legacy-sqlite-migration")]
 struct LegacyRow {
     origin: String,
     username: String,
@@ -517,6 +522,7 @@ struct LegacyRow {
 
 /// Run the legacy `SELECT` with the given connection flags. Only issues a
 /// `SELECT`; the caller decides which flags to try.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn query_legacy_rows(
     legacy_path: &Path,
     flags: rusqlite::OpenFlags,
@@ -554,6 +560,7 @@ fn query_legacy_rows(
 /// one locked by an older instance), retry once with read-write access so
 /// SQLite can recover the WAL/lock state while still only reading rows.
 /// Returns `(key, value)` pairs encoded for redb.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn read_legacy_rows(legacy_path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let read_only_flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -600,6 +607,7 @@ fn read_legacy_rows(legacy_path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
 /// renamed into place only after every row is committed. On any failure the
 /// temporary file is removed, no file appears at `redb_path`, and the legacy
 /// SQLite file is never modified or deleted.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn migrate_legacy_sqlite(legacy_path: &Path, redb_path: &Path) -> Result<Database> {
     // Read the whole legacy vault before touching the redb path so that an
     // unreadable legacy database fails without creating an empty redb file.
@@ -657,6 +665,17 @@ fn migrate_legacy_sqlite(legacy_path: &Path, redb_path: &Path) -> Result<Databas
             redb_path.display()
         ))
     })
+}
+
+#[cfg(not(feature = "legacy-sqlite-migration"))]
+fn migrate_legacy_sqlite(legacy_path: &Path, redb_path: &Path) -> Result<Database> {
+    log::warn!(
+        "Legacy SQLite password vault {} found without {}, but the `legacy-sqlite-migration` \
+         feature is disabled; creating a fresh redb vault and leaving the legacy file untouched.",
+        legacy_path.display(),
+        redb_path.display()
+    );
+    create_redb(redb_path)
 }
 
 /// The encrypted credential vault.
@@ -1065,6 +1084,7 @@ mod test {
 
     /// Write a legacy SQLite vault (the old schema) with the given rows,
     /// encrypted with the same vault key the tests use for redb.
+    #[cfg(feature = "legacy-sqlite-migration")]
     fn create_legacy_sqlite(path: &Path, provider: &FixedKeyProvider) {
         let connection = Connection::open(path).unwrap();
         connection
@@ -1109,6 +1129,7 @@ mod test {
         }
     }
 
+    #[cfg(feature = "legacy-sqlite-migration")]
     #[test]
     fn migrates_legacy_sqlite_vault_and_keeps_it_intact() {
         let dir = tempfile::tempdir().unwrap();
@@ -1184,6 +1205,7 @@ mod test {
         );
     }
 
+    #[cfg(feature = "legacy-sqlite-migration")]
     #[test]
     fn existing_redb_vault_ignores_legacy_sqlite() {
         let dir = tempfile::tempdir().unwrap();
@@ -1206,6 +1228,7 @@ mod test {
         assert_eq!(vault.get("https://other.example", "alice").unwrap(), None);
     }
 
+    #[cfg(feature = "legacy-sqlite-migration")]
     #[test]
     fn corrupt_legacy_sqlite_fails_without_creating_redb_vault() {
         let dir = tempfile::tempdir().unwrap();
@@ -1247,6 +1270,7 @@ mod test {
         assert_eq!(std::fs::read(&db_path).unwrap(), garbage);
     }
 
+    #[cfg(feature = "legacy-sqlite-migration")]
     #[test]
     fn zero_byte_redb_with_legacy_sqlite_still_migrates() {
         let dir = tempfile::tempdir().unwrap();
@@ -1317,6 +1341,7 @@ mod test {
         assert_eq!(std::fs::metadata(&legacy_path).unwrap().len(), 0);
     }
 
+    #[cfg(feature = "legacy-sqlite-migration")]
     #[test]
     fn wal_mode_legacy_sqlite_migrates() {
         let dir = tempfile::tempdir().unwrap();
@@ -1338,6 +1363,27 @@ mod test {
         );
         assert_eq!(vault.list_stored().unwrap().len(), 3);
         assert!(legacy_path.exists());
+    }
+
+    #[cfg(not(feature = "legacy-sqlite-migration"))]
+    #[test]
+    fn legacy_sqlite_is_left_untouched_without_migration_feature() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("passwords.sqlite3");
+        let redb_path = dir.path().join("passwords.redb");
+        let legacy_bytes = b"SQLite format 3\0legacy placeholder";
+        std::fs::write(&legacy_path, legacy_bytes).unwrap();
+
+        let vault = PasswordVault::open(&redb_path, &test_key()).unwrap();
+        vault.put("https://example.com", "alice", "a-pass").unwrap();
+        assert_eq!(
+            vault.get("https://example.com", "alice").unwrap(),
+            Some("a-pass".to_owned())
+        );
+        drop(vault);
+
+        assert!(redb_path.exists());
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes);
     }
 
     #[test]

@@ -19,6 +19,7 @@ doctest = false
 [features]
 aws-lc-rs = ["dep:aws-lc-rs", "rustls/aws-lc-rs"]
 devtools = ["dep:devtools_traits"]
+legacy-sqlite-migration = ["dep:rusqlite"]
 test-util = ["hyper-util/server-graceful", "dep:servo-default-resources", "net_traits/test-util"]
 tracing = ["dep:tracing"]
 
@@ -74,7 +75,7 @@ rustc-hash = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 rustls-platform-verifier = { workspace = true }
-rusqlite = { workspace = true, features = ["fallible_uint"] }
+rusqlite = { workspace = true, features = ["fallible_uint"], optional = true }
 ruzstd = { workspace = true }
 serde = { workspace = true }
 servo-base = { workspace = true }
@@ -108,7 +109,8 @@ hyper = { workspace = true, features = ["full"] }
 hyper-util = { workspace = true, features = ["server-graceful"] }
 # This must always be a path dependency, we don't want to add a dependency on a
 # crates.io version of ourselves - we want to enable a feature of ourselves.
-net = { package = "servo-net", path = ".", features = ["devtools", "test-util", "aws-lc-rs"] }
+net = { package = "servo-net", path = ".", features = ["devtools", "test-util", "aws-lc-rs", "legacy-sqlite-migration"] }
+rusqlite = { workspace = true, features = ["fallible_uint"] }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
 servo-default-resources = { workspace = true }
 fonts = { workspace = true }

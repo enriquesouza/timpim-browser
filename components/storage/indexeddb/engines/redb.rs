@@ -8,7 +8,7 @@
 //! SQLite database ([`LEGACY_SQLITE_FILE`]) while preserving the exact storage semantics:
 //!
 //! - `object_data` keys are the big-endian object store id followed by the serialized
-//!   [`IndexedDBKeyType`] bytes (see [`super::sqlite::encoding`]). redb orders keys bytewise, which
+//!   [`IndexedDBKeyType`] bytes (see `sqlite::encoding`). redb orders keys bytewise, which
 //!   reproduces the SQLite `BLOB` ordering used by `ORDER BY key` and key ranges.
 //! - object store ids and index ids are monotonically increasing and never reused, mirroring the
 //!   `AUTOINCREMENT` columns of the legacy schema.
@@ -44,6 +44,9 @@ use storage_traits::indexeddb::{
 };
 
 use crate::indexeddb::IndexedDBDescription;
+#[cfg(not(feature = "legacy-sqlite-migration"))]
+use crate::indexeddb::engines::encoding;
+#[cfg(feature = "legacy-sqlite-migration")]
 use crate::indexeddb::engines::sqlite::encoding;
 use crate::indexeddb::engines::{KvsEngine, KvsOperation, KvsTransaction};
 
@@ -124,6 +127,7 @@ pub enum RedbEngineError {
     Table(TableError),
     Storage(StorageError),
     Commit(CommitError),
+    #[cfg(feature = "legacy-sqlite-migration")]
     LegacySqlite(rusqlite::Error),
     LegacyMigration(String),
     Serialization(String),
@@ -143,6 +147,7 @@ impl Display for RedbEngineError {
             Self::Table(error) => write!(formatter, "redb table error: {error}"),
             Self::Storage(error) => write!(formatter, "redb storage error: {error}"),
             Self::Commit(error) => write!(formatter, "redb commit error: {error}"),
+            #[cfg(feature = "legacy-sqlite-migration")]
             Self::LegacySqlite(error) => write!(formatter, "legacy SQLite error: {error}"),
             Self::LegacyMigration(message) => {
                 write!(formatter, "legacy SQLite migration error: {message}")
@@ -166,6 +171,7 @@ impl StdError for RedbEngineError {
             Self::Table(error) => Some(error),
             Self::Storage(error) => Some(error),
             Self::Commit(error) => Some(error),
+            #[cfg(feature = "legacy-sqlite-migration")]
             Self::LegacySqlite(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::LegacyMigration(_) |
@@ -212,6 +218,7 @@ impl From<CommitError> for RedbEngineError {
     }
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 impl From<rusqlite::Error> for RedbEngineError {
     fn from(error: rusqlite::Error) -> Self {
         Self::LegacySqlite(error)
@@ -235,7 +242,7 @@ fn storage_error_is_disk_full(error: &StorageError) -> bool {
 }
 
 /// Returns whether `error` was caused by the storage device being full, mirroring
-/// [`crate::shared::is_sqlite_disk_full_error`] for the redb backend so that the caller can map
+/// `crate::shared::is_sqlite_disk_full_error` for the redb backend so that the caller can map
 /// it to [`BackendError::QuotaExceeded`].
 pub fn is_redb_disk_full_error(error: &RedbEngineError) -> bool {
     match error {
@@ -619,6 +626,7 @@ where
 }
 
 /// Legacy SQLite data read during migration.
+#[cfg(feature = "legacy-sqlite-migration")]
 struct LegacyDatabase {
     name: String,
     origin: String,
@@ -628,6 +636,7 @@ struct LegacyDatabase {
     stores: Vec<LegacyObjectStore>,
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 struct LegacyObjectStore {
     id: i64,
     name: String,
@@ -636,6 +645,7 @@ struct LegacyObjectStore {
     indexes: Vec<LegacyIndex>,
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 struct LegacyIndex {
     id: i64,
     name: String,
@@ -644,6 +654,7 @@ struct LegacyIndex {
     multi_entry: bool,
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 fn legacy_sequence(connection: &rusqlite::Connection, table_name: &str) -> Option<i64> {
     connection
         .query_row(
@@ -657,6 +668,7 @@ fn legacy_sequence(connection: &rusqlite::Connection, table_name: &str) -> Optio
 /// Opens the legacy `indexeddb.sqlite` for reading. The file is only ever queried with SELECT
 /// statements; a leftover WAL database may refuse a read-only open, in which case a read-write
 /// connection is used solely to read.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn open_legacy_sqlite(path: &Path) -> Result<rusqlite::Connection, RedbEngineError> {
     use rusqlite::OpenFlags;
 
@@ -679,6 +691,7 @@ fn open_legacy_sqlite(path: &Path) -> Result<rusqlite::Connection, RedbEngineErr
 }
 
 /// Reads the metadata of a legacy `indexeddb.sqlite` without modifying it.
+#[cfg(feature = "legacy-sqlite-migration")]
 impl LegacyDatabase {
     /// Returns `Ok(None)` when the file exists but never got the IndexedDB schema (e.g. an
     /// interrupted initialization): there is no data to migrate and the legacy engine would have
@@ -843,14 +856,7 @@ impl RedbEngine {
         let database = if redb_has_data {
             Self::open_database(&db_path)?
         } else if legacy_sqlite_path.exists() {
-            match LegacyDatabase::read(&legacy_sqlite_path)? {
-                Some(legacy) => {
-                    Self::migrate_legacy_database(&path, &legacy_sqlite_path, legacy)?
-                },
-                // The legacy file never got its schema: nothing to migrate, mirror
-                // `SqliteEngine::init_db` and start with an empty database.
-                None => Self::create_database(&path, db_info)?,
-            }
+            Self::open_or_migrate_legacy_database(&path, &legacy_sqlite_path, db_info)?
         } else {
             Self::create_database(&path, db_info)?
         };
@@ -952,6 +958,36 @@ impl RedbEngine {
         })
     }
 
+    #[cfg(feature = "legacy-sqlite-migration")]
+    fn open_or_migrate_legacy_database(
+        dir: &Path,
+        legacy_sqlite_path: &Path,
+        db_info: &IndexedDBDescription,
+    ) -> Result<Database, RedbEngineError> {
+        match LegacyDatabase::read(legacy_sqlite_path)? {
+            Some(legacy) => Self::migrate_legacy_database(dir, legacy_sqlite_path, legacy),
+            // The legacy file never got its schema: nothing to migrate, mirror
+            // `SqliteEngine::init_db` and start with an empty database.
+            None => Self::create_database(dir, db_info),
+        }
+    }
+
+    #[cfg(not(feature = "legacy-sqlite-migration"))]
+    fn open_or_migrate_legacy_database(
+        dir: &Path,
+        legacy_sqlite_path: &Path,
+        db_info: &IndexedDBDescription,
+    ) -> Result<Database, RedbEngineError> {
+        warn!(
+            "Legacy SQLite IndexedDB database {legacy_sqlite_path:?} found without {:?}, but the \
+             `legacy-sqlite-migration` feature is disabled; creating a fresh redb database and \
+             leaving the legacy file untouched.",
+            dir.join(REDB_DATABASE_FILE),
+        );
+        Self::create_database(dir, db_info)
+    }
+
+    #[cfg(feature = "legacy-sqlite-migration")]
     fn migrate_legacy_database(
         dir: &Path,
         legacy_sqlite_path: &Path,
@@ -1827,7 +1863,9 @@ mod tests {
 
     use super::{RedbEngine, RedbEngineError};
     use crate::indexeddb::IndexedDBDescription;
-    use crate::indexeddb::engines::{KvsEngine, KvsOperation, KvsTransaction, SqliteEngine};
+    #[cfg(feature = "legacy-sqlite-migration")]
+    use crate::indexeddb::engines::SqliteEngine;
+    use crate::indexeddb::engines::{KvsEngine, KvsOperation, KvsTransaction};
 
     fn test_origin() -> ImmutableOrigin {
         ImmutableOrigin::Tuple(
@@ -2926,6 +2964,7 @@ mod tests {
         assert_eq!(items.unwrap(), vec![vec![2], vec![1]]);
     }
 
+    #[cfg(feature = "legacy-sqlite-migration")]
     fn wait_until_sqlite_wal_is_gone(sqlite_path: &Path) {
         let wal_path = sqlite_path.with_extension("sqlite-wal");
         for _ in 0..500 {
@@ -2937,6 +2976,7 @@ mod tests {
         panic!("legacy SQLite WAL was not checkpointed and removed");
     }
 
+    #[cfg(feature = "legacy-sqlite-migration")]
     #[test]
     fn test_migrates_legacy_sqlite_database() {
         let directory = tempfile::tempdir().expect("Failed to create temp dir");
@@ -3196,6 +3236,7 @@ mod tests {
         assert_eq!(count.unwrap(), 5);
     }
 
+    #[cfg(feature = "legacy-sqlite-migration")]
     #[test]
     fn test_failed_migration_does_not_publish_an_empty_database() {
         let directory = tempfile::tempdir().expect("Failed to create temp dir");

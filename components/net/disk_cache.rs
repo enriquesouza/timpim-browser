@@ -5,9 +5,13 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "legacy-sqlite-migration")]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use log::{error, info, warn};
+#[cfg(feature = "legacy-sqlite-migration")]
+use log::info;
+use log::{error, warn};
 use malloc_size_of_derive::MallocSizeOf;
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use servo_config::pref;
@@ -27,6 +31,7 @@ const LEGACY_SQLITE_CACHE_FILE: &str = "cache.sqlite3";
 /// Short busy timeout for reading the legacy SQLite cache. The default from rusqlite is 5s, way
 /// too long for a disposable cache: if the legacy file is locked, fail fast and retry on the next
 /// start instead of blocking start-up.
+#[cfg(feature = "legacy-sqlite-migration")]
 const LEGACY_SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 /// Table mapping the cache key (URL string) to the postcard-serialized cached resources.
 const DISK_CACHE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("disk_cache");
@@ -67,6 +72,7 @@ pub struct DiskCache {
 }
 
 /// A row read from the legacy SQLite cache before being written to redb.
+#[cfg(feature = "legacy-sqlite-migration")]
 struct LegacyCacheRow {
     key: String,
     data: Vec<u8>,
@@ -86,6 +92,7 @@ fn ensure_tables(database: &Database) -> Result<(), redb::Error> {
 }
 
 /// Opens a legacy SQLite connection with a short busy timeout and only read operations.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn open_legacy_connection(
     path: &Path,
     flags: rusqlite::OpenFlags,
@@ -96,6 +103,7 @@ fn open_legacy_connection(
 }
 
 /// Reads every row of the legacy SQLite cache, ordered oldest first.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn query_legacy_sqlite_rows(
     connection: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<LegacyCacheRow>> {
@@ -140,6 +148,7 @@ fn query_legacy_sqlite_rows(
 /// Reads every row of the legacy SQLite cache. The legacy connection is opened read-only so the
 /// file is left untouched; a read-write connection is only tried as a fallback when a leftover
 /// WAL database cannot be read read-only, and even then this function only runs `SELECT`s.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn read_legacy_sqlite_cache(path: &Path) -> Result<Vec<LegacyCacheRow>, String> {
     use rusqlite::OpenFlags;
 
@@ -167,6 +176,7 @@ fn read_legacy_sqlite_cache(path: &Path) -> Result<Vec<LegacyCacheRow>, String> 
 
 /// Copies the legacy rows into redb in a single write transaction. On any error the transaction is
 /// dropped (rolled back) and the caller discards the staging file without publishing it.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn migrate_legacy_rows(database: &Database, rows: &[LegacyCacheRow]) -> Result<(), redb::Error> {
     let write_txn = database.begin_write()?;
     {
@@ -189,6 +199,7 @@ fn migrate_legacy_rows(database: &Database, rows: &[LegacyCacheRow]) -> Result<(
 /// tables and, when `legacy_rows` is `Some`, copies those rows into it. The database is closed
 /// before returning so the file can be atomically renamed into place. On error the caller removes
 /// the staging file; nothing is ever published at `cache.redb`.
+#[cfg(feature = "legacy-sqlite-migration")]
 fn create_and_populate_redb(
     path: &Path,
     legacy_rows: Option<&[LegacyCacheRow]>,
@@ -198,6 +209,17 @@ fn create_and_populate_redb(
     if let Some(legacy_rows) = legacy_rows {
         migrate_legacy_rows(&database, legacy_rows)?;
     }
+    database.close()?;
+    Ok(())
+}
+
+/// Creates a new redb database in `path` (which must not exist yet) and initializes the disk cache
+/// tables. The database is closed before returning so the file can be atomically renamed into
+/// place.
+#[cfg(not(feature = "legacy-sqlite-migration"))]
+fn create_and_populate_redb(path: &Path) -> Result<(), redb::Error> {
+    let database = Database::create(path)?;
+    ensure_tables(&database)?;
     database.close()?;
     Ok(())
 }
@@ -326,6 +348,7 @@ impl DiskCache {
             // fails (locked/busy legacy file, missing table, corruption), return without
             // publishing a redb database so the next start retries the migration instead of
             // hiding the legacy cache behind an empty `cache.redb`.
+            #[cfg(feature = "legacy-sqlite-migration")]
             let legacy_rows = if legacy_sqlite_path.exists() {
                 match read_legacy_sqlite_cache(&legacy_sqlite_path) {
                     Ok(rows) => Some(rows),
@@ -342,10 +365,20 @@ impl DiskCache {
                 None
             };
 
+            #[cfg(feature = "legacy-sqlite-migration")]
             if let Some(legacy_rows) = &legacy_rows {
                 info!(
                     "Migrating {} disk cache entries from legacy SQLite cache to redb",
                     legacy_rows.len()
+                );
+            }
+
+            #[cfg(not(feature = "legacy-sqlite-migration"))]
+            if legacy_sqlite_path.exists() {
+                warn!(
+                    "Legacy SQLite disk cache {legacy_sqlite_path:?} found without \
+                     {disk_cache_path:?}, but the `legacy-sqlite-migration` feature is disabled; \
+                     starting a fresh redb cache and leaving the legacy file untouched."
                 );
             }
 
@@ -361,7 +394,11 @@ impl DiskCache {
                     return None;
                 },
             }
-            if let Err(error) = create_and_populate_redb(&staging_path, legacy_rows.as_deref()) {
+            #[cfg(feature = "legacy-sqlite-migration")]
+            let create_result = create_and_populate_redb(&staging_path, legacy_rows.as_deref());
+            #[cfg(not(feature = "legacy-sqlite-migration"))]
+            let create_result = create_and_populate_redb(&staging_path);
+            if let Err(error) = create_result {
                 error!("Could not create disk cache redb database. Redb Error {error:?}");
                 let _ = std::fs::remove_file(&staging_path);
                 return None;

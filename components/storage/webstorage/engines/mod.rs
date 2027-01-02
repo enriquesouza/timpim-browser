@@ -8,6 +8,7 @@ use std::fmt;
 use crate::webstorage::OriginEntry;
 
 pub mod redb;
+#[cfg(feature = "legacy-sqlite-migration")]
 pub mod sqlite;
 
 pub trait WebStorageEngine {
@@ -25,6 +26,7 @@ pub enum WebStorageError {
     /// An error coming from the redb database.
     Redb(::redb::Error),
     /// An error while reading the legacy SQLite database during migration.
+    #[cfg(feature = "legacy-sqlite-migration")]
     LegacySqlite(rusqlite::Error),
     /// An error coming from the file system.
     Io(std::io::Error),
@@ -34,6 +36,7 @@ impl fmt::Display for WebStorageError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WebStorageError::Redb(error) => write!(formatter, "redb error: {error}"),
+            #[cfg(feature = "legacy-sqlite-migration")]
             WebStorageError::LegacySqlite(error) => {
                 write!(formatter, "legacy sqlite error: {error}")
             },
@@ -46,6 +49,7 @@ impl StdError for WebStorageError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             WebStorageError::Redb(error) => Some(error),
+            #[cfg(feature = "legacy-sqlite-migration")]
             WebStorageError::LegacySqlite(error) => Some(error),
             WebStorageError::Io(error) => Some(error),
         }
@@ -88,6 +92,7 @@ impl From<::redb::CommitError> for WebStorageError {
     }
 }
 
+#[cfg(feature = "legacy-sqlite-migration")]
 impl From<rusqlite::Error> for WebStorageError {
     fn from(error: rusqlite::Error) -> Self {
         WebStorageError::LegacySqlite(error)

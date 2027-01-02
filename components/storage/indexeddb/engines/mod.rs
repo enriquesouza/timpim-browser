@@ -11,12 +11,17 @@ use storage_traits::indexeddb::{
 };
 
 pub use self::redb::{RedbEngine, RedbEngineError, is_redb_disk_full_error};
-#[cfg(test)]
+#[cfg(all(test, feature = "legacy-sqlite-migration"))]
 pub use self::sqlite::SqliteEngine;
 
+#[cfg(not(feature = "legacy-sqlite-migration"))]
+#[path = "sqlite/encoding.rs"]
+pub(crate) mod encoding;
 mod redb;
 // The legacy SQLite engine is kept as a reference/migrator; the live backend is
-// [`RedbEngine`]. Its own unit tests still exercise it.
+// [`RedbEngine`]. Its own unit tests still exercise it when
+// `legacy-sqlite-migration` is enabled.
+#[cfg(feature = "legacy-sqlite-migration")]
 #[allow(dead_code)]
 mod sqlite;
 

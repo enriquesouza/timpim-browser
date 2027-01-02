@@ -14,12 +14,15 @@ name = "servo_passwords"
 path = "lib.rs"
 doctest = false
 
+[features]
+legacy-sqlite-migration = ["dep:rusqlite"]
+
 [dependencies]
 chacha20poly1305 = { workspace = true }
 getrandom = { workspace = true }
 log = { workspace = true }
 redb = { workspace = true }
-rusqlite = { workspace = true }
+rusqlite = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true }
