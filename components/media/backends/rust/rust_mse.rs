@@ -1030,7 +1030,7 @@ fn frame_pts_in_removal_interval(existing_pts: i64, start_us: i64, end_us: i64) 
 
 /// Intersect two sorted, merged microsecond interval lists (`a ∩ b`).
 pub fn intersect_ranges_us(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(i64, i64)> = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
         let start = a[i].0.max(b[j].0);
@@ -1057,7 +1057,7 @@ pub fn intersect_ranges_us(a: &[(i64, i64)], b: &[(i64, i64)]) -> Vec<(i64, i64)
 
 /// Intersect two sorted, merged second-unit interval lists (`a ∩ b`).
 pub fn intersect_ranges(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(f64, f64)> = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
         let start = a[i].0.max(b[j].0);

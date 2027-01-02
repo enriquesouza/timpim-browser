@@ -4180,7 +4180,8 @@ impl RustMediaPlayer {
                     };
                     match parse_res {
                         Ok(true) if known_size_fits || eos => Decision::StartMp4,
-                        Ok(true) | Ok(false) if !eos => Decision::KeepBuffering,
+                        Ok(true) => Decision::KeepBuffering,
+                        Ok(false) if !eos => Decision::KeepBuffering,
                         Ok(false) => {
                             // Try fMP4 if progressive MP4 had no `stbl` / `moov`.
                             Decision::StartFmp4
