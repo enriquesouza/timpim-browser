@@ -211,8 +211,9 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
 /// Compute the lowercase hex SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
+    let digest_bytes: &[u8] = digest.as_ref();
     let mut out = String::with_capacity(64);
-    for byte in digest.as_ref() {
+    for &byte in digest_bytes {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         out.push(HEX[(byte >> 4) as usize] as char);
         out.push(HEX[(byte & 0x0f) as usize] as char);

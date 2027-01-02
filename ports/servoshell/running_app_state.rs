@@ -3126,6 +3126,7 @@ impl ServoDelegate for ServoShellServoDelegate {
 }
 
 fn save_data_url_download(url: Url, suggested_filename: Option<String>, downloads_dir: PathBuf) {
+    let spawn_bg = url.as_str().len() > INLINE_DATA_URL_WRITE_THRESHOLD;
     let run = move || {
         let Some((mime_essence, bytes)) = decode_data_url(&url) else {
             warn!("Could not decode data: URL download payload");
@@ -3173,7 +3174,7 @@ fn save_data_url_download(url: Url, suggested_filename: Option<String>, download
         }
     };
 
-    if url.as_str().len() > INLINE_DATA_URL_WRITE_THRESHOLD {
+    if spawn_bg {
         if let Err(error) = std::thread::Builder::new()
             .name("timpim-data-download".to_owned())
             .spawn(run)

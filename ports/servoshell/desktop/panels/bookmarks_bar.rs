@@ -296,6 +296,7 @@ impl BookmarksBar {
         };
 
         let mut keep_open = true;
+        let mut cancel = false;
         let mut commit = false;
 
         Window::new("Renomear favorito")
@@ -326,7 +327,7 @@ impl BookmarksBar {
                     commit = true;
                 }
                 if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                    keep_open = false;
+                    cancel = true;
                 }
 
                 ui.add_space(6.0);
@@ -338,10 +339,13 @@ impl BookmarksBar {
                         commit = true;
                     }
                     if ui.button("Cancelar").clicked() {
-                        keep_open = false;
+                        cancel = true;
                     }
                 });
             });
+        if cancel {
+            keep_open = false;
+        }
 
         if commit {
             let trimmed = draft_title.trim().to_owned();

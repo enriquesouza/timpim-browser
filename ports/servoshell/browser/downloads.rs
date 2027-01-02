@@ -1379,15 +1379,24 @@ fn run_macos_open(cmd: &mut Command, action_desc: &str) -> io::Result<()> {
 
 #[cfg(any(all(unix, not(target_os = "macos")), target_os = "windows"))]
 fn spawn_and_reap(cmd: &mut Command) -> io::Result<()> {
-    let mut child = cmd.spawn()?;
+    let child = Arc::new(Mutex::new(Some(cmd.spawn()?)));
+    let child_for_thread = Arc::clone(&child);
     if let Err(err) = std::thread::Builder::new()
         .name("timpim-open-reaper".to_owned())
         .spawn(move || {
-            let _ = child.wait();
+            if let Some(mut c) = child_for_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = c.wait();
+            }
         })
     {
         warn!("Could not spawn child reaper thread ({err}); waiting synchronously");
-        let _ = child.wait();
+        if let Some(mut c) = child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = c.wait();
+        }
     }
     Ok(())
 }
