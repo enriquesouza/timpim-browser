@@ -52,6 +52,9 @@ use std::time::Duration;
 
 use servo_media_player::metadata::Metadata;
 
+pub mod fmp4;
+pub mod webm;
+
 /// Minimum number of samples a file may expand to no matter how few
 /// bytes have been buffered: a tiny but legitimate MP4 has a compact
 /// `moov` and only a handful of samples.
@@ -137,9 +140,12 @@ pub enum TrackKind {
 ///   `DecoderParameters`/`AudioSpecificConfig`), plus the sample rate
 ///   in Hz and the channel count decoded from that same
 ///   configuration.
-/// * `Other`: a codec this demuxer does not extract a config for
-///   (MP3, Opus, FLAC, VP8/9, AV1, ...); no Rust decoder is expected
-///   to handle it.
+/// * `Hevc`: raw `HEVCDecoderConfigurationRecord` (`hvcC` / `CodecPrivate`).
+/// * `Vp9`: raw `VPCodecConfigurationRecord` (`vpcC` / WebM VP9 `CodecPrivate`).
+/// * `Av1`: raw `AV1CodecConfigurationRecord` (`av1C` / WebM AV1 `CodecPrivate`).
+/// * `Opus`: raw Opus decoder config (`OpusHead` in WebM, `dOps` in fMP4).
+/// * `Vorbis`: raw Vorbis setup headers (`CodecPrivate` in WebM / `esds`).
+/// * `Other`: a codec this demuxer does not extract a config for.
 ///
 /// [`Avc`]: TrackCodecConfig::Avc
 /// [`Aac`]: TrackCodecConfig::Aac
@@ -155,7 +161,48 @@ pub enum TrackCodecConfig {
         sample_rate: u32,
         channels: u16,
     },
+    Hevc(Vec<u8>),
+    Vp9(Vec<u8>),
+    Av1(Vec<u8>),
+    Opus(Vec<u8>),
+    Vorbis(Vec<u8>),
     Other,
+}
+
+/// An owned demuxed media sample produced by streaming demuxers
+/// ([`webm::WebmDemuxer`] and [`fmp4::Fmp4Demuxer`]).
+///
+/// Timestamps are provided both in microseconds (`pts_us`, `dts_us`,
+/// `duration_us`) for direct playback / MSE scheduling and in native
+/// container timescale units (`pts`, `dts`, `duration`, `timescale`)
+/// for lossless precision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DemuxSample {
+    /// Container track identifier (`TrackNumber` in WebM, `tkhd.track_id` in fMP4).
+    pub track_id: u64,
+    /// Track media kind (audio, video, other).
+    pub track_kind: TrackKind,
+    /// Presentation timestamp in microseconds (may be negative, e.g. signed fMP4 CTO).
+    pub pts_us: i64,
+    /// Decode timestamp in microseconds.
+    pub dts_us: i64,
+    /// Sample duration in microseconds (`0` when unspecified by the container).
+    pub duration_us: u64,
+    /// Presentation timestamp in native container timescale units.
+    pub pts: i64,
+    /// Decode timestamp in native container timescale units.
+    pub dts: i64,
+    /// Sample duration in native container timescale units (`None` when unspecified).
+    pub duration: Option<u64>,
+    /// Container timescale in ticks per second (`1_000_000_000` for WebM scaled ns,
+    /// or `mdhd.timescale` for fMP4).
+    pub timescale: u64,
+    /// Whether decoding can start cleanly at this sample (keyframe / sync sample).
+    pub is_keyframe: bool,
+    /// Whether the container marked this sample discardable (WebM `SimpleBlock` `0x01`).
+    pub is_discardable: bool,
+    /// Encoded frame payload bytes.
+    pub data: Vec<u8>,
 }
 
 /// Static per-track facts, derived once at parse time.
@@ -252,7 +299,10 @@ fn read_be_u64(data: &[u8], offset: usize) -> Option<u64> {
 /// Whether a 4-byte top-level box type consists of printable ASCII bytes
 /// (ISOBMFF / QuickTime top-level fourccs are always printable ASCII).
 fn is_plausible_box_type(kind: &[u8]) -> bool {
-    kind.len() == 4 && kind.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+    kind.len() == 4
+        && kind
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
 }
 
 /// Whether `data` contains a top-level box of the given type, by
@@ -536,9 +586,7 @@ impl Mp4Demuxer {
     pub fn try_parse(&mut self) -> Result<bool> {
         if has_top_level_box(&self.buffer, b"moof") {
             self.parsed = None;
-            return Err(DemuxError::Unsupported(
-                "fragmented MP4 (moof present)",
-            ));
+            return Err(DemuxError::Unsupported("fragmented MP4 (moof present)"));
         }
         if self.parsed.is_some() {
             return Ok(true);
@@ -565,9 +613,7 @@ impl Mp4Demuxer {
         // when `mvex` is absent or arrived after `moov`.
         if has_top_level_box(&self.buffer, b"moof") {
             self.parsed = None;
-            return Err(DemuxError::Unsupported(
-                "fragmented MP4 (moof present)",
-            ));
+            return Err(DemuxError::Unsupported("fragmented MP4 (moof present)"));
         }
         if self.try_parse()? {
             return Ok(());
@@ -1407,8 +1453,7 @@ mod tests {
         // A raw value of 320 is 0.0049 pixels in 16.16 fixed point,
         // not a 320-pixel track; only the shifted value is a size.
         patched[width_at..width_at + 4].copy_from_slice(&320u32.to_be_bytes());
-        patched[width_at + 4..width_at + 8]
-            .copy_from_slice(&(240u32 << 16).to_be_bytes());
+        patched[width_at + 4..width_at + 8].copy_from_slice(&(240u32 << 16).to_be_bytes());
         let demuxer = Mp4Demuxer::from_bytes(&patched).expect("patched fixture parses");
         let track = &demuxer.tracks().expect("tracks")[0];
         assert_eq!(track.width, 0);
@@ -2025,12 +2070,14 @@ mod tests {
 
     #[test]
     fn unsorted_stss_still_marks_all_sync_samples() {
-        let mut patched =
-            include_bytes!("../../../tests/wpt/tests/media/white.mp4").to_vec();
+        let mut patched = include_bytes!("../../../tests/wpt/tests/media/white.mp4").to_vec();
         let stss = find_box(&patched, b"stss");
         // stss body: version/flags (4) + entry_count (4) + u32 entries.
         let count = u32::from_be_bytes(patched[stss + 8..stss + 12].try_into().unwrap()) as usize;
-        assert!(count >= 2, "white.mp4 stss should have multiple sync samples");
+        assert!(
+            count >= 2,
+            "white.mp4 stss should have multiple sync samples"
+        );
         let entries_at = stss + 12;
         let first = u32::from_be_bytes(patched[entries_at..entries_at + 4].try_into().unwrap());
         let second =
@@ -2066,7 +2113,9 @@ mod tests {
         // All-zero runs cannot cover any samples.
         assert!(matches!(
             validate_chunk_tables(&[(1, 0)], 2, 1),
-            Err(DemuxError::Malformed("chunk tables do not cover every sample"))
+            Err(DemuxError::Malformed(
+                "chunk tables do not cover every sample"
+            ))
         ));
     }
 }
