@@ -292,8 +292,13 @@ mod tests {
         assert!(text.contains("trailer\n<< /Size 6 /Root 1 0 R >>\n"));
 
         // Verify startxref points to exact `xref\n` byte offset.
-        let startxref_pos = text.rfind("startxref\n").expect("startxref present");
-        let after = &text[startxref_pos + "startxref\n".len()..];
+        let startxref_marker = b"startxref\n";
+        let startxref_pos = pdf
+            .windows(startxref_marker.len())
+            .rposition(|w| w == startxref_marker)
+            .expect("startxref present");
+        let after = std::str::from_utf8(&pdf[startxref_pos + startxref_marker.len()..])
+            .expect("utf8 startxref trailer");
         let xref_offset: usize = after
             .lines()
             .next()

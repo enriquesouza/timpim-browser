@@ -42,6 +42,15 @@ use servo_canvas_traits::webgl::{GlType, WebGLSLVersion, WebGLVersion};
 /// fragment outputs in compiled GLSL.
 const SERVO_GLSL_NAME_PREFIX: &str = "_u";
 
+/// Maximum explicit `layout(location = N)` or interface array length accepted
+/// from untrusted WebGL shaders before Naga runs, preventing OOM / integer overflow.
+const MAX_INTERFACE_LOCATION: u32 = 256;
+const MAX_INTERFACE_ARRAY_LEN: u32 = 256;
+const MAX_BINDING_SLOT: u32 = 1024;
+const MAX_PP_CONDITION_DEPTH: usize = 64;
+const MAX_PP_EXPANSION_DEPTH: usize = 64;
+const MAX_PP_TOKEN_BUDGET: usize = 2_000_000;
+
 /// Synthetic struct/uniform names used to bridge WebGL's built-in `gl_DepthRange`
 /// through Naga's Vulkan GLSL frontend before restoring `gl_DepthRange` in output.
 const DEPTH_RANGE_STRUCT_NAME: &str = "_timpim_DepthRangeParameters";
@@ -51,6 +60,14 @@ const DEPTH_RANGE_UNIFORM_NAME: &str = "_timpim_gl_DepthRange";
 /// is lowered without `WriterFlags::DRAW_PARAMETERS`. WebGL 2's `gl_InstanceID`
 /// is always 0-based, so postprocessing substitutes `0u` and drops this uniform.
 const NAGA_FIRST_INSTANCE_UNIFORM: &str = "naga_vs_first_instance";
+
+/// GLSL 450 polyfill helper names injected when targeting desktop OpenGL Core
+/// versions that lack native `packHalf2x16`/`unpackHalf2x16`/`packSnorm2x16` (< 4.20)
+/// or `packUnorm2x16` (< 4.00), such as macOS OpenGL 4.1 Core.
+const POLYFILL_PACK_HALF_2X16: &str = "_naga_polyfill_packHalf2x16";
+const POLYFILL_UNPACK_HALF_2X16: &str = "_naga_polyfill_unpackHalf2x16";
+const POLYFILL_PACK_SNORM_2X16: &str = "_naga_polyfill_packSnorm2x16";
+const POLYFILL_PACK_UNORM_2X16: &str = "_naga_polyfill_packUnorm2x16";
 
 /// WebGL extension enablement and resource limits relevant to shader validation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -87,8 +104,8 @@ pub(crate) fn select_target_version(
         },
         GlType::Gl => {
             let desktop_version = match (glsl_version.major, glsl_version.minor) {
-                (1, 30) | (1, 40) => 140,
-                (1, 50) => 150,
+                // GLSL `core` profile starts at 1.50; never emit invalid `#version 140 core`.
+                (1, 30) | (1, 40) | (1, 50) => 150,
                 (3, 30) => 330,
                 (4, 0) => 400,
                 (4, 10) => 410,
@@ -130,7 +147,9 @@ pub(crate) fn translate_shader(
         },
     };
 
-    let preprocessed = preprocess_webgl_glsl(source, stage, webgl_version, extensions)?;
+    let target_version = select_target_version(api_type, glsl_version);
+    let preprocessed =
+        preprocess_webgl_glsl(source, stage, webgl_version, extensions, target_version)?;
 
     let mut frontend = glsl_front::Frontend::default();
     let parse_options = glsl_front::Options::from(stage);
@@ -164,9 +183,9 @@ pub(crate) fn translate_shader(
     // Naga's `Namer` preserves them verbatim (even for digit-ending names like
     // `light0` or desktop GLSL keywords) and postprocessing restores exact
     // `_u<member>` names expected by `webgl_thread.rs::to_name_in_compiled_shader`.
-    let struct_member_renames = prefix_user_struct_members(&mut module);
+    let struct_member_info =
+        prefix_user_struct_members(&mut module, &preprocessed.source, &preprocessed.symbols);
 
-    let target_version = select_target_version(api_type, glsl_version);
     let writer_options = glsl_back::Options {
         version: target_version,
         // Both WebGL and desktop OpenGL use OpenGL NDC (Y-up, Z in [-1, 1]);
@@ -209,12 +228,8 @@ pub(crate) fn translate_shader(
             .map_err(|error| format!("ERROR: GLSL code generation failed: {error}\n"))?;
     }
 
-    let translated_source = postprocess_naga_glsl(
-        &raw_glsl,
-        stage,
-        &preprocessed.symbols,
-        &struct_member_renames,
-    );
+    let translated_source =
+        postprocess_naga_glsl(&raw_glsl, stage, &preprocessed.symbols, &struct_member_info);
 
     Ok(TranslationOutput {
         translated_source,
@@ -222,70 +237,162 @@ pub(crate) fn translate_shader(
     })
 }
 
-/// Replaces member names of user-defined `struct` types (including WebGL 2 UBO
-/// block types) in `module.types` with unique sentinels that Naga's `Namer`
-/// never mangles, returning a map from sentinel -> `_u<orig_member_name>`.
-fn prefix_user_struct_members(module: &mut naga::Module) -> HashMap<String, String> {
+#[derive(Clone, Debug)]
+struct RestoredBoolMember {
+    spec: BoolUniformSpec,
+    is_array: bool,
+    target_name: String,
+}
+
+#[derive(Default)]
+struct StructMemberPrefixInfo {
+    renames: HashMap<String, String>,
+    restored_bool_members: HashMap<String, RestoredBoolMember>,
+}
+
+/// Picks a per-shader prefix that appears nowhere in `source` or `module.types`,
+/// guaranteeing sentinels can never collide with hostile user identifiers.
+fn choose_unique_prefix_for_module(source: &str, module: &naga::Module, base: &str) -> String {
+    let mut salt = 0u64;
+    loop {
+        let candidate = if salt == 0 {
+            base.to_string()
+        } else {
+            format!("{base}{salt}_")
+        };
+        let in_source = source.contains(&candidate);
+        let in_module = !in_source
+            && module.types.iter().any(|(_, ty)| {
+                ty.name.as_deref().is_some_and(|n| n.contains(&candidate))
+                    || match &ty.inner {
+                        naga::TypeInner::Struct { members, .. } => members
+                            .iter()
+                            .any(|m| m.name.as_deref().is_some_and(|n| n.contains(&candidate))),
+                        _ => false,
+                    }
+            });
+        if !in_source && !in_module {
+            return candidate;
+        }
+        salt = salt.wrapping_add(1);
+    }
+}
+
+/// Replaces member names of user-defined `struct` types (including anonymous
+/// structs and WebGL 2 UBO block types) in `module.types` with unique,
+/// non-colliding sentinels that Naga's `Namer` preserves verbatim, returning
+/// sentinel -> `_u<orig_member_name>` mappings and restored bool field metadata.
+fn prefix_user_struct_members(
+    module: &mut naga::Module,
+    source: &str,
+    symbols: &SymbolTable,
+) -> StructMemberPrefixInfo {
     let predeclared: HashSet<naga::Handle<naga::Type>> = module
         .special_types
         .predeclared_types
         .values()
         .copied()
         .collect();
-    let mut renames = HashMap::new();
-    let updates: Vec<(naga::Handle<naga::Type>, naga::Type)> = module
+    let sentinel_prefix = choose_unique_prefix_for_module(source, module, "_naga_sm_");
+    let mut info = StructMemberPrefixInfo::default();
+
+    let target_handles: Vec<naga::Handle<naga::Type>> = module
         .types
         .iter()
         .filter_map(|(handle, ty)| {
             if predeclared.contains(&handle) {
                 return None;
             }
-            let struct_name = ty.name.as_deref()?;
-            if struct_name == DEPTH_RANGE_STRUCT_NAME {
+            if ty.name.as_deref() == Some(DEPTH_RANGE_STRUCT_NAME) {
                 return None;
             }
-            let naga::TypeInner::Struct { ref members, span } = ty.inner else {
+            let naga::TypeInner::Struct { ref members, .. } = ty.inner else {
                 return None;
             };
             // Skip synthetic entry-point I/O structs whose members carry bindings.
             if members.iter().any(|m| m.binding.is_some()) {
                 return None;
             }
-            let mut updated_members = Vec::with_capacity(members.len());
+            Some(handle)
+        })
+        .collect();
+
+    for handle in target_handles {
+        let (ty_name, orig_members, span) = {
+            let ty = &module.types[handle];
+            let naga::TypeInner::Struct { ref members, span } = ty.inner else {
+                continue;
+            };
+            (ty.name.clone(), members.clone(), span)
+        };
+        let struct_bool_fields = ty_name
+            .as_deref()
+            .and_then(|n| symbols.restore_bool_structs.get(n));
+
+        for retry in 0u32..64 {
+            let mut updated_members = Vec::with_capacity(orig_members.len());
+            let mut pending_renames = Vec::new();
+            let mut pending_bools = Vec::new();
             let mut changed = false;
-            for (member_idx, member) in members.iter().enumerate() {
+
+            for (member_idx, member) in orig_members.iter().enumerate() {
                 let mut next = member.clone();
-                if let Some(orig_name) = member.name.as_deref() {
-                    let sentinel = format!("_naga_sm_{}_{member_idx}_m", handle.index());
-                    renames.insert(
-                        sentinel.clone(),
-                        format!("{SERVO_GLSL_NAME_PREFIX}{orig_name}"),
-                    );
+                if let Some(raw_member_name) = member.name.as_deref() {
+                    let sentinel = if retry == 0 {
+                        format!("{sentinel_prefix}{}_{member_idx}_m", handle.index())
+                    } else {
+                        format!(
+                            "{sentinel_prefix}{}_{member_idx}_r{retry}_m",
+                            handle.index()
+                        )
+                    };
+                    let unmangled = unmangle_keyword(raw_member_name, &symbols.kw_mangle_prefix);
+                    let target_name = format!("{SERVO_GLSL_NAME_PREFIX}{unmangled}");
+                    pending_renames.push((sentinel.clone(), target_name.clone()));
+                    if let Some(bool_entry) = struct_bool_fields
+                        .and_then(|map| map.get(raw_member_name).or_else(|| map.get(unmangled)))
+                    {
+                        pending_bools.push((
+                            sentinel.clone(),
+                            RestoredBoolMember {
+                                spec: bool_entry.spec,
+                                is_array: bool_entry.is_array,
+                                target_name,
+                            },
+                        ));
+                    }
                     next.name = Some(sentinel);
                     changed = true;
                 }
                 updated_members.push(next);
             }
-            changed.then(|| {
-                (
-                    handle,
-                    naga::Type {
-                        name: ty.name.clone(),
-                        inner: naga::TypeInner::Struct {
-                            members: updated_members,
-                            span,
-                        },
-                    },
-                )
-            })
-        })
-        .collect();
 
-    for (handle, updated_ty) in updates {
-        module.types.replace(handle, updated_ty);
+            if !changed {
+                break;
+            }
+
+            let updated_ty = naga::Type {
+                name: ty_name.clone(),
+                inner: naga::TypeInner::Struct {
+                    members: updated_members,
+                    span,
+                },
+            };
+            // Never panic `UniqueArena::replace` if an identical type already exists.
+            if module.types.get(&updated_ty).is_none() {
+                module.types.replace(handle, updated_ty);
+                for (sentinel, target) in pending_renames {
+                    info.renames.insert(sentinel, target);
+                }
+                for (sentinel, restored) in pending_bools {
+                    info.restored_bool_members.insert(sentinel, restored);
+                }
+                break;
+            }
+        }
     }
 
-    renames
+    info
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +519,7 @@ fn sampler_spec(type_name: &str) -> Option<SamplerSpec> {
 
 #[derive(Clone, Copy, Debug)]
 struct BoolUniformSpec {
+    bool_type: &'static str,
     int_type: &'static str,
     zero_vec_type: Option<&'static str>,
 }
@@ -419,18 +527,22 @@ struct BoolUniformSpec {
 fn bool_uniform_spec(type_name: &str) -> Option<BoolUniformSpec> {
     match type_name {
         "bool" => Some(BoolUniformSpec {
+            bool_type: "bool",
             int_type: "int",
             zero_vec_type: None,
         }),
         "bvec2" => Some(BoolUniformSpec {
+            bool_type: "bvec2",
             int_type: "ivec2",
             zero_vec_type: Some("ivec2"),
         }),
         "bvec3" => Some(BoolUniformSpec {
+            bool_type: "bvec3",
             int_type: "ivec3",
             zero_vec_type: Some("ivec3"),
         }),
         "bvec4" => Some(BoolUniformSpec {
+            bool_type: "bvec4",
             int_type: "ivec4",
             zero_vec_type: Some("ivec4"),
         }),
@@ -442,6 +554,26 @@ fn bool_uniform_spec(type_name: &str) -> Option<BoolUniformSpec> {
 struct BoolUniformEntry {
     spec: BoolUniformSpec,
     is_array: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ShaderEnabledExtensions {
+    oes_standard_derivatives: bool,
+    ext_shader_texture_lod: bool,
+    ext_frag_depth: bool,
+    ext_draw_buffers: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StructFieldInfo {
+    name: String,
+    type_name: String,
+    bool_entry: Option<BoolUniformEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StructDefInfo {
+    fields: Vec<StructFieldInfo>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -545,6 +677,7 @@ struct DefaultUniformBinding {
     set: u32,
     binding: u32,
     orig_name: String,
+    bool_entry: Option<BoolUniformEntry>,
 }
 
 #[derive(Debug)]
@@ -561,6 +694,7 @@ struct UboBlockBinding {
     instance_name: Option<String>,
     array_suffix: String,
     layout_prefix: String,
+    member_matrix_layouts: HashMap<String, String>,
 }
 
 #[derive(Debug, Default)]
@@ -573,11 +707,1556 @@ struct SymbolTable {
     samplers: Vec<SamplerBinding>,
     ubo_blocks: Vec<UboBlockBinding>,
     depth_range_binding: Option<u32>,
+    kw_mangle_prefix: String,
+    restore_bool_structs: HashMap<String, HashMap<String, BoolUniformEntry>>,
 }
 
 struct PreprocessedShader {
     source: String,
     symbols: SymbolTable,
+}
+
+/// GLSL 450 keywords that are legal user identifiers in WebGL 1 (ESSL 100)
+/// and WebGL 2 (ESSL 300 es) but rejected by Naga's GLSL 450 lexer.
+fn is_glsl450_only_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "sample" | "buffer" | "shared" | "noperspective" | "restrict" | "readonly" | "writeonly"
+    )
+}
+
+fn choose_unique_prefix_for_source(source: &str, base: &str) -> String {
+    let mut salt = 0u64;
+    loop {
+        let candidate = if salt == 0 {
+            base.to_string()
+        } else {
+            format!("{base}{salt}_")
+        };
+        if !source.contains(&candidate) {
+            return candidate;
+        }
+        salt = salt.wrapping_add(1);
+    }
+}
+
+fn unmangle_keyword<'a>(ident: &'a str, kw_prefix: &str) -> &'a str {
+    if !kw_prefix.is_empty() {
+        if let Some(rest) = ident.strip_prefix(kw_prefix) {
+            if is_glsl450_only_keyword(rest) {
+                return rest;
+            }
+        }
+    }
+    ident
+}
+
+/// Mangles GLSL 450-only keywords (`sample`, `buffer`, `shared`, `noperspective`,
+/// `restrict`, `readonly`, `writeonly`) when used as identifiers in ESSL 100/300 es,
+/// leaving `layout(...)` arguments (such as `layout(shared)`) untouched.
+fn mangle_glsl450_only_keywords(source: &str) -> (String, String) {
+    let tokens = tokenize(source);
+    let has_any = tokens
+        .iter()
+        .any(|t| t.kind == TokenKind::Ident && is_glsl450_only_keyword(t.text(source)));
+    if !has_any {
+        return (source.to_string(), String::new());
+    }
+
+    let prefix = choose_unique_prefix_for_source(source, "_naga_kw_");
+    let mut out = String::with_capacity(source.len() + 64);
+    let mut idx = 0usize;
+    let mut layout_paren_depth = 0usize;
+    let mut expect_layout_lparen = false;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        let text = tok.text(source);
+        if tok.is_trivia() || tok.kind == TokenKind::Directive {
+            out.push_str(text);
+            idx += 1;
+            continue;
+        }
+        if expect_layout_lparen {
+            expect_layout_lparen = false;
+            if tok.kind == TokenKind::Punct && text == "(" {
+                layout_paren_depth = 1;
+                out.push_str(text);
+                idx += 1;
+                continue;
+            }
+        }
+        if layout_paren_depth > 0 {
+            if tok.kind == TokenKind::Punct {
+                if text == "(" {
+                    layout_paren_depth += 1;
+                } else if text == ")" {
+                    layout_paren_depth -= 1;
+                }
+            }
+            out.push_str(text);
+            idx += 1;
+            continue;
+        }
+        if tok.kind == TokenKind::Ident {
+            if text == "layout" {
+                expect_layout_lparen = true;
+                out.push_str(text);
+                idx += 1;
+                continue;
+            }
+            if is_glsl450_only_keyword(text) {
+                out.push_str(&prefix);
+                out.push_str(text);
+                idx += 1;
+                continue;
+            }
+        }
+        out.push_str(text);
+        idx += 1;
+    }
+
+    (out, prefix)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PpToken {
+    Ident(String),
+    Number(String),
+    Punct(String),
+    Space,
+    Newline,
+}
+
+#[derive(Clone, Debug)]
+struct MacroDef {
+    params: Option<Vec<String>>,
+    body: Vec<PpToken>,
+}
+
+struct CondFrame {
+    parent_active: bool,
+    branch_taken: bool,
+    currently_active: bool,
+    seen_else: bool,
+}
+
+/// Normalizes line endings, splices `\\\n` continuations, and strips `//` and
+/// `/* ... */` comments while preserving directive line boundaries.
+fn strip_comments_and_splice_lines(raw: &str) -> String {
+    let lf = raw.replace("\r\n", "\n").replace('\r', "\n");
+    // Translation phase 2: splice backslash-newline continuations.
+    let lf_bytes = lf.as_bytes();
+    let mut spliced = String::with_capacity(lf.len());
+    let mut i = 0usize;
+    while i < lf_bytes.len() {
+        if lf_bytes[i] == b'\\' && i + 1 < lf_bytes.len() && lf_bytes[i + 1] == b'\n' {
+            i += 2;
+            continue;
+        }
+        let ch_len = lf[i..].chars().next().map_or(1, char::len_utf8);
+        spliced.push_str(&lf[i..i + ch_len]);
+        i += ch_len;
+    }
+
+    // Translation phase 3: replace comments with spaces while keeping directives
+    // at line starts and avoiding splitting a directive line on multi-line `/* */`.
+    let bytes = spliced.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut idx = 0usize;
+    let mut at_line_start = true;
+    let mut in_directive_line = false;
+
+    while idx < len {
+        let b = bytes[idx];
+        if b == b'/' && idx + 1 < len && bytes[idx + 1] == b'/' {
+            idx += 2;
+            while idx < len && bytes[idx] != b'\n' {
+                idx += 1;
+            }
+            continue;
+        }
+        if b == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
+            idx += 2;
+            let mut saw_newline = false;
+            while idx < len {
+                if bytes[idx] == b'\n' {
+                    saw_newline = true;
+                }
+                if bytes[idx] == b'*' && idx + 1 < len && bytes[idx + 1] == b'/' {
+                    idx += 2;
+                    break;
+                }
+                idx += 1;
+            }
+            if saw_newline && !in_directive_line {
+                out.push('\n');
+                at_line_start = true;
+            } else {
+                out.push(' ');
+            }
+            continue;
+        }
+        if b == b'\n' {
+            out.push('\n');
+            at_line_start = true;
+            in_directive_line = false;
+            idx += 1;
+            continue;
+        }
+        if at_line_start && (b == b' ' || b == b'\t' || b == b'\x0b' || b == b'\x0c') {
+            out.push(b as char);
+            idx += 1;
+            continue;
+        }
+        if at_line_start && b == b'#' {
+            in_directive_line = true;
+            at_line_start = false;
+            out.push('#');
+            idx += 1;
+            continue;
+        }
+        at_line_start = false;
+        let ch_len = spliced[idx..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&spliced[idx..idx + ch_len]);
+        idx += ch_len;
+    }
+
+    out
+}
+
+/// Validates and strips the leading `#version` directive (if present) before
+/// running conditional / macro preprocessing.
+fn extract_version_directive(
+    cleaned: &str,
+    webgl_version: WebGLVersion,
+) -> Result<(ShaderDialect, String), String> {
+    let mut dialect = ShaderDialect::Essl100;
+    let mut seen_non_empty = false;
+    let mut out_lines: Vec<&str> = Vec::new();
+
+    for line in cleaned.split('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out_lines.push("");
+            continue;
+        }
+        if let Some(after_hash) = trimmed.strip_prefix('#') {
+            let after_hash = after_hash.trim_start();
+            let mut parts = after_hash.splitn(2, char::is_whitespace);
+            let keyword = parts.next().unwrap_or("");
+            let rest = parts.next().unwrap_or("").trim();
+            if keyword == "version" {
+                if seen_non_empty {
+                    return Err(String::from(
+                        "ERROR: #version directive must occur before any other tokens\n",
+                    ));
+                }
+                let ver_parts: Vec<&str> = rest.split_whitespace().collect();
+                match ver_parts.as_slice() {
+                    ["100"] => {
+                        dialect = ShaderDialect::Essl100;
+                    },
+                    ["300", "es"] => {
+                        if webgl_version == WebGLVersion::WebGL1 {
+                            return Err(String::from(
+                                "ERROR: #version 300 es is not supported in WebGL 1\n",
+                            ));
+                        }
+                        dialect = ShaderDialect::Essl300Es;
+                    },
+                    _ => {
+                        return Err(format!(
+                            "ERROR: Unsupported WebGL GLSL version directive: {trimmed}\n"
+                        ));
+                    },
+                }
+                seen_non_empty = true;
+                out_lines.push("");
+                continue;
+            }
+        }
+        seen_non_empty = true;
+        out_lines.push(line);
+    }
+
+    Ok((dialect, out_lines.join("\n")))
+}
+
+fn lex_pp_tokens(text: &str) -> Vec<PpToken> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b'\n' {
+            tokens.push(PpToken::Newline);
+            i += 1;
+            continue;
+        }
+        if b == b' ' || b == b'\t' || b == b'\x0b' || b == b'\x0c' {
+            while i < len && matches!(bytes[i], b' ' | b'\t' | b'\x0b' | b'\x0c') {
+                i += 1;
+            }
+            tokens.push(PpToken::Space);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(PpToken::Ident(text[start..i].to_string()));
+            continue;
+        }
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+            let start = i;
+            i += 1;
+            while i < len {
+                let cur = bytes[i];
+                if cur.is_ascii_alphanumeric() || cur == b'_' || cur == b'.' {
+                    i += 1;
+                } else if (cur == b'+' || cur == b'-')
+                    && i > start
+                    && matches!(bytes[i - 1], b'e' | b'E')
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            tokens.push(PpToken::Number(text[start..i].to_string()));
+            continue;
+        }
+        if i + 2 < len {
+            let three = &text[i..i + 3];
+            if matches!(three, "<<=" | ">>=") {
+                tokens.push(PpToken::Punct(three.to_string()));
+                i += 3;
+                continue;
+            }
+        }
+        if i + 1 < len && bytes[i].is_ascii() && bytes[i + 1].is_ascii() {
+            let two = &text[i..i + 2];
+            if matches!(
+                two,
+                "##" | "=="
+                    | "!="
+                    | "<="
+                    | ">="
+                    | "&&"
+                    | "||"
+                    | "^^"
+                    | "<<"
+                    | ">>"
+                    | "++"
+                    | "--"
+                    | "+="
+                    | "-="
+                    | "*="
+                    | "/="
+                    | "%="
+                    | "&="
+                    | "|="
+                    | "^="
+            ) {
+                tokens.push(PpToken::Punct(two.to_string()));
+                i += 2;
+                continue;
+            }
+        }
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        tokens.push(PpToken::Punct(text[i..i + ch_len].to_string()));
+        i += ch_len;
+    }
+
+    tokens
+}
+
+fn parse_macro_call_args(
+    tokens: &[PpToken],
+    lparen_idx: usize,
+) -> Result<(Vec<Vec<PpToken>>, usize), String> {
+    let mut args: Vec<Vec<PpToken>> = vec![Vec::new()];
+    let mut depth = 1usize;
+    let mut idx = lparen_idx + 1;
+
+    while idx < tokens.len() {
+        match &tokens[idx] {
+            PpToken::Punct(p) if p == "(" => {
+                depth += 1;
+                if let Some(cur) = args.last_mut() {
+                    cur.push(tokens[idx].clone());
+                }
+            },
+            PpToken::Punct(p) if p == ")" => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((args, idx + 1));
+                }
+                if let Some(cur) = args.last_mut() {
+                    cur.push(tokens[idx].clone());
+                }
+            },
+            PpToken::Punct(p) if p == "," && depth == 1 => {
+                args.push(Vec::new());
+            },
+            PpToken::Newline => {
+                if let Some(cur) = args.last_mut() {
+                    cur.push(PpToken::Space);
+                }
+            },
+            other => {
+                if let Some(cur) = args.last_mut() {
+                    cur.push(other.clone());
+                }
+            },
+        }
+        idx += 1;
+    }
+
+    Err(String::from(
+        "ERROR: Unterminated function-like macro invocation\n",
+    ))
+}
+
+fn expand_function_like_macro(
+    name: &str,
+    params: &[String],
+    body: &[PpToken],
+    raw_args: Vec<Vec<PpToken>>,
+    macros: &HashMap<String, MacroDef>,
+    expanding: &mut HashSet<String>,
+    line_no: usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Vec<PpToken>, String> {
+    let effective_args: Vec<Vec<PpToken>> = if params.is_empty()
+        && raw_args.len() == 1
+        && raw_args[0]
+            .iter()
+            .all(|t| matches!(t, PpToken::Space | PpToken::Newline))
+    {
+        Vec::new()
+    } else {
+        raw_args
+    };
+    if effective_args.len() != params.len() {
+        return Err(format!(
+            "ERROR: Macro '{name}' expects {} argument(s), got {}\n",
+            params.len(),
+            effective_args.len()
+        ));
+    }
+
+    let mut expanded_args: Vec<Vec<PpToken>> = Vec::with_capacity(effective_args.len());
+    for arg in &effective_args {
+        expanded_args.push(expand_pp_tokens(
+            arg,
+            macros,
+            expanding,
+            line_no,
+            depth + 1,
+            budget,
+        )?);
+    }
+
+    let mut substituted = Vec::with_capacity(body.len());
+    for tok in body {
+        if let PpToken::Ident(id) = tok {
+            if let Some(pos) = params.iter().position(|p| p == id) {
+                substituted.extend(expanded_args[pos].iter().cloned());
+                continue;
+            }
+        }
+        substituted.push(tok.clone());
+    }
+
+    expanding.insert(name.to_string());
+    let expanded = expand_pp_tokens(&substituted, macros, expanding, line_no, depth + 1, budget);
+    expanding.remove(name);
+    expanded
+}
+
+fn expand_pp_tokens(
+    input: &[PpToken],
+    macros: &HashMap<String, MacroDef>,
+    expanding: &mut HashSet<String>,
+    line_no: usize,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Vec<PpToken>, String> {
+    if depth > MAX_PP_EXPANSION_DEPTH {
+        return Err(String::from(
+            "ERROR: Preprocessor macro recursion depth exceeded\n",
+        ));
+    }
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < input.len() {
+        if *budget == 0 {
+            return Err(String::from(
+                "ERROR: Preprocessor macro expansion limit exceeded\n",
+            ));
+        }
+        match &input[i] {
+            PpToken::Ident(name) => {
+                if name == "__LINE__" {
+                    *budget -= 1;
+                    out.push(PpToken::Number(line_no.to_string()));
+                    i += 1;
+                    continue;
+                }
+                if name == "__FILE__" {
+                    *budget -= 1;
+                    out.push(PpToken::Number(String::from("0")));
+                    i += 1;
+                    continue;
+                }
+                if !expanding.contains(name) {
+                    if let Some(def) = macros.get(name) {
+                        match &def.params {
+                            None => {
+                                expanding.insert(name.clone());
+                                let mut expanded = expand_pp_tokens(
+                                    &def.body,
+                                    macros,
+                                    expanding,
+                                    line_no,
+                                    depth + 1,
+                                    budget,
+                                )?;
+                                expanding.remove(name);
+
+                                // Handle object-like macro expanding to a function-like
+                                // macro name immediately followed by `(` in caller input.
+                                let last_non_ws = expanded
+                                    .iter()
+                                    .rposition(|t| !matches!(t, PpToken::Space | PpToken::Newline));
+                                if let Some(last_idx) = last_non_ws {
+                                    if let PpToken::Ident(callee) = &expanded[last_idx] {
+                                        if !expanding.contains(callee) {
+                                            if let Some(MacroDef {
+                                                params: Some(callee_params),
+                                                body: callee_body,
+                                            }) = macros.get(callee)
+                                            {
+                                                let mut lp = i + 1;
+                                                while lp < input.len()
+                                                    && matches!(
+                                                        input[lp],
+                                                        PpToken::Space | PpToken::Newline
+                                                    )
+                                                {
+                                                    lp += 1;
+                                                }
+                                                if lp < input.len()
+                                                    && matches!(
+                                                        &input[lp],
+                                                        PpToken::Punct(p) if p == "("
+                                                    )
+                                                {
+                                                    let callee_name = callee.clone();
+                                                    let (raw_args, after_rparen) =
+                                                        parse_macro_call_args(input, lp)?;
+                                                    expanded.truncate(last_idx);
+                                                    out.extend(expanded);
+                                                    let call_expanded = expand_function_like_macro(
+                                                        &callee_name,
+                                                        callee_params,
+                                                        callee_body,
+                                                        raw_args,
+                                                        macros,
+                                                        expanding,
+                                                        line_no,
+                                                        depth + 1,
+                                                        budget,
+                                                    )?;
+                                                    out.extend(call_expanded);
+                                                    i = after_rparen;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                out.extend(expanded);
+                                i += 1;
+                                continue;
+                            },
+                            Some(params) => {
+                                let mut lp = i + 1;
+                                while lp < input.len()
+                                    && matches!(input[lp], PpToken::Space | PpToken::Newline)
+                                {
+                                    lp += 1;
+                                }
+                                if lp < input.len()
+                                    && matches!(&input[lp], PpToken::Punct(p) if p == "(")
+                                {
+                                    let (raw_args, after_rparen) =
+                                        parse_macro_call_args(input, lp)?;
+                                    let expanded = expand_function_like_macro(
+                                        name,
+                                        params,
+                                        &def.body,
+                                        raw_args,
+                                        macros,
+                                        expanding,
+                                        line_no,
+                                        depth + 1,
+                                        budget,
+                                    )?;
+                                    out.extend(expanded);
+                                    i = after_rparen;
+                                    continue;
+                                }
+                            },
+                        }
+                    }
+                }
+                *budget -= 1;
+                out.push(input[i].clone());
+                i += 1;
+            },
+            _ => {
+                *budget -= 1;
+                out.push(input[i].clone());
+                i += 1;
+            },
+        }
+    }
+
+    Ok(out)
+}
+
+fn needs_separator_space(prev: &str, next: &str) -> bool {
+    let (Some(a), Some(b)) = (
+        prev.as_bytes().last().copied(),
+        next.as_bytes().first().copied(),
+    ) else {
+        return false;
+    };
+    let a_word = a.is_ascii_alphanumeric() || a == b'_';
+    let b_word = b.is_ascii_alphanumeric() || b == b'_';
+    if a_word && b_word {
+        return true;
+    }
+    matches!(
+        (a, b),
+        (b'+', b'+' | b'=')
+            | (b'-', b'-' | b'=')
+            | (b'/', b'/' | b'*' | b'=')
+            | (b'&', b'&' | b'=')
+            | (b'|', b'|' | b'=')
+            | (b'^', b'^' | b'=')
+            | (b'<', b'<' | b'=')
+            | (b'>', b'>' | b'=')
+            | (b'=', b'=')
+            | (b'!', b'=')
+            | (b'*', b'=')
+            | (b'%', b'=')
+    )
+}
+
+fn serialize_pp_tokens(tokens: &[PpToken], out: &mut String) {
+    let mut last_non_ws: Option<&str> = None;
+    let mut separated = true;
+
+    for tok in tokens {
+        match tok {
+            PpToken::Space => {
+                if !separated {
+                    out.push(' ');
+                    separated = true;
+                }
+            },
+            PpToken::Newline => {
+                out.push('\n');
+                separated = true;
+                last_non_ws = None;
+            },
+            PpToken::Ident(s) | PpToken::Number(s) | PpToken::Punct(s) => {
+                if !separated {
+                    if let Some(prev) = last_non_ws {
+                        if needs_separator_space(prev, s) {
+                            out.push(' ');
+                        }
+                    }
+                }
+                out.push_str(s);
+                last_non_ws = Some(s.as_str());
+                separated = false;
+            },
+        }
+    }
+}
+
+fn parse_glsl_int_literal(raw: &str) -> Result<i64, String> {
+    let trimmed = raw.trim_end_matches(['u', 'U']);
+    if trimmed.is_empty() {
+        return Err(format!("ERROR: Invalid integer literal '{raw}'\n"));
+    }
+    let val = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+            .map_err(|_| format!("ERROR: Invalid hex integer literal '{raw}'\n"))?
+    } else if trimmed.starts_with('0') && trimmed.len() > 1 {
+        u64::from_str_radix(&trimmed[1..], 8)
+            .map_err(|_| format!("ERROR: Invalid octal integer literal '{raw}'\n"))?
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|_| format!("ERROR: Invalid decimal integer literal '{raw}'\n"))?
+    };
+    i64::try_from(val).map_err(|_| format!("ERROR: Integer literal '{raw}' out of range\n"))
+}
+
+struct ConstIntParser<'a> {
+    tokens: &'a [PpToken],
+    pos: usize,
+}
+
+impl<'a> ConstIntParser<'a> {
+    fn new(tokens: &'a [PpToken]) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<&'a PpToken> {
+        self.tokens.get(self.pos)
+    }
+
+    fn eat_punct(&mut self, expected: &str) -> bool {
+        if matches!(self.peek(), Some(PpToken::Punct(p)) if p == expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<i64, String> {
+        self.parse_ternary(true)
+    }
+
+    fn parse_ternary(&mut self, eval: bool) -> Result<i64, String> {
+        let cond = self.parse_logical_or(eval)?;
+        if self.eat_punct("?") {
+            let then_val = self.parse_ternary(eval && cond != 0)?;
+            if !self.eat_punct(":") {
+                return Err(String::from(
+                    "ERROR: Expected ':' in ternary constant expression\n",
+                ));
+            }
+            let else_val = self.parse_ternary(eval && cond == 0)?;
+            Ok(if cond != 0 { then_val } else { else_val })
+        } else {
+            Ok(cond)
+        }
+    }
+
+    fn parse_logical_or(&mut self, eval: bool) -> Result<i64, String> {
+        let mut lhs = self.parse_logical_and(eval)?;
+        while self.eat_punct("||") {
+            let rhs = self.parse_logical_and(eval && lhs == 0)?;
+            lhs = i64::from(lhs != 0 || rhs != 0);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_logical_and(&mut self, eval: bool) -> Result<i64, String> {
+        let mut lhs = self.parse_bit_or(eval)?;
+        while self.eat_punct("&&") {
+            let rhs = self.parse_bit_or(eval && lhs != 0)?;
+            lhs = i64::from(lhs != 0 && rhs != 0);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bit_or(&mut self, eval: bool) -> Result<i64, String> {
+        let mut lhs = self.parse_bit_xor(eval)?;
+        while self.eat_punct("|") {
+            let rhs = self.parse_bit_xor(eval)?;
+            lhs |= rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bit_xor(&mut self, eval: bool) -> Result<i64, String> {
+        let mut lhs = self.parse_bit_and(eval)?;
+        while self.eat_punct("^") {
+            let rhs = self.parse_bit_and(eval)?;
+            lhs ^= rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bit_and(&mut self, eval: bool) -> Result<i64, String> {
+        let mut lhs = self.parse_equality(eval)?;
+        while self.eat_punct("&") {
+            let rhs = self.parse_equality(eval)?;
+            lhs &= rhs;
+        }
+        Ok(lhs)
+    }
+
+    fn parse_equality(&mut self, eval: bool) -> Result<i64, String> {
+        let mut lhs = self.parse_relational(eval)?;
+        loop {
+            if self.eat_punct("==") {
+                let rhs = self.parse_relational(eval)?;
+                lhs = i64::from(lhs == rhs);
+            } else if self.eat_punct("!=") {
+                let rhs = self.parse_relational(eval)?;
+                lhs = i64::from(lhs != rhs);
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_relational(&mut self, eval: bool) -> Result<i64, String> {
+        let mut lhs = self.parse_shift(eval)?;
+        loop {
+            if self.eat_punct("<=") {
+                let rhs = self.parse_shift(eval)?;
+                lhs = i64::from(lhs <= rhs);
+            } else if self.eat_punct(">=") {
+                let rhs = self.parse_shift(eval)?;
+                lhs = i64::from(lhs >= rhs);
+            } else if self.eat_punct("<") {
+                let rhs = self.parse_shift(eval)?;
+                lhs = i64::from(lhs < rhs);
+            } else if self.eat_punct(">") {
+                let rhs = self.parse_shift(eval)?;
+                lhs = i64::from(lhs > rhs);
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self, eval: bool) -> Result<i64, String> {
+        let mut lhs = self.parse_additive(eval)?;
+        loop {
+            if self.eat_punct("<<") {
+                let rhs = self.parse_additive(eval)?;
+                if eval {
+                    let shift = u32::try_from(rhs).unwrap_or(64);
+                    lhs = if shift >= 64 {
+                        0
+                    } else {
+                        lhs.wrapping_shl(shift)
+                    };
+                }
+            } else if self.eat_punct(">>") {
+                let rhs = self.parse_additive(eval)?;
+                if eval {
+                    let shift = u32::try_from(rhs).unwrap_or(64);
+                    lhs = if shift >= 64 {
+                        if lhs < 0 { -1 } else { 0 }
+                    } else {
+                        lhs.wrapping_shr(shift)
+                    };
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_additive(&mut self, eval: bool) -> Result<i64, String> {
+        let mut lhs = self.parse_multiplicative(eval)?;
+        loop {
+            if self.eat_punct("+") {
+                let rhs = self.parse_multiplicative(eval)?;
+                if eval {
+                    lhs = lhs.checked_add(rhs).ok_or_else(|| {
+                        String::from("ERROR: Integer overflow in constant expression\n")
+                    })?;
+                }
+            } else if self.eat_punct("-") {
+                let rhs = self.parse_multiplicative(eval)?;
+                if eval {
+                    lhs = lhs.checked_sub(rhs).ok_or_else(|| {
+                        String::from("ERROR: Integer overflow in constant expression\n")
+                    })?;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_multiplicative(&mut self, eval: bool) -> Result<i64, String> {
+        let mut lhs = self.parse_unary(eval)?;
+        loop {
+            if self.eat_punct("*") {
+                let rhs = self.parse_unary(eval)?;
+                if eval {
+                    lhs = lhs.checked_mul(rhs).ok_or_else(|| {
+                        String::from("ERROR: Integer overflow in constant expression\n")
+                    })?;
+                }
+            } else if self.eat_punct("/") {
+                let rhs = self.parse_unary(eval)?;
+                if eval {
+                    if rhs == 0 {
+                        return Err(String::from(
+                            "ERROR: Division by zero in constant expression\n",
+                        ));
+                    }
+                    lhs = lhs.checked_div(rhs).ok_or_else(|| {
+                        String::from("ERROR: Integer overflow in constant expression\n")
+                    })?;
+                }
+            } else if self.eat_punct("%") {
+                let rhs = self.parse_unary(eval)?;
+                if eval {
+                    if rhs == 0 {
+                        return Err(String::from(
+                            "ERROR: Modulo by zero in constant expression\n",
+                        ));
+                    }
+                    lhs = lhs.checked_rem(rhs).ok_or_else(|| {
+                        String::from("ERROR: Integer overflow in constant expression\n")
+                    })?;
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self, eval: bool) -> Result<i64, String> {
+        if self.eat_punct("+") {
+            return self.parse_unary(eval);
+        }
+        if self.eat_punct("-") {
+            let v = self.parse_unary(eval)?;
+            return if eval {
+                v.checked_neg()
+                    .ok_or_else(|| String::from("ERROR: Integer overflow in constant expression\n"))
+            } else {
+                Ok(0)
+            };
+        }
+        if self.eat_punct("!") {
+            let v = self.parse_unary(eval)?;
+            return Ok(i64::from(v == 0));
+        }
+        if self.eat_punct("~") {
+            let v = self.parse_unary(eval)?;
+            return Ok(!v);
+        }
+        self.parse_primary(eval)
+    }
+
+    fn parse_primary(&mut self, eval: bool) -> Result<i64, String> {
+        if self.eat_punct("(") {
+            let v = self.parse_ternary(eval)?;
+            if !self.eat_punct(")") {
+                return Err(String::from(
+                    "ERROR: Missing ')' in constant integer expression\n",
+                ));
+            }
+            return Ok(v);
+        }
+        match self.peek() {
+            Some(PpToken::Number(raw)) => {
+                self.pos += 1;
+                if eval {
+                    parse_glsl_int_literal(raw)
+                } else {
+                    Ok(0)
+                }
+            },
+            _ => Err(String::from("ERROR: Invalid constant integer expression\n")),
+        }
+    }
+}
+
+fn eval_pp_if_expr(
+    raw_expr: &str,
+    macros: &HashMap<String, MacroDef>,
+    line_no: usize,
+    budget: &mut usize,
+) -> Result<i64, String> {
+    let raw_tokens = lex_pp_tokens(raw_expr);
+    // Resolve `defined NAME` and `defined(NAME)` BEFORE macro expansion so
+    // `#define FOO 0` still makes `defined(FOO)` evaluate to 1.
+    let mut resolved = Vec::with_capacity(raw_tokens.len());
+    let mut i = 0usize;
+    while i < raw_tokens.len() {
+        if matches!(&raw_tokens[i], PpToken::Ident(id) if id == "defined") {
+            let mut cur = i + 1;
+            while cur < raw_tokens.len()
+                && matches!(raw_tokens[cur], PpToken::Space | PpToken::Newline)
+            {
+                cur += 1;
+            }
+            let (name, next_i) = if cur < raw_tokens.len()
+                && matches!(&raw_tokens[cur], PpToken::Punct(p) if p == "(")
+            {
+                cur += 1;
+                while cur < raw_tokens.len()
+                    && matches!(raw_tokens[cur], PpToken::Space | PpToken::Newline)
+                {
+                    cur += 1;
+                }
+                let Some(PpToken::Ident(id)) = raw_tokens.get(cur) else {
+                    return Err(String::from(
+                        "ERROR: Expected identifier inside defined(...) in #if directive\n",
+                    ));
+                };
+                cur += 1;
+                while cur < raw_tokens.len()
+                    && matches!(raw_tokens[cur], PpToken::Space | PpToken::Newline)
+                {
+                    cur += 1;
+                }
+                if !matches!(raw_tokens.get(cur), Some(PpToken::Punct(p)) if p == ")") {
+                    return Err(String::from(
+                        "ERROR: Expected ')' after defined(identifier) in #if directive\n",
+                    ));
+                }
+                (id.as_str(), cur + 1)
+            } else if let Some(PpToken::Ident(id)) = raw_tokens.get(cur) {
+                (id.as_str(), cur + 1)
+            } else {
+                return Err(String::from(
+                    "ERROR: Expected identifier after 'defined' in #if directive\n",
+                ));
+            };
+            resolved.push(PpToken::Number(if macros.contains_key(name) {
+                String::from("1")
+            } else {
+                String::from("0")
+            }));
+            i = next_i;
+            continue;
+        }
+        resolved.push(raw_tokens[i].clone());
+        i += 1;
+    }
+
+    let mut expanding = HashSet::new();
+    let expanded = expand_pp_tokens(&resolved, macros, &mut expanding, line_no, 0, budget)?;
+    let mut eval_tokens = Vec::with_capacity(expanded.len());
+    for tok in expanded {
+        match tok {
+            PpToken::Space | PpToken::Newline => {},
+            // Undefined identifiers in GLSL `#if` expressions evaluate to 0.
+            PpToken::Ident(_) => eval_tokens.push(PpToken::Number(String::from("0"))),
+            other => eval_tokens.push(other),
+        }
+    }
+    if eval_tokens.is_empty() {
+        return Err(String::from("ERROR: Empty #if/#elif constant expression\n"));
+    }
+    let mut parser = ConstIntParser::new(&eval_tokens);
+    let val = parser.parse_expr()?;
+    if parser.pos != eval_tokens.len() {
+        return Err(String::from(
+            "ERROR: Trailing tokens in #if/#elif constant expression\n",
+        ));
+    }
+    Ok(val)
+}
+
+/// Evaluates a GLSL constant integer expression (e.g. `2 * 4`, `NUM_LIGHTS + 1`)
+/// using known top-level `const int`/`const uint` values.
+/// Returns `Ok(Some(v))` when foldable, `Ok(None)` when non-constant / unknown ident,
+/// or `Err(msg)` on literal/arithmetic overflow or division by zero.
+fn eval_const_int_expr(
+    tokens: &[Token],
+    source: &str,
+    const_ints: &HashMap<String, i64>,
+) -> Result<Option<i64>, String> {
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    let mut slice_str = String::new();
+    for tok in tokens {
+        if !tok.is_trivia() {
+            slice_str.push_str(tok.text(source));
+            slice_str.push(' ');
+        }
+    }
+    // Re-lex slice using `lex_pp_tokens` so multi-char operators (`<<`, `>=`, etc.)
+    // stay intact even though `tokenize` splits single punct characters.
+    let pp_tokens = lex_pp_tokens(&slice_str);
+    let mut eval_tokens = Vec::with_capacity(pp_tokens.len());
+    for tok in pp_tokens {
+        match tok {
+            PpToken::Space | PpToken::Newline => {},
+            PpToken::Ident(name) => {
+                if let Some(&val) = const_ints.get(&name) {
+                    if val < 0 {
+                        eval_tokens.push(PpToken::Punct(String::from("(")));
+                        eval_tokens.push(PpToken::Punct(String::from("-")));
+                        eval_tokens.push(PpToken::Number(val.unsigned_abs().to_string()));
+                        eval_tokens.push(PpToken::Punct(String::from(")")));
+                    } else {
+                        eval_tokens.push(PpToken::Number(val.to_string()));
+                    }
+                } else {
+                    return Ok(None);
+                }
+            },
+            PpToken::Number(raw) => {
+                // Float literals cannot be integer constant expressions.
+                if raw.contains('.')
+                    || (!raw.starts_with("0x")
+                        && !raw.starts_with("0X")
+                        && (raw.contains('e') || raw.contains('E')))
+                {
+                    return Ok(None);
+                }
+                eval_tokens.push(PpToken::Number(raw));
+            },
+            PpToken::Punct(p) => eval_tokens.push(PpToken::Punct(p)),
+        }
+    }
+    if eval_tokens.is_empty() {
+        return Ok(None);
+    }
+    let mut parser = ConstIntParser::new(&eval_tokens);
+    let val = parser.parse_expr()?;
+    if parser.pos != eval_tokens.len() {
+        return Ok(None);
+    }
+    Ok(Some(val))
+}
+
+fn parse_define_directive(rest: &str) -> Result<(String, MacroDef), String> {
+    let trimmed = rest.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err(format!(
+            "ERROR: Invalid macro name in #define directive: {rest}\n"
+        ));
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    let name = trimmed[..i].to_string();
+
+    // Function-like macro ONLY when '(' immediately follows name with no whitespace.
+    let (params, body_str) = if i < bytes.len() && bytes[i] == b'(' {
+        i += 1;
+        let param_start = i;
+        while i < bytes.len() && bytes[i] != b')' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err(format!(
+                "ERROR: Unterminated parameter list in #define {name}\n"
+            ));
+        }
+        let param_list = trimmed[param_start..i].trim();
+        let mut params = Vec::new();
+        if !param_list.is_empty() {
+            for raw_p in param_list.split(',') {
+                let p = raw_p.trim();
+                if p.is_empty()
+                    || !p
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    return Err(format!(
+                        "ERROR: Invalid macro parameter '{p}' in #define {name}\n"
+                    ));
+                }
+                params.push(p.to_string());
+            }
+        }
+        (Some(params), trimmed[i + 1..].trim())
+    } else {
+        (None, trimmed[i..].trim())
+    };
+
+    let body = lex_pp_tokens(body_str);
+    Ok((name, MacroDef { params, body }))
+}
+
+struct GlslPreprocessResult {
+    dialect: ShaderDialect,
+    source: String,
+    shader_exts: ShaderEnabledExtensions,
+}
+
+/// Runs a full GLSL ES 1.00 / 3.00 preprocessor pass (`#version`, `#extension`,
+/// `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif`, `#define`, `#undef`, `#error`)
+/// BEFORE Phase 1/2 so dead conditional branches are completely stripped and all
+/// object-like and function-like macros are expanded cleanly.
+fn run_glsl_preprocessor(
+    raw_source: &str,
+    webgl_version: WebGLVersion,
+    extensions: WebGLExtensionFlags,
+) -> Result<GlslPreprocessResult, String> {
+    let cleaned = strip_comments_and_splice_lines(raw_source);
+    if cleaned.trim().is_empty() {
+        return Err(String::from("ERROR: Shader source is empty\n"));
+    }
+
+    let (dialect, after_version) = extract_version_directive(&cleaned, webgl_version)?;
+
+    let mut macros: HashMap<String, MacroDef> = HashMap::new();
+    let define_int = |map: &mut HashMap<String, MacroDef>, name: &str, val: &str| {
+        map.insert(
+            name.to_string(),
+            MacroDef {
+                params: None,
+                body: vec![PpToken::Number(val.to_string())],
+            },
+        );
+    };
+    define_int(&mut macros, "GL_ES", "1");
+    define_int(&mut macros, "GL_FRAGMENT_PRECISION_HIGH", "1");
+    define_int(
+        &mut macros,
+        "__VERSION__",
+        match dialect {
+            ShaderDialect::Essl100 => "100",
+            ShaderDialect::Essl300Es => "300",
+        },
+    );
+    if dialect == ShaderDialect::Essl100 {
+        if extensions.oes_standard_derivatives {
+            define_int(&mut macros, "GL_OES_standard_derivatives", "1");
+        }
+        if extensions.ext_shader_texture_lod {
+            define_int(&mut macros, "GL_EXT_shader_texture_lod", "1");
+        }
+        if extensions.ext_frag_depth {
+            define_int(&mut macros, "GL_EXT_frag_depth", "1");
+        }
+        if extensions.max_draw_buffers > 1 {
+            define_int(&mut macros, "GL_EXT_draw_buffers", "1");
+        }
+    }
+
+    let mut cond_stack: Vec<CondFrame> = Vec::new();
+    let mut shader_exts = ShaderEnabledExtensions::default();
+    let mut pending_tokens: Vec<PpToken> = Vec::new();
+    let mut output = String::with_capacity(after_version.len() + 64);
+    let mut budget = MAX_PP_TOKEN_BUDGET;
+
+    let flush_pending = |pending: &mut Vec<PpToken>,
+                         macros: &HashMap<String, MacroDef>,
+                         line_no: usize,
+                         budget: &mut usize,
+                         out: &mut String|
+     -> Result<(), String> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut expanding = HashSet::new();
+        let expanded = expand_pp_tokens(pending, macros, &mut expanding, line_no, 0, budget)?;
+        serialize_pp_tokens(&expanded, out);
+        pending.clear();
+        Ok(())
+    };
+
+    for (line_idx, line) in after_version.split('\n').enumerate() {
+        let line_no = line_idx + 1;
+        let is_active = cond_stack.last().is_none_or(|f| f.currently_active);
+        let trimmed = line.trim();
+
+        if let Some(after_hash) = trimmed.strip_prefix('#') {
+            let after_hash = after_hash.trim_start();
+            let mut parts = after_hash.splitn(2, char::is_whitespace);
+            let keyword = parts.next().unwrap_or("");
+            let rest = parts.next().unwrap_or("").trim();
+
+            match keyword {
+                "ifdef" | "ifndef" => {
+                    if cond_stack.len() >= MAX_PP_CONDITION_DEPTH {
+                        return Err(String::from(
+                            "ERROR: Preprocessor conditional nesting depth exceeded\n",
+                        ));
+                    }
+                    let cond = if is_active {
+                        let name = rest.split_whitespace().next().unwrap_or("");
+                        if name.is_empty() {
+                            return Err(format!("ERROR: Missing macro name in #{keyword}\n"));
+                        }
+                        let defined = macros.contains_key(name);
+                        if keyword == "ifdef" {
+                            defined
+                        } else {
+                            !defined
+                        }
+                    } else {
+                        false
+                    };
+                    cond_stack.push(CondFrame {
+                        parent_active: is_active,
+                        branch_taken: cond,
+                        currently_active: cond,
+                        seen_else: false,
+                    });
+                    if is_active {
+                        pending_tokens.push(PpToken::Newline);
+                    }
+                },
+                "if" => {
+                    if cond_stack.len() >= MAX_PP_CONDITION_DEPTH {
+                        return Err(String::from(
+                            "ERROR: Preprocessor conditional nesting depth exceeded\n",
+                        ));
+                    }
+                    let cond = if is_active {
+                        eval_pp_if_expr(rest, &macros, line_no, &mut budget)? != 0
+                    } else {
+                        false
+                    };
+                    cond_stack.push(CondFrame {
+                        parent_active: is_active,
+                        branch_taken: cond,
+                        currently_active: cond,
+                        seen_else: false,
+                    });
+                    if is_active {
+                        pending_tokens.push(PpToken::Newline);
+                    }
+                },
+                "elif" => {
+                    let Some(frame) = cond_stack.last_mut() else {
+                        return Err(String::from(
+                            "ERROR: Unexpected #elif without matching #if\n",
+                        ));
+                    };
+                    if frame.seen_else {
+                        return Err(String::from("ERROR: #elif after #else is not permitted\n"));
+                    }
+                    if !frame.parent_active || frame.branch_taken {
+                        frame.currently_active = false;
+                    } else {
+                        let cond = eval_pp_if_expr(rest, &macros, line_no, &mut budget)? != 0;
+                        frame.currently_active = cond;
+                        if cond {
+                            frame.branch_taken = true;
+                        }
+                    }
+                },
+                "else" => {
+                    let Some(frame) = cond_stack.last_mut() else {
+                        return Err(String::from(
+                            "ERROR: Unexpected #else without matching #if\n",
+                        ));
+                    };
+                    if frame.seen_else {
+                        return Err(String::from("ERROR: Duplicate #else directive\n"));
+                    }
+                    frame.seen_else = true;
+                    frame.currently_active = frame.parent_active && !frame.branch_taken;
+                    if frame.currently_active {
+                        frame.branch_taken = true;
+                    }
+                },
+                "endif" => {
+                    if cond_stack.pop().is_none() {
+                        return Err(String::from(
+                            "ERROR: Unexpected #endif without matching #if\n",
+                        ));
+                    }
+                },
+                "define" => {
+                    if is_active {
+                        flush_pending(
+                            &mut pending_tokens,
+                            &macros,
+                            line_no,
+                            &mut budget,
+                            &mut output,
+                        )?;
+                        let (name, def) = parse_define_directive(rest)?;
+                        macros.insert(name, def);
+                        output.push('\n');
+                    }
+                },
+                "undef" => {
+                    if is_active {
+                        flush_pending(
+                            &mut pending_tokens,
+                            &macros,
+                            line_no,
+                            &mut budget,
+                            &mut output,
+                        )?;
+                        let name = rest.split_whitespace().next().unwrap_or("");
+                        if !name.is_empty() {
+                            macros.remove(name);
+                        }
+                        output.push('\n');
+                    }
+                },
+                "extension" => {
+                    if is_active {
+                        flush_pending(
+                            &mut pending_tokens,
+                            &macros,
+                            line_no,
+                            &mut budget,
+                            &mut output,
+                        )?;
+                        let Some((raw_name, raw_behavior)) = rest.split_once(':') else {
+                            return Err(format!(
+                                "ERROR: Malformed #extension directive: {trimmed}\n"
+                            ));
+                        };
+                        let ext_name = raw_name.trim();
+                        let behavior = raw_behavior.trim();
+                        if !matches!(behavior, "require" | "enable" | "warn" | "disable") {
+                            return Err(format!(
+                                "ERROR: Invalid #extension behavior '{behavior}' for '{ext_name}'\n"
+                            ));
+                        }
+                        match ext_name {
+                            "all" => {
+                                if matches!(behavior, "require" | "enable") {
+                                    return Err(format!(
+                                        "ERROR: #extension all : {behavior} is not permitted\n"
+                                    ));
+                                }
+                                if behavior == "disable" {
+                                    shader_exts = ShaderEnabledExtensions::default();
+                                }
+                            },
+                            "GL_OES_standard_derivatives" => {
+                                if dialect == ShaderDialect::Essl100 {
+                                    if behavior == "require" && !extensions.oes_standard_derivatives
+                                    {
+                                        return Err(String::from(
+                                            "ERROR: Extension GL_OES_standard_derivatives is not enabled\n",
+                                        ));
+                                    }
+                                    if behavior == "disable" {
+                                        shader_exts.oes_standard_derivatives = false;
+                                    } else if extensions.oes_standard_derivatives {
+                                        shader_exts.oes_standard_derivatives = true;
+                                    }
+                                }
+                            },
+                            "GL_EXT_shader_texture_lod" => {
+                                if dialect == ShaderDialect::Essl100 {
+                                    if behavior == "require" && !extensions.ext_shader_texture_lod {
+                                        return Err(String::from(
+                                            "ERROR: Extension GL_EXT_shader_texture_lod is not enabled\n",
+                                        ));
+                                    }
+                                    if behavior == "disable" {
+                                        shader_exts.ext_shader_texture_lod = false;
+                                    } else if extensions.ext_shader_texture_lod {
+                                        shader_exts.ext_shader_texture_lod = true;
+                                    }
+                                }
+                            },
+                            "GL_EXT_frag_depth" => {
+                                if dialect == ShaderDialect::Essl100 {
+                                    if behavior == "require" && !extensions.ext_frag_depth {
+                                        return Err(String::from(
+                                            "ERROR: Extension GL_EXT_frag_depth is not enabled\n",
+                                        ));
+                                    }
+                                    if behavior == "disable" {
+                                        shader_exts.ext_frag_depth = false;
+                                    } else if extensions.ext_frag_depth {
+                                        shader_exts.ext_frag_depth = true;
+                                    }
+                                }
+                            },
+                            "GL_EXT_draw_buffers" => {
+                                if dialect == ShaderDialect::Essl100 {
+                                    if behavior == "require" && extensions.max_draw_buffers <= 1 {
+                                        return Err(String::from(
+                                            "ERROR: Extension GL_EXT_draw_buffers is not enabled\n",
+                                        ));
+                                    }
+                                    if behavior == "disable" {
+                                        shader_exts.ext_draw_buffers = false;
+                                    } else if extensions.max_draw_buffers > 1 {
+                                        shader_exts.ext_draw_buffers = true;
+                                    }
+                                }
+                            },
+                            other => {
+                                if behavior == "require" {
+                                    return Err(format!(
+                                        "ERROR: Extension {other} is not supported\n"
+                                    ));
+                                }
+                            },
+                        }
+                        output.push_str("// stripped webgl extension\n");
+                    }
+                },
+                "error" => {
+                    if is_active {
+                        return Err(format!("ERROR: #error {rest}\n"));
+                    }
+                },
+                "pragma" | "line" | "" => {
+                    if is_active {
+                        pending_tokens.push(PpToken::Newline);
+                    }
+                },
+                _ => {
+                    if is_active {
+                        return Err(format!(
+                            "ERROR: Unknown preprocessor directive #{keyword}\n"
+                        ));
+                    }
+                },
+            }
+            continue;
+        }
+
+        if is_active {
+            if !line.is_empty() {
+                pending_tokens.extend(lex_pp_tokens(line));
+            }
+            pending_tokens.push(PpToken::Newline);
+        }
+    }
+
+    if !cond_stack.is_empty() {
+        return Err(String::from(
+            "ERROR: Unterminated #if/#ifdef/#ifndef directive\n",
+        ));
+    }
+
+    flush_pending(
+        &mut pending_tokens,
+        &macros,
+        after_version.lines().count() + 1,
+        &mut budget,
+        &mut output,
+    )?;
+
+    Ok(GlslPreprocessResult {
+        dialect,
+        source: output,
+        shader_exts,
+    })
 }
 
 /// Comment- and directive-aware lexical scanner for GLSL source.
@@ -730,30 +2409,6 @@ fn next_non_trivia(tokens: &[Token], mut idx: usize) -> Option<usize> {
     None
 }
 
-/// Strips `//` and `/* */` comments from a directive line before splitting words.
-fn strip_comments(line: &str) -> String {
-    let sub_tokens = tokenize(line);
-    let mut out = String::with_capacity(line.len());
-    for tok in sub_tokens {
-        match tok.kind {
-            TokenKind::Comment => out.push(' '),
-            _ => out.push_str(tok.text(line)),
-        }
-    }
-    out
-}
-
-/// Returns `(directive_keyword, rest_of_line)` for a `#...` directive token.
-fn split_directive(raw: &str) -> Option<(String, String)> {
-    let cleaned = strip_comments(raw);
-    let trimmed = cleaned.trim();
-    let after_hash = trimmed.strip_prefix('#')?.trim_start();
-    let mut parts = after_hash.splitn(2, char::is_whitespace);
-    let keyword = parts.next()?.to_string();
-    let rest = parts.next().unwrap_or("").trim().to_string();
-    Some((keyword, rest))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StorageKind {
     Attribute,
@@ -786,9 +2441,13 @@ fn parse_layout_parens(
     tokens: &[Token],
     source: &str,
     open_paren_idx: usize,
-) -> Option<(ParsedLayout, usize)> {
-    if tokens.get(open_paren_idx)?.text(source) != "(" {
-        return None;
+    const_ints: &HashMap<String, i64>,
+) -> Result<Option<(ParsedLayout, usize)>, String> {
+    let Some(open_tok) = tokens.get(open_paren_idx) else {
+        return Ok(None);
+    };
+    if open_tok.text(source) != "(" {
+        return Ok(None);
     }
     let mut depth = 1usize;
     let mut idx = open_paren_idx + 1;
@@ -820,7 +2479,7 @@ fn parse_layout_parens(
     }
 
     if depth != 0 {
-        return None;
+        return Ok(None);
     }
 
     let mut parsed = ParsedLayout::default();
@@ -828,23 +2487,41 @@ fn parse_layout_parens(
         if item.is_empty() {
             continue;
         }
-        if item.len() == 3
-            && item[0].kind == TokenKind::Ident
-            && item[1].text(source) == "="
-            && item[2].kind == TokenKind::Number
-        {
+        if item.len() >= 3 && item[0].kind == TokenKind::Ident && item[1].text(source) == "=" {
             let key = item[0].text(source);
-            if let Ok(val) = item[2].text(source).parse::<u32>() {
+            if matches!(key, "location" | "binding" | "set") {
+                let raw_val =
+                    eval_const_int_expr(&item[2..], source, const_ints)?.ok_or_else(|| {
+                        format!("ERROR: layout({key} = ...) requires an integer constant\n")
+                    })?;
+                let val = u32::try_from(raw_val).map_err(|_| {
+                    format!("ERROR: layout({key} = {raw_val}) is out of valid range\n")
+                })?;
                 match key {
                     "location" => {
+                        if val > MAX_INTERFACE_LOCATION {
+                            return Err(format!(
+                                "ERROR: layout(location = {val}) exceeds maximum supported location ({MAX_INTERFACE_LOCATION})\n"
+                            ));
+                        }
                         parsed.location = Some(val);
                         continue;
                     },
                     "binding" => {
+                        if val > MAX_BINDING_SLOT {
+                            return Err(format!(
+                                "ERROR: layout(binding = {val}) exceeds maximum supported binding ({MAX_BINDING_SLOT})\n"
+                            ));
+                        }
                         parsed.binding = Some(val);
                         continue;
                     },
                     "set" => {
+                        if val > MAX_BINDING_SLOT {
+                            return Err(format!(
+                                "ERROR: layout(set = {val}) exceeds maximum supported set ({MAX_BINDING_SLOT})\n"
+                            ));
+                        }
                         parsed.set = Some(val);
                         continue;
                     },
@@ -862,10 +2539,15 @@ fn parse_layout_parens(
         parsed.other_items.push(rendered);
     }
 
-    Some((parsed, idx + 1))
+    Ok(Some((parsed, idx + 1)))
 }
 
-fn parse_top_level_qualifiers(tokens: &[Token], source: &str, start: usize) -> ParsedQualifiers {
+fn parse_top_level_qualifiers(
+    tokens: &[Token],
+    source: &str,
+    start: usize,
+    const_ints: &HashMap<String, i64>,
+) -> Result<ParsedQualifiers, String> {
     let mut layout: Option<ParsedLayout> = None;
     let mut storage: Option<StorageKind> = None;
     let mut interpolation: Option<String> = None;
@@ -883,7 +2565,7 @@ fn parse_top_level_qualifiers(tokens: &[Token], source: &str, start: usize) -> P
             "layout" => {
                 if let Some(paren_idx) = next_non_trivia(tokens, cur + 1) {
                     if let Some((parsed, after_paren)) =
-                        parse_layout_parens(tokens, source, paren_idx)
+                        parse_layout_parens(tokens, source, paren_idx, const_ints)?
                     {
                         let merged = layout.get_or_insert_with(ParsedLayout::default);
                         if parsed.location.is_some() {
@@ -906,11 +2588,12 @@ fn parse_top_level_qualifiers(tokens: &[Token], source: &str, start: usize) -> P
                 has_invariant = true;
                 idx = cur + 1;
             },
-            "flat" | "smooth" | "noperspective" => {
+            // Only ESSL 100/300 es interpolation/sampling qualifiers (never desktop `noperspective`/`sample`).
+            "flat" | "smooth" => {
                 interpolation = Some(tok.text(source).to_string());
                 idx = cur + 1;
             },
-            "centroid" | "sample" => {
+            "centroid" => {
                 sampling = Some(tok.text(source).to_string());
                 idx = cur + 1;
             },
@@ -942,7 +2625,7 @@ fn parse_top_level_qualifiers(tokens: &[Token], source: &str, start: usize) -> P
         }
     }
 
-    ParsedQualifiers {
+    Ok(ParsedQualifiers {
         layout,
         storage,
         interpolation,
@@ -950,14 +2633,54 @@ fn parse_top_level_qualifiers(tokens: &[Token], source: &str, start: usize) -> P
         precision,
         has_invariant,
         next_idx: idx,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParsedArrayLen {
+    Scalar,
+    Const(u32),
+    Overflow,
+    NonConst,
+}
+
+impl ParsedArrayLen {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Overflow, _) | (_, Self::Overflow) => Self::Overflow,
+            (Self::NonConst, _) | (_, Self::NonConst) => Self::NonConst,
+            (Self::Scalar, x) | (x, Self::Scalar) => x,
+            (Self::Const(a), Self::Const(b)) => {
+                a.checked_mul(b).map_or(Self::Overflow, Self::Const)
+            },
+        }
+    }
+
+    fn resolve_interface_len(self) -> Result<u32, String> {
+        match self {
+            Self::Scalar => Ok(1),
+            Self::Const(n) if n >= 1 && n <= MAX_INTERFACE_ARRAY_LEN => Ok(n),
+            Self::Const(n) => Err(format!(
+                "ERROR: Interface array length {n} is outside supported range 1..={MAX_INTERFACE_ARRAY_LEN}\n"
+            )),
+            Self::Overflow => Err(format!(
+                "ERROR: Interface array length overflows or exceeds maximum supported limit ({MAX_INTERFACE_ARRAY_LEN})\n"
+            )),
+            Self::NonConst => Ok(1),
+        }
     }
 }
 
 /// Parses optional bracketed array suffixes (`[N]` or `[EXPR]`), returning
-/// `(raw_suffix, numeric_element_count_if_constant, next_token_idx)`.
-fn parse_array_suffix(tokens: &[Token], source: &str, start: usize) -> (String, u32, usize) {
+/// `(raw_suffix, evaluated_element_count, next_token_idx)`.
+fn parse_array_suffix(
+    tokens: &[Token],
+    source: &str,
+    start: usize,
+    const_ints: &HashMap<String, i64>,
+) -> (String, ParsedArrayLen, usize) {
     let mut suffix = String::new();
-    let mut total_count = 1u32;
+    let mut total_len = ParsedArrayLen::Scalar;
     let mut idx = start;
 
     while let Some(open) = next_non_trivia(tokens, idx) {
@@ -988,62 +2711,85 @@ fn parse_array_suffix(tokens: &[Token], source: &str, start: usize) -> (String, 
             break;
         }
         suffix.push_str(&source[tokens[open].start..tokens[cur].end]);
-        if inner_tokens.len() == 1 && inner_tokens[0].kind == TokenKind::Number {
-            if let Ok(n) = inner_tokens[0].text(source).parse::<u32>() {
-                total_count = total_count.saturating_mul(n.max(1));
+        let dim_len = if inner_tokens.is_empty() {
+            ParsedArrayLen::NonConst
+        } else {
+            match eval_const_int_expr(&inner_tokens, source, const_ints) {
+                Ok(Some(v)) if v >= 1 => {
+                    u32::try_from(v).map_or(ParsedArrayLen::Overflow, ParsedArrayLen::Const)
+                },
+                Ok(Some(_)) => ParsedArrayLen::Overflow,
+                Ok(None) => ParsedArrayLen::NonConst,
+                Err(_) => ParsedArrayLen::Overflow,
             }
-        }
+        };
+        total_len = total_len.combine(dim_len);
         idx = cur + 1;
     }
 
-    (suffix, total_count, idx)
+    (suffix, total_len, idx)
+}
+
+#[derive(Debug)]
+enum ParsedType {
+    Named(String),
+    InlineStruct {
+        name: Option<String>,
+        raw_members: String,
+        struct_tok_idx: usize,
+    },
 }
 
 #[derive(Debug)]
 struct ParsedDeclarator {
     name: String,
     array_suffix: String,
-    array_len: u32,
+    array_len: ParsedArrayLen,
 }
 
-/// Parses a type (`ident` or inline `struct ... { ... }`) plus optional array suffix
+/// Parses a type (`ident` or inline `struct [Name] { ... }`) plus optional array suffix
 /// and a comma-separated declarator list terminated by `;`.
 fn parse_typed_declarators(
     tokens: &[Token],
     source: &str,
     start: usize,
-) -> Option<(String, Vec<ParsedDeclarator>, usize)> {
+    const_ints: &HashMap<String, i64>,
+) -> Option<(ParsedType, Vec<ParsedDeclarator>, usize)> {
     let ty_idx = next_non_trivia(tokens, start)?;
-    let (type_str, type_arr_suffix, type_arr_len, mut cur) =
+    let (parsed_type, type_arr_suffix, type_arr_len, mut cur) =
         if tokens[ty_idx].kind == TokenKind::Ident && tokens[ty_idx].text(source) == "struct" {
-            let mut scan = ty_idx + 1;
-            let mut found_open = false;
-            let mut depth = 0usize;
-            while scan < tokens.len() {
-                if tokens[scan].kind == TokenKind::Punct {
-                    if tokens[scan].text(source) == "{" {
-                        depth += 1;
-                        found_open = true;
-                    } else if tokens[scan].text(source) == "}" {
-                        depth = depth.saturating_sub(1);
-                        if found_open && depth == 0 {
-                            scan += 1;
-                            break;
-                        }
-                    }
-                }
-                scan += 1;
-            }
-            if !found_open || depth != 0 {
+            let after_kw = next_non_trivia(tokens, ty_idx + 1)?;
+            let (struct_name, open_brace_idx) = if tokens[after_kw].kind == TokenKind::Ident {
+                let ob = next_non_trivia(tokens, after_kw + 1)?;
+                (Some(tokens[after_kw].text(source).to_string()), ob)
+            } else {
+                (None, after_kw)
+            };
+            if tokens[open_brace_idx].kind != TokenKind::Punct
+                || tokens[open_brace_idx].text(source) != "{"
+            {
                 return None;
             }
-            let raw = source[tokens[ty_idx].start..tokens[scan - 1].end].to_string();
-            let (arr_s, arr_n, after_arr) = parse_array_suffix(tokens, source, scan);
-            (raw, arr_s, arr_n, after_arr)
+            let close_brace_idx = find_matching_delim(tokens, source, open_brace_idx, "{", "}")?;
+            let raw_members =
+                source[tokens[open_brace_idx].end..tokens[close_brace_idx].start].to_string();
+            let (arr_s, arr_n, after_arr) =
+                parse_array_suffix(tokens, source, close_brace_idx + 1, const_ints);
+            (
+                ParsedType::InlineStruct {
+                    name: struct_name,
+                    raw_members,
+                    struct_tok_idx: ty_idx,
+                },
+                arr_s,
+                arr_n,
+                after_arr,
+            )
         } else if tokens[ty_idx].kind == TokenKind::Ident {
             let raw = tokens[ty_idx].text(source).to_string();
-            let (arr_s, arr_n, after_arr) = parse_array_suffix(tokens, source, ty_idx + 1);
-            (raw, arr_s, arr_n, after_arr)
+            let (arr_s, arr_n, after_arr) =
+                parse_array_suffix(tokens, source, ty_idx + 1, const_ints);
+            (ParsedType::Named(raw), arr_s, arr_n, after_arr)
         } else {
             return None;
         };
@@ -1056,11 +2802,11 @@ fn parse_typed_declarators(
         }
         let name = tokens[name_idx].text(source).to_string();
         let (var_arr_suffix, var_arr_len, after_arr) =
-            parse_array_suffix(tokens, source, name_idx + 1);
+            parse_array_suffix(tokens, source, name_idx + 1, const_ints);
 
         let mut combined_arr = type_arr_suffix.clone();
         combined_arr.push_str(&var_arr_suffix);
-        let combined_len = type_arr_len.saturating_mul(var_arr_len);
+        let combined_len = type_arr_len.combine(var_arr_len);
 
         declarators.push(ParsedDeclarator {
             name,
@@ -1071,7 +2817,7 @@ fn parse_typed_declarators(
         let sep_idx = next_non_trivia(tokens, after_arr)?;
         let sep_text = tokens[sep_idx].text(source);
         if tokens[sep_idx].kind == TokenKind::Punct && sep_text == ";" {
-            return Some((type_str, declarators, sep_idx + 1));
+            return Some((parsed_type, declarators, sep_idx + 1));
         }
         if tokens[sep_idx].kind == TokenKind::Punct && sep_text == "," {
             cur = sep_idx + 1;
@@ -1081,46 +2827,41 @@ fn parse_typed_declarators(
     }
 }
 
-/// Finds the end of a top-level `struct Name { ... } [declarators];` definition.
+/// Finds the end of a top-level `struct [Name] { ... } [declarators];` definition.
+/// Returns `(optional_name, open_brace_idx, close_brace_idx, end_idx_after_semi)`.
 fn find_struct_def_end(
     tokens: &[Token],
     source: &str,
     start: usize,
-) -> Option<(usize, usize, usize)> {
-    let name_idx = next_non_trivia(tokens, start)?;
-    if tokens[name_idx].kind != TokenKind::Ident {
-        return None;
-    }
-    let open_brace_idx = next_non_trivia(tokens, name_idx + 1)?;
+) -> Option<(Option<String>, usize, usize, usize)> {
+    let first_idx = next_non_trivia(tokens, start)?;
+    let (name, open_brace_idx) = if tokens[first_idx].kind == TokenKind::Ident {
+        let ob = next_non_trivia(tokens, first_idx + 1)?;
+        (Some(tokens[first_idx].text(source).to_string()), ob)
+    } else {
+        (None, first_idx)
+    };
     if tokens[open_brace_idx].kind != TokenKind::Punct || tokens[open_brace_idx].text(source) != "{"
     {
         return None;
     }
 
-    let mut depth = 1usize;
-    let mut idx = open_brace_idx + 1;
-    while idx < tokens.len() && depth > 0 {
-        if tokens[idx].kind == TokenKind::Punct {
-            if tokens[idx].text(source) == "{" {
-                depth += 1;
-            } else if tokens[idx].text(source) == "}" {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-        }
-        idx += 1;
-    }
-    if depth != 0 {
-        return None;
-    }
-    let close_brace_idx = idx;
-
+    let close_brace_idx = find_matching_delim(tokens, source, open_brace_idx, "{", "}")?;
     let mut scan = close_brace_idx + 1;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     while let Some(tok_idx) = next_non_trivia(tokens, scan) {
-        if tokens[tok_idx].kind == TokenKind::Punct && tokens[tok_idx].text(source) == ";" {
-            return Some((open_brace_idx, close_brace_idx, tok_idx + 1));
+        if tokens[tok_idx].kind == TokenKind::Punct {
+            match tokens[tok_idx].text(source) {
+                "(" => paren_depth += 1,
+                ")" => paren_depth = paren_depth.saturating_sub(1),
+                "[" => bracket_depth += 1,
+                "]" => bracket_depth = bracket_depth.saturating_sub(1),
+                ";" if paren_depth == 0 && bracket_depth == 0 => {
+                    return Some((name, open_brace_idx, close_brace_idx, tok_idx + 1));
+                },
+                _ => {},
+            }
         }
         scan = tok_idx + 1;
     }
@@ -1144,26 +2885,7 @@ fn find_ubo_block_end(
         return None;
     }
 
-    let mut depth = 1usize;
-    let mut idx = open_brace_idx + 1;
-    while idx < tokens.len() && depth > 0 {
-        if tokens[idx].kind == TokenKind::Punct {
-            if tokens[idx].text(source) == "{" {
-                depth += 1;
-            } else if tokens[idx].text(source) == "}" {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-        }
-        idx += 1;
-    }
-    if depth != 0 {
-        return None;
-    }
-    let close_brace_idx = idx;
-
+    let close_brace_idx = find_matching_delim(tokens, source, open_brace_idx, "{", "}")?;
     let mut scan = close_brace_idx + 1;
     while let Some(tok_idx) = next_non_trivia(tokens, scan) {
         if tokens[tok_idx].kind == TokenKind::Punct && tokens[tok_idx].text(source) == ";" {
@@ -1174,34 +2896,90 @@ fn find_ubo_block_end(
     None
 }
 
-fn alloc_free_slots(used: &mut HashSet<u32>, next_cursor: &mut u32, count: u32) -> u32 {
+fn reserve_explicit_slots(
+    used: &mut HashSet<u32>,
+    base: u32,
+    count: u32,
+    max_slot: u32,
+) -> Result<(), String> {
     let span = count.max(1);
+    let end = base
+        .checked_add(span)
+        .ok_or_else(|| String::from("ERROR: Shader interface location overflow\n"))?;
+    if end - 1 > max_slot {
+        return Err(format!(
+            "ERROR: Explicit location range {base}..{end} exceeds maximum supported limit ({max_slot})\n"
+        ));
+    }
+    for slot in base..end {
+        used.insert(slot);
+    }
+    Ok(())
+}
+
+fn alloc_free_slots(
+    used: &mut HashSet<u32>,
+    next_cursor: &mut u32,
+    count: u32,
+    max_slot: u32,
+) -> Result<u32, String> {
+    let span = count.max(1);
+    if span > max_slot.saturating_add(1) {
+        return Err(format!(
+            "ERROR: Requested slot span ({span}) exceeds maximum supported limit ({max_slot})\n"
+        ));
+    }
     loop {
         let candidate = *next_cursor;
-        let all_free =
-            (candidate..candidate.saturating_add(span)).all(|slot| !used.contains(&slot));
-        if all_free {
-            for slot in candidate..candidate.saturating_add(span) {
+        let end = candidate
+            .checked_add(span)
+            .ok_or_else(|| String::from("ERROR: Shader slot allocation space exhausted\n"))?;
+        if end - 1 > max_slot {
+            return Err(format!(
+                "ERROR: Shader slot allocation exceeded maximum supported limit ({max_slot})\n"
+            ));
+        }
+        if (candidate..end).all(|slot| !used.contains(&slot)) {
+            for slot in candidate..end {
                 used.insert(slot);
             }
-            *next_cursor = candidate.saturating_add(span);
-            return candidate;
+            *next_cursor = end;
+            return Ok(candidate);
         }
-        *next_cursor = candidate.saturating_add(1);
+        *next_cursor = candidate
+            .checked_add(1)
+            .ok_or_else(|| String::from("ERROR: Shader slot allocation space exhausted\n"))?;
     }
 }
 
+fn is_essl100_texture_lod_ext_fn(ident: &str) -> bool {
+    matches!(
+        ident,
+        "texture2DLodEXT"
+            | "textureCubeLodEXT"
+            | "texture2DProjLodEXT"
+            | "texture2DGradEXT"
+            | "textureCubeGradEXT"
+            | "texture2DProjGradEXT"
+    )
+}
+
 /// Maps legacy ESSL 100 texture sampling function names to GLSL 450 equivalents.
-fn rewrite_essl100_texture_fn(ident: &str, ext: WebGLExtensionFlags) -> Option<&'static str> {
+fn rewrite_essl100_texture_fn(
+    ident: &str,
+    shader_exts: ShaderEnabledExtensions,
+) -> Option<&'static str> {
     match ident {
         "texture2D" | "textureCube" => Some("texture"),
         "texture2DProj" => Some("textureProj"),
-        "texture2DLodEXT" | "textureCubeLodEXT" if ext.ext_shader_texture_lod => Some("textureLod"),
-        "texture2DProjLodEXT" if ext.ext_shader_texture_lod => Some("textureProjLod"),
-        "texture2DGradEXT" | "textureCubeGradEXT" if ext.ext_shader_texture_lod => {
+        "texture2DLodEXT" | "textureCubeLodEXT" if shader_exts.ext_shader_texture_lod => {
+            Some("textureLod")
+        },
+        "texture2DProjLodEXT" if shader_exts.ext_shader_texture_lod => Some("textureProjLod"),
+        "texture2DGradEXT" | "textureCubeGradEXT" if shader_exts.ext_shader_texture_lod => {
             Some("textureGrad")
         },
-        "texture2DProjGradEXT" if ext.ext_shader_texture_lod => Some("textureProjGrad"),
+        "texture2DProjGradEXT" if shader_exts.ext_shader_texture_lod => Some("textureProjGrad"),
         _ => None,
     }
 }
@@ -1222,9 +3000,7 @@ fn is_non_type_leading_keyword(word: &str) -> bool {
             | "const"
             | "flat"
             | "smooth"
-            | "noperspective"
             | "centroid"
-            | "sample"
             | "if"
             | "else"
             | "for"
@@ -1401,6 +3177,7 @@ fn parse_top_level_function_header(
     tokens: &[Token],
     source: &str,
     start: usize,
+    const_ints: &HashMap<String, i64>,
 ) -> Option<ParsedFunctionHeader> {
     let mut cur = next_non_trivia(tokens, start)?;
     if tokens[cur].kind != TokenKind::Ident {
@@ -1417,7 +3194,8 @@ fn parse_top_level_function_header(
     if is_non_type_leading_keyword(return_type) {
         return None;
     }
-    let (return_array_suffix, _, after_ret_arr) = parse_array_suffix(tokens, source, cur + 1);
+    let (return_array_suffix, _, after_ret_arr) =
+        parse_array_suffix(tokens, source, cur + 1, const_ints);
 
     let name_idx = next_non_trivia(tokens, after_ret_arr)?;
     if tokens[name_idx].kind != TokenKind::Ident {
@@ -1508,7 +3286,7 @@ fn parse_top_level_function_header(
             return None;
         }
         let (type_array_suffix, _, after_ty_arr) =
-            parse_array_suffix(param_slice, source, ty_idx + 1);
+            parse_array_suffix(param_slice, source, ty_idx + 1, const_ints);
 
         let (param_name, name_array_suffix, after_name) =
             if let Some(n_idx) = next_non_trivia(param_slice, after_ty_arr) {
@@ -1516,7 +3294,8 @@ fn parse_top_level_function_header(
                     return None;
                 }
                 let n_text = param_slice[n_idx].text(source).to_string();
-                let (n_arr, _, after_n_arr) = parse_array_suffix(param_slice, source, n_idx + 1);
+                let (n_arr, _, after_n_arr) =
+                    parse_array_suffix(param_slice, source, n_idx + 1, const_ints);
                 (Some(n_text), n_arr, after_n_arr)
             } else {
                 (None, String::new(), after_ty_arr)
@@ -1552,6 +3331,7 @@ fn parse_ubo_instance_tail(
     source: &str,
     close_brace: usize,
     end_idx: usize,
+    const_ints: &HashMap<String, i64>,
 ) -> (Option<String>, String) {
     let semi_idx = end_idx.saturating_sub(1);
     let Some(inst_idx) = next_non_trivia(tokens, close_brace + 1) else {
@@ -1561,17 +3341,189 @@ fn parse_ubo_instance_tail(
         return (None, String::new());
     }
     let inst_name = tokens[inst_idx].text(source).to_string();
-    let (arr_suffix, _, _) = parse_array_suffix(tokens, source, inst_idx + 1);
+    let (arr_suffix, _, _) = parse_array_suffix(tokens, source, inst_idx + 1, const_ints);
     (Some(inst_name), arr_suffix)
 }
 
-/// Strips member qualifiers (`lowp`/`mediump`/`highp`/`row_major`/`column_major`)
-/// and rewrites `bool`/`bvecN` members inside UBO blocks to `int`/`ivecN` so
-/// Naga accepts them under `AddressSpace::Uniform` with identical std140 layout.
-fn rewrite_ubo_members(raw: &str) -> (String, Vec<(String, BoolUniformEntry)>) {
+struct RewrittenUboMembers {
+    source: String,
+    bool_members: Vec<(String, BoolUniformEntry)>,
+    struct_members: Vec<(String, String)>,
+    matrix_layouts: HashMap<String, String>,
+}
+
+/// Strips member qualifiers (`lowp`/`mediump`/`highp`/`row_major`/`column_major`/
+/// member `layout(...)`) for Naga, preserves per-member `row_major`/`column_major`
+/// for postprocessing, records struct-typed members, and rewrites `bool`/`bvecN`
+/// members inside UBO blocks to `int`/`ivecN`.
+fn rewrite_ubo_members(
+    raw: &str,
+    const_ints: &HashMap<String, i64>,
+    kw_prefix: &str,
+) -> Result<RewrittenUboMembers, String> {
     let tokens = tokenize(raw);
     let mut out = String::with_capacity(raw.len());
     let mut bool_members = Vec::new();
+    let mut struct_members = Vec::new();
+    let mut matrix_layouts = HashMap::new();
+    let mut idx = 0usize;
+    let mut pending_matrix_order: Option<String> = None;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok.is_trivia() || tok.kind == TokenKind::Directive {
+            out.push_str(tok.text(raw));
+            idx += 1;
+            continue;
+        }
+        if tok.kind == TokenKind::Ident {
+            let text = tok.text(raw);
+            if matches!(text, "lowp" | "mediump" | "highp") {
+                idx += 1;
+                continue;
+            }
+            if matches!(text, "row_major" | "column_major") {
+                pending_matrix_order = Some(text.to_string());
+                idx += 1;
+                continue;
+            }
+            if text == "layout" {
+                if let Some(paren_idx) = next_non_trivia(&tokens, idx + 1) {
+                    if let Some((parsed, after_paren)) =
+                        parse_layout_parens(&tokens, raw, paren_idx, const_ints)?
+                    {
+                        for item in &parsed.other_items {
+                            if matches!(item.as_str(), "row_major" | "column_major") {
+                                pending_matrix_order = Some(item.clone());
+                            }
+                        }
+                        idx = after_paren;
+                        continue;
+                    }
+                }
+            }
+            if let Some((parsed_ty, decls, next_idx)) =
+                parse_typed_declarators(&tokens, raw, idx, const_ints)
+            {
+                let order_for_stmt = pending_matrix_order.take();
+                match parsed_ty {
+                    ParsedType::Named(ty_name) => {
+                        if let Some(spec) = bool_uniform_spec(&ty_name) {
+                            out.push_str(spec.int_type);
+                            out.push(' ');
+                            for (decl_i, decl) in decls.into_iter().enumerate() {
+                                if decl_i > 0 {
+                                    out.push_str(", ");
+                                }
+                                out.push_str(&decl.name);
+                                out.push_str(&decl.array_suffix);
+                                bool_members.push((
+                                    decl.name,
+                                    BoolUniformEntry {
+                                        spec,
+                                        is_array: !decl.array_suffix.is_empty(),
+                                    },
+                                ));
+                            }
+                            out.push(';');
+                        } else {
+                            let is_builtin = is_glsl_builtin_type_keyword(&ty_name);
+                            out.push_str(&ty_name);
+                            out.push(' ');
+                            for (decl_i, decl) in decls.into_iter().enumerate() {
+                                if decl_i > 0 {
+                                    out.push_str(", ");
+                                }
+                                out.push_str(&decl.name);
+                                out.push_str(&decl.array_suffix);
+                                if let Some(ref order) = order_for_stmt {
+                                    let unmangled =
+                                        unmangle_keyword(&decl.name, kw_prefix).to_string();
+                                    matrix_layouts.insert(unmangled, order.clone());
+                                }
+                                if !is_builtin {
+                                    struct_members.push((decl.name, ty_name.clone()));
+                                }
+                            }
+                            out.push(';');
+                        }
+                        idx = next_idx;
+                        continue;
+                    },
+                    ParsedType::InlineStruct { .. } => {
+                        pending_matrix_order = order_for_stmt;
+                    },
+                }
+            }
+        }
+        if tok.kind == TokenKind::Punct && tok.text(raw) == ";" {
+            pending_matrix_order = None;
+        }
+        out.push_str(tok.text(raw));
+        idx += 1;
+    }
+
+    Ok(RewrittenUboMembers {
+        source: out,
+        bool_members,
+        struct_members,
+        matrix_layouts,
+    })
+}
+
+/// Parses members of a `struct` body for field type & bool-member metadata.
+fn parse_struct_members(raw: &str, const_ints: &HashMap<String, i64>) -> StructDefInfo {
+    let tokens = tokenize(raw);
+    let mut fields = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok.is_trivia() || tok.kind == TokenKind::Directive {
+            idx += 1;
+            continue;
+        }
+        if tok.kind == TokenKind::Ident {
+            let text = tok.text(raw);
+            if matches!(text, "lowp" | "mediump" | "highp") {
+                idx += 1;
+                continue;
+            }
+            if let Some((ParsedType::Named(ty_name), decls, next_idx)) =
+                parse_typed_declarators(&tokens, raw, idx, const_ints)
+            {
+                let bool_spec = bool_uniform_spec(&ty_name);
+                for decl in decls {
+                    fields.push(StructFieldInfo {
+                        name: decl.name,
+                        type_name: ty_name.clone(),
+                        bool_entry: bool_spec.map(|spec| BoolUniformEntry {
+                            spec,
+                            is_array: !decl.array_suffix.is_empty(),
+                        }),
+                    });
+                }
+                idx = next_idx;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    StructDefInfo { fields }
+}
+
+/// Strips `lowp`/`mediump`/`highp` inside struct definitions (Naga's
+/// `parse_struct_declaration_list` does not accept member qualifiers yet), and
+/// when `lower_bools` is true rewrites `bool`/`bvecN` fields to `int`/`ivecN`
+/// so Naga accepts uniform structs under `HOST_SHAREABLE` validation.
+fn rewrite_struct_members(
+    raw: &str,
+    lower_bools: bool,
+    const_ints: &HashMap<String, i64>,
+) -> String {
+    let tokens = tokenize(raw);
+    let mut out = String::with_capacity(raw.len());
     let mut idx = 0usize;
 
     while idx < tokens.len() {
@@ -1583,61 +3535,55 @@ fn rewrite_ubo_members(raw: &str) -> (String, Vec<(String, BoolUniformEntry)>) {
         }
         if tok.kind == TokenKind::Ident {
             let text = tok.text(raw);
-            if matches!(
-                text,
-                "lowp" | "mediump" | "highp" | "row_major" | "column_major"
-            ) {
+            if matches!(text, "lowp" | "mediump" | "highp") {
                 idx += 1;
                 continue;
             }
-            if text == "layout" {
-                if let Some(paren_idx) = next_non_trivia(&tokens, idx + 1) {
-                    if let Some((_, after_paren)) = parse_layout_parens(&tokens, raw, paren_idx) {
-                        idx = after_paren;
+            if lower_bools {
+                if let Some(spec) = bool_uniform_spec(text) {
+                    if let Some((_, decls, next_idx)) =
+                        parse_typed_declarators(&tokens, raw, idx, const_ints)
+                    {
+                        out.push_str(spec.int_type);
+                        out.push(' ');
+                        for (decl_i, decl) in decls.into_iter().enumerate() {
+                            if decl_i > 0 {
+                                out.push_str(", ");
+                            }
+                            out.push_str(&decl.name);
+                            out.push_str(&decl.array_suffix);
+                        }
+                        out.push(';');
+                        idx = next_idx;
                         continue;
                     }
-                }
-            }
-            if let Some(spec) = bool_uniform_spec(text) {
-                if let Some((_, decls, next_idx)) = parse_typed_declarators(&tokens, raw, idx) {
-                    out.push_str(spec.int_type);
-                    out.push(' ');
-                    for (decl_i, decl) in decls.into_iter().enumerate() {
-                        if decl_i > 0 {
-                            out.push_str(", ");
-                        }
-                        out.push_str(&decl.name);
-                        out.push_str(&decl.array_suffix);
-                        bool_members.push((
-                            decl.name,
-                            BoolUniformEntry {
-                                spec,
-                                is_array: !decl.array_suffix.is_empty(),
-                            },
-                        ));
-                    }
-                    out.push(';');
-                    idx = next_idx;
-                    continue;
                 }
             }
         }
         out.push_str(tok.text(raw));
         idx += 1;
     }
-
-    (out, bool_members)
+    out
 }
 
 struct BodyRewriteCtx<'a> {
     dialect: ShaderDialect,
     stage: naga::ShaderStage,
-    extensions: WebGLExtensionFlags,
+    shader_exts: ShaderEnabledExtensions,
+    target_version: glsl_back::Version,
     samplers: &'a HashMap<String, SamplerRef>,
     bool_uniforms: &'a HashMap<String, BoolUniformEntry>,
+    ubo_instances: &'a HashSet<String>,
     ubo_bool_members: &'a HashMap<(String, String), BoolUniformEntry>,
+    ubo_struct_members: &'a HashMap<(String, String), String>,
+    struct_defs: &'a HashMap<String, StructDefInfo>,
+    lowered_bool_structs: &'a HashSet<String>,
+    global_struct_vars: &'a HashMap<String, String>,
+    user_types: &'a HashSet<String>,
+    user_functions: &'a HashSet<String>,
     helper_sampler_sigs: &'a HashMap<String, Vec<HelperSamplerSig>>,
-    shadowed: &'a HashSet<String>,
+    initial_shadowed: &'a HashSet<String>,
+    initial_local_struct_vars: &'a HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -1645,6 +3591,45 @@ struct BodyRewriteState {
     uses_frag_color: bool,
     uses_frag_data: bool,
     uses_depth_range: bool,
+    uses_pack_half_2x16: bool,
+    uses_unpack_half_2x16: bool,
+    uses_pack_snorm_2x16: bool,
+    uses_pack_unorm_2x16: bool,
+    error: Option<String>,
+}
+
+impl BodyRewriteState {
+    fn set_error(&mut self, msg: String) {
+        if self.error.is_none() {
+            self.error = Some(msg);
+        }
+    }
+}
+
+#[derive(Default)]
+struct LexicalScope {
+    shadowed: HashSet<String>,
+    struct_vars: HashMap<String, String>,
+}
+
+fn is_scope_shadowed(scopes: &[LexicalScope], name: &str) -> bool {
+    scopes.iter().any(|s| s.shadowed.contains(name))
+}
+
+fn lookup_struct_var_type<'a>(
+    scopes: &'a [LexicalScope],
+    global_struct_vars: &'a HashMap<String, String>,
+    name: &str,
+) -> Option<&'a str> {
+    for scope in scopes.iter().rev() {
+        if let Some(ty) = scope.struct_vars.get(name) {
+            return Some(ty.as_str());
+        }
+        if scope.shadowed.contains(name) {
+            return None;
+        }
+    }
+    global_struct_vars.get(name).map(String::as_str)
 }
 
 fn emit_bool_expr(spec: BoolUniformSpec, expr: &str, out: &mut String) {
@@ -1655,11 +3640,372 @@ fn emit_bool_expr(spec: BoolUniformSpec, expr: &str, out: &mut String) {
     }
 }
 
-/// Rewrites identifier references and helper calls inside shader bodies and `#define` bodies.
+fn is_single_assign_op(tokens: &[Token], source: &str, idx: usize) -> bool {
+    if tokens
+        .get(idx)
+        .is_none_or(|t| t.kind != TokenKind::Punct || t.text(source) != "=")
+    {
+        return false;
+    }
+    // Distinguish `=` from `==`.
+    if tokens
+        .get(idx + 1)
+        .is_some_and(|t| t.kind == TokenKind::Punct && t.text(source) == "=")
+    {
+        return false;
+    }
+    true
+}
+
+/// Finds the exclusive end index of an initializer/assignment expression up to
+/// a top-level `,`, `;`, or `)`.
+fn find_expr_end(tokens: &[Token], source: &str, start: usize, stop_at_comma: bool) -> usize {
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut cur = start;
+
+    while cur < tokens.len() {
+        if tokens[cur].kind == TokenKind::Punct {
+            match tokens[cur].text(source) {
+                "(" => paren_depth += 1,
+                ")" => {
+                    if paren_depth == 0 {
+                        return cur;
+                    }
+                    paren_depth -= 1;
+                },
+                "[" => bracket_depth += 1,
+                "]" => bracket_depth = bracket_depth.saturating_sub(1),
+                "{" => brace_depth += 1,
+                "}" => {
+                    if brace_depth == 0 {
+                        return cur;
+                    }
+                    brace_depth -= 1;
+                },
+                "," if stop_at_comma
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && brace_depth == 0 =>
+                {
+                    return cur;
+                },
+                ";" if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                    return cur;
+                },
+                _ => {},
+            }
+        }
+        cur += 1;
+    }
+    cur
+}
+
+/// Checks if `tokens[start..]` starts a local variable declaration such as:
+/// `[const|lowp|mediump|highp]* <Type>[arr] <var1>[arr] [= init], <var2>...;`
+/// and emits it while recording newly declared variable names in the active
+/// lexical scope. Returns `Some(next_idx)` if matched and emitted.
+fn try_rewrite_local_var_decl(
+    tokens: &[Token],
+    source: &str,
+    start: usize,
+    ctx: &BodyRewriteCtx<'_>,
+    scopes: &mut Vec<LexicalScope>,
+    state: &mut BodyRewriteState,
+    out: &mut String,
+) -> Option<usize> {
+    let mut cur = start;
+    let mut qual_indices: Vec<usize> = Vec::new();
+
+    while let Some(nt) = next_non_trivia(tokens, cur) {
+        if tokens[nt].kind == TokenKind::Ident
+            && matches!(
+                tokens[nt].text(source),
+                "const" | "lowp" | "mediump" | "highp"
+            )
+        {
+            qual_indices.push(nt);
+            cur = nt + 1;
+        } else {
+            break;
+        }
+    }
+
+    let ty_idx = next_non_trivia(tokens, cur)?;
+    if tokens[ty_idx].kind != TokenKind::Ident {
+        return None;
+    }
+    let ty_text = tokens[ty_idx].text(source);
+    let is_valid_type = is_glsl_builtin_type_keyword(ty_text)
+        || ty_text == "gl_DepthRangeParameters"
+        || (ctx.user_types.contains(ty_text) && !is_scope_shadowed(scopes, ty_text));
+    if !is_valid_type {
+        return None;
+    }
+
+    // Skip optional type-level array brackets (`float[2] arr = ...`).
+    let mut scan = ty_idx + 1;
+    let mut type_brackets: Vec<(usize, usize)> = Vec::new();
+    while let Some(nt) = next_non_trivia(tokens, scan) {
+        if tokens[nt].kind == TokenKind::Punct && tokens[nt].text(source) == "[" {
+            let rb = find_matching_delim(tokens, source, nt, "[", "]")?;
+            type_brackets.push((nt, rb));
+            scan = rb + 1;
+        } else {
+            break;
+        }
+    }
+
+    let first_var_idx = next_non_trivia(tokens, scan)?;
+    if tokens[first_var_idx].kind != TokenKind::Ident {
+        return None;
+    }
+    let first_var_name = tokens[first_var_idx].text(source);
+    if is_non_type_leading_keyword(first_var_name) {
+        return None;
+    }
+    // Reject function-call-like lookalikes (declarations never have `(` right after var name).
+    if next_non_trivia(tokens, first_var_idx + 1)
+        .is_some_and(|n| tokens[n].kind == TokenKind::Punct && tokens[n].text(source) == "(")
+    {
+        return None;
+    }
+
+    // Confirmed local variable declaration! Emit qualifiers, type, and declarators.
+    for q_idx in qual_indices {
+        out.push_str(tokens[q_idx].text(source));
+        out.push(' ');
+    }
+    if ty_text == "gl_DepthRangeParameters" {
+        state.uses_depth_range = true;
+        out.push_str(DEPTH_RANGE_STRUCT_NAME);
+    } else {
+        out.push_str(ty_text);
+    }
+    for (lb, rb) in type_brackets {
+        out.push('[');
+        rewrite_body_tokens_with_scopes(&tokens[lb + 1..rb], source, ctx, scopes, state, out);
+        out.push(']');
+    }
+    out.push(' ');
+
+    let is_user_struct = ctx.user_types.contains(ty_text);
+    let mut decl_cur = first_var_idx;
+    loop {
+        let Some(var_idx) = next_non_trivia(tokens, decl_cur) else {
+            return Some(decl_cur);
+        };
+        if tokens[var_idx].kind != TokenKind::Ident {
+            return Some(var_idx);
+        }
+        let var_name = tokens[var_idx].text(source);
+        out.push_str(var_name);
+
+        let mut after_var = var_idx + 1;
+        while let Some(nt) = next_non_trivia(tokens, after_var) {
+            if tokens[nt].kind == TokenKind::Punct && tokens[nt].text(source) == "[" {
+                if let Some(rb) = find_matching_delim(tokens, source, nt, "[", "]") {
+                    out.push('[');
+                    rewrite_body_tokens_with_scopes(
+                        &tokens[nt + 1..rb],
+                        source,
+                        ctx,
+                        scopes,
+                        state,
+                        out,
+                    );
+                    out.push(']');
+                    after_var = rb + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        // Rewrite optional initializer BEFORE adding `var_name` to scope so
+        // `bool flag = flag;` resolves the RHS against the outer binding.
+        if let Some(eq_idx) = next_non_trivia(tokens, after_var) {
+            if is_single_assign_op(tokens, source, eq_idx) {
+                out.push_str(" = ");
+                let expr_end = find_expr_end(tokens, source, eq_idx + 1, true);
+                rewrite_body_tokens_with_scopes(
+                    &tokens[eq_idx + 1..expr_end],
+                    source,
+                    ctx,
+                    scopes,
+                    state,
+                    out,
+                );
+                after_var = expr_end;
+            }
+        }
+
+        if let Some(scope) = scopes.last_mut() {
+            scope.shadowed.insert(var_name.to_string());
+            if is_user_struct {
+                scope
+                    .struct_vars
+                    .insert(var_name.to_string(), ty_text.to_string());
+            } else {
+                scope.struct_vars.remove(var_name);
+            }
+        }
+
+        let Some(sep_idx) = next_non_trivia(tokens, after_var) else {
+            return Some(after_var);
+        };
+        if tokens[sep_idx].kind == TokenKind::Punct {
+            match tokens[sep_idx].text(source) {
+                "," => {
+                    out.push_str(", ");
+                    decl_cur = sep_idx + 1;
+                    continue;
+                },
+                ";" => {
+                    out.push(';');
+                    return Some(sep_idx + 1);
+                },
+                ")" => {
+                    // `if (bool flag = u_flag)` terminates before `)`.
+                    return Some(sep_idx);
+                },
+                _ => return Some(sep_idx),
+            }
+        }
+        return Some(sep_idx);
+    }
+}
+
+/// Walks a `.field[idx]...` chain starting from an expression of struct type
+/// `start_struct_ty`. If the chain terminates at a lowered `bool`/`bvecN` field
+/// on a uniform struct, emits the rewritten bool expression (or assignment) and
+/// returns `Some((last_consumed_token_idx, next_token_idx))`.
+fn try_rewrite_struct_bool_chain(
+    tokens: &[Token],
+    source: &str,
+    mut base_expr: String,
+    mut cur_struct_ty: String,
+    mut cur_idx: usize,
+    ctx: &BodyRewriteCtx<'_>,
+    scopes: &mut Vec<LexicalScope>,
+    state: &mut BodyRewriteState,
+    out: &mut String,
+) -> Option<(usize, usize)> {
+    loop {
+        let dot_idx = next_non_trivia(tokens, cur_idx)?;
+        if tokens[dot_idx].kind != TokenKind::Punct || tokens[dot_idx].text(source) != "." {
+            return None;
+        }
+        let field_idx = next_non_trivia(tokens, dot_idx + 1)?;
+        if tokens[field_idx].kind != TokenKind::Ident {
+            return None;
+        }
+        let field_name = tokens[field_idx].text(source);
+        let def = ctx.struct_defs.get(&cur_struct_ty)?;
+        let field = def.fields.iter().find(|f| f.name == field_name)?;
+
+        base_expr.push('.');
+        base_expr.push_str(field_name);
+        let mut last_idx = field_idx;
+        let mut after_field = field_idx + 1;
+
+        if let Some(bool_entry) = field.bool_entry {
+            if !ctx.lowered_bool_structs.contains(&cur_struct_ty) {
+                return None;
+            }
+            if bool_entry.is_array {
+                let lb = next_non_trivia(tokens, after_field)?;
+                let rb = find_matching_delim(tokens, source, lb, "[", "]")?;
+                let mut idx_expr = String::new();
+                rewrite_body_tokens_with_scopes(
+                    &tokens[lb + 1..rb],
+                    source,
+                    ctx,
+                    scopes,
+                    state,
+                    &mut idx_expr,
+                );
+                base_expr.push('[');
+                base_expr.push_str(&idx_expr);
+                base_expr.push(']');
+                last_idx = rb;
+                after_field = rb + 1;
+            }
+            if let Some(eq_idx) = next_non_trivia(tokens, after_field) {
+                if is_single_assign_op(tokens, source, eq_idx) {
+                    let rhs_end = find_expr_end(tokens, source, eq_idx + 1, true);
+                    let mut rhs_out = String::new();
+                    rewrite_body_tokens_with_scopes(
+                        &tokens[eq_idx + 1..rhs_end],
+                        source,
+                        ctx,
+                        scopes,
+                        state,
+                        &mut rhs_out,
+                    );
+                    out.push_str(&format!(
+                        "{base_expr} = {}({rhs_out})",
+                        bool_entry.spec.int_type
+                    ));
+                    return Some((rhs_end.saturating_sub(1), rhs_end));
+                }
+            }
+            emit_bool_expr(bool_entry.spec, &base_expr, out);
+            return Some((last_idx, after_field));
+        }
+
+        if ctx.struct_defs.contains_key(&field.type_name) {
+            if let Some(lb) = next_non_trivia(tokens, after_field) {
+                if tokens[lb].kind == TokenKind::Punct && tokens[lb].text(source) == "[" {
+                    if let Some(rb) = find_matching_delim(tokens, source, lb, "[", "]") {
+                        let mut idx_expr = String::new();
+                        rewrite_body_tokens_with_scopes(
+                            &tokens[lb + 1..rb],
+                            source,
+                            ctx,
+                            scopes,
+                            state,
+                            &mut idx_expr,
+                        );
+                        base_expr.push('[');
+                        base_expr.push_str(&idx_expr);
+                        base_expr.push(']');
+                        after_field = rb + 1;
+                    }
+                }
+            }
+            cur_struct_ty = field.type_name.clone();
+            cur_idx = after_field;
+            continue;
+        }
+
+        return None;
+    }
+}
+
+/// Rewrites identifier references, local declarations, UBO array bool accesses,
+/// uniform struct bool accesses, extension gates, and helper calls inside shader
+/// bodies and top-level statements.
 fn rewrite_body_tokens(
     tokens: &[Token],
     source: &str,
     ctx: &BodyRewriteCtx<'_>,
+    state: &mut BodyRewriteState,
+    out: &mut String,
+) {
+    let mut scopes = vec![LexicalScope {
+        shadowed: ctx.initial_shadowed.clone(),
+        struct_vars: ctx.initial_local_struct_vars.clone(),
+    }];
+    rewrite_body_tokens_with_scopes(tokens, source, ctx, &mut scopes, state, out);
+}
+
+fn rewrite_body_tokens_with_scopes(
+    tokens: &[Token],
+    source: &str,
+    ctx: &BodyRewriteCtx<'_>,
+    scopes: &mut Vec<LexicalScope>,
     state: &mut BodyRewriteState,
     out: &mut String,
 ) {
@@ -1670,16 +4016,20 @@ fn rewrite_body_tokens(
         let tok = tokens[idx];
         let text = tok.text(source);
 
-        if tok.kind == TokenKind::Directive {
-            if let Some((keyword, _)) = split_directive(text) {
-                if keyword == "define" {
-                    let rewritten = rewrite_define_directive(text, ctx, state);
-                    out.push_str(&rewritten);
-                    idx += 1;
-                    continue;
-                }
+        if tok.is_trivia() || tok.kind == TokenKind::Directive {
+            out.push_str(text);
+            idx += 1;
+            continue;
+        }
+
+        if tok.kind == TokenKind::Punct {
+            if text == "{" {
+                scopes.push(LexicalScope::default());
+            } else if text == "}" && scopes.len() > 1 {
+                scopes.pop();
             }
             out.push_str(text);
+            prev_non_trivia = Some(idx);
             idx += 1;
             continue;
         }
@@ -1688,19 +4038,148 @@ fn rewrite_body_tokens(
             let preceded_by_dot = prev_non_trivia.is_some_and(|p| {
                 tokens[p].kind == TokenKind::Punct && tokens[p].text(source) == "."
             });
-            let preceded_by_type_kw = prev_non_trivia.is_some_and(|p| {
-                tokens[p].kind == TokenKind::Ident
-                    && is_glsl_builtin_type_keyword(tokens[p].text(source))
-            });
             let next_nt = next_non_trivia(tokens, idx + 1);
             let followed_by_lparen = next_nt.is_some_and(|n| {
                 tokens[n].kind == TokenKind::Punct && tokens[n].text(source) == "("
             });
 
             if !preceded_by_dot {
+                // 0a. Scope `for (...) <body>` loop-init declarations properly.
+                if text == "for" && followed_by_lparen {
+                    if let Some(lparen_idx) = next_nt {
+                        if let Some(rparen_idx) =
+                            find_matching_delim(tokens, source, lparen_idx, "(", ")")
+                        {
+                            out.push_str("for (");
+                            scopes.push(LexicalScope::default());
+                            rewrite_body_tokens_with_scopes(
+                                &tokens[lparen_idx + 1..rparen_idx],
+                                source,
+                                ctx,
+                                scopes,
+                                state,
+                                out,
+                            );
+                            out.push(')');
+                            if let Some(body_start) = next_non_trivia(tokens, rparen_idx + 1) {
+                                out.push_str(
+                                    &source[tokens[rparen_idx].end..tokens[body_start].start],
+                                );
+                                if tokens[body_start].kind == TokenKind::Punct
+                                    && tokens[body_start].text(source) == "{"
+                                {
+                                    if let Some(body_end) =
+                                        find_matching_delim(tokens, source, body_start, "{", "}")
+                                    {
+                                        rewrite_body_tokens_with_scopes(
+                                            &tokens[body_start..=body_end],
+                                            source,
+                                            ctx,
+                                            scopes,
+                                            state,
+                                            out,
+                                        );
+                                        scopes.pop();
+                                        prev_non_trivia = Some(body_end);
+                                        idx = body_end + 1;
+                                        continue;
+                                    }
+                                } else {
+                                    let stmt_end = find_expr_end(tokens, source, body_start, false);
+                                    let end_incl = if stmt_end < tokens.len()
+                                        && tokens[stmt_end].kind == TokenKind::Punct
+                                        && tokens[stmt_end].text(source) == ";"
+                                    {
+                                        stmt_end + 1
+                                    } else {
+                                        stmt_end
+                                    };
+                                    rewrite_body_tokens_with_scopes(
+                                        &tokens[body_start..end_incl],
+                                        source,
+                                        ctx,
+                                        scopes,
+                                        state,
+                                        out,
+                                    );
+                                    scopes.pop();
+                                    prev_non_trivia = Some(end_incl.saturating_sub(1));
+                                    idx = end_incl;
+                                    continue;
+                                }
+                            }
+                            scopes.pop();
+                            prev_non_trivia = Some(rparen_idx);
+                            idx = rparen_idx + 1;
+                            continue;
+                        }
+                    }
+                }
+
+                // 0b. Local variable declarations (builtin or user struct types,
+                //     including multi-declarators): emit without corrupting var
+                //     names and add them to the current lexical scope.
+                if let Some(next_idx) =
+                    try_rewrite_local_var_decl(tokens, source, idx, ctx, scopes, state, out)
+                {
+                    prev_non_trivia = Some(next_idx.saturating_sub(1));
+                    idx = next_idx;
+                    continue;
+                }
+
+                let shadowed_now = is_scope_shadowed(scopes, text);
+
+                // 0c. Struct constructor for a struct with lowered `bool`/`bvecN` fields:
+                //     `Light(true, vec3(1.0))` -> `Light(int(true), vec3(1.0))`.
+                if followed_by_lparen && !shadowed_now && ctx.lowered_bool_structs.contains(text) {
+                    if let Some(def) = ctx.struct_defs.get(text) {
+                        if let Some(lparen_idx) = next_nt {
+                            if let Some(rparen_idx) =
+                                find_matching_delim(tokens, source, lparen_idx, "(", ")")
+                            {
+                                let raw_args = split_top_level_commas(
+                                    &tokens[lparen_idx + 1..rparen_idx],
+                                    source,
+                                );
+                                if raw_args.len() == def.fields.len() {
+                                    out.push_str(text);
+                                    out.push('(');
+                                    for (arg_i, arg_slice) in raw_args.iter().enumerate() {
+                                        if arg_i > 0 {
+                                            out.push_str(", ");
+                                        }
+                                        let mut arg_out = String::new();
+                                        rewrite_body_tokens_with_scopes(
+                                            arg_slice,
+                                            source,
+                                            ctx,
+                                            scopes,
+                                            state,
+                                            &mut arg_out,
+                                        );
+                                        if let Some(bool_entry) = def.fields[arg_i].bool_entry {
+                                            if !bool_entry.is_array {
+                                                out.push_str(&format!(
+                                                    "{}({arg_out})",
+                                                    bool_entry.spec.int_type
+                                                ));
+                                                continue;
+                                            }
+                                        }
+                                        out.push_str(&arg_out);
+                                    }
+                                    out.push(')');
+                                    prev_non_trivia = Some(rparen_idx);
+                                    idx = rparen_idx + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 1. Call to a helper function taking one or more sampler parameters:
-                //    `sampleTile(u_img, uv)` -> `sampleTile(_naga_tex_u_img, _naga_smp_u_img, uv)`
-                //    (or nested `inner(s, uv)` -> `inner(s_tex, s_smp, uv)`).
+                //    `sampleTile(u_img, uv)` -> `sampleTile(_naga_tex_u_img, _naga_smp_u_img, uv)`.
                 if followed_by_lparen {
                     if let Some(sigs) = ctx.helper_sampler_sigs.get(text) {
                         if let Some(lparen_idx) = next_nt {
@@ -1716,7 +4195,7 @@ fn rewrite_body_tokens(
                                         && sig.sampler_param_indices.iter().all(|&param_idx| {
                                             extract_single_ident(raw_args[param_idx], source)
                                                 .is_some_and(|ident| {
-                                                    !ctx.shadowed.contains(ident)
+                                                    !is_scope_shadowed(scopes, ident)
                                                         && ctx.samplers.contains_key(ident)
                                                 })
                                         })
@@ -1740,7 +4219,9 @@ fn rewrite_body_tokens(
                                                 }
                                             }
                                         }
-                                        rewrite_body_tokens(arg_slice, source, ctx, state, out);
+                                        rewrite_body_tokens_with_scopes(
+                                            arg_slice, source, ctx, scopes, state, out,
+                                        );
                                     }
                                     out.push(')');
                                     prev_non_trivia = Some(rparen_idx);
@@ -1752,9 +4233,27 @@ fn rewrite_body_tokens(
                     }
                 }
 
-                // 2. Legacy ESSL 100 texture lookup functions.
-                if ctx.dialect == ShaderDialect::Essl100 && followed_by_lparen {
-                    if let Some(mapped) = rewrite_essl100_texture_fn(text, ctx.extensions) {
+                // 2. Legacy ESSL 100 texture lookup functions & per-shader extension enforcement.
+                if ctx.dialect == ShaderDialect::Essl100
+                    && followed_by_lparen
+                    && !shadowed_now
+                    && !ctx.user_functions.contains(text)
+                {
+                    if matches!(text, "dFdx" | "dFdy" | "fwidth")
+                        && !ctx.shader_exts.oes_standard_derivatives
+                    {
+                        state.set_error(format!(
+                            "ERROR: '{text}' requires #extension GL_OES_standard_derivatives : enable in WebGL 1\n"
+                        ));
+                    }
+                    if is_essl100_texture_lod_ext_fn(text)
+                        && !ctx.shader_exts.ext_shader_texture_lod
+                    {
+                        state.set_error(format!(
+                            "ERROR: '{text}' requires #extension GL_EXT_shader_texture_lod : enable in WebGL 1\n"
+                        ));
+                    }
+                    if let Some(mapped) = rewrite_essl100_texture_fn(text, ctx.shader_exts) {
                         out.push_str(mapped);
                         prev_non_trivia = Some(idx);
                         idx += 1;
@@ -1762,8 +4261,45 @@ fn rewrite_body_tokens(
                     }
                 }
 
+                // 2b. Desktop OpenGL Core (< 4.20 / < 4.00) polyfills for WebGL 2 pack/unpack built-ins.
+                if ctx.dialect == ShaderDialect::Essl300Es
+                    && followed_by_lparen
+                    && !shadowed_now
+                    && !ctx.user_functions.contains(text)
+                {
+                    let needs_half_snorm =
+                        matches!(ctx.target_version, glsl_back::Version::Desktop(v) if v < 420);
+                    let needs_unorm =
+                        matches!(ctx.target_version, glsl_back::Version::Desktop(v) if v < 400);
+                    let polyfill = match text {
+                        "packHalf2x16" if needs_half_snorm => {
+                            state.uses_pack_half_2x16 = true;
+                            Some(POLYFILL_PACK_HALF_2X16)
+                        },
+                        "unpackHalf2x16" if needs_half_snorm => {
+                            state.uses_unpack_half_2x16 = true;
+                            Some(POLYFILL_UNPACK_HALF_2X16)
+                        },
+                        "packSnorm2x16" if needs_half_snorm => {
+                            state.uses_pack_snorm_2x16 = true;
+                            Some(POLYFILL_PACK_SNORM_2X16)
+                        },
+                        "packUnorm2x16" if needs_unorm => {
+                            state.uses_pack_unorm_2x16 = true;
+                            Some(POLYFILL_PACK_UNORM_2X16)
+                        },
+                        _ => None,
+                    };
+                    if let Some(helper_name) = polyfill {
+                        out.push_str(helper_name);
+                        prev_non_trivia = Some(idx);
+                        idx += 1;
+                        continue;
+                    }
+                }
+
                 // 3. Direct reference to a sampler uniform or helper sampler parameter.
-                if !preceded_by_type_kw && !ctx.shadowed.contains(text) {
+                if !shadowed_now {
                     if let Some(binding) = ctx.samplers.get(text) {
                         out.push_str(&format!(
                             "{}({}, {})",
@@ -1775,12 +4311,29 @@ fn rewrite_body_tokens(
                     }
                 }
 
-                // 4. Named-instance UBO `bool`/`bvecN` member access (`u_ubo.flag` / `u_ubo.flags[i]`).
-                if !preceded_by_type_kw
-                    && !ctx.shadowed.contains(text)
-                    && !ctx.ubo_bool_members.is_empty()
-                {
-                    if let Some(dot_idx) = next_nt {
+                // 4a. Named-instance UBO `bool`/`bvecN` or nested struct member access,
+                //     including UBO array instances (`u_blocks[0].flag`, `u_blocks[i].flags[j]`).
+                if !shadowed_now && ctx.ubo_instances.contains(text) {
+                    let mut ubo_base = text.to_string();
+                    let mut after_inst = idx + 1;
+                    if let Some(lb) = next_nt {
+                        if tokens[lb].kind == TokenKind::Punct && tokens[lb].text(source) == "[" {
+                            if let Some(rb) = find_matching_delim(tokens, source, lb, "[", "]") {
+                                let mut inst_idx_expr = String::new();
+                                rewrite_body_tokens_with_scopes(
+                                    &tokens[lb + 1..rb],
+                                    source,
+                                    ctx,
+                                    scopes,
+                                    state,
+                                    &mut inst_idx_expr,
+                                );
+                                ubo_base = format!("{text}[{inst_idx_expr}]");
+                                after_inst = rb + 1;
+                            }
+                        }
+                    }
+                    if let Some(dot_idx) = next_non_trivia(tokens, after_inst) {
                         if tokens[dot_idx].kind == TokenKind::Punct
                             && tokens[dot_idx].text(source) == "."
                         {
@@ -1792,31 +4345,78 @@ fn rewrite_body_tokens(
                                         .get(&(text.to_string(), mem_name.to_string()))
                                     {
                                         if !entry.is_array {
-                                            let base = format!("{text}.{mem_name}");
-                                            emit_bool_expr(entry.spec, &base, out);
+                                            let full = format!("{ubo_base}.{mem_name}");
+                                            emit_bool_expr(entry.spec, &full, out);
                                             prev_non_trivia = Some(mem_idx);
                                             idx = mem_idx + 1;
                                             continue;
                                         }
-                                        if let Some(lbracket) = next_non_trivia(tokens, mem_idx + 1)
-                                        {
-                                            if let Some(rbracket) = find_matching_delim(
-                                                tokens, source, lbracket, "[", "]",
-                                            ) {
+                                        if let Some(lb) = next_non_trivia(tokens, mem_idx + 1) {
+                                            if let Some(rb) =
+                                                find_matching_delim(tokens, source, lb, "[", "]")
+                                            {
                                                 let mut idx_expr = String::new();
-                                                rewrite_body_tokens(
-                                                    &tokens[lbracket + 1..rbracket],
+                                                rewrite_body_tokens_with_scopes(
+                                                    &tokens[lb + 1..rb],
                                                     source,
                                                     ctx,
+                                                    scopes,
                                                     state,
                                                     &mut idx_expr,
                                                 );
-                                                let full = format!("{text}.{mem_name}[{idx_expr}]");
+                                                let full =
+                                                    format!("{ubo_base}.{mem_name}[{idx_expr}]");
                                                 emit_bool_expr(entry.spec, &full, out);
-                                                prev_non_trivia = Some(rbracket);
-                                                idx = rbracket + 1;
+                                                prev_non_trivia = Some(rb);
+                                                idx = rb + 1;
                                                 continue;
                                             }
+                                        }
+                                    } else if let Some(mem_struct_ty) = ctx
+                                        .ubo_struct_members
+                                        .get(&(text.to_string(), mem_name.to_string()))
+                                    {
+                                        let mut chain_base = format!("{ubo_base}.{mem_name}");
+                                        let mut chain_after = mem_idx + 1;
+                                        if let Some(lb) = next_non_trivia(tokens, chain_after) {
+                                            if tokens[lb].kind == TokenKind::Punct
+                                                && tokens[lb].text(source) == "["
+                                            {
+                                                if let Some(rb) = find_matching_delim(
+                                                    tokens, source, lb, "[", "]",
+                                                ) {
+                                                    let mut idx_expr = String::new();
+                                                    rewrite_body_tokens_with_scopes(
+                                                        &tokens[lb + 1..rb],
+                                                        source,
+                                                        ctx,
+                                                        scopes,
+                                                        state,
+                                                        &mut idx_expr,
+                                                    );
+                                                    chain_base.push('[');
+                                                    chain_base.push_str(&idx_expr);
+                                                    chain_base.push(']');
+                                                    chain_after = rb + 1;
+                                                }
+                                            }
+                                        }
+                                        if let Some((last_i, next_i)) =
+                                            try_rewrite_struct_bool_chain(
+                                                tokens,
+                                                source,
+                                                chain_base,
+                                                mem_struct_ty.clone(),
+                                                chain_after,
+                                                ctx,
+                                                scopes,
+                                                state,
+                                                out,
+                                            )
+                                        {
+                                            prev_non_trivia = Some(last_i);
+                                            idx = next_i;
+                                            continue;
                                         }
                                     }
                                 }
@@ -1825,8 +4425,46 @@ fn rewrite_body_tokens(
                     }
                 }
 
+                // 4b. Struct variable (default-block uniform, anonymous UBO struct member,
+                //     function param, or local) accessing a lowered `bool`/`bvecN` field.
+                if !ctx.lowered_bool_structs.is_empty() {
+                    if let Some(struct_ty) =
+                        lookup_struct_var_type(scopes, ctx.global_struct_vars, text)
+                            .map(str::to_string)
+                    {
+                        let mut var_base = text.to_string();
+                        let mut after_var = idx + 1;
+                        if let Some(lb) = next_nt {
+                            if tokens[lb].kind == TokenKind::Punct && tokens[lb].text(source) == "["
+                            {
+                                if let Some(rb) = find_matching_delim(tokens, source, lb, "[", "]")
+                                {
+                                    let mut idx_expr = String::new();
+                                    rewrite_body_tokens_with_scopes(
+                                        &tokens[lb + 1..rb],
+                                        source,
+                                        ctx,
+                                        scopes,
+                                        state,
+                                        &mut idx_expr,
+                                    );
+                                    var_base = format!("{text}[{idx_expr}]");
+                                    after_var = rb + 1;
+                                }
+                            }
+                        }
+                        if let Some((last_i, next_i)) = try_rewrite_struct_bool_chain(
+                            tokens, source, var_base, struct_ty, after_var, ctx, scopes, state, out,
+                        ) {
+                            prev_non_trivia = Some(last_i);
+                            idx = next_i;
+                            continue;
+                        }
+                    }
+                }
+
                 // 5. Top-level `uniform bool`/`bvecN` (and anonymous UBO `bool`/`bvecN` members).
-                if !preceded_by_type_kw && !ctx.shadowed.contains(text) {
+                if !shadowed_now {
                     if let Some(entry) = ctx.bool_uniforms.get(text) {
                         if !entry.is_array {
                             emit_bool_expr(entry.spec, text, out);
@@ -1839,10 +4477,11 @@ fn rewrite_body_tokens(
                                 find_matching_delim(tokens, source, lbracket, "[", "]")
                             {
                                 let mut idx_expr = String::new();
-                                rewrite_body_tokens(
+                                rewrite_body_tokens_with_scopes(
                                     &tokens[lbracket + 1..rbracket],
                                     source,
                                     ctx,
+                                    scopes,
                                     state,
                                     &mut idx_expr,
                                 );
@@ -1857,14 +4496,14 @@ fn rewrite_body_tokens(
                 }
 
                 // 6. Built-in `gl_DepthRange` uniform (available in WebGL 1 & 2 VS/FS).
-                if text == "gl_DepthRange" {
+                if !shadowed_now && text == "gl_DepthRange" {
                     state.uses_depth_range = true;
                     out.push_str(DEPTH_RANGE_UNIFORM_NAME);
                     prev_non_trivia = Some(idx);
                     idx += 1;
                     continue;
                 }
-                if text == "gl_DepthRangeParameters" {
+                if !shadowed_now && text == "gl_DepthRangeParameters" {
                     state.uses_depth_range = true;
                     out.push_str(DEPTH_RANGE_STRUCT_NAME);
                     prev_non_trivia = Some(idx);
@@ -1872,8 +4511,10 @@ fn rewrite_body_tokens(
                     continue;
                 }
 
-                // 7. Legacy ESSL 100 fragment outputs & depth extension.
-                if ctx.dialect == ShaderDialect::Essl100 && ctx.stage == naga::ShaderStage::Fragment
+                // 7. Legacy ESSL 100 fragment outputs & depth extension enforcement.
+                if ctx.dialect == ShaderDialect::Essl100
+                    && ctx.stage == naga::ShaderStage::Fragment
+                    && !shadowed_now
                 {
                     if text == "gl_FragColor" {
                         state.uses_frag_color = true;
@@ -1889,16 +4530,28 @@ fn rewrite_body_tokens(
                         idx += 1;
                         continue;
                     }
-                    if text == "gl_FragDepthEXT" && ctx.extensions.ext_frag_depth {
-                        out.push_str("gl_FragDepth");
-                        prev_non_trivia = Some(idx);
-                        idx += 1;
-                        continue;
+                    if text == "gl_FragDepth" {
+                        state.set_error(String::from(
+                            "ERROR: gl_FragDepth is not available in WebGL 1; use gl_FragDepthEXT with #extension GL_EXT_frag_depth : enable\n",
+                        ));
+                    }
+                    if text == "gl_FragDepthEXT" {
+                        if ctx.shader_exts.ext_frag_depth {
+                            out.push_str("gl_FragDepth");
+                            prev_non_trivia = Some(idx);
+                            idx += 1;
+                            continue;
+                        }
+                        state.set_error(String::from(
+                            "ERROR: gl_FragDepthEXT requires #extension GL_EXT_frag_depth : enable in WebGL 1\n",
+                        ));
                     }
                 }
 
                 // 8. WebGL 2 vertex built-ins mapped to Vulkan GLSL 450 equivalents.
-                if ctx.dialect == ShaderDialect::Essl300Es && ctx.stage == naga::ShaderStage::Vertex
+                if ctx.dialect == ShaderDialect::Essl300Es
+                    && ctx.stage == naga::ShaderStage::Vertex
+                    && !shadowed_now
                 {
                     if text == "gl_VertexID" {
                         out.push_str("int(gl_VertexIndex)");
@@ -1917,88 +4570,217 @@ fn rewrite_body_tokens(
         }
 
         out.push_str(text);
-        if !tok.is_trivia() {
-            prev_non_trivia = Some(idx);
-        }
+        prev_non_trivia = Some(idx);
         idx += 1;
     }
 }
 
-/// Rewrites identifier references inside the replacement list of a `#define`
-/// directive while preserving `#define <NAME>[(params)]`.
-fn rewrite_define_directive(
-    raw: &str,
-    ctx: &BodyRewriteCtx<'_>,
-    state: &mut BodyRewriteState,
-) -> String {
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    // Skip leading whitespace and `#`
-    while i < len && bytes[i].is_ascii_whitespace() {
-        i += 1;
+fn emit_pack_unpack_polyfills(state: &BodyRewriteState, out: &mut String) {
+    if state.uses_pack_half_2x16 {
+        out.push_str(&format!(
+            "uint _naga_polyfill_f32_to_f16(float val) {{\n\
+             \x20   uint bits = floatBitsToUint(val);\n\
+             \x20   uint s_bit = (bits >> 16u) & 0x8000u;\n\
+             \x20   uint e_bits = (bits >> 23u) & 0xFFu;\n\
+             \x20   uint m_bits = bits & 0x7FFFFFu;\n\
+             \x20   if (e_bits == 0xFFu) {{\n\
+             \x20       uint nan_bit = (m_bits != 0u) ? 0x0200u : 0u;\n\
+             \x20       return s_bit | 0x7C00u | nan_bit | (m_bits >> 13u);\n\
+             \x20   }}\n\
+             \x20   if (e_bits > 142u) {{\n\
+             \x20       return s_bit | 0x7C00u;\n\
+             \x20   }}\n\
+             \x20   if (e_bits < 113u) {{\n\
+             \x20       if (e_bits < 103u) {{\n\
+             \x20           return s_bit;\n\
+             \x20       }}\n\
+             \x20       uint shift = 113u - e_bits;\n\
+             \x20       uint sub = (0x800000u | m_bits) >> (shift + 13u);\n\
+             \x20       return s_bit | sub;\n\
+             \x20   }}\n\
+             \x20   uint h_exp = (e_bits - 112u) << 10u;\n\
+             \x20   uint h_mant = (m_bits + 0x1000u) >> 13u;\n\
+             \x20   return s_bit | (h_exp + h_mant);\n\
+             }}\n\
+             uint {POLYFILL_PACK_HALF_2X16}(vec2 v) {{\n\
+             \x20   uint lo = _naga_polyfill_f32_to_f16(v.x);\n\
+             \x20   uint hi = _naga_polyfill_f32_to_f16(v.y);\n\
+             \x20   return lo | (hi << 16u);\n\
+             }}\n"
+        ));
     }
-    if i >= len || bytes[i] != b'#' {
-        return raw.to_string();
+    if state.uses_unpack_half_2x16 {
+        out.push_str(&format!(
+            "float _naga_polyfill_f16_to_f32(uint h) {{\n\
+             \x20   uint s_bit = (h & 0x8000u) << 16u;\n\
+             \x20   uint e_bits = (h >> 10u) & 0x1Fu;\n\
+             \x20   uint m_bits = h & 0x03FFu;\n\
+             \x20   if (e_bits == 0u) {{\n\
+             \x20       if (m_bits == 0u) {{\n\
+             \x20           return uintBitsToFloat(s_bit);\n\
+             \x20       }}\n\
+             \x20       float val = float(m_bits) * 5.960464477539063e-8;\n\
+             \x20       return (s_bit != 0u) ? -val : val;\n\
+             \x20   }}\n\
+             \x20   if (e_bits == 0x1Fu) {{\n\
+             \x20       uint f_mant = m_bits << 13u;\n\
+             \x20       return uintBitsToFloat(s_bit | 0x7F800000u | f_mant);\n\
+             \x20   }}\n\
+             \x20   uint f_exp = (e_bits + 112u) << 23u;\n\
+             \x20   uint f_mant = m_bits << 13u;\n\
+             \x20   return uintBitsToFloat(s_bit | f_exp | f_mant);\n\
+             }}\n\
+             vec2 {POLYFILL_UNPACK_HALF_2X16}(uint v) {{\n\
+             \x20   return vec2(_naga_polyfill_f16_to_f32(v & 0xFFFFu), _naga_polyfill_f16_to_f32(v >> 16u));\n\
+             }}\n"
+        ));
     }
-    i += 1;
-    while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        i += 1;
+    if state.uses_pack_snorm_2x16 {
+        out.push_str(&format!(
+            "uint {POLYFILL_PACK_SNORM_2X16}(vec2 v) {{\n\
+             \x20   ivec2 iv = ivec2(round(clamp(v, vec2(-1.0), vec2(1.0)) * 32767.0));\n\
+             \x20   uint lo = uint(iv.x) & 0xFFFFu;\n\
+             \x20   uint hi = (uint(iv.y) & 0xFFFFu) << 16u;\n\
+             \x20   return lo | hi;\n\
+             }}\n"
+        ));
     }
-    if !raw[i..].starts_with("define") {
-        return raw.to_string();
+    if state.uses_pack_unorm_2x16 {
+        out.push_str(&format!(
+            "uint {POLYFILL_PACK_UNORM_2X16}(vec2 v) {{\n\
+             \x20   uvec2 uv = uvec2(round(clamp(v, vec2(0.0), vec2(1.0)) * 65535.0));\n\
+             \x20   uint lo = uv.x & 0xFFFFu;\n\
+             \x20   uint hi = (uv.y & 0xFFFFu) << 16u;\n\
+             \x20   return lo | hi;\n\
+             }}\n"
+        ));
     }
-    i += "define".len();
-    if i >= len || !bytes[i].is_ascii_whitespace() {
-        return raw.to_string();
-    }
-    while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        i += 1;
-    }
-    // Skip macro name
-    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-        i += 1;
-    }
-    // Function-like macro parameter list ONLY when '(' immediately follows name
-    if i < len && bytes[i] == b'(' {
-        let mut depth = 1usize;
-        i += 1;
-        while i < len && depth > 0 {
-            if bytes[i] == b'(' {
-                depth += 1;
-            } else if bytes[i] == b')' {
-                depth -= 1;
-            }
-            i += 1;
-        }
-    }
-
-    let prefix = &raw[..i];
-    let replacement = &raw[i..];
-    if replacement.trim().is_empty() {
-        return raw.to_string();
-    }
-
-    let mut out = String::with_capacity(raw.len() + 32);
-    out.push_str(prefix);
-    let rep_tokens = tokenize(replacement);
-    rewrite_body_tokens(&rep_tokens, replacement, ctx, state, &mut out);
-    out
 }
 
-/// Strips `lowp`/`mediump`/`highp` inside struct definitions (Naga's
-/// `parse_struct_declaration_list` does not accept member qualifiers yet).
-fn strip_member_precision(raw: &str) -> String {
-    let tokens = tokenize(raw);
-    let mut out = String::with_capacity(raw.len());
-    for tok in tokens {
-        if tok.kind == TokenKind::Ident && matches!(tok.text(raw), "lowp" | "mediump" | "highp") {
+fn collect_reachable_structs(
+    roots: &HashSet<String>,
+    struct_defs: &HashMap<String, StructDefInfo>,
+) -> HashSet<String> {
+    let mut visited = HashSet::new();
+    let mut worklist: Vec<String> = roots.iter().cloned().collect();
+    while let Some(name) = worklist.pop() {
+        if !visited.insert(name.clone()) {
             continue;
         }
-        out.push_str(tok.text(raw));
+        if let Some(def) = struct_defs.get(&name) {
+            for field in &def.fields {
+                if struct_defs.contains_key(&field.type_name) && !visited.contains(&field.type_name)
+                {
+                    worklist.push(field.type_name.clone());
+                }
+            }
+        }
     }
-    out
+    visited
+}
+
+/// Scans a complete top-level statement starting at `start`, returning the
+/// exclusive end token index (consuming the terminating `;` or matching `}`).
+fn find_top_level_stmt_end(tokens: &[Token], source: &str, start: usize) -> usize {
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut cur = start;
+
+    while cur < tokens.len() {
+        if tokens[cur].kind == TokenKind::Punct {
+            match tokens[cur].text(source) {
+                "{" => brace_depth += 1,
+                "}" => {
+                    if brace_depth > 0 {
+                        brace_depth -= 1;
+                        if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                            return cur + 1;
+                        }
+                    } else {
+                        return cur + 1;
+                    }
+                },
+                "(" => paren_depth += 1,
+                ")" => paren_depth = paren_depth.saturating_sub(1),
+                "[" => bracket_depth += 1,
+                "]" => bracket_depth = bracket_depth.saturating_sub(1),
+                ";" if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                    return cur + 1;
+                },
+                _ => {},
+            }
+        }
+        cur += 1;
+    }
+    cur
+}
+
+/// Attempts to parse top-level `const [lowp|mediump|highp] (int|uint) NAME = <const-expr>, ...;`
+/// declarations and record foldable constant integer values into `const_ints`.
+fn try_collect_top_level_const_ints(
+    tokens: &[Token],
+    source: &str,
+    start: usize,
+    const_ints: &mut HashMap<String, i64>,
+) -> Option<usize> {
+    let mut cur = start;
+    let mut has_const = false;
+    while let Some(nt) = next_non_trivia(tokens, cur) {
+        if tokens[nt].kind != TokenKind::Ident {
+            break;
+        }
+        match tokens[nt].text(source) {
+            "const" => {
+                has_const = true;
+                cur = nt + 1;
+            },
+            "lowp" | "mediump" | "highp" => {
+                cur = nt + 1;
+            },
+            _ => break,
+        }
+    }
+    if !has_const {
+        return None;
+    }
+    let ty_idx = next_non_trivia(tokens, cur)?;
+    if tokens[ty_idx].kind != TokenKind::Ident
+        || !matches!(tokens[ty_idx].text(source), "int" | "uint")
+    {
+        return None;
+    }
+
+    let mut scan = ty_idx + 1;
+    loop {
+        let name_idx = next_non_trivia(tokens, scan)?;
+        if tokens[name_idx].kind != TokenKind::Ident {
+            return None;
+        }
+        let name = tokens[name_idx].text(source).to_string();
+        let eq_idx = next_non_trivia(tokens, name_idx + 1)?;
+        if !is_single_assign_op(tokens, source, eq_idx) {
+            return None;
+        }
+        let expr_end = find_expr_end(tokens, source, eq_idx + 1, true);
+        if let Ok(Some(val)) =
+            eval_const_int_expr(&tokens[eq_idx + 1..expr_end], source, const_ints)
+        {
+            const_ints.insert(name, val);
+        }
+        let sep_idx = next_non_trivia(tokens, expr_end)?;
+        if tokens[sep_idx].kind == TokenKind::Punct {
+            match tokens[sep_idx].text(source) {
+                "," => {
+                    scan = sep_idx + 1;
+                    continue;
+                },
+                ";" => return Some(sep_idx + 1),
+                _ => return None,
+            }
+        }
+        return None;
+    }
 }
 
 fn preprocess_webgl_glsl(
@@ -2006,140 +4788,43 @@ fn preprocess_webgl_glsl(
     stage: naga::ShaderStage,
     webgl_version: WebGLVersion,
     extensions: WebGLExtensionFlags,
+    target_version: glsl_back::Version,
 ) -> Result<PreprocessedShader, String> {
-    let normalized = raw_source.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized.trim().is_empty() {
-        return Err(String::from("ERROR: Shader source is empty\n"));
-    }
+    // Phase 0: Run full GLSL conditional / macro preprocessor (`#version`, `#extension`,
+    // `#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif`, `#define`, `#undef`, `#error`)
+    // before Phase 1/2 so dead branches are stripped and macros expand accurately.
+    let pp = run_glsl_preprocessor(raw_source, webgl_version, extensions)?;
+    let dialect = pp.dialect;
+    let shader_exts = pp.shader_exts;
 
+    // Mangle GLSL 450-only keywords (`sample`, `buffer`, `shared`, `noperspective`, ...)
+    // that are valid user identifiers in ESSL 100/300 es, leaving `layout(...)` intact.
+    let (normalized, kw_mangle_prefix) = mangle_glsl450_only_keywords(&pp.source);
     let tokens = tokenize(&normalized);
 
-    // Phase 1: Validate `#version` & `#extension` directives and collect explicit
-    // locations, explicit bindings, and sampler uniform names before emission.
-    let mut dialect = ShaderDialect::Essl100;
-    let mut version_token_idx: Option<usize> = None;
-    let mut seen_non_trivia = false;
+    // Phase 1: Pre-scan top-level declarations for constant ints, structs (named,
+    // inline, and anonymous), explicit locations/bindings, sampler uniforms,
+    // boolean uniforms, UBO blocks, and helper functions taking sampler parameters.
+    let mut const_ints: HashMap<String, i64> = HashMap::new();
+    let mut struct_defs: HashMap<String, StructDefInfo> = HashMap::new();
+    let mut user_types: HashSet<String> = HashSet::new();
+    let mut user_functions: HashSet<String> = HashSet::new();
+    let mut anon_struct_names: HashMap<usize, String> = HashMap::new();
+    let anon_struct_prefix = choose_unique_prefix_for_source(&normalized, "_naga_anon_struct_");
+    let mut next_anon_struct_id = 0usize;
 
-    for (idx, tok) in tokens.iter().enumerate() {
-        if tok.is_trivia() {
-            continue;
-        }
-        if tok.kind == TokenKind::Directive {
-            if let Some((keyword, rest)) = split_directive(tok.text(&normalized)) {
-                if keyword == "version" {
-                    if seen_non_trivia || version_token_idx.is_some() {
-                        return Err(String::from(
-                            "ERROR: #version directive must occur before any other tokens\n",
-                        ));
-                    }
-                    let parts: Vec<&str> = rest.split_whitespace().collect();
-                    match parts.as_slice() {
-                        ["100"] => {
-                            dialect = ShaderDialect::Essl100;
-                        },
-                        ["300", "es"] => {
-                            if webgl_version == WebGLVersion::WebGL1 {
-                                return Err(String::from(
-                                    "ERROR: #version 300 es is not supported in WebGL 1\n",
-                                ));
-                            }
-                            dialect = ShaderDialect::Essl300Es;
-                        },
-                        _ => {
-                            return Err(format!(
-                                "ERROR: Unsupported WebGL GLSL version directive: {}\n",
-                                tok.text(&normalized).trim()
-                            ));
-                        },
-                    }
-                    version_token_idx = Some(idx);
-                }
-            }
-        }
-        seen_non_trivia = true;
-    }
+    let mut default_uniform_root_structs: HashSet<String> = HashSet::new();
+    let mut ubo_root_structs: HashSet<String> = HashSet::new();
+    let mut global_struct_vars: HashMap<String, String> = HashMap::new();
 
-    // Validate `#extension` directives now that `dialect` is known.
-    for tok in &tokens {
-        if tok.kind != TokenKind::Directive {
-            continue;
-        }
-        let Some((keyword, rest)) = split_directive(tok.text(&normalized)) else {
-            continue;
-        };
-        if keyword != "extension" {
-            continue;
-        }
-        let Some((raw_name, raw_behavior)) = rest.split_once(':') else {
-            return Err(format!(
-                "ERROR: Malformed #extension directive: {}\n",
-                tok.text(&normalized).trim()
-            ));
-        };
-        let ext_name = raw_name.trim();
-        let behavior = raw_behavior.trim();
-        if !matches!(behavior, "require" | "enable" | "warn" | "disable") {
-            return Err(format!(
-                "ERROR: Invalid #extension behavior '{behavior}' for '{ext_name}'\n"
-            ));
-        }
-
-        match ext_name {
-            "all" => {
-                if matches!(behavior, "require" | "enable") {
-                    return Err(format!(
-                        "ERROR: #extension all : {behavior} is not permitted\n"
-                    ));
-                }
-            },
-            "GL_OES_standard_derivatives" => {
-                if dialect == ShaderDialect::Essl100
-                    && behavior == "require"
-                    && !extensions.oes_standard_derivatives
-                {
-                    return Err(String::from(
-                        "ERROR: Extension GL_OES_standard_derivatives is not enabled\n",
-                    ));
-                }
-            },
-            "GL_EXT_shader_texture_lod" => {
-                if dialect == ShaderDialect::Essl100
-                    && behavior == "require"
-                    && !extensions.ext_shader_texture_lod
-                {
-                    return Err(String::from(
-                        "ERROR: Extension GL_EXT_shader_texture_lod is not enabled\n",
-                    ));
-                }
-            },
-            "GL_EXT_frag_depth" => {
-                if dialect == ShaderDialect::Essl100
-                    && behavior == "require"
-                    && !extensions.ext_frag_depth
-                {
-                    return Err(String::from(
-                        "ERROR: Extension GL_EXT_frag_depth is not enabled\n",
-                    ));
-                }
-            },
-            "GL_EXT_draw_buffers" => {},
-            other => {
-                if behavior == "require" {
-                    return Err(format!("ERROR: Extension {other} is not supported\n"));
-                }
-            },
-        }
-    }
-
-    // Pre-scan top-level declarations for explicit locations/bindings, sampler
-    // uniforms, boolean uniforms, UBO bool members, and helper functions taking
-    // sampler parameters.
     let mut used_in_locations: HashSet<u32> = HashSet::new();
     let mut used_out_locations: HashSet<u32> = HashSet::new();
     let mut used_bindings: HashSet<u32> = HashSet::new();
     let mut global_samplers: HashMap<String, SamplerRef> = HashMap::new();
     let mut bool_uniforms: HashMap<String, BoolUniformEntry> = HashMap::new();
+    let mut ubo_instances: HashSet<String> = HashSet::new();
     let mut ubo_bool_members: HashMap<(String, String), BoolUniformEntry> = HashMap::new();
+    let mut ubo_struct_members: HashMap<(String, String), String> = HashMap::new();
     let mut helper_sampler_sigs: HashMap<String, Vec<HelperSamplerSig>> = HashMap::new();
 
     {
@@ -2165,7 +4850,70 @@ fn preprocess_webgl_glsl(
             }
 
             if brace_depth == 0 && paren_depth == 0 && tok.kind == TokenKind::Ident {
-                let quals = parse_top_level_qualifiers(&tokens, &normalized, idx);
+                let text = tok.text(&normalized);
+
+                // Collect top-level `const int` / `const uint` values for const-expr array sizes.
+                if matches!(text, "const" | "lowp" | "mediump" | "highp") {
+                    if let Some(after_const) =
+                        try_collect_top_level_const_ints(&tokens, &normalized, idx, &mut const_ints)
+                    {
+                        idx = after_const;
+                        continue;
+                    }
+                }
+
+                // Collect top-level `struct [Name] { ... } [vars];` definitions.
+                if text == "struct" {
+                    if let Some((opt_name, open_brace, close_brace, end_idx)) =
+                        find_struct_def_end(&tokens, &normalized, idx + 1)
+                    {
+                        let struct_name = match opt_name {
+                            Some(n) => n,
+                            None => {
+                                let synth = format!("{anon_struct_prefix}{next_anon_struct_id}");
+                                next_anon_struct_id += 1;
+                                anon_struct_names.insert(idx, synth.clone());
+                                synth
+                            },
+                        };
+                        let raw_members =
+                            &normalized[tokens[open_brace].end..tokens[close_brace].start];
+                        let def = parse_struct_members(raw_members, &const_ints);
+                        struct_defs.insert(struct_name.clone(), def);
+                        user_types.insert(struct_name.clone());
+
+                        // Record any trailing top-level variables declared right after `}`.
+                        let mut tail_scan = close_brace + 1;
+                        while let Some(nt) = next_non_trivia(&tokens, tail_scan) {
+                            if tokens[nt].kind == TokenKind::Punct
+                                && tokens[nt].text(&normalized) == ";"
+                            {
+                                break;
+                            }
+                            if tokens[nt].kind == TokenKind::Ident {
+                                let var_name = tokens[nt].text(&normalized).to_string();
+                                global_struct_vars.insert(var_name, struct_name.clone());
+                                let (_, _, after_arr) =
+                                    parse_array_suffix(&tokens, &normalized, nt + 1, &const_ints);
+                                tail_scan = find_expr_end(&tokens, &normalized, after_arr, true);
+                                if let Some(sep) = next_non_trivia(&tokens, tail_scan) {
+                                    if tokens[sep].kind == TokenKind::Punct
+                                        && tokens[sep].text(&normalized) == ","
+                                    {
+                                        tail_scan = sep + 1;
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                            tail_scan = nt + 1;
+                        }
+                        idx = end_idx;
+                        continue;
+                    }
+                }
+
+                let quals = parse_top_level_qualifiers(&tokens, &normalized, idx, &const_ints)?;
                 if let Some(storage) = quals.storage {
                     if let Some(binding) = quals.layout.as_ref().and_then(|l| l.binding) {
                         used_bindings.insert(binding);
@@ -2176,23 +4924,67 @@ fn preprocess_webgl_glsl(
                         {
                             let raw_members =
                                 &normalized[tokens[open_brace].end..tokens[close_brace].start];
-                            let (_, ubo_bools) = rewrite_ubo_members(raw_members);
-                            let (inst_name, _) =
-                                parse_ubo_instance_tail(&tokens, &normalized, close_brace, end_idx);
-                            for (mem_name, entry) in ubo_bools {
+                            let ubo_info =
+                                rewrite_ubo_members(raw_members, &const_ints, &kw_mangle_prefix)?;
+                            let (inst_name, _) = parse_ubo_instance_tail(
+                                &tokens,
+                                &normalized,
+                                close_brace,
+                                end_idx,
+                                &const_ints,
+                            );
+                            if let Some(ref inst) = inst_name {
+                                ubo_instances.insert(inst.clone());
+                            }
+                            for (mem_name, entry) in ubo_info.bool_members {
                                 if let Some(ref inst) = inst_name {
                                     ubo_bool_members.insert((inst.clone(), mem_name), entry);
                                 } else {
                                     bool_uniforms.insert(mem_name, entry);
                                 }
                             }
+                            for (mem_name, mem_ty) in ubo_info.struct_members {
+                                ubo_root_structs.insert(mem_ty.clone());
+                                if let Some(ref inst) = inst_name {
+                                    ubo_struct_members.insert((inst.clone(), mem_name), mem_ty);
+                                } else {
+                                    global_struct_vars.insert(mem_name, mem_ty);
+                                }
+                            }
                             idx = end_idx;
                             continue;
                         }
-                        if let Some((ty, decls, end_idx)) =
-                            parse_typed_declarators(&tokens, &normalized, quals.next_idx)
-                        {
-                            if let Some(spec) = sampler_spec(&ty) {
+                        if let Some((parsed_ty, decls, end_idx)) = parse_typed_declarators(
+                            &tokens,
+                            &normalized,
+                            quals.next_idx,
+                            &const_ints,
+                        ) {
+                            let ty_name = match parsed_ty {
+                                ParsedType::Named(name) => name,
+                                ParsedType::InlineStruct {
+                                    name,
+                                    raw_members,
+                                    struct_tok_idx,
+                                } => {
+                                    let synth_name = match name {
+                                        Some(n) => n,
+                                        None => {
+                                            let synth = format!(
+                                                "{anon_struct_prefix}{next_anon_struct_id}"
+                                            );
+                                            next_anon_struct_id += 1;
+                                            anon_struct_names.insert(struct_tok_idx, synth.clone());
+                                            synth
+                                        },
+                                    };
+                                    let def = parse_struct_members(&raw_members, &const_ints);
+                                    struct_defs.insert(synth_name.clone(), def);
+                                    user_types.insert(synth_name.clone());
+                                    synth_name
+                                },
+                            };
+                            if let Some(spec) = sampler_spec(&ty_name) {
                                 for decl in decls {
                                     global_samplers.insert(
                                         decl.name.clone(),
@@ -2203,7 +4995,7 @@ fn preprocess_webgl_glsl(
                                         },
                                     );
                                 }
-                            } else if let Some(spec) = bool_uniform_spec(&ty) {
+                            } else if let Some(spec) = bool_uniform_spec(&ty_name) {
                                 for decl in decls {
                                     bool_uniforms.insert(
                                         decl.name,
@@ -2213,21 +5005,36 @@ fn preprocess_webgl_glsl(
                                         },
                                     );
                                 }
+                            } else if !is_glsl_builtin_type_keyword(&ty_name) {
+                                default_uniform_root_structs.insert(ty_name.clone());
+                                for decl in decls {
+                                    global_struct_vars.insert(decl.name, ty_name.clone());
+                                }
                             }
                             idx = end_idx;
                             continue;
                         }
-                    } else if let Some((ty, decls, end_idx)) =
-                        parse_typed_declarators(&tokens, &normalized, quals.next_idx)
+                    } else if let Some((ParsedType::Named(ty), decls, end_idx)) =
+                        parse_typed_declarators(&tokens, &normalized, quals.next_idx, &const_ints)
                     {
+                        for decl in &decls {
+                            let _ = decl.array_len.resolve_interface_len()?;
+                        }
                         if let Some(loc) = quals.layout.as_ref().and_then(|l| l.location) {
-                            let first_span = decls.first().map_or(1, |decl| {
-                                if decl.array_suffix.is_empty() {
-                                    matrix_io_spec(&ty).map_or(1, |m| m.cols)
+                            let first_span = if let Some(decl) = decls.first() {
+                                let elem_count = decl.array_len.resolve_interface_len()?;
+                                if let Some(mspec) = matrix_io_spec(&ty) {
+                                    elem_count.checked_mul(mspec.cols).ok_or_else(|| {
+                                        String::from(
+                                            "ERROR: Interface matrix slot count overflow\n",
+                                        )
+                                    })?
                                 } else {
-                                    decl.array_len.max(1)
+                                    elem_count
                                 }
-                            });
+                            } else {
+                                1
+                            };
                             let target_set = match storage {
                                 StorageKind::Attribute | StorageKind::In => &mut used_in_locations,
                                 StorageKind::Out => &mut used_out_locations,
@@ -2240,16 +5047,20 @@ fn preprocess_webgl_glsl(
                                 },
                                 StorageKind::Uniform => unreachable!(),
                             };
-                            for slot in loc..loc.saturating_add(first_span) {
-                                target_set.insert(slot);
-                            }
+                            reserve_explicit_slots(
+                                target_set,
+                                loc,
+                                first_span,
+                                MAX_INTERFACE_LOCATION,
+                            )?;
                         }
                         idx = end_idx;
                         continue;
                     }
                 } else if let Some(header) =
-                    parse_top_level_function_header(&tokens, &normalized, idx)
+                    parse_top_level_function_header(&tokens, &normalized, idx, &const_ints)
                 {
+                    user_functions.insert(header.name.clone());
                     let sampler_param_indices: Vec<usize> = header
                         .params
                         .iter()
@@ -2281,14 +5092,84 @@ fn preprocess_webgl_glsl(
                         idx = header.body_or_semi_idx + 1;
                         continue;
                     }
+                } else if user_types.contains(text) {
+                    // Record top-level non-uniform struct variables (`MyStruct g;` or `MyStruct g = ...;`).
+                    let (_, _, after_ty_arr) =
+                        parse_array_suffix(&tokens, &normalized, idx + 1, &const_ints);
+                    if let Some(first_var) = next_non_trivia(&tokens, after_ty_arr) {
+                        if tokens[first_var].kind == TokenKind::Ident
+                            && !is_non_type_leading_keyword(tokens[first_var].text(&normalized))
+                        {
+                            let mut decl_scan = first_var;
+                            while let Some(var_idx) = next_non_trivia(&tokens, decl_scan) {
+                                if tokens[var_idx].kind != TokenKind::Ident {
+                                    break;
+                                }
+                                let var_name = tokens[var_idx].text(&normalized).to_string();
+                                global_struct_vars.insert(var_name, text.to_string());
+                                let (_, _, after_arr) = parse_array_suffix(
+                                    &tokens,
+                                    &normalized,
+                                    var_idx + 1,
+                                    &const_ints,
+                                );
+                                let next_sep = find_expr_end(&tokens, &normalized, after_arr, true);
+                                if let Some(sep) = next_non_trivia(&tokens, next_sep) {
+                                    if tokens[sep].kind == TokenKind::Punct {
+                                        if tokens[sep].text(&normalized) == "," {
+                                            decl_scan = sep + 1;
+                                            continue;
+                                        }
+                                        if tokens[sep].text(&normalized) == ";" {
+                                            idx = sep + 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                 }
             }
             idx += 1;
         }
     }
 
+    // Determine which user structs are transitively used by default-block uniforms
+    // or UBOs and contain `bool`/`bvecN` fields needing lowering through Naga.
+    let default_uniform_structs =
+        collect_reachable_structs(&default_uniform_root_structs, &struct_defs);
+    let ubo_structs = collect_reachable_structs(&ubo_root_structs, &struct_defs);
+    let mut lowered_bool_structs: HashSet<String> = HashSet::new();
+    let mut restore_bool_structs: HashMap<String, HashMap<String, BoolUniformEntry>> =
+        HashMap::new();
+    for (struct_name, def) in &struct_defs {
+        let in_default_uniform = default_uniform_structs.contains(struct_name);
+        let in_ubo = ubo_structs.contains(struct_name);
+        if !in_default_uniform && !in_ubo {
+            continue;
+        }
+        let bool_fields: HashMap<String, BoolUniformEntry> = def
+            .fields
+            .iter()
+            .filter_map(|f| f.bool_entry.map(|entry| (f.name.clone(), entry)))
+            .collect();
+        if !bool_fields.is_empty() {
+            lowered_bool_structs.insert(struct_name.clone());
+            if in_default_uniform {
+                restore_bool_structs.insert(struct_name.clone(), bool_fields);
+            }
+        }
+    }
+
     // Phase 2: Emit rewritten GLSL 450 core body + build `SymbolTable`.
-    let mut symbols = SymbolTable::default();
+    let mut symbols = SymbolTable {
+        kw_mangle_prefix: kw_mangle_prefix.clone(),
+        restore_bool_structs,
+        ..Default::default()
+    };
     let mut next_in_location = 0u32;
     let mut next_out_location = 0u32;
     let mut next_binding = 0u32;
@@ -2296,6 +5177,9 @@ fn preprocess_webgl_glsl(
     let mut matrix_inputs: Vec<MatrixIoVar> = Vec::new();
     let mut matrix_outputs: Vec<MatrixIoVar> = Vec::new();
     let empty_shadowed: HashSet<String> = HashSet::new();
+    let empty_local_structs: HashMap<String, String> = HashMap::new();
+    let mut default_ubo_packing = String::from("std140");
+    let mut default_ubo_matrix_order: Option<String> = None;
 
     let mut body = String::with_capacity(normalized.len() + 256);
     let mut idx = 0usize;
@@ -2305,64 +5189,31 @@ fn preprocess_webgl_glsl(
     while idx < tokens.len() {
         let tok = tokens[idx];
 
-        if tok.is_trivia() {
-            body.push_str(tok.text(&normalized));
-            idx += 1;
-            continue;
-        }
-
-        if tok.kind == TokenKind::Directive {
-            if Some(idx) == version_token_idx {
-                body.push_str("// stripped webgl version\n");
-                idx += 1;
-                continue;
-            }
-            if let Some((keyword, _)) = split_directive(tok.text(&normalized)) {
-                if keyword == "extension" {
-                    body.push_str("// stripped webgl extension\n");
-                    idx += 1;
-                    continue;
-                }
-                if keyword == "define" {
-                    let global_ctx = BodyRewriteCtx {
-                        dialect,
-                        stage,
-                        extensions,
-                        samplers: &global_samplers,
-                        bool_uniforms: &bool_uniforms,
-                        ubo_bool_members: &ubo_bool_members,
-                        helper_sampler_sigs: &helper_sampler_sigs,
-                        shadowed: &empty_shadowed,
-                    };
-                    let rewritten = rewrite_define_directive(
-                        tok.text(&normalized),
-                        &global_ctx,
-                        &mut rewrite_state,
-                    );
-                    body.push_str(&rewritten);
-                    idx += 1;
-                    continue;
-                }
-            }
+        if tok.is_trivia() || tok.kind == TokenKind::Directive {
             body.push_str(tok.text(&normalized));
             idx += 1;
             continue;
         }
 
         if brace_depth == 0 && paren_depth == 0 && tok.kind == TokenKind::Ident {
-            // Handle top-level `struct Name { ... };` definitions: strip member
-            // precision qualifiers (unsupported by Naga's struct parser) and avoid
-            // rewriting member names that happen to match sampler uniform names.
+            // Handle top-level `struct [Name] { ... } [vars];` definitions: strip member
+            // precision qualifiers (unsupported by Naga's struct parser), give anonymous
+            // structs a synthetic name so Naga accepts them, and lower `bool`/`bvecN`
+            // fields on uniform structs.
             if tok.text(&normalized) == "struct" {
-                if let Some((open_brace, close_brace, end_idx)) =
+                if let Some((opt_name, open_brace, close_brace, end_idx)) =
                     find_struct_def_end(&tokens, &normalized, idx + 1)
                 {
-                    let header = &normalized[tok.start..tokens[open_brace].start];
+                    let struct_name = opt_name
+                        .or_else(|| anon_struct_names.get(&idx).cloned())
+                        .unwrap_or_else(|| format!("{anon_struct_prefix}{idx}"));
                     let raw_members =
                         &normalized[tokens[open_brace].end..tokens[close_brace].start];
-                    let clean_members = strip_member_precision(raw_members);
+                    let lower_bools = lowered_bool_structs.contains(&struct_name);
+                    let clean_members =
+                        rewrite_struct_members(raw_members, lower_bools, &const_ints);
                     let tail = &normalized[tokens[close_brace].end..tokens[end_idx - 1].end];
-                    body.push_str(&format!("{header}{{{clean_members}}}{tail}"));
+                    body.push_str(&format!("struct {struct_name} {{{clean_members}}}{tail}"));
                     idx = end_idx;
                     continue;
                 }
@@ -2399,14 +5250,27 @@ fn preprocess_webgl_glsl(
                 }
             }
 
-            let quals = parse_top_level_qualifiers(&tokens, &normalized, idx);
+            let quals = parse_top_level_qualifiers(&tokens, &normalized, idx, &const_ints)?;
             if let Some(storage) = quals.storage {
-                // Handle standalone `layout(std140) uniform;` or `layout(...) in/out;`.
+                // Handle standalone `layout(std140, row_major) uniform;` or `layout(...) in/out;`.
                 if let Some(next_tok_idx) = next_non_trivia(&tokens, quals.next_idx) {
                     if tokens[next_tok_idx].kind == TokenKind::Punct
                         && tokens[next_tok_idx].text(&normalized) == ";"
                     {
                         if storage == StorageKind::Uniform {
+                            if let Some(ref layout) = quals.layout {
+                                for item in &layout.other_items {
+                                    match item.as_str() {
+                                        "std140" | "shared" | "packed" => {
+                                            default_ubo_packing = item.clone();
+                                        },
+                                        "row_major" | "column_major" => {
+                                            default_ubo_matrix_order = Some(item.clone());
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                            }
                             body.push_str("/* stripped default uniform layout */");
                         } else {
                             body.push_str(&normalized[tok.start..tokens[next_tok_idx].end]);
@@ -2443,7 +5307,12 @@ fn preprocess_webgl_glsl(
                         {
                             let binding = match quals.layout.as_ref().and_then(|l| l.binding) {
                                 Some(b) => b,
-                                None => alloc_free_slots(&mut used_bindings, &mut next_binding, 1),
+                                None => alloc_free_slots(
+                                    &mut used_bindings,
+                                    &mut next_binding,
+                                    1,
+                                    MAX_BINDING_SLOT,
+                                )?,
                             };
                             let set = quals.layout.as_ref().and_then(|l| l.set).unwrap_or(0);
                             let mut out_layout_items: Vec<String> = quals
@@ -2461,7 +5330,15 @@ fn preprocess_webgl_glsl(
                                 .iter()
                                 .any(|item| matches!(item.as_str(), "std140" | "shared" | "packed"))
                             {
-                                out_layout_items.insert(0, String::from("std140"));
+                                out_layout_items.insert(0, default_ubo_packing.clone());
+                            }
+                            if !out_layout_items
+                                .iter()
+                                .any(|item| matches!(item.as_str(), "row_major" | "column_major"))
+                            {
+                                if let Some(ref def_order) = default_ubo_matrix_order {
+                                    out_layout_items.push(def_order.clone());
+                                }
                             }
                             let layout_prefix = out_layout_items.join(", ");
 
@@ -2472,9 +5349,15 @@ fn preprocess_webgl_glsl(
                                 .trim();
                             let raw_members =
                                 &normalized[tokens[open_brace].end..tokens[close_brace].start];
-                            let (clean_members, _) = rewrite_ubo_members(raw_members);
-                            let (instance_name, array_suffix) =
-                                parse_ubo_instance_tail(&tokens, &normalized, close_brace, end_idx);
+                            let ubo_info =
+                                rewrite_ubo_members(raw_members, &const_ints, &kw_mangle_prefix)?;
+                            let (instance_name, array_suffix) = parse_ubo_instance_tail(
+                                &tokens,
+                                &normalized,
+                                close_brace,
+                                end_idx,
+                                &const_ints,
+                            );
                             let tail =
                                 &normalized[tokens[close_brace].end..tokens[end_idx - 1].end];
 
@@ -2482,38 +5365,81 @@ fn preprocess_webgl_glsl(
                             // (`mat2`, `mat2x2`, `mat3x2`, `mat4x2`) inside WebGL 2 UBOs
                             // bypass Naga's `UnsupportedMatrixWithTwoRowsInStd140` error;
                             // Naga's GLSL backend and our postprocessor emit valid
-                            // `layout(std140)` (or user packing) for the target driver.
+                            // `layout(std140[, row_major])` (or user packing) for the target driver.
                             body.push_str(&format!(
-                                "layout(std430, set = {set}, binding = {binding}) uniform {block_name} {{{clean_members}}}{tail}"
+                                "layout(std430, set = {set}, binding = {binding}) uniform {block_name} {{{}}}{tail}",
+                                ubo_info.source
                             ));
                             symbols.ubo_blocks.push(UboBlockBinding {
                                 set,
                                 binding,
-                                block_name: block_name.to_string(),
-                                instance_name,
+                                block_name: unmangle_keyword(block_name, &kw_mangle_prefix)
+                                    .to_string(),
+                                instance_name: instance_name.map(|inst| {
+                                    unmangle_keyword(&inst, &kw_mangle_prefix).to_string()
+                                }),
                                 array_suffix,
                                 layout_prefix,
+                                member_matrix_layouts: ubo_info.matrix_layouts,
                             });
                             idx = end_idx;
                             continue;
                         }
 
-                        // Sub-case 2 & 3: Sampler uniform or default-block uniform.
-                        if let Some((ty, decls, end_idx)) =
-                            parse_typed_declarators(&tokens, &normalized, quals.next_idx)
-                        {
-                            if let Some(spec) = sampler_spec(&ty) {
+                        // Sub-case 2 & 3: Sampler uniform or default-block uniform (including
+                        // inline named/anonymous `uniform struct [S] { ... } a, b;`).
+                        if let Some((parsed_ty, decls, end_idx)) = parse_typed_declarators(
+                            &tokens,
+                            &normalized,
+                            quals.next_idx,
+                            &const_ints,
+                        ) {
+                            let ty_name = match parsed_ty {
+                                ParsedType::Named(name) => name,
+                                ParsedType::InlineStruct {
+                                    name,
+                                    raw_members,
+                                    struct_tok_idx,
+                                } => {
+                                    let hoisted_name = name
+                                        .or_else(|| anon_struct_names.get(&struct_tok_idx).cloned())
+                                        .unwrap_or_else(|| {
+                                            format!("{anon_struct_prefix}{struct_tok_idx}")
+                                        });
+                                    let lower_bools = lowered_bool_structs.contains(&hoisted_name);
+                                    let clean_members = rewrite_struct_members(
+                                        &raw_members,
+                                        lower_bools,
+                                        &const_ints,
+                                    );
+                                    // Hoist the inline struct ONCE before all declarators.
+                                    body.push_str(&format!(
+                                        "struct {hoisted_name} {{{clean_members}}};\n"
+                                    ));
+                                    hoisted_name
+                                },
+                            };
+
+                            if let Some(spec) = sampler_spec(&ty_name) {
                                 for decl in decls {
                                     if !decl.array_suffix.is_empty() {
                                         return Err(format!(
                                             "ERROR: Sampler array '{}' is not supported by the naga GLSL backend\n",
-                                            decl.name
+                                            unmangle_keyword(&decl.name, &kw_mangle_prefix)
                                         ));
                                     }
-                                    let tex_binding =
-                                        alloc_free_slots(&mut used_bindings, &mut next_binding, 1);
-                                    let smp_binding =
-                                        alloc_free_slots(&mut used_bindings, &mut next_binding, 1);
+                                    let tex_binding = alloc_free_slots(
+                                        &mut used_bindings,
+                                        &mut next_binding,
+                                        1,
+                                        MAX_BINDING_SLOT,
+                                    )?;
+                                    let smp_binding = alloc_free_slots(
+                                        &mut used_bindings,
+                                        &mut next_binding,
+                                        1,
+                                        MAX_BINDING_SLOT,
+                                    )?;
                                     body.push_str(&format!(
                                         "layout(set = 0, binding = {tex_binding}) uniform {} _naga_tex_{};\n\
                                          layout(set = 0, binding = {smp_binding}) uniform {} _naga_smp_{};",
@@ -2524,16 +5450,18 @@ fn preprocess_webgl_glsl(
                                     ));
                                     symbols.samplers.push(SamplerBinding {
                                         tex_binding,
-                                        orig_name: decl.name,
+                                        orig_name: unmangle_keyword(&decl.name, &kw_mangle_prefix)
+                                            .to_string(),
                                     });
                                 }
                                 idx = end_idx;
                                 continue;
                             }
 
-                            let emitted_ty = bool_uniform_spec(&ty)
+                            let bool_spec = bool_uniform_spec(&ty_name);
+                            let emitted_ty = bool_spec
                                 .map(|spec| spec.int_type)
-                                .unwrap_or(ty.as_str());
+                                .unwrap_or(ty_name.as_str());
                             let prec_prefix = quals
                                 .precision
                                 .as_ref()
@@ -2547,10 +5475,16 @@ fn preprocess_webgl_glsl(
                                             &mut used_bindings,
                                             &mut next_binding,
                                             1,
-                                        ),
+                                            MAX_BINDING_SLOT,
+                                        )?,
                                     }
                                 } else {
-                                    alloc_free_slots(&mut used_bindings, &mut next_binding, 1)
+                                    alloc_free_slots(
+                                        &mut used_bindings,
+                                        &mut next_binding,
+                                        1,
+                                        MAX_BINDING_SLOT,
+                                    )?
                                 };
                                 let set = quals.layout.as_ref().and_then(|l| l.set).unwrap_or(0);
                                 if decl_i > 0 {
@@ -2563,7 +5497,12 @@ fn preprocess_webgl_glsl(
                                 symbols.default_uniforms.push(DefaultUniformBinding {
                                     set,
                                     binding,
-                                    orig_name: decl.name,
+                                    orig_name: unmangle_keyword(&decl.name, &kw_mangle_prefix)
+                                        .to_string(),
+                                    bool_entry: bool_spec.map(|spec| BoolUniformEntry {
+                                        spec,
+                                        is_array: !decl.array_suffix.is_empty(),
+                                    }),
                                 });
                             }
                             idx = end_idx;
@@ -2574,8 +5513,13 @@ fn preprocess_webgl_glsl(
                     | StorageKind::Varying
                     | StorageKind::In
                     | StorageKind::Out => {
-                        if let Some((ty, decls, end_idx)) =
-                            parse_typed_declarators(&tokens, &normalized, quals.next_idx)
+                        if let Some((ParsedType::Named(ty), decls, end_idx)) =
+                            parse_typed_declarators(
+                                &tokens,
+                                &normalized,
+                                quals.next_idx,
+                                &const_ints,
+                            )
                         {
                             let is_input = match storage {
                                 StorageKind::Attribute | StorageKind::In => true,
@@ -2611,6 +5555,7 @@ fn preprocess_webgl_glsl(
                                 } else {
                                     None
                                 };
+                                let elem_count = decl.array_len.resolve_interface_len()?;
 
                                 // Lower matrix vertex attributes / varyings (`mat2`, `mat3`,
                                 // `mat4`, etc.) into 2/3/4 consecutive `vecN` location slots
@@ -2624,9 +5569,12 @@ fn preprocess_webgl_glsl(
                                                 } else {
                                                     &mut used_out_locations
                                                 };
-                                                for slot in loc..loc.saturating_add(mspec.cols) {
-                                                    set.insert(slot);
-                                                }
+                                                reserve_explicit_slots(
+                                                    set,
+                                                    loc,
+                                                    mspec.cols,
+                                                    MAX_INTERFACE_LOCATION,
+                                                )?;
                                                 (loc, true)
                                             },
                                             None => {
@@ -2635,13 +5583,15 @@ fn preprocess_webgl_glsl(
                                                         &mut used_in_locations,
                                                         &mut next_in_location,
                                                         mspec.cols,
-                                                    )
+                                                        MAX_INTERFACE_LOCATION,
+                                                    )?
                                                 } else {
                                                     alloc_free_slots(
                                                         &mut used_out_locations,
                                                         &mut next_out_location,
                                                         mspec.cols,
-                                                    )
+                                                        MAX_INTERFACE_LOCATION,
+                                                    )?
                                                 };
                                                 (loc, false)
                                             },
@@ -2650,9 +5600,15 @@ fn preprocess_webgl_glsl(
                                             body.push('\n');
                                         }
                                         for col in 0..mspec.cols {
+                                            let slot = base_location.checked_add(col).ok_or_else(
+                                                || {
+                                                    String::from(
+                                                        "ERROR: Matrix location slot overflow\n",
+                                                    )
+                                                },
+                                            )?;
                                             body.push_str(&format!(
-                                                "layout(location = {}) {interp_prefix}{sampling_prefix}{dir_kw} {prec_prefix}{} {}_col{col};\n",
-                                                base_location + col,
+                                                "layout(location = {slot}) {interp_prefix}{sampling_prefix}{dir_kw} {prec_prefix}{} {}_col{col};\n",
                                                 mspec.col_vec_type,
                                                 decl.name,
                                             ));
@@ -2670,7 +5626,11 @@ fn preprocess_webgl_glsl(
                                         let mat_binding = MatrixLocationBinding {
                                             base_location,
                                             cols: mspec.cols,
-                                            orig_name: decl.name,
+                                            orig_name: unmangle_keyword(
+                                                &decl.name,
+                                                &kw_mangle_prefix,
+                                            )
+                                            .to_string(),
                                             mat_type: mspec.mat_type,
                                             explicit_location: is_explicit,
                                         };
@@ -2685,6 +5645,19 @@ fn preprocess_webgl_glsl(
                                     }
                                 }
 
+                                let slot_span = if let Some(mspec) = matrix_io_spec(&ty) {
+                                    elem_count.checked_mul(mspec.cols).ok_or_else(|| {
+                                        String::from("ERROR: Interface array slot count overflow\n")
+                                    })?
+                                } else {
+                                    elem_count
+                                };
+                                if slot_span > MAX_INTERFACE_ARRAY_LEN {
+                                    return Err(format!(
+                                        "ERROR: Interface slot span {slot_span} exceeds maximum supported limit ({MAX_INTERFACE_ARRAY_LEN})\n"
+                                    ));
+                                }
+
                                 let (location, is_explicit) = match explicit_loc {
                                     Some(loc) => {
                                         let set = if is_input {
@@ -2692,9 +5665,12 @@ fn preprocess_webgl_glsl(
                                         } else {
                                             &mut used_out_locations
                                         };
-                                        for slot in loc..loc.saturating_add(decl.array_len.max(1)) {
-                                            set.insert(slot);
-                                        }
+                                        reserve_explicit_slots(
+                                            set,
+                                            loc,
+                                            slot_span,
+                                            MAX_INTERFACE_LOCATION,
+                                        )?;
                                         (loc, true)
                                     },
                                     None => {
@@ -2702,14 +5678,16 @@ fn preprocess_webgl_glsl(
                                             alloc_free_slots(
                                                 &mut used_in_locations,
                                                 &mut next_in_location,
-                                                decl.array_len,
-                                            )
+                                                slot_span,
+                                                MAX_INTERFACE_LOCATION,
+                                            )?
                                         } else {
                                             alloc_free_slots(
                                                 &mut used_out_locations,
                                                 &mut next_out_location,
-                                                decl.array_len,
-                                            )
+                                                slot_span,
+                                                MAX_INTERFACE_LOCATION,
+                                            )?
                                         };
                                         (loc, false)
                                     },
@@ -2725,9 +5703,10 @@ fn preprocess_webgl_glsl(
 
                                 let entry = LocationBinding {
                                     location,
-                                    orig_name: decl.name,
+                                    orig_name: unmangle_keyword(&decl.name, &kw_mangle_prefix)
+                                        .to_string(),
                                     explicit_location: is_explicit,
-                                    array_len: decl.array_len,
+                                    array_len: elem_count,
                                     is_builtin_frag_output: false,
                                 };
                                 if is_input {
@@ -2741,7 +5720,8 @@ fn preprocess_webgl_glsl(
                         }
                     },
                 }
-            } else if let Some(header) = parse_top_level_function_header(&tokens, &normalized, idx)
+            } else if let Some(header) =
+                parse_top_level_function_header(&tokens, &normalized, idx, &const_ints)
             {
                 let param_names: HashSet<&str> = header
                     .params
@@ -2752,6 +5732,7 @@ fn preprocess_webgl_glsl(
                 let mut emitted_params: Vec<String> = Vec::new();
                 let mut local_samplers = global_samplers.clone();
                 let mut local_shadowed: HashSet<String> = HashSet::new();
+                let mut local_struct_vars: HashMap<String, String> = HashMap::new();
 
                 for param in &header.params {
                     if let Some(spec) = param.sampler {
@@ -2797,6 +5778,9 @@ fn preprocess_webgl_glsl(
                             Some(pname) => {
                                 local_samplers.remove(pname);
                                 local_shadowed.insert(pname.to_string());
+                                if user_types.contains(&param.ty) {
+                                    local_struct_vars.insert(pname.to_string(), param.ty.clone());
+                                }
                                 format!(" {pname}{}", param.name_array_suffix)
                             },
                             None => String::new(),
@@ -2832,12 +5816,21 @@ fn preprocess_webgl_glsl(
                     let fn_ctx = BodyRewriteCtx {
                         dialect,
                         stage,
-                        extensions,
+                        shader_exts,
+                        target_version,
                         samplers: &local_samplers,
                         bool_uniforms: &bool_uniforms,
+                        ubo_instances: &ubo_instances,
                         ubo_bool_members: &ubo_bool_members,
+                        ubo_struct_members: &ubo_struct_members,
+                        struct_defs: &struct_defs,
+                        lowered_bool_structs: &lowered_bool_structs,
+                        global_struct_vars: &global_struct_vars,
+                        user_types: &user_types,
+                        user_functions: &user_functions,
                         helper_sampler_sigs: &helper_sampler_sigs,
-                        shadowed: &local_shadowed,
+                        initial_shadowed: &local_shadowed,
+                        initial_local_struct_vars: &local_struct_vars,
                     };
 
                     if header.name == "main"
@@ -2908,41 +5901,40 @@ fn preprocess_webgl_glsl(
             }
         }
 
-        // Non-interface token (consts, global initializers, fallback blocks).
+        // Complete top-level statement (consts, global initializers, `invariant gl_Position;`,
+        // fallback blocks) — NEVER pass single-token slices so member accesses like
+        // `vec4 g = u_mat.color;` and UBO/array/call initializers keep full token context.
         let global_ctx = BodyRewriteCtx {
             dialect,
             stage,
-            extensions,
+            shader_exts,
+            target_version,
             samplers: &global_samplers,
             bool_uniforms: &bool_uniforms,
+            ubo_instances: &ubo_instances,
             ubo_bool_members: &ubo_bool_members,
+            ubo_struct_members: &ubo_struct_members,
+            struct_defs: &struct_defs,
+            lowered_bool_structs: &lowered_bool_structs,
+            global_struct_vars: &global_struct_vars,
+            user_types: &user_types,
+            user_functions: &user_functions,
             helper_sampler_sigs: &helper_sampler_sigs,
-            shadowed: &empty_shadowed,
+            initial_shadowed: &empty_shadowed,
+            initial_local_struct_vars: &empty_local_structs,
         };
         if tok.kind == TokenKind::Punct {
             match tok.text(&normalized) {
                 "{" => {
-                    let block_start = idx;
-                    let mut depth = 1usize;
-                    let mut scan = idx + 1;
-                    while scan < tokens.len() && depth > 0 {
-                        if tokens[scan].kind == TokenKind::Punct {
-                            if tokens[scan].text(&normalized) == "{" {
-                                depth += 1;
-                            } else if tokens[scan].text(&normalized) == "}" {
-                                depth -= 1;
-                            }
-                        }
-                        scan += 1;
-                    }
+                    let block_end = find_top_level_stmt_end(&tokens, &normalized, idx);
                     rewrite_body_tokens(
-                        &tokens[block_start..scan],
+                        &tokens[idx..block_end],
                         &normalized,
                         &global_ctx,
                         &mut rewrite_state,
                         &mut body,
                     );
-                    idx = scan;
+                    idx = block_end;
                     continue;
                 },
                 "}" => brace_depth = brace_depth.saturating_sub(1),
@@ -2955,14 +5947,19 @@ fn preprocess_webgl_glsl(
             continue;
         }
 
+        let stmt_end = find_top_level_stmt_end(&tokens, &normalized, idx);
         rewrite_body_tokens(
-            &tokens[idx..=idx],
+            &tokens[idx..stmt_end],
             &normalized,
             &global_ctx,
             &mut rewrite_state,
             &mut body,
         );
-        idx += 1;
+        idx = stmt_end;
+    }
+
+    if let Some(err) = rewrite_state.error {
+        return Err(err);
     }
 
     if rewrite_state.uses_frag_color && rewrite_state.uses_frag_data {
@@ -2973,22 +5970,9 @@ fn preprocess_webgl_glsl(
 
     let mut final_source = String::with_capacity(body.len() + 256);
     final_source.push_str("#version 450 core\n");
-    if dialect == ShaderDialect::Essl100 {
-        if extensions.oes_standard_derivatives {
-            final_source.push_str("#define GL_OES_standard_derivatives 1\n");
-        }
-        if extensions.ext_shader_texture_lod {
-            final_source.push_str("#define GL_EXT_shader_texture_lod 1\n");
-        }
-        if extensions.ext_frag_depth {
-            final_source.push_str("#define GL_EXT_frag_depth 1\n");
-        }
-        if extensions.max_draw_buffers > 1 {
-            final_source.push_str("#define GL_EXT_draw_buffers 1\n");
-        }
-    }
     if rewrite_state.uses_depth_range {
-        let depth_binding = alloc_free_slots(&mut used_bindings, &mut next_binding, 1);
+        let depth_binding =
+            alloc_free_slots(&mut used_bindings, &mut next_binding, 1, MAX_BINDING_SLOT)?;
         symbols.depth_range_binding = Some(depth_binding);
         final_source.push_str(&format!(
             "struct {DEPTH_RANGE_STRUCT_NAME} {{\n    float near;\n    float far;\n    float diff;\n}};\n\
@@ -3005,7 +5989,9 @@ fn preprocess_webgl_glsl(
             is_builtin_frag_output: true,
         });
     } else if rewrite_state.uses_frag_data {
-        let draw_buffers = extensions.max_draw_buffers.max(1);
+        let draw_buffers = extensions
+            .max_draw_buffers
+            .clamp(1, MAX_INTERFACE_ARRAY_LEN);
         final_source.push_str(&format!(
             "layout(location = 0) out vec4 _naga_gl_FragData[{draw_buffers}];\n"
         ));
@@ -3017,6 +6003,7 @@ fn preprocess_webgl_glsl(
             is_builtin_frag_output: true,
         });
     }
+    emit_pack_unpack_polyfills(&rewrite_state, &mut final_source);
     final_source.push_str(&body);
 
     Ok(PreprocessedShader {
@@ -3156,6 +6143,500 @@ fn rewrite_matrix_io_decl_line(
     MatrixDeclAction::Replace(rebuilt)
 }
 
+struct ArrayIoCollapse {
+    base_location: u32,
+    array_len: u32,
+    target_base: String,
+    keep_layout: bool,
+}
+
+fn rewrite_array_io_decl_line(
+    trimmed: &str,
+    elem0_map: &HashMap<String, ArrayIoCollapse>,
+    drop_elems: &HashSet<String>,
+) -> MatrixDeclAction {
+    if elem0_map.is_empty() && drop_elems.is_empty() {
+        return MatrixDeclAction::Keep;
+    }
+    let Some(no_semi) = trimmed.strip_suffix(';') else {
+        return MatrixDeclAction::Keep;
+    };
+    let (had_layout, after_layout) = if let Some(rest) = no_semi.strip_prefix("layout(") {
+        let Some(close_idx) = rest.find(") ") else {
+            return MatrixDeclAction::Keep;
+        };
+        (true, &rest[close_idx + 2..])
+    } else {
+        (false, no_semi)
+    };
+    let words: Vec<&str> = after_layout.split_whitespace().collect();
+    let Some(dir_idx) = words.iter().position(|&w| w == "in" || w == "out") else {
+        return MatrixDeclAction::Keep;
+    };
+    if words.len() != dir_idx + 3 {
+        return MatrixDeclAction::Keep;
+    }
+    let var_name = words[dir_idx + 2];
+    if drop_elems.contains(var_name) {
+        return MatrixDeclAction::Drop;
+    }
+    let Some(arr) = elem0_map.get(var_name) else {
+        return MatrixDeclAction::Keep;
+    };
+    let mut rebuilt = String::new();
+    if had_layout && arr.keep_layout {
+        rebuilt.push_str(&format!("layout(location = {}) ", arr.base_location));
+    }
+    for &qual in &words[..dir_idx] {
+        rebuilt.push_str(qual);
+        rebuilt.push(' ');
+    }
+    rebuilt.push_str(words[dir_idx]);
+    rebuilt.push(' ');
+    rebuilt.push_str(words[dir_idx + 1]);
+    rebuilt.push(' ');
+    rebuilt.push_str(&arr.target_base);
+    rebuilt.push_str(&format!("[{}];", arr.array_len));
+    MatrixDeclAction::Replace(rebuilt)
+}
+
+/// Extracts `(leading_indent, type_word, member_ident, array_suffix, trailing_newline)`
+/// from a Naga-emitted struct member line (`    int _naga_sm_3_0_m[2];\n`).
+fn parse_naga_struct_member_line(line: &str) -> Option<(&str, &str, &str, &str, &str)> {
+    let newline = if line.ends_with('\n') { "\n" } else { "" };
+    let without_nl = line.strip_suffix('\n').unwrap_or(line);
+    let trimmed_start = without_nl.trim_start();
+    let indent_len = without_nl.len() - trimmed_start.len();
+    let indent = &without_nl[..indent_len];
+    let no_semi = trimmed_start.trim_end().strip_suffix(';')?;
+    let mut parts = no_semi.split_whitespace();
+    let ty_word = parts.next()?;
+    let decl_word = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (ident, arr_suffix) = match decl_word.find('[') {
+        Some(pos) => (&decl_word[..pos], &decl_word[pos..]),
+        None => (decl_word, ""),
+    };
+    Some((indent, ty_word, ident, arr_suffix, newline))
+}
+
+/// Injects per-member `layout(row_major)` / `layout(column_major)` qualifiers
+/// onto matching UBO block members emitted by Naga.
+fn apply_ubo_member_matrix_layouts(
+    body_lines: &str,
+    member_layouts: &HashMap<String, String>,
+    member_renames: &HashMap<String, String>,
+) -> String {
+    if member_layouts.is_empty() {
+        return body_lines.to_string();
+    }
+    let mut out = String::with_capacity(body_lines.len() + 64);
+    for line in body_lines.split_inclusive('\n') {
+        if let Some((indent, ty_word, ident, arr_suffix, newline)) =
+            parse_naga_struct_member_line(line)
+        {
+            if let Some(target_name) = member_renames.get(ident) {
+                let orig_name = target_name
+                    .strip_prefix(SERVO_GLSL_NAME_PREFIX)
+                    .unwrap_or(target_name.as_str());
+                if let Some(order) = member_layouts.get(orig_name) {
+                    out.push_str(&format!(
+                        "{indent}layout({order}) {ty_word} {ident}{arr_suffix};{newline}"
+                    ));
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Wraps indexed accesses to default-block `uniform bool[]`/`bvecN[]` arrays:
+/// `_group_0_binding_1_fs[idx]` -> `int(_uu_flags[idx])`.
+fn wrap_indexed_bool_uniform_arrays(
+    source: &str,
+    bool_arrays: &HashMap<String, (&'static str, String)>,
+) -> String {
+    if bool_arrays.is_empty() {
+        return source.to_string();
+    }
+    let tokens = tokenize(source);
+    let mut out = String::with_capacity(source.len() + 64);
+    wrap_indexed_bool_uniform_arrays_slice(&tokens, source, bool_arrays, &mut out);
+    out
+}
+
+fn wrap_indexed_bool_uniform_arrays_slice(
+    tokens: &[Token],
+    source: &str,
+    bool_arrays: &HashMap<String, (&'static str, String)>,
+    out: &mut String,
+) {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok.kind == TokenKind::Ident {
+            let text = tok.text(source);
+            if let Some((int_ty, target_name)) = bool_arrays.get(text) {
+                if let Some(lb) = next_non_trivia(tokens, idx + 1) {
+                    if tokens[lb].kind == TokenKind::Punct && tokens[lb].text(source) == "[" {
+                        if let Some(rb) = find_matching_delim(tokens, source, lb, "[", "]") {
+                            let mut inner = String::new();
+                            wrap_indexed_bool_uniform_arrays_slice(
+                                &tokens[lb + 1..rb],
+                                source,
+                                bool_arrays,
+                                &mut inner,
+                            );
+                            out.push_str(&format!("{int_ty}({target_name}[{inner}])"));
+                            idx = rb + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(tok.text(source));
+        idx += 1;
+    }
+}
+
+fn find_emitted_postfix_start(emitted: &[(TokenKind, String)]) -> Option<usize> {
+    let mut pos = emitted.len();
+    while pos > 0
+        && matches!(
+            emitted[pos - 1].0,
+            TokenKind::Whitespace | TokenKind::Comment
+        )
+    {
+        pos -= 1;
+    }
+    if pos == 0 {
+        return None;
+    }
+    let mut expr_start = pos;
+    loop {
+        while pos > 0
+            && matches!(
+                emitted[pos - 1].0,
+                TokenKind::Whitespace | TokenKind::Comment
+            )
+        {
+            pos -= 1;
+        }
+        if pos == 0 {
+            break;
+        }
+        let (kind, ref text) = emitted[pos - 1];
+        if kind == TokenKind::Ident {
+            expr_start = pos - 1;
+            pos -= 1;
+        } else if kind == TokenKind::Punct && (text == "]" || text == ")") {
+            let (close_ch, open_ch) = if text == "]" { ("]", "[") } else { (")", "(") };
+            let mut depth = 1usize;
+            let mut scan = pos - 1;
+            while scan > 0 && depth > 0 {
+                scan -= 1;
+                if emitted[scan].0 == TokenKind::Punct {
+                    if emitted[scan].1 == close_ch {
+                        depth += 1;
+                    } else if emitted[scan].1 == open_ch {
+                        depth -= 1;
+                    }
+                }
+            }
+            if depth != 0 {
+                break;
+            }
+            expr_start = scan;
+            pos = scan;
+            if text == ")" {
+                // Only continue backwards into a callee identifier if the preceding
+                // non-trivia token is NOT a control-flow keyword like `return` / `if`.
+                let mut prev_tok = pos;
+                while prev_tok > 0
+                    && matches!(
+                        emitted[prev_tok - 1].0,
+                        TokenKind::Whitespace | TokenKind::Comment
+                    )
+                {
+                    prev_tok -= 1;
+                }
+                if prev_tok > 0
+                    && emitted[prev_tok - 1].0 == TokenKind::Ident
+                    && is_non_type_leading_keyword(&emitted[prev_tok - 1].1)
+                {
+                    break;
+                }
+            }
+            continue;
+        } else {
+            break;
+        }
+        let mut prev = pos;
+        while prev > 0
+            && matches!(
+                emitted[prev - 1].0,
+                TokenKind::Whitespace | TokenKind::Comment
+            )
+        {
+            prev -= 1;
+        }
+        if prev > 0 && emitted[prev - 1].0 == TokenKind::Punct && emitted[prev - 1].1 == "." {
+            pos = prev - 1;
+            continue;
+        }
+        break;
+    }
+    Some(expr_start)
+}
+
+fn rewrite_int_array_ctor_to_bool(arg_str: &str, spec: BoolUniformSpec) -> String {
+    let trimmed = arg_str.trim();
+    let Some(after_ty) = trimmed.strip_prefix(spec.int_type) else {
+        return arg_str.to_string();
+    };
+    let tokens = tokenize(after_ty);
+    let Some(lb) = next_non_trivia(&tokens, 0) else {
+        return arg_str.to_string();
+    };
+    if tokens[lb].kind != TokenKind::Punct || tokens[lb].text(after_ty) != "[" {
+        return arg_str.to_string();
+    }
+    let Some(rb) = find_matching_delim(&tokens, after_ty, lb, "[", "]") else {
+        return arg_str.to_string();
+    };
+    let Some(lp) = next_non_trivia(&tokens, rb + 1) else {
+        return arg_str.to_string();
+    };
+    if tokens[lp].kind != TokenKind::Punct || tokens[lp].text(after_ty) != "(" {
+        return arg_str.to_string();
+    }
+    let Some(rp) = find_matching_delim(&tokens, after_ty, lp, "(", ")") else {
+        return arg_str.to_string();
+    };
+    let dim_slice = &after_ty[tokens[lb].start..tokens[rb].end];
+    let elems = split_top_level_commas(&tokens[lp + 1..rp], after_ty);
+    let mut out = format!("{}{dim_slice}(", spec.bool_type);
+    for (i, elem) in elems.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let elem_str: String = elem.iter().map(|t| t.text(after_ty)).collect();
+        out.push_str(&format!("{}({})", spec.bool_type, elem_str.trim()));
+    }
+    out.push(')');
+    out
+}
+
+/// Rewrites uses of restored `bool`/`bvecN` fields on default-block uniform structs
+/// in Naga's output bodies:
+/// - Reads `<expr>.<sentinel>` (or `[idx]`) -> `int(<expr>._u<field>[idx])`
+/// - Writes `<expr>.<sentinel> = <rhs>` -> `<expr>._u<field> = bool(<rhs>)`
+/// - Struct constructors `S(0, ...)` -> `S(bool(0), ...)`
+fn rewrite_restored_bool_struct_uses(
+    source: &str,
+    restored_bool_members: &HashMap<String, RestoredBoolMember>,
+    restored_struct_ctors: &HashMap<String, Vec<Option<RestoredBoolMember>>>,
+) -> String {
+    if restored_bool_members.is_empty() && restored_struct_ctors.is_empty() {
+        return source.to_string();
+    }
+    let tokens = tokenize(source);
+    let emitted = rewrite_restored_bool_struct_slice(
+        &tokens,
+        source,
+        restored_bool_members,
+        restored_struct_ctors,
+    );
+    let mut out = String::with_capacity(source.len() + 64);
+    for (_, text) in emitted {
+        out.push_str(&text);
+    }
+    out
+}
+
+fn rewrite_restored_bool_struct_slice(
+    tokens: &[Token],
+    source: &str,
+    restored_bool_members: &HashMap<String, RestoredBoolMember>,
+    restored_struct_ctors: &HashMap<String, Vec<Option<RestoredBoolMember>>>,
+) -> Vec<(TokenKind, String)> {
+    let mut emitted: Vec<(TokenKind, String)> = Vec::with_capacity(tokens.len());
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        let text = tok.text(source);
+
+        // 1. Member access `.<sentinel>` on a restored bool struct field.
+        if tok.kind == TokenKind::Punct && text == "." {
+            if let Some(mem_idx) = next_non_trivia(tokens, idx + 1) {
+                if tokens[mem_idx].kind == TokenKind::Ident {
+                    let mem_name = tokens[mem_idx].text(source);
+                    if let Some(info) = restored_bool_members.get(mem_name) {
+                        if let Some(expr_start) = find_emitted_postfix_start(&emitted) {
+                            let mut base_expr = String::new();
+                            for (_, piece) in emitted.drain(expr_start..) {
+                                base_expr.push_str(&piece);
+                            }
+                            let trimmed_base = base_expr.trim_end();
+                            let mut full_expr = format!("{trimmed_base}.{}", info.target_name);
+                            let mut next_i = mem_idx + 1;
+
+                            if info.is_array {
+                                if let Some(lb) = next_non_trivia(tokens, next_i) {
+                                    if tokens[lb].kind == TokenKind::Punct
+                                        && tokens[lb].text(source) == "["
+                                    {
+                                        if let Some(rb) =
+                                            find_matching_delim(tokens, source, lb, "[", "]")
+                                        {
+                                            let inner_emitted = rewrite_restored_bool_struct_slice(
+                                                &tokens[lb + 1..rb],
+                                                source,
+                                                restored_bool_members,
+                                                restored_struct_ctors,
+                                            );
+                                            full_expr.push('[');
+                                            for (_, p) in inner_emitted {
+                                                full_expr.push_str(&p);
+                                            }
+                                            full_expr.push(']');
+                                            next_i = rb + 1;
+                                        }
+                                    }
+                                }
+                            }
+
+                            if let Some(eq_idx) = next_non_trivia(tokens, next_i) {
+                                if is_single_assign_op(tokens, source, eq_idx) {
+                                    let rhs_end = find_expr_end(tokens, source, eq_idx + 1, false);
+                                    let rhs_emitted = rewrite_restored_bool_struct_slice(
+                                        &tokens[eq_idx + 1..rhs_end],
+                                        source,
+                                        restored_bool_members,
+                                        restored_struct_ctors,
+                                    );
+                                    let mut rhs_str = String::new();
+                                    for (_, p) in rhs_emitted {
+                                        rhs_str.push_str(&p);
+                                    }
+                                    let assign_str = format!(
+                                        "{full_expr} = {}({})",
+                                        info.spec.bool_type,
+                                        rhs_str.trim()
+                                    );
+                                    emitted.push((TokenKind::Ident, assign_str));
+                                    idx = rhs_end;
+                                    continue;
+                                }
+                            }
+
+                            let wrapped = format!("{}({full_expr})", info.spec.int_type);
+                            emitted.push((TokenKind::Ident, wrapped));
+                            idx = next_i;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Constructor call `StructName(a0, a1, ...)` for a restored bool struct.
+        if tok.kind == TokenKind::Ident {
+            if let Some(field_specs) = restored_struct_ctors.get(text) {
+                if let Some(lp) = next_non_trivia(tokens, idx + 1) {
+                    if tokens[lp].kind == TokenKind::Punct && tokens[lp].text(source) == "(" {
+                        if let Some(rp) = find_matching_delim(tokens, source, lp, "(", ")") {
+                            let raw_args = split_top_level_commas(&tokens[lp + 1..rp], source);
+                            if raw_args.len() == field_specs.len() {
+                                let mut ctor_str = format!("{text}(");
+                                for (arg_i, arg_slice) in raw_args.iter().enumerate() {
+                                    if arg_i > 0 {
+                                        ctor_str.push_str(", ");
+                                    }
+                                    let arg_emitted = rewrite_restored_bool_struct_slice(
+                                        arg_slice,
+                                        source,
+                                        restored_bool_members,
+                                        restored_struct_ctors,
+                                    );
+                                    let mut arg_str = String::new();
+                                    for (_, p) in arg_emitted {
+                                        arg_str.push_str(&p);
+                                    }
+                                    if let Some(info) = &field_specs[arg_i] {
+                                        if info.is_array {
+                                            ctor_str.push_str(&rewrite_int_array_ctor_to_bool(
+                                                &arg_str, info.spec,
+                                            ));
+                                        } else {
+                                            ctor_str.push_str(&format!(
+                                                "{}({})",
+                                                info.spec.bool_type,
+                                                arg_str.trim()
+                                            ));
+                                        }
+                                    } else {
+                                        ctor_str.push_str(arg_str.trim());
+                                    }
+                                }
+                                ctor_str.push(')');
+                                emitted.push((TokenKind::Ident, ctor_str));
+                                idx = rp + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        emitted.push((tok.kind, text.to_string()));
+        idx += 1;
+    }
+
+    emitted
+}
+
+fn is_naga_baked_ident(ident: &str) -> bool {
+    let Some(digits) = ident.strip_prefix("_e") else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Parses a Naga baked SSA struct-load statement inside a function body:
+/// `    <StructType> _e12 = <rhs>;`
+fn parse_baked_struct_load_line(trimmed: &str) -> Option<(&str, &str, &str)> {
+    let no_semi = trimmed.strip_suffix(';')?;
+    let (lhs, rhs) = no_semi.split_once(" = ")?;
+    let mut lhs_parts = lhs.split_whitespace();
+    let ty_name = lhs_parts.next()?;
+    let var_name = lhs_parts.next()?;
+    if lhs_parts.next().is_some() || !is_naga_baked_ident(var_name) {
+        return None;
+    }
+    Some((ty_name, var_name, rhs.trim()))
+}
+
+fn leading_ident(expr: &str) -> Option<&str> {
+    let trimmed = expr.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    Some(&trimmed[..i])
+}
+
 /// Strips whole-identifier `<naga_var>.` prefixes used when Naga accesses
 /// members of an anonymous WebGL 2 UBO block (`layout(std140) uniform Block { ... };`).
 fn strip_anonymous_ubo_prefixes(source: &str, prefixes: &HashSet<String>) -> String {
@@ -3193,19 +6674,19 @@ fn strip_anonymous_ubo_prefixes(source: &str, prefixes: &HashSet<String>) -> Str
 /// Postprocesses Naga's emitted GLSL to restore Servo's WebGL runtime contract:
 ///
 /// 1. Unwraps Naga's synthetic `layout(std140) uniform <T>_block_NStage { <T> _group_0_binding_B_st; };`
-///    back into plain default-block `uniform <T> _u<name>;` declarations so
-///    `glGetUniformLocation` and `glUniform*` work identically to ANGLE.
-/// 2. Unwraps user WebGL 2 Uniform Interface Blocks (`layout(std140) uniform _uBlock { ... } [_uinst];`)
-///    so `glGetUniformBlockIndex`, `glGetActiveUniformBlockName`, and
-///    `glGetUniformIndices` match `components/webgl/webgl_thread.rs`.
-/// 3. Restores matrix vertex attributes / varyings (`in mat4 _ua_instance;`),
-///    built-in `gl_DepthRange`, and `_u`-prefixed struct field names while
+///    back into plain default-block `uniform <T> _u<name>;` declarations (restoring
+///    native `bool`/`bvecN` uniform types and struct-bool fields for WebGL reflection).
+/// 2. Unwraps user WebGL 2 Uniform Interface Blocks (`layout(std140[, row_major]) uniform _uBlock { ... } [_uinst];`)
+///    with preserved per-member `row_major`/`column_major` layout qualifiers.
+/// 3. Collapses lowered matrix and array I/O declarations back into GLSL matrix/array
+///    declarations (`in mat4 _ua_instance;`, `out vec4 _ucolors[2];`), restores
+///    built-in `gl_DepthRange`, and restores `_u`-prefixed struct field names while
 ///    stripping synthetic `naga_vs_first_instance` and implicit `layout(location = N)`.
 fn postprocess_naga_glsl(
     raw_glsl: &str,
     stage: naga::ShaderStage,
     symbols: &SymbolTable,
-    struct_member_renames: &HashMap<String, String>,
+    struct_member_info: &StructMemberPrefixInfo,
 ) -> String {
     let stage_suffix = match stage {
         naga::ShaderStage::Vertex => "vs",
@@ -3213,8 +6694,11 @@ fn postprocess_naga_glsl(
         _ => "cs",
     };
 
-    let mut ident_map: HashMap<String, String> = struct_member_renames.clone();
+    let mut ident_map: HashMap<String, String> = struct_member_info.renames.clone();
     let mut default_uniform_naga_names: HashSet<String> = HashSet::new();
+    let mut bool_default_uniforms: HashMap<String, (&DefaultUniformBinding, BoolUniformEntry)> =
+        HashMap::new();
+    let mut bool_array_uniforms: HashMap<String, (&'static str, String)> = HashMap::new();
     let mut ubo_by_naga_var: HashMap<String, &UboBlockBinding> = HashMap::new();
     let mut anonymous_ubo_naga_vars: HashSet<String> = HashSet::new();
     let mut strip_location_for_naga_names: HashSet<String> = HashSet::new();
@@ -3226,7 +6710,24 @@ fn postprocess_naga_glsl(
         );
         let target_name = format!("{SERVO_GLSL_NAME_PREFIX}{}", uniform.orig_name);
         default_uniform_naga_names.insert(naga_name.clone());
-        ident_map.insert(naga_name, target_name);
+        if let Some(bool_entry) = uniform.bool_entry {
+            bool_default_uniforms.insert(naga_name.clone(), (uniform, bool_entry));
+            if bool_entry.is_array {
+                bool_array_uniforms.insert(
+                    naga_name.clone(),
+                    (bool_entry.spec.int_type, target_name.clone()),
+                );
+                // Fallback for non-indexed uses such as `.length()`.
+                ident_map.insert(naga_name, target_name);
+            } else {
+                ident_map.insert(
+                    naga_name,
+                    format!("{}({target_name})", bool_entry.spec.int_type),
+                );
+            }
+        } else {
+            ident_map.insert(naga_name, target_name);
+        }
     }
 
     for sampler in &symbols.samplers {
@@ -3255,25 +6756,44 @@ fn postprocess_naga_glsl(
         naga_name
     });
 
+    let mut array_elem0_map: HashMap<String, ArrayIoCollapse> = HashMap::new();
+    let mut array_drop_elems: HashSet<String> = HashSet::new();
+
     let in_prefix = match stage {
         naga::ShaderStage::Vertex => "_p2vs_location",
         naga::ShaderStage::Fragment => "_vs2fs_location",
         _ => "_in_location",
     };
     for input in &symbols.inputs {
-        let count = input.array_len.max(1);
-        for offset in 0..count {
-            let loc = input.location + offset;
-            let naga_name = format!("{in_prefix}{loc}");
-            let target_name = if count == 1 {
-                format!("{SERVO_GLSL_NAME_PREFIX}{}", input.orig_name)
-            } else {
-                format!("{SERVO_GLSL_NAME_PREFIX}{}_{offset}", input.orig_name)
-            };
+        let count = input.array_len.clamp(1, MAX_INTERFACE_ARRAY_LEN);
+        let target_base = format!("{SERVO_GLSL_NAME_PREFIX}{}", input.orig_name);
+        if count == 1 {
+            let naga_name = format!("{in_prefix}{}", input.location);
             if !input.explicit_location {
                 strip_location_for_naga_names.insert(naga_name.clone());
             }
-            ident_map.insert(naga_name, target_name);
+            ident_map.insert(naga_name, target_base);
+        } else {
+            for offset in 0..count {
+                let Some(loc) = input.location.checked_add(offset) else {
+                    break;
+                };
+                let naga_name = format!("{in_prefix}{loc}");
+                if offset == 0 {
+                    array_elem0_map.insert(
+                        naga_name.clone(),
+                        ArrayIoCollapse {
+                            base_location: input.location,
+                            array_len: count,
+                            target_base: target_base.clone(),
+                            keep_layout: input.explicit_location,
+                        },
+                    );
+                } else {
+                    array_drop_elems.insert(naga_name.clone());
+                }
+                ident_map.insert(naga_name, format!("{target_base}[{offset}]"));
+            }
         }
     }
 
@@ -3283,25 +6803,40 @@ fn postprocess_naga_glsl(
         _ => "_out_location",
     };
     for output in &symbols.outputs {
-        let count = output.array_len.max(1);
-        for offset in 0..count {
-            let loc = output.location + offset;
-            let naga_name = format!("{out_prefix}{loc}");
-            let target_name = if output.is_builtin_frag_output {
-                if count == 1 {
-                    output.orig_name.clone()
-                } else {
-                    format!("{}_{offset}", output.orig_name)
-                }
-            } else if count == 1 {
-                format!("{SERVO_GLSL_NAME_PREFIX}{}", output.orig_name)
-            } else {
-                format!("{SERVO_GLSL_NAME_PREFIX}{}_{offset}", output.orig_name)
-            };
+        let count = output.array_len.clamp(1, MAX_INTERFACE_ARRAY_LEN);
+        let target_base = if output.is_builtin_frag_output {
+            output.orig_name.clone()
+        } else {
+            format!("{SERVO_GLSL_NAME_PREFIX}{}", output.orig_name)
+        };
+        if count == 1 {
+            let naga_name = format!("{out_prefix}{}", output.location);
             if !output.explicit_location && stage == naga::ShaderStage::Vertex {
                 strip_location_for_naga_names.insert(naga_name.clone());
             }
-            ident_map.insert(naga_name, target_name);
+            ident_map.insert(naga_name, target_base);
+        } else {
+            let keep_layout = output.explicit_location || stage == naga::ShaderStage::Fragment;
+            for offset in 0..count {
+                let Some(loc) = output.location.checked_add(offset) else {
+                    break;
+                };
+                let naga_name = format!("{out_prefix}{loc}");
+                if offset == 0 {
+                    array_elem0_map.insert(
+                        naga_name.clone(),
+                        ArrayIoCollapse {
+                            base_location: output.location,
+                            array_len: count,
+                            target_base: target_base.clone(),
+                            keep_layout,
+                        },
+                    );
+                } else {
+                    array_drop_elems.insert(naga_name.clone());
+                }
+                ident_map.insert(naga_name, format!("{target_base}[{offset}]"));
+            }
         }
     }
 
@@ -3309,7 +6844,10 @@ fn postprocess_naga_glsl(
     let mut matrix_drop_cols: HashSet<String> = HashSet::new();
     for mat_in in &symbols.matrix_inputs {
         for col in 0..mat_in.cols {
-            let naga_name = format!("{in_prefix}{}", mat_in.base_location + col);
+            let Some(loc) = mat_in.base_location.checked_add(col) else {
+                break;
+            };
+            let naga_name = format!("{in_prefix}{loc}");
             if col == 0 {
                 matrix_col0_map.insert(naga_name.clone(), mat_in);
             } else {
@@ -3323,7 +6861,10 @@ fn postprocess_naga_glsl(
     }
     for mat_out in &symbols.matrix_outputs {
         for col in 0..mat_out.cols {
-            let naga_name = format!("{out_prefix}{}", mat_out.base_location + col);
+            let Some(loc) = mat_out.base_location.checked_add(col) else {
+                break;
+            };
+            let naga_name = format!("{out_prefix}{loc}");
             if col == 0 {
                 matrix_col0_map.insert(naga_name.clone(), mat_out);
             } else {
@@ -3349,14 +6890,56 @@ fn postprocess_naga_glsl(
         }
     }
 
+    // Rewrite `struct` blocks that contain restored `bool`/`bvecN` fields back to
+    // native `bool`/`bvecN` member declarations and record constructor field specs.
+    let mut restored_struct_bodies: HashMap<String, String> = HashMap::new();
+    let mut restored_struct_ctors: HashMap<String, Vec<Option<RestoredBoolMember>>> =
+        HashMap::new();
+    if !struct_member_info.restored_bool_members.is_empty() {
+        for block in &struct_blocks {
+            let mut field_specs: Vec<Option<RestoredBoolMember>> = Vec::new();
+            let mut any_restored = false;
+            let mut rebuilt_body = String::with_capacity(block.body_lines.len());
+            for mline in block.body_lines.split_inclusive('\n') {
+                if let Some((indent, _ty_word, ident, arr_suffix, newline)) =
+                    parse_naga_struct_member_line(mline)
+                {
+                    if let Some(restored) = struct_member_info.restored_bool_members.get(ident) {
+                        rebuilt_body.push_str(&format!(
+                            "{indent}{} {}{arr_suffix};{newline}",
+                            restored.spec.bool_type, restored.target_name
+                        ));
+                        field_specs.push(Some(restored.clone()));
+                        any_restored = true;
+                        continue;
+                    }
+                    field_specs.push(None);
+                }
+                rebuilt_body.push_str(mline);
+            }
+            if any_restored {
+                restored_struct_bodies.insert(block.name.clone(), rebuilt_body);
+                restored_struct_ctors.insert(block.name.clone(), field_specs);
+            }
+        }
+    }
+
     let mut force_drop_structs: HashSet<String> = HashSet::new();
     let mut candidate_drop_structs: HashSet<String> = HashSet::new();
     if symbols.depth_range_binding.is_some() {
         force_drop_structs.insert(DEPTH_RANGE_STRUCT_NAME.to_string());
     }
 
+    let mut uniform_root_naga_names: HashSet<String> = default_uniform_naga_names.clone();
+    uniform_root_naga_names.extend(ubo_by_naga_var.keys().cloned());
+    if let Some(ref dr) = depth_range_naga_name {
+        uniform_root_naga_names.insert(dr.clone());
+    }
+
     let first_instance_decl = format!("uniform uint {NAGA_FIRST_INSTANCE_UNIFORM};");
     let mut rewritten_non_struct: Vec<Option<String>> = vec![None; lines.len()];
+    let mut func_brace_depth = 0usize;
+    let mut inlined_loads: HashMap<String, String> = HashMap::new();
 
     for (line_idx, &line) in lines.iter().enumerate() {
         if inside_struct_line.contains(&line_idx) {
@@ -3364,6 +6947,43 @@ fn postprocess_naga_glsl(
         }
         let trimmed = line.trim();
         let newline = if line.ends_with('\n') { "\n" } else { "" };
+
+        // Inside function bodies, inline Naga's baked whole-struct uniform/UBO loads
+        // (e.g. `SceneUbo _e1 = _group_0_binding_0_vs;` or
+        // `_timpim_DepthRangeParameters _e5 = _group_0_binding_1_vs;`) so UBO
+        // interface block instances are never illegally assigned to struct locals,
+        // `gl_DepthRange.<field>` is accessed directly, and struct uniform member
+        // accesses stay direct (`_uu_extra_light._upos0`, `_usun._upos0`).
+        if func_brace_depth > 0 {
+            if let Some((ty_name, var_name, rhs)) = parse_baked_struct_load_line(trimmed) {
+                if struct_by_name.contains_key(ty_name) {
+                    let resolved_rhs = replace_identifiers(rhs, &inlined_loads);
+                    if leading_ident(&resolved_rhs)
+                        .is_some_and(|root| uniform_root_naga_names.contains(root))
+                    {
+                        let is_immutable_path = !resolved_rhs.contains('[');
+                        let is_ubo_block_ty = candidate_drop_structs.contains(ty_name);
+                        if is_immutable_path || is_ubo_block_ty {
+                            inlined_loads.insert(var_name.to_string(), resolved_rhs);
+                            continue;
+                        }
+                    }
+                }
+            }
+            let updated_line = replace_identifiers(line, &inlined_loads);
+            for b in line.bytes() {
+                if b == b'{' {
+                    func_brace_depth += 1;
+                } else if b == b'}' {
+                    func_brace_depth = func_brace_depth.saturating_sub(1);
+                }
+            }
+            if func_brace_depth == 0 {
+                inlined_loads.clear();
+            }
+            rewritten_non_struct[line_idx] = Some(updated_line);
+            continue;
+        }
 
         // Strip Naga's synthetic `naga_vs_first_instance` uniform (WebGL 2 `gl_InstanceID`
         // is always 0-based).
@@ -3392,24 +7012,40 @@ fn postprocess_naga_glsl(
                     let struct_type_name = inner.split_whitespace().next().unwrap_or("");
                     if let Some(block_def) = struct_by_name.get(struct_type_name) {
                         candidate_drop_structs.insert(struct_type_name.to_string());
+                        let ubo_body = apply_ubo_member_matrix_layouts(
+                            &block_def.body_lines,
+                            &ubo.member_matrix_layouts,
+                            &struct_member_info.renames,
+                        );
                         let unwrapped = if let Some(ref inst) = ubo.instance_name {
                             format!(
                                 "layout({}) uniform {SERVO_GLSL_NAME_PREFIX}{} {{\n{}}} {SERVO_GLSL_NAME_PREFIX}{}{};{newline}",
-                                ubo.layout_prefix,
-                                ubo.block_name,
-                                block_def.body_lines,
-                                inst,
-                                ubo.array_suffix,
+                                ubo.layout_prefix, ubo.block_name, ubo_body, inst, ubo.array_suffix,
                             )
                         } else {
                             format!(
                                 "layout({}) uniform {SERVO_GLSL_NAME_PREFIX}{} {{\n{}}};{newline}",
-                                ubo.layout_prefix, ubo.block_name, block_def.body_lines,
+                                ubo.layout_prefix, ubo.block_name, ubo_body,
                             )
                         };
                         rewritten_non_struct[line_idx] = Some(unwrapped);
                         continue;
                     }
+                }
+
+                if let Some((naga_sym, (uniform, bool_entry))) = bool_default_uniforms
+                    .iter()
+                    .find(|(sym, _)| contains_identifier(inner, sym))
+                {
+                    let after_sym = inner
+                        .find(naga_sym.as_str())
+                        .map(|pos| &inner[pos + naga_sym.len()..])
+                        .unwrap_or(";");
+                    rewritten_non_struct[line_idx] = Some(format!(
+                        "uniform {} {SERVO_GLSL_NAME_PREFIX}{}{after_sym}{newline}",
+                        bool_entry.spec.bool_type, uniform.orig_name
+                    ));
+                    continue;
                 }
 
                 let inner_has_default_uniform = default_uniform_naga_names
@@ -3432,6 +7068,17 @@ fn postprocess_naga_glsl(
             MatrixDeclAction::Keep => {},
         }
 
+        // Collapse split array I/O declarations back into GLSL array declarations
+        // (`out vec4 _ucolors[2];`, `out vec4 _uv_arr[2];`, `in vec4 _uv_arr[2];`).
+        match rewrite_array_io_decl_line(trimmed, &array_elem0_map, &array_drop_elems) {
+            MatrixDeclAction::Drop => continue,
+            MatrixDeclAction::Replace(rebuilt) => {
+                rewritten_non_struct[line_idx] = Some(format!("{rebuilt}{newline}"));
+                continue;
+            },
+            MatrixDeclAction::Keep => {},
+        }
+
         // Strip synthetic `layout(location = N) ` from implicit-location inputs/varyings.
         if let Some(rest) = trimmed.strip_prefix("layout(location = ") {
             if let Some(close_idx) = rest.find(") ") {
@@ -3446,6 +7093,13 @@ fn postprocess_naga_glsl(
             }
         }
 
+        for b in line.bytes() {
+            if b == b'{' {
+                func_brace_depth += 1;
+            } else if b == b'}' {
+                func_brace_depth = func_brace_depth.saturating_sub(1);
+            }
+        }
         rewritten_non_struct[line_idx] = Some(line.to_string());
     }
 
@@ -3473,8 +7127,14 @@ fn postprocess_naga_glsl(
         if let Some(&block_idx) = struct_start_to_idx.get(&line_idx) {
             let block = &struct_blocks[block_idx];
             if !dropped_structs.contains(&block.name) {
-                for l in &lines[block.start_line..=block.end_line] {
-                    assembled.push_str(l);
+                if let Some(restored_body) = restored_struct_bodies.get(&block.name) {
+                    assembled.push_str(lines[block.start_line]);
+                    assembled.push_str(restored_body);
+                    assembled.push_str(lines[block.end_line]);
+                } else {
+                    for l in &lines[block.start_line..=block.end_line] {
+                        assembled.push_str(l);
+                    }
                 }
             }
             line_idx = block.end_line + 1;
@@ -3487,7 +7147,14 @@ fn postprocess_naga_glsl(
     }
 
     let stripped = strip_anonymous_ubo_prefixes(&assembled, &anonymous_ubo_naga_vars);
-    replace_identifiers(&stripped, &ident_map)
+    let after_struct_bools = rewrite_restored_bool_struct_uses(
+        &stripped,
+        &struct_member_info.restored_bool_members,
+        &restored_struct_ctors,
+    );
+    let after_bool_arrays =
+        wrap_indexed_bool_uniform_arrays(&after_struct_bools, &bool_array_uniforms);
+    replace_identifiers(&after_bool_arrays, &ident_map)
 }
 
 fn contains_identifier(haystack: &str, needle: &str) -> bool {
@@ -3549,7 +7216,7 @@ mod tests {
                     minor: 40
                 }
             ),
-            glsl_back::Version::Desktop(140)
+            glsl_back::Version::Desktop(150)
         );
         assert_eq!(
             select_target_version(GlType::Gl, WebGLSLVersion { major: 0, minor: 0 }),
@@ -3932,7 +7599,7 @@ mod tests {
             assert!(
                 vs_out
                     .translated_source
-                    .contains("uniform int _uu_extrude;")
+                    .contains("uniform bool _uu_extrude;")
             );
             assert!(vs_out.translated_source.contains("!= 0"));
             assert!(
@@ -4000,7 +7667,7 @@ mod tests {
             assert!(
                 fs_out
                     .translated_source
-                    .contains("uniform int _uu_use_tint;")
+                    .contains("uniform bool _uu_use_tint;")
             );
             assert!(fs_out.translated_source.contains("!= 0"));
             assert!(fs_out.translated_source.contains("dFdx("));
@@ -4109,6 +7776,7 @@ mod tests {
             naga::ShaderStage::Vertex,
             WebGLVersion::WebGL2,
             WebGLExtensionFlags::default(),
+            naga::back::glsl::Version::Desktop(410),
         )
         .expect("Matrix attribute shader should preprocess");
         assert!(preprocessed.source.contains("a_instance_col0"));
@@ -4356,10 +8024,136 @@ mod tests {
         )
         .expect("Bool array, bvec2, and shadowed bool helper should translate");
 
-        assert!(out.translated_source.contains("uniform int _uu_flag;"));
-        assert!(out.translated_source.contains("uniform int _uu_flags[2];"));
-        assert!(out.translated_source.contains("uniform ivec2 _uu_mask;"));
+        assert!(out.translated_source.contains("uniform bool _uu_flag;"));
+        assert!(out.translated_source.contains("uniform bool _uu_flags[2];"));
+        assert!(out.translated_source.contains("uniform bvec2 _uu_mask;"));
         assert!(out.translated_source.contains("float pick(bool "));
         assert!(!out.translated_source.contains("_group_0_binding_"));
+    }
+
+    #[test]
+    fn rejects_hostile_array_length_and_overflow_location_without_oom() {
+        let huge_array = r#"
+            #version 300 es
+            in vec4 a[999999999];
+            void main() { gl_Position = a[0]; }
+        "#;
+        assert!(
+            translate_shader(
+                huge_array,
+                glow::VERTEX_SHADER,
+                GlType::Gl,
+                WebGLVersion::WebGL2,
+                desktop_410(),
+                WebGLExtensionFlags::default(),
+            )
+            .is_err()
+        );
+
+        let overflow_loc = r#"
+            #version 300 es
+            layout(location = 4294967295) in mat4 a_m;
+            void main() { gl_Position = a_m * vec4(1.0); }
+        "#;
+        assert!(
+            translate_shader(
+                overflow_loc,
+                glow::VERTEX_SHADER,
+                GlType::Gl,
+                WebGLVersion::WebGL2,
+                desktop_410(),
+                WebGLExtensionFlags::default(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn handles_colliding_sentinel_names_and_ifdef_ubershaders() {
+        let colliding = r#"
+            #version 300 es
+            precision highp float;
+            struct S { float _naga_sm_3_0_m; float _naga_sm_0_0_m; };
+            uniform S u_s;
+            out vec4 fragColor;
+            void main() { fragColor = vec4(u_s._naga_sm_3_0_m, u_s._naga_sm_0_0_m, 0.0, 1.0); }
+        "#;
+        let out = translate_shader(
+            colliding,
+            glow::FRAGMENT_SHADER,
+            GlType::Gl,
+            WebGLVersion::WebGL2,
+            desktop_410(),
+            WebGLExtensionFlags::default(),
+        )
+        .expect("Colliding struct member names must not panic UniqueArena::replace");
+        assert!(out.translated_source.contains("_u_naga_sm_3_0_m"));
+
+        let ubershader = r#"
+            #define NUM_LIGHTS 4
+            attribute vec3 a_pos;
+            #ifdef USE_INSTANCING
+            attribute mat4 instanceMatrix;
+            #endif
+            varying vec4 v_shadow[NUM_LIGHTS];
+            void main() {
+                v_shadow[0] = vec4(a_pos, 1.0);
+                v_shadow[1] = vec4(a_pos, 1.0);
+                v_shadow[2] = vec4(a_pos, 1.0);
+                v_shadow[3] = vec4(a_pos, 1.0);
+                #ifdef USE_INSTANCING
+                gl_Position = instanceMatrix * vec4(a_pos, 1.0);
+                #else
+                gl_Position = vec4(a_pos, 1.0);
+                #endif
+            }
+        "#;
+        let out = translate_shader(
+            ubershader,
+            glow::VERTEX_SHADER,
+            GlType::Gl,
+            WebGLVersion::WebGL1,
+            desktop_410(),
+            WebGLExtensionFlags::default(),
+        )
+        .expect("Three.js-style #ifdef ubershader with macro array length should translate");
+        assert!(!out.translated_source.contains("instanceMatrix"));
+        assert!(out.translated_source.contains("out vec4 _uv_shadow[4];"));
+    }
+
+    #[test]
+    fn supports_mrt_array_row_major_ubo_sample_ident_and_macos_gl41_pack_half() {
+        let fs_source = r#"
+            #version 300 es
+            precision highp float;
+            layout(std140, row_major) uniform;
+            uniform Camera {
+                mat4 viewProj;
+            } u_cam;
+            uniform struct InlineLight { lowp vec3 color; } u_l0, u_l1;
+            out vec4 colors[2];
+            vec4 sample(vec2 p) {
+                uint packed = packHalf2x16(p);
+                vec2 unpacked = unpackHalf2x16(packed);
+                return vec4(unpacked, 0.0, 1.0);
+            }
+            void main() {
+                vec4 base = sample(u_l0.color.xy) + vec4(u_l1.color, 1.0);
+                colors[0] = u_cam.viewProj * base;
+                colors[1] = base;
+            }
+        "#;
+        let out = translate_shader(
+            fs_source,
+            glow::FRAGMENT_SHADER,
+            GlType::Gl,
+            WebGLVersion::WebGL2,
+            desktop_410(),
+            WebGLExtensionFlags::default(),
+        )
+        .expect("MRT array, row_major UBO, sample ident, inline struct, and packHalf2x16 on GL 4.1 should translate");
+        assert!(out.translated_source.contains("#version 410 core"));
+        assert!(out.translated_source.contains("row_major"));
+        assert!(out.translated_source.contains("out vec4 _ucolors[2];"));
     }
 }
