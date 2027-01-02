@@ -18,7 +18,10 @@ cpal = { workspace = true }
 data-url = { workspace = true }
 log = { workspace = true }
 malloc_size_of = { workspace = true }
+mp4parse = { workspace = true }
+rav1d = { workspace = true }
 servo-base = { workspace = true }
+servo-config = { workspace = true }
 servo-media = { workspace = true }
 servo-media-audio = { workspace = true }
 servo-media-demux = { workspace = true }
@@ -31,8 +34,15 @@ symphonia = { workspace = true }
 webrtc = { workspace = true, features = ["str0m"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { workspace = true }
 objc2 = { workspace = true }
-objc2-foundation = { workspace = true, features = ["std", "NSString"] }
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "NSDictionary",
+    "NSObject",
+    "NSString",
+    "NSValue",
+] }
 
 [lints]
 workspace = true

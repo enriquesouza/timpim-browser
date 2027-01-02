@@ -13,15 +13,13 @@ description.workspace = true
 name = "servo_media_auto"
 path = "lib.rs"
 
-# Pure-Rust backend opt-in (zero GStreamer/GLib). Uncomment once
-# `servo-media-rust` is registered in root `Cargo.toml` `[workspace.dependencies]`:
-#
-# [features]
-# default = []
-# rust-backend = ["dep:servo-media-rust"]
-#
-# [dependencies]
-# servo-media-rust = { workspace = true, optional = true }
+# Pure-Rust backend opt-in (zero GStreamer/GLib).
+[features]
+default = []
+rust-backend = ["dep:servo-media-rust"]
+
+[dependencies]
+servo-media-rust = { workspace = true, optional = true }
 
 # Default platform selection (unchanged): GStreamer on desktop/Android arm/aarch64/x86_64,
 # dummy fallback elsewhere. (OpenHarmony selects `servo-media-ohos` directly in `components/servo`.)

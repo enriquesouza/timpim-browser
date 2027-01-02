@@ -1,38 +1,24 @@
 # `servo-media-rust` — Pure-Rust Media Backend (Zero GStreamer / GLib)
 
 `servo-media-rust` implements [`servo_media::Backend`], [`servo_media_audio::AudioBackend`],
-and [`servo_media_webrtc::WebRtcBackend`] with **zero** `gstreamer*` or `glib*`
-dependencies, providing a clean non-GStreamer build target (`media-rust`) for
-`timpim` and Servo.
+and [`servo_media_webrtc::WebRtcBackend`] with **zero** `gstreamer*`, `glib*`, or
+GStreamer runtime fallback dependencies on macOS and Linux.
 
-## Architecture & Migration Map
+## Module Architecture
 
-Every media subsystem flips independently from `servo-media-gstreamer` into
-`servo-media-rust` until `gstreamer` / `glib` dynamic libraries link out of the
-binary completely:
+All four pure-Rust media subsystems are wired directly inside `servo-media-rust`:
 
-| Subsystem | Legacy (`servo-media-gstreamer`) | Pure-Rust (`servo-media-rust`) | Status |
+| Subsystem | Module / Crate | Capabilities | Platform Coverage |
 |---|---|---|---|
-| `can_play_type` | `GSTREAMER_REGISTRY_SCANNER` (`glib` / `GstRegistry`) | Container × codec capability matrix (`data-url` MIME parser) | Ready in `servo-media-rust` |
-| WebAudio `decodeAudioData` | `GStreamerAudioDecoder` | `symphonia` (with AAC `iTunSMPB`/`elst` gapless trim) + per-channel `speexdsp-resampler` | Ready in `servo-media-rust` |
-| WebAudio `AudioSink` + streams | `GStreamerAudioSink` + appsrc/proxysink | `cpal` realtime output + in-process `AudioRingBuffer` stream proxy (`RustMediaSocket` / `RustAudioStreamReader`) | Ready in `servo-media-rust` |
-| `MediaDeviceMonitor` | `GStreamerDeviceMonitor` | `cpal` (audio in/out) + macOS `AVFoundation` via `objc2` (video, no TCC prompt) | Ready in `servo-media-rust` |
-| WebRTC (`WebRtcBackend`) | Retired GStreamer WebRTC modules | `servo-webrtc` (`str0m` sans-IO stack) | Ready in `servo-media-rust` |
-| Progressive playback (`Player`) | `GStreamerPlayer` + `RustPlayer` fallback | `RustMediaPlayer` backed by `servo-media-demux` (`Mp4Demuxer`), ready to absorb `RustPlayer` (VideoToolbox H.264/HEVC + `rav1d` AV1 + Symphonia + `cpal`) + Matroska/WebM demux | Demux + lifecycle hook ready; full decode/render migrates from `gstreamer/rust_player.rs` + `video_toolbox.rs` |
-| Media Source Extensions (`StreamType::MediaSource`) | `GStreamerPlayer` (`mse.rs` `decodebin3` pipeline) | `RustMediaPlayer` `add_stream`/`push_stream_data`/`remove_stream` registry (`MAX_MEDIA_SOURCE_STREAMS`), ready for `RustMseEngine` (fMP4 `moof`/`traf`/`trun` + WebM) | Registry + seek/need-data hooks ready; `RustMseEngine` drops in directly |
-| Live capture (`getUserMedia`) | `avfvideosrc`/`osxaudiosrc` + `media_capture_avfoundation.rs` (`appsrc`) | Mock capture ready; live `AVFoundation` / `cpal` capture moves here once decoupled from GStreamer `appsrc` | Hook ready |
+| **Video decode** | `video_toolbox.rs` + `av1_decoder.rs` | Multi-codec Apple VideoToolbox hardware decode (`H.264`, `HEVC`, `VP9`, `AV1` → packed BGRA) + pure-Rust `rav1d 1.1.0` AV1 software decode (8/10/12-bit, H.273 SDR/HDR color management) | VideoToolbox on macOS (`#[cfg(target_os = "macos")]`); `rav1d` AV1 on macOS + Linux + all targets |
+| **Demux** | `servo-media-demux` | Progressive `Mp4Demuxer`, streaming `webm::WebmDemuxer` (WebM/Matroska), streaming `fmp4::Fmp4Demuxer` (ISO BMFF `moof`/`traf`/`trun`) | All platforms |
+| **MSE + Audio** | `rust_mse.rs` + `audio_decoder.rs` + `audio_sink.rs` | W3C MSE coded-frame engine (`TrackBuffer`, keyframe-aligned GOPs, overlap replacement, playhead-aware quota eviction, `video ∩ audio` buffered ranges), Symphonia multi-codec audio (`AAC-LC`, `MP1/2/3`, `Vorbis`, `FLAC`, `ALAC`, `WAV`/`PCM`, `ADPCM` + AAC `iTunSMPB`/`elst` gapless trim + RFC 7845 `OpusHead`/`dOps` parsing + per-channel `speexdsp-resampler`), and `cpal` realtime output + in-process PCM ring-buffer stream proxy | All platforms (explicit honest error for codecs not yet implemented in `symphonia 0.6.1`, e.g. Opus) |
+| **Player + Capture + Backend** | `player.rs` + `streams.rs` + `media_capture_avfoundation.rs` + `device_monitor.rs` + `lib.rs` | `RustMediaPlayer` decoding & presenting progressive MP4, WebM, fMP4, multi-stream MSE (`StreamType::MediaSource`), standalone Symphonia audio containers, and live `MediaStream`s with audio/wall-clock A/V sync; native macOS `AVFoundation` camera/mic capture into `VideoFrameRing`/`AudioRingBuffer` (`#[cfg(target_os = "macos")]`); `cpal` + `AVFoundation` device enumeration; `servo-webrtc` (`str0m` sans-IO WebRTC); `can_play_type` matrix | macOS + Linux (`AVFoundation` capture/video enumeration macOS-only) |
 
-## Enabling `media-rust` (Workspace Integration)
+## Usage
 
-Once `components/media/backends/rust` is registered in the root `Cargo.toml`
-(`members` and `[workspace.dependencies]`):
-
-1. Add `media-rust = ["dep:servo-media-rust"]` to `components/servo/Cargo.toml`
-   and `ports/servoshell/Cargo.toml` alongside `media-gstreamer`.
-2. In `components/servo/servo.rs`, add a `#[cfg(all(feature = "media-rust", not(feature = "media-gstreamer")))]`
-   `media_platform` arm calling `ServoMedia::init::<servo_media_rust::RustMediaBackend>()`.
-3. Optionally enable the commented `rust-backend` feature in
-   `components/media/backends/auto/{Cargo.toml,lib.rs}` for standalone
-   `servo-media` examples.
-4. Build without GStreamer/GLib:
-   `cargo build -p servoshell --no-default-features --features default_base,media-rust`
+- **Standalone `servo-media-auto` opt-in**: enable `--features rust-backend` on
+  `servo-media-auto` (`components/media/backends/auto/`) to select
+  `servo_media_rust::RustMediaBackend` as `servo_media_auto::Backend`.
+- **Servo / `servoshell`**: select the `media-rust` feature (without
+  `media-gstreamer`) to link and run completely free of GStreamer and GLib.
