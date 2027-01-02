@@ -508,6 +508,10 @@ pub struct Preferences {
     /// queries report; touch input itself comes from the embedder (WebDriver
     /// `pointerType: touch`) or servoshell's `--simulate-touch-events`, which turns this on.
     pub media_touch_emulation_enabled: bool,
+    /// Fork (timpim): built-in pure-Rust ad and tracker blocker. When enabled,
+    /// third-party subresource requests matching the curated blocklist (or user
+    /// rules in `<config_dir>/adblock-rules.txt`) are blocked before connecting.
+    pub network_adblock_enabled: bool,
     /// The default timeout set for establishing a network connection in seconds. This amount
     /// if for the entire process of connecting to an address. For instance, if a particular host is
     /// associated with multiple IP addresses, this timeout will be divided equally among
@@ -859,6 +863,9 @@ impl Preferences {
             // emulation is opt-in for automation (`--pref=media_touch_emulation_enabled=true`
             // or `--simulate-touch-events`).
             media_touch_emulation_enabled: false,
+            // Fork (timpim) default-on: built-in pure-Rust ad and tracker blocker
+            // for third-party subresources (see `components/net/adblock.rs`).
+            network_adblock_enabled: true,
             network_connection_timeout: 15,
             // Fork default-on (secure by default): block web content from connecting to
             // local, private, or reserved addresses (SSRF / Local Network Access

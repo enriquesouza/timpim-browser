@@ -88,6 +88,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 use uuid::Uuid;
 
+use crate::adblock;
 use crate::async_runtime::spawn_task;
 use crate::connector::{
     CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
@@ -1118,6 +1119,20 @@ pub(crate) async fn http_fetch(
     *done_chan = None;
     // Step 1. Let request be fetchParams’s request.
     let request = &mut fetch_params.request;
+
+    // Fork (timpim): built-in pure-Rust Ad & Tracker Blocker.
+    // Checked before CORS preflight, HTTP cache lookup, and network connect;
+    // never blocks top-level document navigations, local/special URLs,
+    // first-party hosts, or per-site allowlisted hosts.
+    if pref!(network_adblock_enabled) &&
+        request.destination != Destination::Document &&
+        adblock::check_and_record_request(request)
+    {
+        debug!("Adblocker blocked subresource {}", request.current_url());
+        return Response::network_error(NetworkError::ResourceLoadError(
+            "Blocked by adblocker".into(),
+        ));
+    }
 
     // Step 2. Let response and internalResponse be null.
     let mut response: Option<Response> = None;
