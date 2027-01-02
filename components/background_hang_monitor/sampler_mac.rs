@@ -155,7 +155,7 @@ unsafe fn target_stack_bounds(thread_id: MonitoredThreadId) -> (usize, usize) {
         return (0, 0);
     }
     let pthread = unsafe { libc::pthread_from_mach_thread_np(thread_id) };
-    if pthread.is_null() {
+    if pthread == 0 {
         return (0, 0);
     }
     // On Darwin, `pthread_get_stackaddr_np` returns the high (top) address of
