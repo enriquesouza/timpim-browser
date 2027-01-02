@@ -41,7 +41,10 @@ pub fn register_stream(stream: Arc<Mutex<dyn MediaStream>>) -> MediaStreamId {
 }
 
 pub fn unregister_stream(stream: &MediaStreamId) {
-    MEDIA_STREAMS_REGISTRY.lock().unwrap().remove(stream);
+    let _removed = {
+        let mut registry = MEDIA_STREAMS_REGISTRY.lock().unwrap();
+        registry.remove(stream)
+    };
 }
 
 pub fn get_stream(stream: &MediaStreamId) -> Option<Arc<Mutex<dyn MediaStream>>> {

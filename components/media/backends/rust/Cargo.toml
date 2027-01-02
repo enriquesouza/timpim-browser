@@ -21,7 +21,6 @@ malloc_size_of = { workspace = true }
 mp4parse = { workspace = true }
 rav1d = { workspace = true }
 servo-base = { workspace = true }
-servo-config = { workspace = true }
 servo-media = { workspace = true }
 servo-media-audio = { workspace = true }
 servo-media-demux = { workspace = true }
@@ -43,6 +42,7 @@ objc2-foundation = { workspace = true, features = [
     "NSString",
     "NSValue",
 ] }
+servo-config = { workspace = true }
 
 [lints]
 workspace = true

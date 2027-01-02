@@ -79,8 +79,8 @@ use crate::audio_decoder::{
 use crate::av1_decoder::Av1SoftwareDecoder;
 use crate::lock_or_recover;
 use crate::rust_mse::{
-    CodedFrame, MseContainerFormat, RustMseEngine, TrackBuffer, sniff_container_format,
-    sniff_container_from_mime,
+    CodedFrame, DEFAULT_CONTINUOUS_GAP_TOLERANCE_US, MseContainerFormat, MseReadyState,
+    RustMseEngine, TrackBuffer, sniff_container_format, sniff_container_from_mime,
 };
 use crate::streams::{AudioRingBuffer, RustMediaStream, VideoFrameRing};
 use crate::video_toolbox::{DecodedFrame, HardwareVideoDecoder, VideoCodecConfig};
@@ -88,6 +88,18 @@ use crate::video_toolbox::{DecodedFrame, HardwareVideoDecoder, VideoCodecConfig}
 /// Maximum progressive media payload buffered in RAM while probing a
 /// `StreamType::Seekable` source (64 MiB).
 const MAX_PROGRESSIVE_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
+/// Soft cap on queued `push_data` chunks awaiting the worker thread before
+/// returning [`PlayerError::EnoughData`] backpressure (16 MiB).
+const MAX_PENDING_DATA_BYTES: usize = 16 * 1024 * 1024;
+/// Soft cap on queued MSE `push_stream_data` payloads awaiting the worker
+/// thread before returning [`PlayerError::EnoughData`] backpressure (32 MiB).
+const MAX_PENDING_MSE_BYTES: usize = 32 * 1024 * 1024;
+/// Fallback nominal duration for 0-duration audio packets when no adjacent
+/// timestamp delta or container `DefaultDuration` is available (20 ms).
+const DEFAULT_AUDIO_FRAME_DURATION_US: i64 = 20_000;
+/// Fallback nominal duration for 0-duration video packets when no adjacent
+/// timestamp delta or container `DefaultDuration` is available (~30 fps).
+const DEFAULT_VIDEO_FRAME_DURATION_US: i64 = 33_333;
 /// How much decoded audio is kept queued ahead of the output device (seconds).
 const AUDIO_QUEUE_SECONDS: f64 = 0.5;
 /// Hard cap for the audio output queue (seconds).
@@ -410,7 +422,7 @@ impl RustVideoDecoder {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AudioStreamConfig {
     Aac {
         asc: Vec<u8>,
@@ -1141,7 +1153,7 @@ impl TrackCursor {
         self.min_start_pts = target_us.max(0);
     }
 
-    pub(crate) fn next_frame(&mut self, track: &TrackBuffer) -> Option<CodedFrame> {
+    pub(crate) fn next_frame(&mut self, track: &TrackBuffer, ended: bool) -> Option<CodedFrame> {
         let groups = track.groups();
         if groups.is_empty() {
             return None;
@@ -1156,21 +1168,26 @@ impl TrackCursor {
                     return Some(frame);
                 }
                 if let Some(next_group) = groups.get(idx + 1) {
-                    let frame = next_group.frames()[0].clone();
-                    self.active_group_id = Some(next_group.id());
-                    self.active_frame_idx = 1;
-                    self.last_dts_us = Some(frame.dts_us);
-                    return Some(frame);
+                    let continuous = ended
+                        || next_group.start_pts_us()
+                            <= group
+                                .end_pts_us()
+                                .saturating_add(DEFAULT_CONTINUOUS_GAP_TOLERANCE_US);
+                    if continuous {
+                        let frame = next_group.frames()[0].clone();
+                        self.active_group_id = Some(next_group.id());
+                        self.active_frame_idx = 1;
+                        self.last_dts_us = Some(frame.dts_us);
+                        return Some(frame);
+                    }
                 }
                 return None;
             }
-            // Active group was replaced (ABR switch) or evicted; resume from
-            // the earliest surviving keyframe after our last DTS.
+            // Active group was replaced (ABR switch) or evicted; resume only
+            // from a surviving keyframe strictly after our last DTS so tail
+            // eviction never rewinds back to t=0.
             let resume_group = match self.last_dts_us {
-                Some(dts) => groups
-                    .iter()
-                    .find(|g| g.start_dts_us() > dts)
-                    .or_else(|| groups.iter().find(|g| g.end_pts_us() > self.min_start_pts)),
+                Some(dts) => groups.iter().find(|g| g.start_dts_us() > dts),
                 None => track.group_containing(self.min_start_pts),
             };
             let group = resume_group?;
@@ -1214,9 +1231,14 @@ enum MseStreamDemuxer {
 struct MseDemuxStream {
     mime: String,
     demuxer: MseStreamDemuxer,
-    tracks_wired: bool,
     video_track_id: Option<u64>,
     audio_track_id: Option<u64>,
+    video_config: Option<VideoStreamConfig>,
+    audio_config: Option<AudioStreamConfig>,
+    video_active: bool,
+    audio_active: bool,
+    last_video_config_err: Option<String>,
+    last_audio_config_err: Option<String>,
 }
 
 impl MseDemuxStream {
@@ -1229,15 +1251,20 @@ impl MseDemuxStream {
         Self {
             mime,
             demuxer,
-            tracks_wired: false,
             video_track_id: None,
             audio_track_id: None,
+            video_config: None,
+            audio_config: None,
+            video_active: false,
+            audio_active: false,
+            last_video_config_err: None,
+            last_audio_config_err: None,
         }
     }
 }
 
 fn demux_sample_to_coded_frame(sample: DemuxSample, force_keyframe: bool) -> CodedFrame {
-    let duration_us = i64::try_from(sample.duration_us).unwrap_or(i64::MAX).max(1);
+    let duration_us = i64::try_from(sample.duration_us).unwrap_or(i64::MAX).max(0);
     CodedFrame {
         track_id: u32::try_from(sample.track_id).unwrap_or(0),
         pts_us: sample.pts_us,
@@ -1245,6 +1272,58 @@ fn demux_sample_to_coded_frame(sample: DemuxSample, force_keyframe: bool) -> Cod
         duration_us,
         is_keyframe: force_keyframe || sample.is_keyframe,
         data: sample.data,
+    }
+}
+
+/// Replace missing (`<= 0`) coded-frame durations (common in WebM
+/// `SimpleBlock`s) using the delta to the next sample in the batch, falling
+/// back to the track's nominal `DefaultDuration` and finally a sensible
+/// per-kind default so GOPs and buffered ranges stay contiguous.
+pub(crate) fn infer_missing_frame_durations(
+    frames: &mut [CodedFrame],
+    nominal_duration_us: Option<i64>,
+    is_audio: bool,
+) {
+    if frames.is_empty() {
+        return;
+    }
+    let nominal = nominal_duration_us.filter(|&d| d > 0);
+    let default_us = if is_audio {
+        DEFAULT_AUDIO_FRAME_DURATION_US
+    } else {
+        DEFAULT_VIDEO_FRAME_DURATION_US
+    };
+    let mut last_known = nominal.or_else(|| {
+        frames
+            .iter()
+            .find_map(|f| (f.duration_us > 0).then_some(f.duration_us))
+    });
+    let len = frames.len();
+    for i in 0..len {
+        if frames[i].duration_us > 0 {
+            last_known = Some(frames[i].duration_us);
+            continue;
+        }
+        let next_delta = if i + 1 < len {
+            let primary = if is_audio {
+                frames[i + 1].pts_us.saturating_sub(frames[i].pts_us)
+            } else {
+                frames[i + 1].dts_us.saturating_sub(frames[i].dts_us)
+            };
+            let candidate = if primary > 0 {
+                primary
+            } else if is_audio {
+                frames[i + 1].dts_us.saturating_sub(frames[i].dts_us)
+            } else {
+                frames[i + 1].pts_us.saturating_sub(frames[i].pts_us)
+            };
+            (candidate > 0 && candidate <= 1_000_000).then_some(candidate)
+        } else {
+            None
+        };
+        let inferred = next_delta.or(last_known).or(nominal).unwrap_or(default_us);
+        frames[i].duration_us = inferred.max(1);
+        last_known = Some(frames[i].duration_us);
     }
 }
 
@@ -1418,7 +1497,11 @@ struct SharedInner {
     buffered_end_secs: f64,
     buffered_ranges: Vec<Range<f64>>,
     pending_data: VecDeque<Vec<u8>>,
+    pending_data_bytes: usize,
+    backpressured_data: bool,
     pending_mse_cmds: VecDeque<MseCmd>,
+    pending_mse_bytes: usize,
+    backpressured_mse_streams: HashSet<u64>,
     mse_stream_ids: HashSet<u64>,
     audio_enabled: bool,
     video_enabled: bool,
@@ -1451,7 +1534,11 @@ impl Shared {
                 buffered_end_secs: 0.0,
                 buffered_ranges: Vec::new(),
                 pending_data: VecDeque::new(),
+                pending_data_bytes: 0,
+                backpressured_data: false,
                 pending_mse_cmds: VecDeque::new(),
+                pending_mse_bytes: 0,
+                backpressured_mse_streams: HashSet::new(),
                 mse_stream_ids: HashSet::new(),
                 audio_enabled: true,
                 video_enabled: true,
@@ -1497,14 +1584,17 @@ struct VideoState {
 }
 
 struct AudioState {
+    config: Option<AudioStreamConfig>,
     params: AudioCodecParameters,
     decoder: Box<dyn SymphoniaAudioDecoderTrait>,
+    gapless: bool,
     media_time_us: i64,
     sample_rate: u32,
     channels: usize,
     eos: bool,
     resampler: Option<AudioResampler>,
     drop_before_us: i64,
+    decoded_end_us: i64,
 }
 
 enum DemuxBackend {
@@ -1546,6 +1636,7 @@ enum DemuxBackend {
     },
     LiveStream {
         metadata_emitted: bool,
+        resampler: Option<AudioResampler>,
     },
 }
 
@@ -1562,7 +1653,7 @@ enum PullVideoSample {
 
 enum PullAudioSample {
     Sample {
-        data: Vec<u8>,
+        packet: Packet,
         pts_us: i64,
         dur_us: i64,
     },
@@ -1623,7 +1714,7 @@ impl RustEngine {
     }
 
     fn audio_active_for_current_rate(&self) -> bool {
-        !self.audio_suppressed_for_rate && self.can_play_audio_at(self.rate)
+        self.audio_enabled && !self.audio_suppressed_for_rate && self.can_play_audio_at(self.rate)
     }
 
     fn ensure_audio_out(&mut self, preferred_rate: u32) {
@@ -1640,7 +1731,8 @@ impl RustEngine {
                 output.set_muted(muted);
                 self.audio_out = Some(output);
                 let should_play = self.playing
-                    && (matches!(self.backend, DemuxBackend::LiveStream { .. })
+                    && ((matches!(self.backend, DemuxBackend::LiveStream { .. })
+                        && self.audio_enabled)
                         || self.audio_active_for_current_rate());
                 if should_play {
                     let started = match self.audio_out.as_mut() {
@@ -1741,6 +1833,7 @@ impl RustEngine {
     }
 
     fn push_chunks_into_backend(&mut self, chunks: Vec<Vec<u8>>, eos: bool) {
+        let pos_us = self.position_us().max(0);
         match &mut self.backend {
             DemuxBackend::ProgressiveMp4 { demuxer, .. } => {
                 for chunk in chunks {
@@ -1754,6 +1847,7 @@ impl RustEngine {
                 audio_track_number,
                 ..
             } => {
+                mse.set_current_time_us(pos_us);
                 for chunk in chunks {
                     if let Err(err) = demuxer.push(&chunk) {
                         log::warn!("RustMediaPlayer: WebM demux push error: {err}");
@@ -1773,6 +1867,7 @@ impl RustEngine {
                 flushed,
                 ..
             } => {
+                mse.set_current_time_us(pos_us);
                 for chunk in chunks {
                     if let Err(err) = demuxer.push(&chunk) {
                         log::warn!("RustMediaPlayer: fMP4 demux push error: {err}");
@@ -1794,39 +1889,117 @@ impl RustEngine {
     }
 
     fn process_mse_commands(&mut self, cmds: Vec<MseCmd>) {
-        if cmds.is_empty() {
+        if cmds.is_empty() || !matches!(self.backend, DemuxBackend::Mse { .. }) {
             return;
         }
-        let mut newly_ready_video: Option<(VideoStreamConfig, String)> = None;
-        let mut newly_ready_audio: Option<(AudioStreamConfig, String)> = None;
+        let pos_us = self.position_us().max(0);
+        if let DemuxBackend::Mse { mse, .. } = &mut self.backend {
+            mse.set_current_time_us(pos_us);
+        }
+
+        let mut metadata_dirty = false;
         let mut error_to_emit: Option<String> = None;
 
-        if let DemuxBackend::Mse { streams, mse, .. } = &mut self.backend {
-            for cmd in cmds {
-                match cmd {
-                    MseCmd::AddStream { id, mime } => {
+        for cmd in cmds {
+            match cmd {
+                MseCmd::AddStream { id, mime } => {
+                    if let DemuxBackend::Mse { streams, mse, .. } = &mut self.backend {
                         let _ = mse.add_stream(id, &mime);
+                        // Keep active track flags synced to successfully
+                        // initialized decoders rather than unverified MIME hints.
+                        mse.set_video_active(self.video.is_some());
+                        mse.set_audio_active(self.audio.is_some());
                         streams.insert(id, MseDemuxStream::new(mime));
-                    },
-                    MseCmd::RemoveStream { id } => {
-                        streams.remove(&id);
-                        mse.remove_stream(id);
-                    },
-                    MseCmd::EndOfStream => {
+                    }
+                },
+                MseCmd::RemoveStream { id } => {
+                    let (clear_video, clear_audio) =
+                        if let DemuxBackend::Mse { streams, mse, .. } = &mut self.backend {
+                            let removed = streams.remove(&id);
+                            mse.remove_stream(id);
+                            let clear_video = removed
+                                .as_ref()
+                                .is_some_and(|s| s.video_active || s.video_track_id.is_some())
+                                && !streams.values().any(|s| s.video_active);
+                            let clear_audio = removed
+                                .as_ref()
+                                .is_some_and(|s| s.audio_active || s.audio_track_id.is_some())
+                                && !streams.values().any(|s| s.audio_active);
+                            (clear_video, clear_audio)
+                        } else {
+                            (false, false)
+                        };
+                    if clear_video {
+                        self.video = None;
+                        if let DemuxBackend::Mse {
+                            mse,
+                            video_cursor,
+                            video_codec_label,
+                            ..
+                        } = &mut self.backend
+                        {
+                            mse.video_track_mut().clear();
+                            mse.set_video_active(false);
+                            video_cursor.seek_to(pos_us);
+                            *video_codec_label = None;
+                        }
+                    }
+                    if clear_audio {
+                        let current_pos = if self.playing {
+                            self.position_us().max(0)
+                        } else {
+                            self.base_pos_us.max(0)
+                        };
+                        self.audio = None;
+                        if let Some(out) = self.audio_out.as_mut() {
+                            out.pause();
+                            out.clear();
+                        }
+                        if let DemuxBackend::Mse {
+                            mse,
+                            audio_cursor,
+                            audio_codec_label,
+                            ..
+                        } = &mut self.backend
+                        {
+                            mse.audio_track_mut().clear();
+                            mse.set_audio_active(false);
+                            audio_cursor.seek_to(current_pos);
+                            *audio_codec_label = None;
+                        }
+                        self.rebase(current_pos);
+                    }
+                },
+                MseCmd::EndOfStream => {
+                    if let DemuxBackend::Mse { streams, mse, .. } = &mut self.backend {
+                        mse.set_current_time_us(pos_us);
                         for stream in streams.values_mut() {
                             if let MseStreamDemuxer::Fmp4(demuxer) = &mut stream.demuxer {
                                 let _ = demuxer.flush_segment();
                                 drain_fmp4_samples(
                                     demuxer,
                                     mse,
-                                    stream.video_track_id.map(|t| t as u32),
-                                    stream.audio_track_id.map(|t| t as u32),
+                                    stream
+                                        .video_active
+                                        .then_some(stream.video_track_id)
+                                        .flatten()
+                                        .map(|t| t as u32),
+                                    stream
+                                        .audio_active
+                                        .then_some(stream.audio_track_id)
+                                        .flatten()
+                                        .map(|t| t as u32),
                                 );
                             }
                         }
                         mse.end_of_stream();
-                    },
-                    MseCmd::PushData { id, data } => {
+                    }
+                },
+                MseCmd::PushData { id, data } => {
+                    let mut candidate_video: Option<(u64, VideoStreamConfig, String)> = None;
+                    let mut candidate_audio: Option<(u64, AudioStreamConfig, String)> = None;
+
+                    if let DemuxBackend::Mse { streams, mse, .. } = &mut self.backend {
                         let Some(stream) = streams.get_mut(&id) else {
                             continue;
                         };
@@ -1879,211 +2052,340 @@ impl RustEngine {
                             }
                         }
 
-                        // Wire decoders once the init segment / Tracks arrives.
-                        if !stream.tracks_wired {
-                            match &stream.demuxer {
-                                MseStreamDemuxer::Fmp4(demuxer) => {
-                                    if let Some(init) = demuxer.init_segment() {
-                                        stream.tracks_wired = true;
-                                        if let Some(dur) = init.duration {
-                                            mse.set_duration_us(Some(
-                                                i64::try_from(dur.as_micros()).unwrap_or(i64::MAX),
-                                            ));
-                                        }
-                                        for track in &init.tracks {
-                                            match track.kind {
-                                                TrackKind::Video
-                                                    if stream.video_track_id.is_none() =>
+                        // Inspect init-segment / track metadata on every push so
+                        // initial wiring and ABR init-segment switches both
+                        // configure/reconfigure decoders cleanly.
+                        match &stream.demuxer {
+                            MseStreamDemuxer::Fmp4(demuxer) => {
+                                if let Some(init) = demuxer.init_segment() {
+                                    if let Some(dur) = init.duration {
+                                        mse.set_duration_us(Some(
+                                            i64::try_from(dur.as_micros()).unwrap_or(i64::MAX),
+                                        ));
+                                    }
+                                    if let Some(track) =
+                                        init.tracks.iter().find(|t| t.kind == TrackKind::Video)
+                                    {
+                                        let tid = u64::from(track.track_id);
+                                        match fmp4_video_config(track) {
+                                            Ok(cfg) => {
+                                                stream.last_video_config_err = None;
+                                                let changed = stream.video_config.as_ref()
+                                                    != Some(&cfg)
+                                                    || (stream.video_active
+                                                        && self
+                                                            .video
+                                                            .as_ref()
+                                                            .is_none_or(|v| v.config != cfg));
+                                                if changed {
+                                                    candidate_video =
+                                                        Some((tid, cfg, track.codec.clone()));
+                                                } else if stream.video_active {
+                                                    stream.video_track_id = Some(tid);
+                                                }
+                                            },
+                                            Err(err) => {
+                                                stream.video_active = false;
+                                                stream.video_track_id = None;
+                                                if stream.last_video_config_err.as_deref()
+                                                    != Some(err.as_str())
                                                 {
-                                                    stream.video_track_id =
-                                                        Some(u64::from(track.track_id));
-                                                    mse.set_video_active(true);
-                                                    if self.video.is_none()
-                                                        && newly_ready_video.is_none()
-                                                    {
-                                                        match fmp4_video_config(track) {
-                                                            Ok(cfg) => {
-                                                                newly_ready_video = Some((
-                                                                    cfg,
-                                                                    track.codec.clone(),
-                                                                ));
-                                                            },
-                                                            Err(err) => {
-                                                                error_to_emit = Some(err);
-                                                            },
-                                                        }
-                                                    }
-                                                },
-                                                TrackKind::Audio
-                                                    if stream.audio_track_id.is_none() =>
-                                                {
-                                                    stream.audio_track_id =
-                                                        Some(u64::from(track.track_id));
-                                                    mse.set_audio_active(true);
-                                                    if self.audio.is_none()
-                                                        && newly_ready_audio.is_none()
-                                                    {
-                                                        match fmp4_audio_config(track) {
-                                                            Ok(cfg) => {
-                                                                newly_ready_audio = Some((
-                                                                    cfg,
-                                                                    track.codec.clone(),
-                                                                ));
-                                                            },
-                                                            Err(err) => {
-                                                                error_to_emit = Some(err);
-                                                            },
-                                                        }
-                                                    }
-                                                },
-                                                _ => {},
-                                            }
+                                                    stream.last_video_config_err =
+                                                        Some(err.clone());
+                                                    error_to_emit = Some(err);
+                                                }
+                                            },
                                         }
                                     }
-                                },
+                                    if let Some(track) =
+                                        init.tracks.iter().find(|t| t.kind == TrackKind::Audio)
+                                    {
+                                        let tid = u64::from(track.track_id);
+                                        match fmp4_audio_config(track) {
+                                            Ok(cfg) => {
+                                                stream.last_audio_config_err = None;
+                                                let changed = stream.audio_config.as_ref()
+                                                    != Some(&cfg)
+                                                    || (stream.audio_active
+                                                        && self.audio.as_ref().is_none_or(|a| {
+                                                            a.config.as_ref() != Some(&cfg)
+                                                        }));
+                                                if changed {
+                                                    candidate_audio =
+                                                        Some((tid, cfg, track.codec.clone()));
+                                                } else if stream.audio_active {
+                                                    stream.audio_track_id = Some(tid);
+                                                }
+                                            },
+                                            Err(err) => {
+                                                stream.audio_active = false;
+                                                stream.audio_track_id = None;
+                                                if stream.last_audio_config_err.as_deref()
+                                                    != Some(err.as_str())
+                                                {
+                                                    stream.last_audio_config_err =
+                                                        Some(err.clone());
+                                                    error_to_emit = Some(err);
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                            },
+                            MseStreamDemuxer::Webm(demuxer) => {
+                                if let Some(tracks) = demuxer.tracks() {
+                                    if let Some(dur) = tracks.info.duration {
+                                        mse.set_duration_us(Some(
+                                            i64::try_from(dur.as_micros()).unwrap_or(i64::MAX),
+                                        ));
+                                    }
+                                    if let Some(track) =
+                                        tracks.iter().find(|t| t.kind == TrackKind::Video)
+                                    {
+                                        let tid = track.track_number;
+                                        match webm_video_config(track) {
+                                            Ok(cfg) => {
+                                                stream.last_video_config_err = None;
+                                                let changed = stream.video_config.as_ref()
+                                                    != Some(&cfg)
+                                                    || (stream.video_active
+                                                        && self
+                                                            .video
+                                                            .as_ref()
+                                                            .is_none_or(|v| v.config != cfg));
+                                                if changed {
+                                                    candidate_video =
+                                                        Some((tid, cfg, track.codec_id.clone()));
+                                                } else if stream.video_active {
+                                                    stream.video_track_id = Some(tid);
+                                                }
+                                            },
+                                            Err(err) => {
+                                                stream.video_active = false;
+                                                stream.video_track_id = None;
+                                                if stream.last_video_config_err.as_deref()
+                                                    != Some(err.as_str())
+                                                {
+                                                    stream.last_video_config_err =
+                                                        Some(err.clone());
+                                                    error_to_emit = Some(err);
+                                                }
+                                            },
+                                        }
+                                    }
+                                    if let Some(track) =
+                                        tracks.iter().find(|t| t.kind == TrackKind::Audio)
+                                    {
+                                        let tid = track.track_number;
+                                        match webm_audio_config(track) {
+                                            Ok(cfg) => {
+                                                stream.last_audio_config_err = None;
+                                                let changed = stream.audio_config.as_ref()
+                                                    != Some(&cfg)
+                                                    || (stream.audio_active
+                                                        && self.audio.as_ref().is_none_or(|a| {
+                                                            a.config.as_ref() != Some(&cfg)
+                                                        }));
+                                                if changed {
+                                                    candidate_audio =
+                                                        Some((tid, cfg, track.codec_id.clone()));
+                                                } else if stream.audio_active {
+                                                    stream.audio_track_id = Some(tid);
+                                                }
+                                            },
+                                            Err(err) => {
+                                                stream.audio_active = false;
+                                                stream.audio_track_id = None;
+                                                if stream.last_audio_config_err.as_deref()
+                                                    != Some(err.as_str())
+                                                {
+                                                    stream.last_audio_config_err =
+                                                        Some(err.clone());
+                                                    error_to_emit = Some(err);
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                            },
+                            MseStreamDemuxer::Pending(_) => {},
+                        }
+                    }
+
+                    // Build or rebuild decoders BEFORE draining frames into
+                    // `mse` so active flags and buffered frames only exist for
+                    // codecs whose decoder initialized successfully.
+                    if let Some((track_id, video_cfg, label)) = candidate_video {
+                        let already_matches =
+                            self.video.as_ref().is_some_and(|v| v.config == video_cfg);
+                        let init_result = if already_matches {
+                            Ok(None)
+                        } else {
+                            RustVideoDecoder::new(&video_cfg).map(Some)
+                        };
+                        match init_result {
+                            Ok(maybe_decoder) => {
+                                if let Some(decoder) = maybe_decoder {
+                                    let (mut queue, last_dts_us, drop_before_us) =
+                                        if let Some(mut old) = self.video.take() {
+                                            let media_time_us = old.media_time_us;
+                                            let drop_before = old.drop_before_us;
+                                            if let Ok(frames) = old.decoder.flush() {
+                                                for mut frame in frames {
+                                                    frame.pts_us =
+                                                        edit_time_us(frame.pts_us, media_time_us);
+                                                    insert_video_frame(
+                                                        &mut old.queue,
+                                                        drop_before,
+                                                        frame,
+                                                    );
+                                                }
+                                            }
+                                            (old.queue, old.last_dts_us, old.drop_before_us)
+                                        } else {
+                                            (Vec::new(), -1, 0)
+                                        };
+                                    queue.truncate(VIDEO_QUEUE_MAX_FRAMES);
+                                    self.video = Some(VideoState {
+                                        config: video_cfg.clone(),
+                                        decoder,
+                                        media_time_us: 0,
+                                        eos: false,
+                                        flushed: false,
+                                        queue,
+                                        last_dts_us,
+                                        drop_before_us,
+                                    });
+                                    if !self.playing {
+                                        self.needs_preroll = true;
+                                    }
+                                    metadata_dirty = true;
+                                }
+                                if let DemuxBackend::Mse {
+                                    streams,
+                                    mse,
+                                    video_codec_label,
+                                    ..
+                                } = &mut self.backend
+                                {
+                                    if let Some(stream) = streams.get_mut(&id) {
+                                        stream.video_track_id = Some(track_id);
+                                        stream.video_config = Some(video_cfg);
+                                        stream.video_active = true;
+                                    }
+                                    mse.set_video_active(true);
+                                    *video_codec_label = Some(label);
+                                }
+                            },
+                            Err(err) => {
+                                error_to_emit =
+                                    Some(format!("MSE video decoder init failed: {err}"));
+                                if let DemuxBackend::Mse { streams, mse, .. } = &mut self.backend {
+                                    if let Some(stream) = streams.get_mut(&id) {
+                                        stream.video_track_id = None;
+                                        stream.video_config = Some(video_cfg);
+                                        stream.video_active = false;
+                                    }
+                                    mse.set_video_active(self.video.is_some());
+                                }
+                            },
+                        }
+                    }
+
+                    if let Some((track_id, audio_cfg, label)) = candidate_audio {
+                        let already_matches = self
+                            .audio
+                            .as_ref()
+                            .is_some_and(|a| a.config.as_ref() == Some(&audio_cfg));
+                        let params = audio_cfg.to_codec_parameters();
+                        let init_result = if already_matches {
+                            Ok(None)
+                        } else {
+                            make_packet_audio_decoder(&params, false).map(Some)
+                        };
+                        match init_result {
+                            Ok(maybe_decoder) => {
+                                let sr = audio_cfg.sample_rate().max(8_000);
+                                let ch = usize::from(audio_cfg.channels().max(1));
+                                if let Some(decoder) = maybe_decoder {
+                                    let (drop_before_us, decoded_end_us) = self
+                                        .audio
+                                        .as_ref()
+                                        .map_or((0, 0), |a| (a.drop_before_us, a.decoded_end_us));
+                                    self.audio = Some(AudioState {
+                                        config: Some(audio_cfg.clone()),
+                                        params,
+                                        decoder,
+                                        gapless: false,
+                                        media_time_us: 0,
+                                        sample_rate: sr,
+                                        channels: ch,
+                                        eos: false,
+                                        resampler: None,
+                                        drop_before_us,
+                                        decoded_end_us,
+                                    });
+                                    self.ensure_audio_out(sr);
+                                    metadata_dirty = true;
+                                }
+                                if let DemuxBackend::Mse {
+                                    streams,
+                                    mse,
+                                    audio_codec_label,
+                                    ..
+                                } = &mut self.backend
+                                {
+                                    if let Some(stream) = streams.get_mut(&id) {
+                                        stream.audio_track_id = Some(track_id);
+                                        stream.audio_config = Some(audio_cfg);
+                                        stream.audio_active = true;
+                                    }
+                                    mse.set_audio_active(true);
+                                    *audio_codec_label = Some(label);
+                                }
+                            },
+                            Err(err) => {
+                                error_to_emit =
+                                    Some(format!("MSE audio decoder init failed: {err}"));
+                                if let DemuxBackend::Mse { streams, mse, .. } = &mut self.backend {
+                                    if let Some(stream) = streams.get_mut(&id) {
+                                        stream.audio_track_id = None;
+                                        stream.audio_config = Some(audio_cfg);
+                                        stream.audio_active = false;
+                                    }
+                                    mse.set_audio_active(self.audio.is_some());
+                                }
+                            },
+                        }
+                    }
+
+                    // Drain ready demuxed samples into the shared `RustMseEngine`
+                    // (only for tracks whose decoder initialized cleanly).
+                    if let DemuxBackend::Mse { streams, mse, .. } = &mut self.backend {
+                        mse.set_current_time_us(pos_us);
+                        if let Some(stream) = streams.get_mut(&id) {
+                            let video_id = stream
+                                .video_active
+                                .then_some(stream.video_track_id)
+                                .flatten();
+                            let audio_id = stream
+                                .audio_active
+                                .then_some(stream.audio_track_id)
+                                .flatten();
+                            match &mut stream.demuxer {
+                                MseStreamDemuxer::Fmp4(demuxer) => drain_fmp4_samples(
+                                    demuxer,
+                                    mse,
+                                    video_id.map(|t| t as u32),
+                                    audio_id.map(|t| t as u32),
+                                ),
                                 MseStreamDemuxer::Webm(demuxer) => {
-                                    if let Some(tracks) = demuxer.tracks() {
-                                        stream.tracks_wired = true;
-                                        if let Some(dur) = tracks.info.duration {
-                                            mse.set_duration_us(Some(
-                                                i64::try_from(dur.as_micros()).unwrap_or(i64::MAX),
-                                            ));
-                                        }
-                                        for track in tracks.iter() {
-                                            match track.kind {
-                                                TrackKind::Video
-                                                    if stream.video_track_id.is_none() =>
-                                                {
-                                                    stream.video_track_id =
-                                                        Some(track.track_number);
-                                                    mse.set_video_active(true);
-                                                    if self.video.is_none()
-                                                        && newly_ready_video.is_none()
-                                                    {
-                                                        match webm_video_config(track) {
-                                                            Ok(cfg) => {
-                                                                newly_ready_video = Some((
-                                                                    cfg,
-                                                                    track.codec_id.clone(),
-                                                                ));
-                                                            },
-                                                            Err(err) => {
-                                                                error_to_emit = Some(err);
-                                                            },
-                                                        }
-                                                    }
-                                                },
-                                                TrackKind::Audio
-                                                    if stream.audio_track_id.is_none() =>
-                                                {
-                                                    stream.audio_track_id =
-                                                        Some(track.track_number);
-                                                    mse.set_audio_active(true);
-                                                    if self.audio.is_none()
-                                                        && newly_ready_audio.is_none()
-                                                    {
-                                                        match webm_audio_config(track) {
-                                                            Ok(cfg) => {
-                                                                newly_ready_audio = Some((
-                                                                    cfg,
-                                                                    track.codec_id.clone(),
-                                                                ));
-                                                            },
-                                                            Err(err) => {
-                                                                error_to_emit = Some(err);
-                                                            },
-                                                        }
-                                                    }
-                                                },
-                                                _ => {},
-                                            }
-                                        }
-                                    }
+                                    drain_webm_samples(demuxer, mse, video_id, audio_id)
                                 },
                                 MseStreamDemuxer::Pending(_) => {},
                             }
                         }
-
-                        // Drain ready demuxed samples into the shared `RustMseEngine`.
-                        match &mut stream.demuxer {
-                            MseStreamDemuxer::Fmp4(demuxer) => drain_fmp4_samples(
-                                demuxer,
-                                mse,
-                                stream.video_track_id.map(|t| t as u32),
-                                stream.audio_track_id.map(|t| t as u32),
-                            ),
-                            MseStreamDemuxer::Webm(demuxer) => drain_webm_samples(
-                                demuxer,
-                                mse,
-                                stream.video_track_id,
-                                stream.audio_track_id,
-                            ),
-                            MseStreamDemuxer::Pending(_) => {},
-                        }
-                    },
-                }
-            }
-        }
-
-        let mut video_added = false;
-        if let Some((video_cfg, label)) = newly_ready_video {
-            match RustVideoDecoder::new(&video_cfg) {
-                Ok(decoder) => {
-                    self.video = Some(VideoState {
-                        config: video_cfg,
-                        decoder,
-                        media_time_us: 0,
-                        eos: false,
-                        flushed: false,
-                        queue: Vec::new(),
-                        last_dts_us: -1,
-                        drop_before_us: 0,
-                    });
-                    if let DemuxBackend::Mse {
-                        video_codec_label, ..
-                    } = &mut self.backend
-                    {
-                        *video_codec_label = Some(label);
                     }
-                    if !self.playing {
-                        self.needs_preroll = true;
-                    }
-                    video_added = true;
-                },
-                Err(err) => {
-                    error_to_emit = Some(format!("MSE video decoder init failed: {err}"));
-                },
-            }
-        }
-
-        let mut audio_added = false;
-        if let Some((audio_cfg, label)) = newly_ready_audio {
-            let params = audio_cfg.to_codec_parameters();
-            match make_packet_audio_decoder(&params, false) {
-                Ok(decoder) => {
-                    let sr = audio_cfg.sample_rate().max(8_000);
-                    let ch = usize::from(audio_cfg.channels().max(1));
-                    self.audio = Some(AudioState {
-                        params,
-                        decoder,
-                        media_time_us: 0,
-                        sample_rate: sr,
-                        channels: ch,
-                        eos: false,
-                        resampler: None,
-                        drop_before_us: 0,
-                    });
-                    if let DemuxBackend::Mse {
-                        audio_codec_label, ..
-                    } = &mut self.backend
-                    {
-                        *audio_codec_label = Some(label);
-                    }
-                    self.ensure_audio_out(sr);
-                    audio_added = true;
-                },
-                Err(err) => {
-                    error_to_emit = Some(format!("MSE audio decoder init failed: {err}"));
                 },
             }
         }
@@ -2093,9 +2395,10 @@ impl RustEngine {
             self.emit(PlayerEvent::Error(err));
         }
 
-        // Emit MSE metadata whenever a new video/audio stream's init segment
-        // finishes wiring (so audio-first + video-second MSE updates video
-        // dimensions), while emitting the initial `StateChanged` only once.
+        // Emit MSE metadata whenever a video/audio stream initializes or
+        // switches representation (so audio-first + video-second MSE or ABR
+        // resolution switches update metadata), while emitting the initial
+        // `StateChanged` only once.
         let metadata_to_emit = if let DemuxBackend::Mse {
             mse,
             metadata_emitted,
@@ -2104,7 +2407,7 @@ impl RustEngine {
             ..
         } = &mut self.backend
         {
-            if (video_added || audio_added) && (self.video.is_some() || self.audio.is_some()) {
+            if metadata_dirty && (self.video.is_some() || self.audio.is_some()) {
                 let first_emit = !*metadata_emitted;
                 *metadata_emitted = true;
                 let (width, height) = self
@@ -2156,6 +2459,7 @@ impl RustEngine {
     }
 
     fn update_buffered(&mut self, eos: bool) {
+        let pos_us = self.position_us().max(0);
         match &mut self.backend {
             DemuxBackend::ProgressiveMp4 { demuxer, .. } => {
                 let buffered_len = demuxer.buffered_len();
@@ -2191,7 +2495,7 @@ impl RustEngine {
             DemuxBackend::Webm { mse, .. }
             | DemuxBackend::Fmp4 { mse, .. }
             | DemuxBackend::Mse { mse, .. } => {
-                mse.set_current_time_us(self.base_pos_us.max(0));
+                mse.set_current_time_us(pos_us);
                 let ranges = mse.buffered_time_ranges();
                 let duration = mse
                     .duration_us()
@@ -2217,6 +2521,83 @@ impl RustEngine {
             },
             DemuxBackend::LiveStream { .. } => {},
         }
+    }
+
+    fn resync_audio_to(&mut self, pos_us: i64) {
+        let target_us = pos_us.max(0);
+        let time = target_us as f64 / 1_000_000.0;
+        let target = Duration::from_micros(target_us as u64);
+
+        match &mut self.backend {
+            DemuxBackend::ProgressiveMp4 {
+                demuxer,
+                audio_track,
+                ..
+            } => {
+                if let (Some(atrack), Some(audio)) = (audio_track.as_ref(), self.audio.as_ref()) {
+                    let audio_target = demux_seek_time(target, audio.media_time_us);
+                    if let Ok(Some(index)) =
+                        demuxer.sample_index_at_time(atrack.index, audio_target)
+                    {
+                        if let Err(err) = demuxer.seek_to_sample(atrack.index, index) {
+                            log::warn!("RustMediaPlayer: audio resync seek failed: {err}");
+                        }
+                    }
+                }
+            },
+            DemuxBackend::Webm { audio_cursor, .. }
+            | DemuxBackend::Fmp4 { audio_cursor, .. }
+            | DemuxBackend::Mse { audio_cursor, .. } => {
+                audio_cursor.seek_to(target_us);
+            },
+            DemuxBackend::SymphoniaAudio {
+                format, track_id, ..
+            } => {
+                if let Some(seek_time) = Time::try_from_secs_f64(time) {
+                    if let Err(err) = format.seek(
+                        SeekMode::Accurate,
+                        SeekTo::Time {
+                            time: seek_time,
+                            track_id: Some(*track_id),
+                        },
+                    ) {
+                        log::warn!("RustMediaPlayer: Symphonia audio resync failed: {err}");
+                    }
+                }
+            },
+            DemuxBackend::LiveStream { .. } => return,
+        }
+
+        if let Some(audio) = self.audio.as_mut() {
+            audio.eos = false;
+            audio.drop_before_us = target_us;
+            audio.decoded_end_us = target_us;
+            match make_packet_audio_decoder(&audio.params, audio.gapless) {
+                Ok(decoder) => audio.decoder = decoder,
+                Err(_) => audio.decoder.reset(),
+            }
+            if let Some(resampler) = audio.resampler.as_mut() {
+                resampler.reset();
+            }
+        }
+
+        let can_play_audio = self.audio_active_for_current_rate();
+        let mut drop_audio_out = false;
+        if let Some(out) = self.audio_out.as_mut() {
+            out.clear();
+            if self.playing && can_play_audio && !out.play() {
+                log::warn!(
+                    "RustMediaPlayer: audio output failed to restart on track enable; continuing without sound"
+                );
+                drop_audio_out = true;
+            } else if !can_play_audio {
+                out.pause();
+            }
+        }
+        if drop_audio_out {
+            self.audio_out = None;
+        }
+        self.rebase(target_us);
     }
 
     fn perform_seek(&mut self, time: f64, emit_seek_done: bool) {
@@ -2333,7 +2714,8 @@ impl RustEngine {
         if let Some(audio) = self.audio.as_mut() {
             audio.eos = false;
             audio.drop_before_us = target_us;
-            match make_packet_audio_decoder(&audio.params, false) {
+            audio.decoded_end_us = target_us;
+            match make_packet_audio_decoder(&audio.params, audio.gapless) {
                 Ok(decoder) => audio.decoder = decoder,
                 Err(_) => audio.decoder.reset(),
             }
@@ -2421,20 +2803,23 @@ impl RustEngine {
             }
             | DemuxBackend::Mse {
                 mse, video_cursor, ..
-            } => match video_cursor.next_frame(mse.video_track()) {
-                Some(frame) => PullVideoSample::Sample {
-                    data: frame.data,
-                    raw_pts_us: frame.pts_us,
-                    dts_us: frame.dts_us,
-                    is_keyframe: frame.is_keyframe,
-                },
-                None => {
-                    if eos {
-                        PullVideoSample::End
-                    } else {
-                        PullVideoSample::WaitingForData
-                    }
-                },
+            } => {
+                let ended = eos || mse.ready_state() == MseReadyState::Ended;
+                match video_cursor.next_frame(mse.video_track(), ended) {
+                    Some(frame) => PullVideoSample::Sample {
+                        data: frame.data,
+                        raw_pts_us: frame.pts_us,
+                        dts_us: frame.dts_us,
+                        is_keyframe: frame.is_keyframe,
+                    },
+                    None => {
+                        if ended {
+                            PullVideoSample::End
+                        } else {
+                            PullVideoSample::WaitingForData
+                        }
+                    },
+                }
             },
             DemuxBackend::SymphoniaAudio { .. } | DemuxBackend::LiveStream { .. } => {
                 PullVideoSample::End
@@ -2455,7 +2840,12 @@ impl RustEngine {
                 };
                 match demuxer.next_sample_state(track.index) {
                     Ok(NextSample::Sample(sample)) => PullAudioSample::Sample {
-                        data: sample.data.to_vec(),
+                        packet: Packet::new(
+                            0,
+                            Timestamp::new(0),
+                            SymphoniaDuration::new(0),
+                            sample.data.to_vec(),
+                        ),
                         pts_us: edit_time_us(
                             cts_to_us(sample.info.cts, track.timescale),
                             media_time_us,
@@ -2484,19 +2874,27 @@ impl RustEngine {
             }
             | DemuxBackend::Mse {
                 mse, audio_cursor, ..
-            } => match audio_cursor.next_frame(mse.audio_track()) {
-                Some(frame) => PullAudioSample::Sample {
-                    data: frame.data,
-                    pts_us: frame.pts_us,
-                    dur_us: frame.duration_us,
-                },
-                None => {
-                    if eos {
-                        PullAudioSample::End
-                    } else {
-                        PullAudioSample::WaitingForData
-                    }
-                },
+            } => {
+                let ended = eos || mse.ready_state() == MseReadyState::Ended;
+                match audio_cursor.next_frame(mse.audio_track(), ended) {
+                    Some(frame) => PullAudioSample::Sample {
+                        packet: Packet::new(
+                            0,
+                            Timestamp::new(0),
+                            SymphoniaDuration::new(0),
+                            frame.data,
+                        ),
+                        pts_us: frame.pts_us,
+                        dur_us: frame.duration_us,
+                    },
+                    None => {
+                        if ended {
+                            PullAudioSample::End
+                        } else {
+                            PullAudioSample::WaitingForData
+                        }
+                    },
+                }
             },
             DemuxBackend::SymphoniaAudio {
                 format,
@@ -2517,7 +2915,7 @@ impl RustEngine {
                             .map(|t| i64::try_from(t.as_micros()).unwrap_or(0))
                             .unwrap_or(0);
                         return PullAudioSample::Sample {
-                            data: packet.data.into_vec(),
+                            packet,
                             pts_us,
                             dur_us,
                         };
@@ -2542,11 +2940,18 @@ impl RustEngine {
         let rate = self.rate;
         let use_renderer = self.audio_renderer.is_some();
 
+        let renderer_ahead_us =
+            (AUDIO_QUEUE_SECONDS * 1_000_000.0 * rate).clamp(50_000.0, 2_000_000.0) as i64;
+
         loop {
             let out_rate = if use_renderer {
+                let pos_us = self.position_us();
                 let Some(audio) = self.audio.as_ref() else {
                     break;
                 };
+                if audio.decoded_end_us >= pos_us.saturating_add(renderer_ahead_us) {
+                    break;
+                }
                 audio.sample_rate as usize
             } else {
                 let Some(out) = self.audio_out.as_ref() else {
@@ -2573,32 +2978,29 @@ impl RustEngine {
             };
             let decoded = match pulled {
                 PullAudioSample::Sample {
-                    data,
+                    packet,
                     pts_us,
                     dur_us,
-                } => {
-                    let packet = Packet::new(0, Timestamp::new(0), SymphoniaDuration::new(0), data);
-                    match audio.decoder.decode(&packet) {
-                        Ok(buffer) => {
-                            let spec_rate = buffer.spec().rate();
-                            let src_rate = if spec_rate > 0 {
-                                spec_rate
-                            } else {
-                                audio.sample_rate
-                            };
-                            let mut planes: Vec<Vec<f32>> = Vec::new();
-                            buffer.copy_to_vecs_planar(&mut planes);
-                            Some((src_rate, planes, pts_us, dur_us))
-                        },
-                        Err(SymphoniaError::ResetRequired) => {
-                            audio.decoder.reset();
-                            None
-                        },
-                        Err(err) => {
-                            log::debug!("RustMediaPlayer: audio packet decode failed: {err}");
-                            None
-                        },
-                    }
+                } => match audio.decoder.decode(&packet) {
+                    Ok(buffer) => {
+                        let spec_rate = buffer.spec().rate();
+                        let src_rate = if spec_rate > 0 {
+                            spec_rate
+                        } else {
+                            audio.sample_rate
+                        };
+                        let mut planes: Vec<Vec<f32>> = Vec::new();
+                        buffer.copy_to_vecs_planar(&mut planes);
+                        Some((src_rate, planes, pts_us, dur_us))
+                    },
+                    Err(SymphoniaError::ResetRequired) => {
+                        audio.decoder.reset();
+                        None
+                    },
+                    Err(err) => {
+                        log::debug!("RustMediaPlayer: audio packet decode failed: {err}");
+                        None
+                    },
                 },
                 PullAudioSample::WaitingForData => break,
                 PullAudioSample::End => {
@@ -2606,6 +3008,15 @@ impl RustEngine {
                     if let Some(resampler) = audio.resampler.as_mut() {
                         match resampler.flush_eos() {
                             Ok(tail) if !tail.is_empty() => {
+                                let tail_frames = tail.iter().map(Vec::len).max().unwrap_or(0);
+                                if tail_frames > 0 && out_rate > 0 {
+                                    let tail_us = (tail_frames as u128 * 1_000_000
+                                        / out_rate as u128)
+                                        .min(i64::MAX as u128)
+                                        as i64;
+                                    audio.decoded_end_us =
+                                        audio.decoded_end_us.saturating_add(tail_us);
+                                }
                                 if self.audio_enabled {
                                     push_audio_planes(
                                         self.audio_out.as_ref(),
@@ -2630,12 +3041,21 @@ impl RustEngine {
             };
             did_work = true;
 
+            let decoded_frames = planes.iter().map(Vec::len).max().unwrap_or(0);
+            let actual_dur_us = if decoded_frames > 0 && src_rate > 0 {
+                (decoded_frames as u128 * 1_000_000 / u128::from(src_rate)).min(i64::MAX as u128)
+                    as i64
+            } else {
+                0
+            };
+            let effective_dur_us = dur_us.max(actual_dur_us);
+
             if pts_us < audio.drop_before_us
-                && pts_us.saturating_add(dur_us) <= audio.drop_before_us
+                && pts_us.saturating_add(effective_dur_us) <= audio.drop_before_us
             {
                 continue;
             }
-            if pts_us < audio.drop_before_us {
+            let effective_start_us = if pts_us < audio.drop_before_us {
                 let trim_u128 = audio.drop_before_us.saturating_sub(pts_us) as u128
                     * u128::from(src_rate)
                     / 1_000_000;
@@ -2646,13 +3066,29 @@ impl RustEngine {
                         plane.drain(..count);
                     }
                 }
-            }
+                audio.drop_before_us
+            } else if pts_us > 0 || audio.decoded_end_us == 0 {
+                pts_us
+            } else {
+                audio.decoded_end_us
+            };
 
             let src_channels = planes.len();
             if src_channels == 0 || planes.iter().all(Vec::is_empty) {
                 continue;
             }
             audio.drop_before_us = 0;
+
+            let kept_frames = planes.iter().map(Vec::len).max().unwrap_or(0);
+            let kept_dur_us = if kept_frames > 0 && src_rate > 0 {
+                (kept_frames as u128 * 1_000_000 / u128::from(src_rate)).min(i64::MAX as u128)
+                    as i64
+            } else {
+                effective_dur_us.max(0)
+            };
+            audio.decoded_end_us = audio
+                .decoded_end_us
+                .max(effective_start_us.saturating_add(kept_dur_us));
 
             let in_rate = src_rate as usize;
             if in_rate == 0 {
@@ -2699,12 +3135,6 @@ impl RustEngine {
                     self.audio_renderer.as_ref(),
                     &resampled,
                 );
-            }
-
-            // For WebAudio AudioRenderer, decode one packet per tick so we
-            // don't flood the graph unboundedly.
-            if use_renderer {
-                break;
             }
         }
 
@@ -2844,7 +3274,10 @@ impl RustEngine {
         };
         let mut did_work = false;
 
-        if let DemuxBackend::LiveStream { metadata_emitted } = &mut self.backend {
+        if let DemuxBackend::LiveStream {
+            metadata_emitted, ..
+        } = &mut self.backend
+        {
             if !*metadata_emitted && (audio_ring.is_some() || video_ring.is_some()) {
                 *metadata_emitted = true;
                 let metadata = Metadata {
@@ -2902,10 +3335,57 @@ impl RustEngine {
                             planes[ch].push(samples[frame * channels + ch]);
                         }
                     }
+                    let out_rate = self
+                        .audio_out
+                        .as_ref()
+                        .map(|out| out.sample_rate as usize)
+                        .unwrap_or(sample_rate as usize);
+                    let in_rate = sample_rate as usize;
+                    let resampled = if self.audio_renderer.is_none()
+                        && in_rate > 0
+                        && out_rate > 0
+                        && in_rate != out_rate
+                    {
+                        if let DemuxBackend::LiveStream { resampler, .. } = &mut self.backend {
+                            let needs_new = !resampler
+                                .as_ref()
+                                .is_some_and(|r| r.matches(channels, in_rate, out_rate));
+                            if needs_new {
+                                *resampler = AudioResampler::new(channels, in_rate, out_rate)
+                                    .map_err(|err| {
+                                        log::warn!(
+                                            "RustMediaPlayer: live audio resampler init failed \
+                                             (channels={channels}, {in_rate}->{out_rate}): {err}"
+                                        );
+                                        err
+                                    })
+                                    .ok();
+                            }
+                            match resampler.as_mut() {
+                                Some(r) => match r.process_planar(&planes) {
+                                    Ok(out_planes) => out_planes,
+                                    Err(err) => {
+                                        log::warn!(
+                                            "RustMediaPlayer: live audio resampling failed: {err}"
+                                        );
+                                        planes
+                                    },
+                                },
+                                None => planes,
+                            }
+                        } else {
+                            planes
+                        }
+                    } else {
+                        if let DemuxBackend::LiveStream { resampler, .. } = &mut self.backend {
+                            *resampler = None;
+                        }
+                        planes
+                    };
                     push_audio_planes(
                         self.audio_out.as_ref(),
                         self.audio_renderer.as_ref(),
-                        &planes,
+                        &resampled,
                     );
                     did_work = true;
                 }
@@ -2953,7 +3433,7 @@ impl RustEngine {
         did_work
     }
 
-    fn media_finished(&self) -> bool {
+    fn media_finished(&mut self) -> bool {
         if matches!(self.backend, DemuxBackend::LiveStream { .. }) {
             return false;
         }
@@ -2966,13 +3446,29 @@ impl RustEngine {
             return false;
         }
         if !self.audio_active_for_current_rate() {
+            if self.video.is_some() {
+                return true;
+            }
+            if let Some(duration) = lock_or_recover(&self.shared.inner).duration {
+                let dur_us = i64::try_from(duration.as_micros()).unwrap_or(i64::MAX);
+                return self.position_us() >= dur_us;
+            }
             return true;
         }
-        match (&self.audio, &self.audio_out) {
-            (Some(audio), Some(out)) => audio.eos && out.queued_frames() == 0,
-            (Some(audio), None) => audio.eos,
-            (None, _) => true,
+        let Some(audio) = self.audio.as_ref() else {
+            return true;
+        };
+        if !audio.eos {
+            return false;
         }
+        if let Some(out) = self.audio_out.as_ref() {
+            return out.queued_frames() == 0;
+        }
+        if self.audio_renderer.is_some() {
+            let decoded_end_us = audio.decoded_end_us;
+            return self.position_us() >= decoded_end_us;
+        }
+        true
     }
 
     fn run_loop(&mut self) {
@@ -2989,10 +3485,16 @@ impl RustEngine {
                 seek_request,
                 chunks,
                 mse_cmds,
+                resume_need_data,
+                resume_mse_streams,
             ) = {
                 let mut c = lock_or_recover(&self.shared.inner);
                 let chunks = std::mem::take(&mut c.pending_data);
+                c.pending_data_bytes = 0;
+                let resume_need_data = std::mem::take(&mut c.backpressured_data);
                 let mse_cmds = std::mem::take(&mut c.pending_mse_cmds);
+                c.pending_mse_bytes = 0;
+                let resume_mse_streams = std::mem::take(&mut c.backpressured_mse_streams);
                 let seek_request = c.seek_request.take();
                 (
                     c.stopped,
@@ -3006,13 +3508,37 @@ impl RustEngine {
                     seek_request,
                     chunks,
                     mse_cmds,
+                    resume_need_data,
+                    resume_mse_streams,
                 )
             };
             if stopped {
                 break;
             }
 
-            self.audio_enabled = audio_enabled;
+            let mut audio_reenabled_at_us: Option<i64> = None;
+            if audio_enabled != self.audio_enabled {
+                let pos_us = if self.playing {
+                    self.position_us()
+                } else {
+                    self.base_pos_us
+                };
+                self.audio_enabled = audio_enabled;
+                if !audio_enabled {
+                    if let Some(audio) = self.audio.as_mut() {
+                        audio.resampler = None;
+                    }
+                    if let Some(out) = self.audio_out.as_mut() {
+                        out.pause();
+                        out.clear();
+                    }
+                    if !matches!(self.backend, DemuxBackend::LiveStream { .. }) {
+                        self.rebase(pos_us);
+                    }
+                } else {
+                    audio_reenabled_at_us = Some(pos_us);
+                }
+            }
             self.video_enabled = video_enabled;
 
             let had_chunks = !chunks.is_empty() || !mse_cmds.is_empty();
@@ -3021,6 +3547,33 @@ impl RustEngine {
             }
             if !mse_cmds.is_empty() {
                 self.process_mse_commands(mse_cmds.into_iter().collect());
+            }
+            if resume_need_data {
+                self.emit(PlayerEvent::NeedData);
+            }
+            for stream_id in resume_mse_streams {
+                self.emit(PlayerEvent::StreamNeedData(stream_id));
+            }
+
+            if let Some(pos_us) = audio_reenabled_at_us {
+                if seek_request.is_none() {
+                    if matches!(self.backend, DemuxBackend::LiveStream { .. }) {
+                        if self.playing {
+                            let audio_started = match self.audio_out.as_mut() {
+                                Some(out) => out.play(),
+                                None => true,
+                            };
+                            if !audio_started {
+                                log::warn!(
+                                    "RustMediaPlayer: live audio output failed to restart; continuing without sound"
+                                );
+                                self.audio_out = None;
+                            }
+                        }
+                    } else {
+                        self.resync_audio_to(pos_us);
+                    }
+                }
             }
 
             if let Some(out) = &self.audio_out {
@@ -3036,7 +3589,7 @@ impl RustEngine {
                 };
                 let had_audio_rate = self.audio_active_for_current_rate();
                 self.audio_suppressed_for_rate = false;
-                let has_audio_rate = self.can_play_audio_at(rate);
+                let has_audio_rate = self.audio_enabled && self.can_play_audio_at(rate);
                 self.rate = rate;
                 if !has_audio_rate {
                     if let Some(out) = &mut self.audio_out {
@@ -3064,7 +3617,8 @@ impl RustEngine {
                 if want_playing {
                     let pos_us = self.base_pos_us;
                     self.rebase(pos_us);
-                    if matches!(self.backend, DemuxBackend::LiveStream { .. })
+                    if (matches!(self.backend, DemuxBackend::LiveStream { .. })
+                        && self.audio_enabled)
                         || self.audio_active_for_current_rate()
                     {
                         let audio_started = match &mut self.audio_out {
@@ -3170,6 +3724,22 @@ fn drain_webm_samples(
     video_track_number: Option<u64>,
     audio_track_number: Option<u64>,
 ) {
+    let video_nominal_us = video_track_number.and_then(|num| {
+        demuxer
+            .tracks()?
+            .find_by_number(num)?
+            .default_duration_ns
+            .and_then(|ns| i64::try_from(ns / 1_000).ok())
+            .filter(|&us| us > 0)
+    });
+    let audio_nominal_us = audio_track_number.and_then(|num| {
+        demuxer
+            .tracks()?
+            .find_by_number(num)?
+            .default_duration_ns
+            .and_then(|ns| i64::try_from(ns / 1_000).ok())
+            .filter(|&us| us > 0)
+    });
     let mut video_frames = Vec::new();
     let mut audio_frames = Vec::new();
     while let Ok(Some(sample)) = demuxer.next_sample() {
@@ -3180,9 +3750,11 @@ fn drain_webm_samples(
         }
     }
     if !video_frames.is_empty() {
+        infer_missing_frame_durations(&mut video_frames, video_nominal_us, false);
         let _ = mse.append_video_frames(video_frames, 0, (0, i64::MAX));
     }
     if !audio_frames.is_empty() {
+        infer_missing_frame_durations(&mut audio_frames, audio_nominal_us, true);
         let _ = mse.append_audio_frames(audio_frames, 0, (0, i64::MAX));
     }
 }
@@ -3204,9 +3776,11 @@ fn drain_fmp4_samples(
         }
     }
     if !video_frames.is_empty() {
+        infer_missing_frame_durations(&mut video_frames, None, false);
         let _ = mse.append_video_frames(video_frames, 0, (0, i64::MAX));
     }
     if !audio_frames.is_empty() {
+        infer_missing_frame_durations(&mut audio_frames, None, true);
         let _ = mse.append_audio_frames(audio_frames, 0, (0, i64::MAX));
     }
 }
@@ -3546,14 +4120,17 @@ fn prepare_progressive_mp4(
             Ok(decoder) => {
                 audio_track = Some(track);
                 audio_state = Some(AudioState {
+                    config: Some(cfg.clone()),
                     params,
                     decoder,
+                    gapless: false,
                     media_time_us,
                     sample_rate: cfg.sample_rate().max(8_000),
                     channels: usize::from(cfg.channels().max(1)),
                     eos: false,
                     resampler: None,
                     drop_before_us: 0,
+                    decoded_end_us: 0,
                 });
             },
             Err(err) => last_audio_err = Some(err),
@@ -3630,14 +4207,17 @@ fn prepare_webm(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, Stri
                             audio_tracks.push(track.codec_id.clone());
                             audio_track_number = Some(track.track_number);
                             audio_state = Some(AudioState {
+                                config: Some(cfg.clone()),
                                 params,
                                 decoder,
+                                gapless: false,
                                 media_time_us: 0,
                                 sample_rate: cfg.sample_rate().max(8_000),
                                 channels: usize::from(cfg.channels().max(1)),
                                 eos: false,
                                 resampler: None,
                                 drop_before_us: 0,
+                                decoded_end_us: 0,
                             });
                         },
                         Err(err) => last_err = Some(err),
@@ -3757,14 +4337,17 @@ fn prepare_fmp4(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, Stri
                             audio_tracks.push(track.codec.clone());
                             audio_track_id = Some(track.track_id);
                             audio_state = Some(AudioState {
+                                config: Some(cfg.clone()),
                                 params,
                                 decoder,
+                                gapless: false,
                                 media_time_us: 0,
                                 sample_rate: cfg.sample_rate().max(8_000),
                                 channels: usize::from(cfg.channels().max(1)),
                                 eos: false,
                                 resampler: None,
                                 drop_before_us: 0,
+                                decoded_end_us: 0,
                             });
                         },
                         Err(err) => last_err = Some(err),
@@ -3895,14 +4478,17 @@ fn prepare_symphonia_audio(bytes: Vec<u8>) -> Result<PreparedBackend, String> {
         metadata,
         video: None,
         audio: Some(AudioState {
+            config: None,
             params: codec_params,
             decoder,
+            gapless: true,
             media_time_us: 0,
             sample_rate,
             channels,
             eos: false,
             resampler: None,
             drop_before_us: 0,
+            decoded_end_us: 0,
         }),
     })
 }
@@ -3997,6 +4583,7 @@ impl RustMediaPlayer {
                 let init = WorkerInit {
                     backend: DemuxBackend::LiveStream {
                         metadata_emitted: false,
+                        resampler: None,
                     },
                     initial_metadata: None,
                     video: None,
@@ -4095,6 +4682,8 @@ impl RustMediaPlayer {
                 c.buffered_ranges = vec![0.0..c.buffered_end_secs];
             }
             c.pending_data.clear();
+            c.pending_data_bytes = 0;
+            c.backpressured_data = false;
             c.stopped = false;
             let pending = c.pending_seek.take();
             if c.seek_request.is_none() {
@@ -4385,7 +4974,12 @@ impl Player for RustMediaPlayer {
             c.paused = true;
             c.can_resume = false;
             c.pending_data.clear();
+            c.pending_data_bytes = 0;
+            c.backpressured_data = false;
             c.pending_mse_cmds.clear();
+            c.pending_mse_bytes = 0;
+            c.backpressured_mse_streams.clear();
+            c.mse_stream_ids.clear();
             c.seek_request = None;
             c.pending_seek = None;
             c.eos = false;
@@ -4536,6 +5130,14 @@ impl Player for RustMediaPlayer {
         if matches!(&*state, PlayerState::Running { .. }) {
             if !data.is_empty() {
                 let mut c = lock_or_recover(&self.shared.inner);
+                if c.pending_data_bytes >= MAX_PENDING_DATA_BYTES
+                    || (c.pending_data_bytes > 0
+                        && c.pending_data_bytes.saturating_add(data.len()) > MAX_PENDING_DATA_BYTES)
+                {
+                    c.backpressured_data = true;
+                    return Err(PlayerError::EnoughData);
+                }
+                c.pending_data_bytes = c.pending_data_bytes.saturating_add(data.len());
                 c.pending_data.push_back(data);
                 self.shared.cond.notify_all();
             }
@@ -4575,6 +5177,10 @@ impl Player for RustMediaPlayer {
                 "add_stream requires StreamType::MediaSource".to_owned(),
             ));
         }
+        let state = lock_or_recover(&self.state);
+        if matches!(&*state, PlayerState::Stopped) {
+            return Err(PlayerError::Backend("player is stopped".to_owned()));
+        }
         {
             let mut c = lock_or_recover(&self.shared.inner);
             if c.mse_stream_ids.len() >= MAX_MEDIA_SOURCE_STREAMS && !c.mse_stream_ids.contains(&id)
@@ -4590,6 +5196,7 @@ impl Player for RustMediaPlayer {
             });
             self.shared.cond.notify_all();
         }
+        drop(state);
         let _ = lock_or_recover(&self.observer).send(PlayerEvent::StreamNeedData(id));
         Ok(())
     }
@@ -4598,11 +5205,23 @@ impl Player for RustMediaPlayer {
         if self.stream_type != StreamType::MediaSource {
             return Err(PlayerError::BufferPushFailed);
         }
+        let state = lock_or_recover(&self.state);
+        if matches!(&*state, PlayerState::Stopped) {
+            return Err(PlayerError::BufferPushFailed);
+        }
         let mut c = lock_or_recover(&self.shared.inner);
         if !c.mse_stream_ids.contains(&id) {
             return Err(PlayerError::BufferPushFailed);
         }
         if !data.is_empty() {
+            if c.pending_mse_bytes >= MAX_PENDING_MSE_BYTES
+                || (c.pending_mse_bytes > 0
+                    && c.pending_mse_bytes.saturating_add(data.len()) > MAX_PENDING_MSE_BYTES)
+            {
+                c.backpressured_mse_streams.insert(id);
+                return Err(PlayerError::EnoughData);
+            }
+            c.pending_mse_bytes = c.pending_mse_bytes.saturating_add(data.len());
             c.pending_mse_cmds.push_back(MseCmd::PushData {
                 id,
                 data: data.to_vec(),
@@ -4618,8 +5237,13 @@ impl Player for RustMediaPlayer {
                 "remove_stream requires StreamType::MediaSource".to_owned(),
             ));
         }
+        let state = lock_or_recover(&self.state);
+        if matches!(&*state, PlayerState::Stopped) {
+            return Err(PlayerError::Backend("player is stopped".to_owned()));
+        }
         let mut c = lock_or_recover(&self.shared.inner);
         c.mse_stream_ids.remove(&id);
+        c.backpressured_mse_streams.remove(&id);
         c.pending_mse_cmds.push_back(MseCmd::RemoveStream { id });
         self.shared.cond.notify_all();
         Ok(())
@@ -4699,9 +5323,9 @@ impl Player for RustMediaPlayer {
 mod tests {
     use super::{
         RustVideoDecoder, TrackCursor, VideoStreamConfig, audio_params_support_rate, cts_to_us,
-        demux_seek_time, edit_time_us, extract_mp4_video_config, insert_video_frame,
-        is_aac_lc_config, media_time_offset_us, normalize_vp9_vpcc, prepare_progressive_mp4,
-        rate_supports_audio, units_to_us,
+        demux_seek_time, edit_time_us, extract_mp4_video_config, infer_missing_frame_durations,
+        insert_video_frame, is_aac_lc_config, media_time_offset_us, normalize_vp9_vpcc,
+        prepare_progressive_mp4, rate_supports_audio, units_to_us,
     };
     use crate::rust_mse::{CodedFrame, TrackBuffer};
     use crate::video_toolbox::DecodedFrame;
@@ -4797,16 +5421,56 @@ mod tests {
         );
 
         let mut cursor = TrackCursor::default();
-        assert_eq!(cursor.next_frame(&track).unwrap().pts_us, 0);
-        assert_eq!(cursor.next_frame(&track).unwrap().pts_us, 1_000_000);
-        assert_eq!(cursor.next_frame(&track).unwrap().pts_us, 2_000_000);
-        assert_eq!(cursor.next_frame(&track).unwrap().pts_us, 3_000_000);
-        assert!(cursor.next_frame(&track).is_none());
+        assert_eq!(cursor.next_frame(&track, false).unwrap().pts_us, 0);
+        assert_eq!(cursor.next_frame(&track, false).unwrap().pts_us, 1_000_000);
+        assert_eq!(cursor.next_frame(&track, false).unwrap().pts_us, 2_000_000);
+        assert_eq!(cursor.next_frame(&track, false).unwrap().pts_us, 3_000_000);
+        assert!(cursor.next_frame(&track, false).is_none());
 
-        // Seeking into middle of GOP 1 starts from its keyframe at 2_000_000.
-        cursor.seek_to(2_500_000);
-        assert_eq!(cursor.next_frame(&track).unwrap().pts_us, 2_000_000);
-        assert_eq!(cursor.next_frame(&track).unwrap().pts_us, 3_000_000);
+        // Tail eviction must NOT rewind back to GOP 0 (t=0).
+        track.remove_range(2_000_000, 4_000_000);
+        assert!(cursor.next_frame(&track, false).is_none());
+
+        // Out-of-order append with an unbuffered hole [2s, 4s) must wait when
+        // not ended, pick up late middle segment [2s, 4s), or cross once ended.
+        track.append_frames(
+            vec![make(4_000_000, true), make(5_000_000, false)],
+            0,
+            (0, i64::MAX),
+        );
+        cursor.seek_to(0);
+        assert_eq!(cursor.next_frame(&track, false).unwrap().pts_us, 0);
+        assert_eq!(cursor.next_frame(&track, false).unwrap().pts_us, 1_000_000);
+        assert!(cursor.next_frame(&track, false).is_none());
+        assert_eq!(cursor.next_frame(&track, true).unwrap().pts_us, 4_000_000);
+
+        // Seeking into middle of GOP at 4s starts from its keyframe.
+        cursor.seek_to(4_500_000);
+        assert_eq!(cursor.next_frame(&track, false).unwrap().pts_us, 4_000_000);
+        assert_eq!(cursor.next_frame(&track, false).unwrap().pts_us, 5_000_000);
+
+        // Zero-duration WebM samples infer durations from next-sample deltas.
+        let mut zero_dur = vec![
+            CodedFrame {
+                track_id: 1,
+                pts_us: 0,
+                dts_us: 0,
+                duration_us: 0,
+                is_keyframe: true,
+                data: vec![1],
+            },
+            CodedFrame {
+                track_id: 1,
+                pts_us: 20_000,
+                dts_us: 20_000,
+                duration_us: 0,
+                is_keyframe: true,
+                data: vec![2],
+            },
+        ];
+        infer_missing_frame_durations(&mut zero_dur, None, true);
+        assert_eq!(zero_dur[0].duration_us, 20_000);
+        assert_eq!(zero_dur[1].duration_us, 20_000);
     }
 
     #[test]

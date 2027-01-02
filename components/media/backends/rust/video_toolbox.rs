@@ -675,6 +675,9 @@ mod imp {
     const INFO_FLAG_FRAME_DROPPED: u32 = 1 << 1;
     /// Bytes per pixel in a packed BGRA buffer.
     const BYTES_PER_PIXEL: usize = 4;
+    /// Upper bound on decoded frame pixels (~256 MP, ~1 GiB BGRA) matching
+    /// `av1_decoder.rs` so hostile dimensions cannot trigger OOM allocations.
+    const MAX_PIXELS: u64 = 1 << 28;
     /// NAL length prefix size the legacy `H264Decoder` format description is
     /// created with; samples whose avcC record declares another size are
     /// rewritten to this one.
@@ -1052,6 +1055,16 @@ mod imp {
         if base.is_null() || width == 0 || height == 0 {
             return Ok(None);
         }
+        let width_u32 =
+            u32::try_from(width).map_err(|_| "decoded frame width overflows u32".to_owned())?;
+        let height_u32 =
+            u32::try_from(height).map_err(|_| "decoded frame height overflows u32".to_owned())?;
+        let pixels = u64::from(width_u32).saturating_mul(u64::from(height_u32));
+        if pixels > MAX_PIXELS {
+            return Err(format!(
+                "decoded frame {width_u32}x{height_u32} exceeds maximum pixel limit ({MAX_PIXELS})"
+            ));
+        }
         let row_bytes = width
             .checked_mul(BYTES_PER_PIXEL)
             .ok_or_else(|| "decoded frame row size overflows usize".to_owned())?;
@@ -1063,10 +1076,6 @@ mod imp {
         let total_bytes = row_bytes
             .checked_mul(height)
             .ok_or_else(|| "decoded frame size overflows usize".to_owned())?;
-        let width_u32 =
-            u32::try_from(width).map_err(|_| "decoded frame width overflows u32".to_owned())?;
-        let height_u32 =
-            u32::try_from(height).map_err(|_| "decoded frame height overflows u32".to_owned())?;
         // CVPixelBuffer rows are top-down (row 0 is the top of the
         // image) and may be padded to `bytesPerRow`; copy row by row
         // into a tightly packed buffer. `0 <= row < height` and
@@ -1074,7 +1083,10 @@ mod imp {
         // so every source range stays inside the locked buffer.
         let mut data = Vec::with_capacity(total_bytes);
         for row in 0..height_u32 as usize {
-            let src = unsafe { (base as *const u8).add(row * bytes_per_row) };
+            let offset = row
+                .checked_mul(bytes_per_row)
+                .ok_or_else(|| "CVPixelBuffer row offset overflows usize".to_owned())?;
+            let src = unsafe { (base as *const u8).add(offset) };
             let slice = unsafe { std::slice::from_raw_parts(src, row_bytes) };
             data.extend_from_slice(slice);
         }
@@ -1361,6 +1373,10 @@ mod imp {
             };
             drop(sample_buffer);
             if status != sys::NO_ERR {
+                let _ = unsafe {
+                    sys::VTDecompressionSessionWaitForAsynchronousFrames(self.session.as_ptr())
+                };
+                self.clear_sink();
                 return Err(format!(
                     "VTDecompressionSessionDecodeFrame failed (codec {:#010x}, status {status})",
                     self.codec_type
@@ -1393,16 +1409,24 @@ mod imp {
                 sys::VTDecompressionSessionWaitForAsynchronousFrames(self.session.as_ptr())
             };
             if finish_status != sys::NO_ERR {
+                self.clear_sink();
                 return Err(format!(
                     "VTDecompressionSessionFinishDelayedFrames failed (status {finish_status})"
                 ));
             }
             if wait_status != sys::NO_ERR {
+                self.clear_sink();
                 return Err(format!(
                     "VTDecompressionSessionWaitForAsynchronousFrames failed (status {wait_status})"
                 ));
             }
             self.drain_sink()
+        }
+
+        fn clear_sink(&mut self) {
+            let mut state = self.sink.lock();
+            state.frames.clear();
+            state.error = None;
         }
 
         fn drain_sink(&mut self) -> Result<Vec<DecodedFrame>, String> {
@@ -1531,8 +1555,10 @@ mod imp {
             };
             drop(sample_buffer);
             if status != sys::NO_ERR {
-                // The header documents that no callback runs when
-                // `DecodeFrame` itself fails.
+                let _ = unsafe {
+                    sys::VTDecompressionSessionWaitForAsynchronousFrames(self.session.as_ptr())
+                };
+                self.clear_sink();
                 return Err(format!(
                     "VTDecompressionSessionDecodeFrame failed (status {status})"
                 ));
@@ -1568,17 +1594,25 @@ mod imp {
                 sys::VTDecompressionSessionWaitForAsynchronousFrames(self.session.as_ptr())
             };
             if finish_status != sys::NO_ERR {
+                self.clear_sink();
                 return Err(format!(
                     "VTDecompressionSessionFinishDelayedFrames failed (status {finish_status})"
                 ));
             }
             if wait_status != sys::NO_ERR {
+                self.clear_sink();
                 return Err(format!(
                     "VTDecompressionSessionWaitForAsynchronousFrames failed (status {wait_status})"
                 ));
             }
             self.collect_sink()?;
             Ok(self.pending.drain(..).collect())
+        }
+
+        fn clear_sink(&mut self) {
+            let mut state = self.sink.lock();
+            state.frames.clear();
+            state.error = None;
         }
 
         /// Moves whatever the callback produced into `self.pending`;

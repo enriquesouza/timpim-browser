@@ -548,7 +548,7 @@ fn picture_to_decoded_frame(
                 samples.extend(
                     row_slice
                         .chunks_exact(2)
-                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+                        .map(|pair| u16::from_ne_bytes([pair[0], pair[1]])),
                 );
             }
         }

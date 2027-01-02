@@ -53,6 +53,9 @@ pub(crate) const MAX_RESAMPLER_INPUT_CHUNK: usize = 65_536;
 /// Hard cap on consecutive resampler calls that emit output without consuming
 /// input.
 pub(crate) const MAX_RESAMPLER_DRAINS: usize = 32;
+/// Hard cap on total resampled `f32` samples across all channels (~512 MiB) so
+/// hostile metadata or huge inputs cannot trigger unbounded allocations.
+const MAX_RESAMPLED_TOTAL_SAMPLES: usize = 128 * 1024 * 1024;
 
 /// Nominal output sample rate of all Opus bitstreams (RFC 7845 §5.1).
 pub const OPUS_SAMPLE_RATE: u32 = 48_000;
@@ -998,8 +1001,11 @@ pub(crate) fn apply_gapless_trim(channels: &mut [Vec<f32>], trim: GaplessTrim, s
     let len = channels.first().map_or(0, Vec::len);
     let max_sane = source_rate as usize;
     let stale_total = trim.total_samples > 0 && {
-        let declared = trim.total_samples + priming as u64 + padding as u64;
-        declared > len as u64 || len as u64 - declared >= 2048
+        let declared = trim
+            .total_samples
+            .saturating_add(u64::from(trim.priming))
+            .saturating_add(u64::from(trim.padding));
+        declared > len as u64 || (len as u64).saturating_sub(declared) >= 2048
     };
     if max_sane == 0
         || priming > max_sane
@@ -1007,13 +1013,13 @@ pub(crate) fn apply_gapless_trim(channels: &mut [Vec<f32>], trim: GaplessTrim, s
         || stale_total
         || channels
             .iter()
-            .any(|channel| priming + padding >= channel.len())
+            .any(|channel| priming.saturating_add(padding) >= channel.len())
     {
         return;
     }
     for channel in channels.iter_mut() {
         channel.drain(..priming);
-        let keep = channel.len() - padding;
+        let keep = channel.len().saturating_sub(padding);
         channel.truncate(keep);
     }
 }
@@ -1028,6 +1034,7 @@ pub(crate) fn resample_planar(
     validate_resample_params(channels.len(), in_rate, out_rate)
         .map_err(|err| AudioDecoderError::Backend(err.to_owned()))?;
 
+    let max_per_channel = MAX_RESAMPLED_TOTAL_SAMPLES / channels.len().max(1);
     let mut output = Vec::with_capacity(channels.len());
     let mut scratch = vec![0.0f32; 8192];
     for channel in channels {
@@ -1035,10 +1042,20 @@ pub(crate) fn resample_planar(
             output.push(Vec::new());
             continue;
         }
+        let expected_u128 = (channel.len() as u128)
+            .saturating_mul(out_rate as u128)
+            .div_ceil(in_rate as u128);
+        let expected = usize::try_from(expected_u128).map_err(|_| {
+            AudioDecoderError::Backend("resampled audio length overflows usize".to_owned())
+        })?;
+        if expected > max_per_channel {
+            return Err(AudioDecoderError::Backend(
+                "resampled audio exceeds memory cap".to_owned(),
+            ));
+        }
         let mut state = speexdsp_resampler::State::new(1, in_rate, out_rate, RESAMPLER_QUALITY)
             .map_err(|_| AudioDecoderError::Backend("resampler creation failed".to_owned()))?;
-        let expected = (channel.len() * out_rate).div_ceil(in_rate);
-        let mut resampled = Vec::with_capacity(expected + 1024);
+        let mut resampled = Vec::with_capacity(expected.saturating_add(1024));
         let mut offset = 0usize;
         let mut dry_rounds = 0usize;
         while offset < channel.len() {
@@ -1175,14 +1192,17 @@ pub fn decode_with_symphonia(
             },
             Err(_) => return Err(AudioDecoderError::InvalidMediaFormat),
         };
+        let spec = decoded.spec();
+        let pkt_rate = spec.rate();
+        let pkt_channels = spec.channels().count();
+        if pkt_rate == 0 || pkt_channels == 0 || pkt_channels > MAX_RESAMPLE_CHANNELS {
+            return Err(AudioDecoderError::InvalidMediaFormat);
+        }
         if channels.is_empty() {
-            let spec = decoded.spec();
-            source_rate = spec.rate();
-            let count = spec.channels().count();
-            if count == 0 || count > MAX_RESAMPLE_CHANNELS {
-                return Err(AudioDecoderError::InvalidMediaFormat);
-            }
-            channels = vec![Vec::new(); count];
+            source_rate = pkt_rate;
+            channels = vec![Vec::new(); pkt_channels];
+        } else if pkt_rate != source_rate || pkt_channels != channels.len() {
+            return Err(AudioDecoderError::InvalidMediaFormat);
         }
         match decoded {
             GenericAudioBufferRef::U8(buf) => append_planes(buf, &mut channels),
@@ -1425,5 +1445,22 @@ mod tests {
         assert!(out[0].iter().skip(128).all(|&v| v > 0.2));
         assert!(out[1].iter().skip(128).all(|&v| v < -0.2));
         assert!(stereo.flush_eos().expect("eos drain").len() == 2);
+    }
+
+    #[test]
+    fn gapless_trim_handles_hostile_overflow_metadata() {
+        let mut channels = vec![vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]];
+        let original = channels.clone();
+        apply_gapless_trim(
+            &mut channels,
+            GaplessTrim {
+                priming: 1,
+                padding: 1,
+                total_samples: u64::MAX,
+            },
+            48_000,
+        );
+        // Hostile total_samples must be treated as stale without panicking or wrapping.
+        assert_eq!(channels, original);
     }
 }

@@ -125,17 +125,34 @@ impl RustMediaBackend {
         id: &ClientContextId,
         cb: &dyn Fn(&dyn MediaInstance) -> Result<(), MediaInstanceError>,
     ) {
-        let mut instances = lock_or_recover(&self.instances);
-        match instances.get_mut(id) {
-            Some(entries) => entries.retain(|(_, weak)| match weak.upgrade() {
-                Some(instance) => {
+        let active: Option<Vec<Arc<Mutex<dyn MediaInstance>>>> = {
+            let mut instances = lock_or_recover(&self.instances);
+            match instances.get_mut(id) {
+                Some(entries) => {
+                    let mut live = Vec::with_capacity(entries.len());
+                    entries.retain(|(_, weak)| match weak.upgrade() {
+                        Some(instance) => {
+                            live.push(instance);
+                            true
+                        },
+                        None => false,
+                    });
+                    if entries.is_empty() {
+                        instances.remove(id);
+                    }
+                    Some(live)
+                },
+                None => None,
+            }
+        };
+        match active {
+            Some(live) => {
+                for instance in live {
                     if cb(&*lock_or_recover(&instance)).is_err() {
                         warn!("RustMediaBackend: error executing media instance action");
                     }
-                    true
-                },
-                None => false,
-            }),
+                }
+            },
             None => {
                 debug!("RustMediaBackend: media action on unknown client context {id:?}");
             },
@@ -362,18 +379,24 @@ mod capabilities {
             })
     }
 
+    #[cfg(target_os = "macos")]
     const MP4_VIDEO_CODECS: &[&str] = &[
         "avc1*", "avc3*", "x-h264", "h264", "hvc1*", "hev1*", "dvh1*", "dvhe*", "x-h265", "h265",
         "av01*",
     ];
 
-    const MP4_AUDIO_CODECS: &[&str] = &["mp4a*", "aac", "mpeg", "mp3", "flac", "opus", "alac"];
+    #[cfg(not(target_os = "macos"))]
+    const MP4_VIDEO_CODECS: &[&str] = &["av01*"];
 
-    const WEBM_VIDEO_CODECS: &[&str] = &[
-        "vp9", "vp9.0", "vp09*", "x-vp9", "av01*", "vp8", "vp8.0", "x-vp8",
-    ];
+    const MP4_AUDIO_CODECS: &[&str] = &["mp4a*", "aac", "mpeg", "mp3", "flac", "alac"];
 
-    const WEBM_AUDIO_CODECS: &[&str] = &["opus", "x-opus", "vorbis", "x-vorbis"];
+    #[cfg(target_os = "macos")]
+    const WEBM_VIDEO_CODECS: &[&str] = &["vp9", "vp9.0", "vp09*", "x-vp9", "av01*"];
+
+    #[cfg(not(target_os = "macos"))]
+    const WEBM_VIDEO_CODECS: &[&str] = &["av01*"];
+
+    const WEBM_AUDIO_CODECS: &[&str] = &["vorbis", "x-vorbis"];
 
     const MATROSKA_EXTRA_AUDIO_CODECS: &[&str] = &["mp4a*", "aac", "mp3", "flac"];
 
@@ -390,9 +413,7 @@ mod capabilities {
 
     const WAV_AUDIO_CODECS: &[&str] = &["1", "pcm", "0", "3", "6", "7"];
 
-    const OGG_AUDIO_CODECS: &[&str] = &["vorbis", "x-vorbis", "opus", "x-opus", "flac"];
-
-    const OPUS_AUDIO_CODECS: &[&str] = &["opus", "x-opus"];
+    const OGG_AUDIO_CODECS: &[&str] = &["vorbis", "x-vorbis", "flac"];
 
     const VORBIS_AUDIO_CODECS: &[&str] = &["vorbis", "x-vorbis"];
 
@@ -424,7 +445,6 @@ mod capabilities {
             },
             "audio/ogg" | "application/ogg" => matches_codec_pattern(codec, OGG_AUDIO_CODECS),
             "audio/x-vorbis+ogg" => matches_codec_pattern(codec, VORBIS_AUDIO_CODECS),
-            "audio/opus" => matches_codec_pattern(codec, OPUS_AUDIO_CODECS),
             _ => false,
         }
     }
@@ -455,7 +475,6 @@ mod capabilities {
                 | "audio/ogg"
                 | "application/ogg"
                 | "audio/x-vorbis+ogg"
-                | "audio/opus"
         )
     }
 
@@ -534,18 +553,23 @@ mod tests {
     #[test]
     fn can_play_type_mp4_variants() {
         let backend = RustMediaBackend::init();
+        let expected_hw_video = if cfg!(target_os = "macos") {
+            SupportsMediaType::Probably
+        } else {
+            SupportsMediaType::No
+        };
         assert_eq!(backend.can_play_type("video/mp4"), SupportsMediaType::Maybe);
         assert_eq!(
             backend.can_play_type("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\""),
-            SupportsMediaType::Probably
+            expected_hw_video
         );
         assert_eq!(
             backend.can_play_type("video/mp4; codecs=\"hvc1.1.6.L93.B0\""),
-            SupportsMediaType::Probably
+            expected_hw_video
         );
         assert_eq!(
             backend.can_play_type("video/mp4; codecs=\"hev1.1.6.L93.B0\""),
-            SupportsMediaType::Probably
+            expected_hw_video
         );
         assert_eq!(
             backend.can_play_type("video/mp4; codecs=\"av01.0.04M.08, mp4a.40.2\""),
@@ -559,26 +583,47 @@ mod tests {
             backend.can_play_type("audio/mp4; codecs=\"avc1.42E01E\""),
             SupportsMediaType::No
         );
+        assert_eq!(
+            backend.can_play_type("audio/mp4; codecs=\"opus\""),
+            SupportsMediaType::No
+        );
     }
 
     #[test]
     fn can_play_type_webm_and_audio_formats() {
         let backend = RustMediaBackend::init();
+        let expected_hw_video = if cfg!(target_os = "macos") {
+            SupportsMediaType::Probably
+        } else {
+            SupportsMediaType::No
+        };
         assert_eq!(
             backend.can_play_type("video/webm"),
             SupportsMediaType::Maybe
         );
         assert_eq!(
+            backend.can_play_type("video/webm; codecs=\"vp9, vorbis\""),
+            expected_hw_video
+        );
+        assert_eq!(
             backend.can_play_type("video/webm; codecs=\"vp9, opus\""),
-            SupportsMediaType::Probably
+            SupportsMediaType::No
+        );
+        assert_eq!(
+            backend.can_play_type("video/webm; codecs=\"vp8, vorbis\""),
+            SupportsMediaType::No
         );
         assert_eq!(
             backend.can_play_type("video/webm; codecs=\"av01.0.04M.08, vorbis\""),
             SupportsMediaType::Probably
         );
         assert_eq!(
-            backend.can_play_type("audio/webm; codecs=\"opus\""),
+            backend.can_play_type("audio/webm; codecs=\"vorbis\""),
             SupportsMediaType::Probably
+        );
+        assert_eq!(
+            backend.can_play_type("audio/webm; codecs=\"opus\""),
+            SupportsMediaType::No
         );
         assert_eq!(
             backend.can_play_type("audio/mpeg"),
@@ -602,8 +647,9 @@ mod tests {
         );
         assert_eq!(
             backend.can_play_type("audio/ogg; codecs=\"opus\""),
-            SupportsMediaType::Probably
+            SupportsMediaType::No
         );
+        assert_eq!(backend.can_play_type("audio/opus"), SupportsMediaType::No);
     }
 
     #[test]

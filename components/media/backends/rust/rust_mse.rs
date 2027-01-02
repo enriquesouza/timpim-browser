@@ -736,6 +736,7 @@ impl TrackBuffer {
         end_us: i64,
     ) -> usize {
         let mut bytes_removed = 0usize;
+        let mut order_changed = false;
         let mut idx = 0;
         while idx < self.groups.len() {
             if self.groups[idx].id == exclude_group_id {
@@ -772,10 +773,14 @@ impl TrackBuffer {
                 },
                 Some(cut) => {
                     let group = &mut self.groups[idx];
+                    let old_key = (group.start_pts_us, group.start_dts_us);
                     let old_bytes = group.byte_size;
                     let old_frames = group.frames.len();
                     group.frames.truncate(cut);
                     group.recompute_bounds();
+                    if (group.start_pts_us, group.start_dts_us) != old_key {
+                        order_changed = true;
+                    }
                     let delta_bytes = old_bytes.saturating_sub(group.byte_size);
                     let delta_frames = old_frames.saturating_sub(group.frames.len());
                     bytes_removed = bytes_removed.saturating_add(delta_bytes);
@@ -784,6 +789,9 @@ impl TrackBuffer {
                     idx += 1;
                 },
             }
+        }
+        if order_changed {
+            self.sort_groups();
         }
         bytes_removed
     }
@@ -841,6 +849,7 @@ impl TrackBuffer {
 
         let mut bytes_removed = 0usize;
         let mut active_touched = false;
+        let mut order_changed = false;
         let mut idx = 0;
 
         while idx < self.groups.len() {
@@ -873,10 +882,14 @@ impl TrackBuffer {
                     if self.active_group_id == Some(group.id) {
                         active_touched = true;
                     }
+                    let old_key = (group.start_pts_us, group.start_dts_us);
                     let old_bytes = group.byte_size;
                     let old_frames = group.frames.len();
                     group.frames.truncate(cut);
                     group.recompute_bounds();
+                    if (group.start_pts_us, group.start_dts_us) != old_key {
+                        order_changed = true;
+                    }
                     let delta_bytes = old_bytes.saturating_sub(group.byte_size);
                     let delta_frames = old_frames.saturating_sub(group.frames.len());
                     bytes_removed = bytes_removed.saturating_add(delta_bytes);
@@ -887,6 +900,9 @@ impl TrackBuffer {
             }
         }
 
+        if order_changed {
+            self.sort_groups();
+        }
         if active_touched {
             self.reset_parser_state();
         }
@@ -2080,5 +2096,59 @@ mod tests {
         );
         assert_eq!(sniff_container_format(b"OggS"), MseContainerFormat::Unknown);
         assert_eq!(sniff_container_format(b""), MseContainerFormat::Unknown);
+    }
+
+    #[test]
+    fn open_gop_truncation_keeps_groups_sorted() {
+        let mut track = TrackBuffer::new();
+        // Group A: open-GOP with keyframe at PTS=1_000_000 and a leading B-frame at PTS=500_000.
+        // Its start_pts_us becomes 500_000.
+        track.append_frames(
+            vec![
+                CodedFrame {
+                    track_id: 1,
+                    pts_us: 1_000_000,
+                    dts_us: 1_000_000,
+                    duration_us: 100_000,
+                    is_keyframe: true,
+                    data: vec![1; 32],
+                },
+                CodedFrame {
+                    track_id: 1,
+                    pts_us: 500_000,
+                    dts_us: 1_050_000,
+                    duration_us: 100_000,
+                    is_keyframe: false,
+                    data: vec![2; 32],
+                },
+            ],
+            0,
+            (0, i64::MAX),
+        );
+        // Group B: keyframe at PTS=700_000 (between 500_000 and 1_000_000).
+        track.append_frames(
+            vec![CodedFrame {
+                track_id: 1,
+                pts_us: 700_000,
+                dts_us: 700_000,
+                duration_us: 100_000,
+                is_keyframe: true,
+                data: vec![3; 32],
+            }],
+            0,
+            (0, i64::MAX),
+        );
+        assert_eq!(track.groups().len(), 2);
+        assert_eq!(track.groups()[0].start_pts_us(), 500_000);
+        assert_eq!(track.groups()[1].start_pts_us(), 700_000);
+
+        // Removing [450_000, 600_000) truncates Group A's leading B-frame so its
+        // start_pts_us rises to 1_000_000; groups must be re-sorted.
+        track.remove_range(450_000, 600_000);
+        assert_eq!(track.groups().len(), 2);
+        assert_eq!(track.groups()[0].start_pts_us(), 700_000);
+        assert_eq!(track.groups()[1].start_pts_us(), 1_000_000);
+        assert!(track.group_containing(750_000).is_some());
+        assert!(track.group_containing(1_050_000).is_some());
     }
 }

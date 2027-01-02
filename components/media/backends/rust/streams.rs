@@ -18,11 +18,10 @@ use std::sync::{Arc, Mutex};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use servo_media_audio::AudioStreamReader;
 use servo_media_audio::block::{Block, FRAMES_PER_BLOCK_USIZE};
-use servo_media_streams::registry::{
-    MediaStreamId, get_stream, register_stream, unregister_stream,
-};
+use servo_media_streams::registry::{MediaStreamId, get_stream, register_stream};
 use servo_media_streams::{MediaOutput, MediaSocket, MediaStream, MediaStreamType};
 
+use crate::audio_decoder::AudioResampler;
 use crate::lock_or_recover;
 
 /// Hard cap on buffered interleaved PCM samples per in-process stream
@@ -97,7 +96,11 @@ impl AudioRingBuffer {
     }
 
     pub fn configure(&mut self, channels: usize, sample_rate: f32) {
-        self.channels = channels.max(1);
+        let channels = channels.max(1);
+        if self.channels != channels {
+            self.samples.clear();
+            self.channels = channels;
+        }
         self.sample_rate = sample_rate;
     }
 
@@ -110,11 +113,15 @@ impl AudioRingBuffer {
     }
 
     pub fn push_interleaved(&mut self, data: &[f32]) {
-        if self.samples.len() >= MAX_RING_SAMPLES {
+        let ch = self.channels.max(1);
+        let max_aligned = (MAX_RING_SAMPLES / ch) * ch;
+        if self.samples.len() >= max_aligned {
             return;
         }
-        let room = MAX_RING_SAMPLES - self.samples.len();
-        self.samples.extend(data.iter().copied().take(room));
+        let room = ((max_aligned - self.samples.len()) / ch) * ch;
+        let aligned_data_len = (data.len() / ch) * ch;
+        let to_push = room.min(aligned_data_len);
+        self.samples.extend(data.iter().copied().take(to_push));
     }
 
     pub fn pop_samples(&mut self, max_samples: usize) -> Vec<f32> {
@@ -251,6 +258,10 @@ impl RustMediaStream {
         })))
     }
 
+    pub fn id(&self) -> MediaStreamId {
+        self.id
+    }
+
     pub fn audio_ring(&self) -> Option<Arc<Mutex<AudioRingBuffer>>> {
         self.audio_ring.clone()
     }
@@ -278,12 +289,6 @@ impl MediaStream for RustMediaStream {
     }
 }
 
-impl Drop for RustMediaStream {
-    fn drop(&mut self) {
-        unregister_stream(&self.id);
-    }
-}
-
 #[derive(Default)]
 pub struct RustMediaOutput {
     streams: Vec<MediaStreamId>,
@@ -297,13 +302,30 @@ impl MediaOutput for RustMediaOutput {
     }
 }
 
+#[derive(Default)]
+struct ReaderResampleState {
+    resampler: Option<AudioResampler>,
+    out_planes: Vec<VecDeque<f32>>,
+    channels: usize,
+}
+
+impl ReaderResampleState {
+    fn clear(&mut self) {
+        self.resampler = None;
+        self.out_planes.clear();
+        self.channels = 0;
+    }
+}
+
 pub struct RustAudioStreamReader {
     audio_ring: Option<Arc<Mutex<AudioRingBuffer>>>,
+    target_sample_rate: usize,
     started: AtomicBool,
+    resample_state: Mutex<ReaderResampleState>,
 }
 
 impl RustAudioStreamReader {
-    pub(crate) fn new(id: MediaStreamId, _sample_rate: f32) -> Self {
+    pub(crate) fn new(id: MediaStreamId, sample_rate: f32) -> Self {
         let audio_ring = get_stream(&id).and_then(|stream| {
             let guard = lock_or_recover(&stream);
             guard
@@ -311,9 +333,16 @@ impl RustAudioStreamReader {
                 .downcast_ref::<RustMediaStream>()
                 .and_then(RustMediaStream::audio_ring)
         });
+        let target_sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate.round().min(usize::MAX as f32) as usize
+        } else {
+            0
+        };
         Self {
             audio_ring,
+            target_sample_rate,
             started: AtomicBool::new(false),
+            resample_state: Mutex::new(ReaderResampleState::default()),
         }
     }
 }
@@ -326,7 +355,96 @@ impl AudioStreamReader for RustAudioStreamReader {
         let Some(ring) = &self.audio_ring else {
             return Block::default();
         };
-        lock_or_recover(ring).pop_block()
+        let (src_channels, src_rate) = {
+            let guard = lock_or_recover(ring);
+            let sr = guard.sample_rate();
+            let src_rate = if sr.is_finite() && sr > 0.0 {
+                sr.round().min(usize::MAX as f32) as usize
+            } else {
+                0
+            };
+            (guard.channels().max(1), src_rate)
+        };
+        if self.target_sample_rate == 0 || src_rate == 0 || src_rate == self.target_sample_rate {
+            {
+                let mut rs = lock_or_recover(&self.resample_state);
+                if rs.resampler.is_some() || !rs.out_planes.is_empty() {
+                    rs.clear();
+                }
+            }
+            return lock_or_recover(ring).pop_block();
+        }
+
+        let mut rs = lock_or_recover(&self.resample_state);
+        let needs_new = rs.channels != src_channels
+            || !rs
+                .resampler
+                .as_ref()
+                .is_some_and(|r| r.matches(src_channels, src_rate, self.target_sample_rate));
+        if needs_new {
+            match AudioResampler::new(src_channels, src_rate, self.target_sample_rate) {
+                Ok(resampler) => {
+                    rs.resampler = Some(resampler);
+                    rs.channels = src_channels;
+                    rs.out_planes = vec![VecDeque::new(); src_channels];
+                },
+                Err(_) => {
+                    rs.clear();
+                    drop(rs);
+                    return lock_or_recover(ring).pop_block();
+                },
+            }
+        }
+
+        while rs
+            .out_planes
+            .first()
+            .is_some_and(|plane| plane.len() < FRAMES_PER_BLOCK_USIZE)
+        {
+            let in_frames = ((FRAMES_PER_BLOCK_USIZE as u128 * src_rate as u128)
+                .div_ceil(self.target_sample_rate as u128)
+                .min(4096) as usize)
+                .max(32);
+            let samples = lock_or_recover(ring).pop_samples(in_frames * src_channels);
+            if samples.is_empty() {
+                break;
+            }
+            let frames = samples.len() / src_channels;
+            let mut in_planes = vec![Vec::with_capacity(frames); src_channels];
+            for frame in 0..frames {
+                for (ch, plane) in in_planes.iter_mut().enumerate() {
+                    plane.push(samples[frame * src_channels + ch]);
+                }
+            }
+            let Some(resampler) = rs.resampler.as_mut() else {
+                break;
+            };
+            let Ok(produced) = resampler.process_planar(&in_planes) else {
+                break;
+            };
+            for (dst, src) in rs.out_planes.iter_mut().zip(produced.iter()) {
+                dst.extend(src.iter().copied());
+            }
+        }
+
+        if rs.out_planes.is_empty()
+            || !rs
+                .out_planes
+                .iter()
+                .all(|plane| plane.len() >= FRAMES_PER_BLOCK_USIZE)
+        {
+            return Block::default();
+        }
+
+        let mut block = Block::empty();
+        let mut frame_buf = vec![0.0f32; FRAMES_PER_BLOCK_USIZE];
+        for plane in &mut rs.out_planes {
+            for slot in &mut frame_buf {
+                *slot = plane.pop_front().unwrap_or(0.0);
+            }
+            block.push_chan(&frame_buf);
+        }
+        block
     }
 
     fn start(&self) {
@@ -335,5 +453,42 @@ impl AudioStreamReader for RustAudioStreamReader {
 
     fn stop(&self) {
         self.started.store(false, Ordering::Release);
+        lock_or_recover(&self.resample_state).clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use servo_media_streams::registry::unregister_stream;
+
+    use super::*;
+
+    #[test]
+    fn audio_ring_buffer_aligns_frames_and_clears_on_channel_change() {
+        let mut ring = AudioRingBuffer::new(7, 48_000.0);
+        // Push non-multiple-of-7 slice -> truncated to whole frames.
+        ring.push_interleaved(&[1.0; 10]);
+        assert_eq!(ring.samples.len(), 7);
+
+        // Fill near capacity with 7 channels (96_000 % 7 != 0) -> must stay frame-aligned.
+        let chunk = vec![0.5; 7 * 5000];
+        for _ in 0..4 {
+            ring.push_interleaved(&chunk);
+        }
+        assert_eq!(ring.samples.len() % 7, 0);
+        assert!(ring.samples.len() <= MAX_RING_SAMPLES);
+
+        // Changing channel count clears mismatched buffered samples.
+        ring.configure(2, 48_000.0);
+        assert!(ring.samples.is_empty());
+        assert_eq!(ring.channels(), 2);
+    }
+
+    #[test]
+    fn unregister_stream_does_not_deadlock() {
+        let id = RustMediaStream::create(MediaStreamType::Audio);
+        assert!(get_stream(&id).is_some());
+        unregister_stream(&id);
+        assert!(get_stream(&id).is_none());
     }
 }

@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use log::warn;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
@@ -47,11 +47,22 @@ const PIXEL_FORMAT_32BGRA: u32 = 0x4247_5241;
 // `kCVPixelBufferPixelFormatTypeKey` is a `CFString` with this content.
 const PIXEL_FORMAT_TYPE_KEY: &str = "PixelFormatType";
 
-// `AudioStreamBasicDescription` format flags (CoreAudio types).
+// `AudioStreamBasicDescription` format ID and flags (CoreAudio types).
+const AUDIO_FORMAT_LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 const AUDIO_FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;
 const AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN: u32 = 1 << 1;
 const AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER: u32 = 1 << 2;
 const AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED: u32 = 1 << 5;
+
+// `AVAudioSettings.h` keys for configuring interleaved F32 LPCM output.
+const AV_FORMAT_ID_KEY: &str = "AVFormatIDKey";
+const AV_LINEAR_PCM_BIT_DEPTH_KEY: &str = "AVLinearPCMBitDepthKey";
+const AV_LINEAR_PCM_IS_FLOAT_KEY: &str = "AVLinearPCMIsFloatKey";
+const AV_LINEAR_PCM_IS_BIG_ENDIAN_KEY: &str = "AVLinearPCMIsBigEndianKey";
+const AV_LINEAR_PCM_IS_NON_INTERLEAVED_KEY: &str = "AVLinearPCMIsNonInterleaved";
+
+// Hard cap on queried `AudioBufferList` byte size.
+const MAX_AUDIO_BUFFER_LIST_BYTES: usize = 64 * 1024;
 
 // Bind the frameworks so runtime class lookups and the C functions below
 // resolve without generated binding crates.
@@ -172,35 +183,63 @@ enum CoreAudioPcmFormat {
     S32Be,
 }
 
-/// Classify an interleaved CoreAudio LPCM description; returns `None` for
-/// unsupported or non-interleaved layouts.
-fn core_audio_pcm_format(asbd: &AudioStreamBasicDescription) -> Option<CoreAudioPcmFormat> {
+/// Decoded CoreAudio LPCM sample layout (interleaved or planar).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoreAudioPcmLayout {
+    format: CoreAudioPcmFormat,
+    non_interleaved: bool,
+}
+
+/// Classify a CoreAudio LPCM description; returns `None` for non-LPCM or
+/// unsupported sample formats.
+fn core_audio_pcm_format(asbd: &AudioStreamBasicDescription) -> Option<CoreAudioPcmLayout> {
+    if asbd.format_id != AUDIO_FORMAT_LINEAR_PCM {
+        return None;
+    }
     if asbd.sample_rate <= 0.0 || !asbd.sample_rate.is_finite() || asbd.channels_per_frame == 0 {
         return None;
     }
-    if asbd.format_flags & AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED != 0 {
-        return None;
-    }
+    let non_interleaved = asbd.format_flags & AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED != 0;
     let big_endian = asbd.format_flags & AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN != 0;
-    if asbd.format_flags & AUDIO_FORMAT_FLAG_IS_FLOAT != 0 {
-        return Some(match (asbd.bits_per_channel, big_endian) {
+    let format = if asbd.format_flags & AUDIO_FORMAT_FLAG_IS_FLOAT != 0 {
+        match (asbd.bits_per_channel, big_endian) {
             (32, false) => CoreAudioPcmFormat::F32Le,
             (32, true) => CoreAudioPcmFormat::F32Be,
             (64, false) => CoreAudioPcmFormat::F64Le,
             (64, true) => CoreAudioPcmFormat::F64Be,
             _ => return None,
-        });
-    }
-    if asbd.format_flags & AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER != 0 {
-        return Some(match (asbd.bits_per_channel, big_endian) {
+        }
+    } else if asbd.format_flags & AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER != 0 {
+        match (asbd.bits_per_channel, big_endian) {
             (16, false) => CoreAudioPcmFormat::S16Le,
             (16, true) => CoreAudioPcmFormat::S16Be,
             (32, false) => CoreAudioPcmFormat::S32Le,
             (32, true) => CoreAudioPcmFormat::S32Be,
             _ => return None,
-        });
+        }
+    } else {
+        return None;
+    };
+    Some(CoreAudioPcmLayout {
+        format,
+        non_interleaved,
+    })
+}
+
+/// Interleave per-channel `f32` planes into packed interleaved PCM samples.
+fn interleave_planar(planes: &[Vec<f32>]) -> Vec<f32> {
+    let channels = planes.len();
+    let frames = planes.iter().map(Vec::len).min().unwrap_or(0);
+    if channels == 0 || frames == 0 {
+        return Vec::new();
     }
-    None
+    let mut out = Vec::with_capacity(frames.saturating_mul(channels));
+    for frame in 0..frames {
+        for plane in planes {
+            out.push(plane[frame]);
+        }
+    }
+    out
 }
 
 /// Decode raw interleaved CoreAudio LPCM bytes into normalized `f32` samples.
@@ -244,7 +283,7 @@ fn pcm_bytes_to_f32(format: CoreAudioPcmFormat, bytes: &[u8]) -> Vec<f32> {
 #[derive(Default)]
 struct DelegateState {
     first_pts_nanos: Option<u64>,
-    audio_configured: bool,
+    audio_format: Option<(usize, u32)>,
 }
 
 enum CaptureTarget {
@@ -318,7 +357,7 @@ impl DelegateIvars {
         });
     }
 
-    /// Copy one interleaved audio `CMSampleBuffer` into the stream's
+    /// Copy one interleaved or planar audio `CMSampleBuffer` into the stream's
     /// [`AudioRingBuffer`], converting CoreAudio LPCM to normalized `f32`.
     ///
     /// # Safety
@@ -333,57 +372,108 @@ impl DelegateIvars {
             return;
         }
         let asbd = unsafe { *asbd };
-        let Some(format) = core_audio_pcm_format(&asbd) else {
+        let Some(layout) = core_audio_pcm_format(&asbd) else {
             return;
         };
-        let mut buffer_list = AudioBufferList {
-            number_buffers: 1,
-            buffers: [AudioBuffer {
-                number_channels: 0,
-                data_byte_size: 0,
-                data: std::ptr::null_mut(),
-            }],
+
+        let mut needed_size: usize = 0;
+        let query_status = unsafe {
+            CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+                sample,
+                &mut needed_size,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+            )
         };
+        if query_status != 0
+            || needed_size < std::mem::size_of::<AudioBufferList>()
+            || needed_size > MAX_AUDIO_BUFFER_LIST_BYTES
+        {
+            return;
+        }
+
+        let words = needed_size.div_ceil(std::mem::size_of::<u64>());
+        let mut storage = vec![0u64; words];
+        let storage_bytes = words * std::mem::size_of::<u64>();
         let mut block_buffer: *mut c_void = std::ptr::null_mut();
         let status = unsafe {
             CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
                 sample,
                 std::ptr::null_mut(),
-                &mut buffer_list,
-                std::mem::size_of::<AudioBufferList>(),
+                storage.as_mut_ptr() as *mut AudioBufferList,
+                storage_bytes,
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
                 &mut block_buffer,
             )
         };
-        let audio_buffer = &buffer_list.buffers[0];
-        let raw_bytes =
-            if status == 0 && buffer_list.number_buffers == 1 && !audio_buffer.data.is_null() {
-                Some(unsafe {
-                    std::slice::from_raw_parts(
-                        audio_buffer.data as *const u8,
-                        audio_buffer.data_byte_size as usize,
-                    )
-                    .to_vec()
-                })
+        let raw_buffers: Option<Vec<Vec<u8>>> = if status == 0 {
+            let list = unsafe { &*(storage.as_ptr() as *const AudioBufferList) };
+            let num_buffers = list.number_buffers as usize;
+            let header_bytes = std::mem::offset_of!(AudioBufferList, buffers);
+            let required_bytes = num_buffers
+                .checked_mul(std::mem::size_of::<AudioBuffer>())
+                .and_then(|n| n.checked_add(header_bytes));
+            if num_buffers > 0 && required_bytes.is_some_and(|req| req <= storage_bytes) {
+                let buffers =
+                    unsafe { std::slice::from_raw_parts(list.buffers.as_ptr(), num_buffers) };
+                let mut out = Vec::with_capacity(num_buffers);
+                let mut ok = true;
+                for buf in buffers {
+                    if buf.data.is_null() {
+                        ok = false;
+                        break;
+                    }
+                    out.push(unsafe {
+                        std::slice::from_raw_parts(
+                            buf.data as *const u8,
+                            buf.data_byte_size as usize,
+                        )
+                        .to_vec()
+                    });
+                }
+                ok.then_some(out)
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         if !block_buffer.is_null() {
             unsafe { CFRelease(block_buffer) };
         }
-        let Some(raw_bytes) = raw_bytes else {
+        let Some(raw_buffers) = raw_buffers else {
             return;
         };
-        let samples = pcm_bytes_to_f32(format, &raw_bytes);
+        let (samples, channels) = if layout.non_interleaved {
+            let planes: Vec<Vec<f32>> = raw_buffers
+                .iter()
+                .map(|bytes| pcm_bytes_to_f32(layout.format, bytes))
+                .collect();
+            let ch = planes.len().max(1);
+            (interleave_planar(&planes), ch)
+        } else {
+            let Some(first) = raw_buffers.first() else {
+                return;
+            };
+            (
+                pcm_bytes_to_f32(layout.format, first),
+                (asbd.channels_per_frame as usize).max(1),
+            )
+        };
         if samples.is_empty() {
             return;
         }
+        let sr_key = asbd.sample_rate.round().max(1.0) as u32;
         let needs_config = {
             let mut state = lock_or_recover(&self.state);
-            if !state.audio_configured {
-                state.audio_configured = true;
+            if state.audio_format != Some((channels, sr_key)) {
+                state.audio_format = Some((channels, sr_key));
                 true
             } else {
                 false
@@ -391,7 +481,7 @@ impl DelegateIvars {
         };
         let mut guard = lock_or_recover(ring);
         if needs_config {
-            guard.configure(asbd.channels_per_frame as usize, asbd.sample_rate as f32);
+            guard.configure(channels, asbd.sample_rate as f32);
         }
         guard.push_interleaved(&samples);
     }
@@ -447,24 +537,33 @@ impl CaptureDelegate {
 
 /// RAII owner for a running `AVCaptureSession`. Stored as the stream's
 /// keepalive so dropping the [`RustMediaStream`] cleanly stops hardware
-/// capture.
+/// capture, clears the output delegate, and drains the serial capture queue.
 struct AvfCaptureSession {
     session: Retained<AnyObject>,
+    output: Retained<AnyObject>,
     _delegate: Retained<CaptureDelegate>,
-    _queue: DispatchRetained<DispatchQueue>,
+    queue: DispatchRetained<DispatchQueue>,
 }
 
 // SAFETY: `AvfCaptureSession` is moved into the stream keepalive once; the
-// session is only messaged with `stopRunning` from `Drop`, the delegate's
-// mutable state sits behind `Mutex`es on its serial dispatch queue, and
-// AVFoundation sessions may be started and stopped from any thread.
+// session and output are only messaged from `Drop`, the delegate's mutable
+// state sits behind `Mutex`es on its serial dispatch queue, and AVFoundation
+// sessions may be started and stopped from any thread.
 unsafe impl Send for AvfCaptureSession {}
 
 impl Drop for AvfCaptureSession {
     fn drop(&mut self) {
-        unsafe {
+        autoreleasepool(|_| unsafe {
             let _: () = msg_send![&*self.session, stopRunning];
-        }
+            let _: () = msg_send![
+                &*self.output,
+                setSampleBufferDelegate: None::<&CaptureDelegate>,
+                queue: None::<&DispatchQueue>
+            ];
+        });
+        // Drain any callback already queued on the serial capture queue before
+        // releasing `_delegate` and `queue`.
+        self.queue.barrier_sync(|| {});
     }
 }
 
@@ -483,6 +582,10 @@ fn authorization_status(media_type: &NSString) -> Option<isize> {
 }
 
 fn start_capture(kind: CaptureKind, target: CaptureTarget) -> Option<AvfCaptureSession> {
+    autoreleasepool(|_| start_capture_inner(kind, target))
+}
+
+fn start_capture_inner(kind: CaptureKind, target: CaptureTarget) -> Option<AvfCaptureSession> {
     let media_type = NSString::from_str(match kind {
         CaptureKind::Video => MEDIA_TYPE_VIDEO,
         CaptureKind::Audio => MEDIA_TYPE_AUDIO,
@@ -518,18 +621,64 @@ fn start_capture(kind: CaptureKind, target: CaptureTarget) -> Option<AvfCaptureS
         ];
     }
 
-    if kind == CaptureKind::Video {
-        let settings = NSDictionary::from_slices(
-            &[&*NSString::from_str(PIXEL_FORMAT_TYPE_KEY)],
-            &[&*NSNumber::new_u32(PIXEL_FORMAT_32BGRA)],
-        );
-        unsafe {
-            let _: () = msg_send![&*output, setVideoSettings: &*settings];
-            let _: () = msg_send![&*output, setAlwaysDiscardsLateVideoFrames: Bool::YES];
-        }
+    match kind {
+        CaptureKind::Video => {
+            let k_pixel_fmt = NSString::from_str(PIXEL_FORMAT_TYPE_KEY);
+            let v_pixel_fmt = NSNumber::new_u32(PIXEL_FORMAT_32BGRA);
+            let settings = NSDictionary::from_slices(&[&*k_pixel_fmt], &[&*v_pixel_fmt]);
+            unsafe {
+                let _: () = msg_send![&*output, setVideoSettings: &*settings];
+                let _: () = msg_send![&*output, setAlwaysDiscardsLateVideoFrames: Bool::YES];
+            }
+        },
+        CaptureKind::Audio => {
+            let k_format = NSString::from_str(AV_FORMAT_ID_KEY);
+            let k_bit_depth = NSString::from_str(AV_LINEAR_PCM_BIT_DEPTH_KEY);
+            let k_is_float = NSString::from_str(AV_LINEAR_PCM_IS_FLOAT_KEY);
+            let k_is_big_endian = NSString::from_str(AV_LINEAR_PCM_IS_BIG_ENDIAN_KEY);
+            let k_is_non_interleaved = NSString::from_str(AV_LINEAR_PCM_IS_NON_INTERLEAVED_KEY);
+            let v_format = NSNumber::new_u32(AUDIO_FORMAT_LINEAR_PCM);
+            let v_bit_depth = NSNumber::new_u32(32);
+            let v_is_float = NSNumber::new_bool(true);
+            let v_is_big_endian = NSNumber::new_bool(false);
+            let v_is_non_interleaved = NSNumber::new_bool(false);
+            let settings = NSDictionary::from_slices(
+                &[
+                    &*k_format,
+                    &*k_bit_depth,
+                    &*k_is_float,
+                    &*k_is_big_endian,
+                    &*k_is_non_interleaved,
+                ],
+                &[
+                    &*v_format,
+                    &*v_bit_depth,
+                    &*v_is_float,
+                    &*v_is_big_endian,
+                    &*v_is_non_interleaved,
+                ],
+            );
+            unsafe {
+                let _: () = msg_send![&*output, setAudioSettings: &*settings];
+            }
+        },
     }
 
-    let session_cls = any_class(c"AVCaptureSession")?;
+    let detach_delegate = |output: &AnyObject, queue: &DispatchQueue| {
+        unsafe {
+            let _: () = msg_send![
+                output,
+                setSampleBufferDelegate: None::<&CaptureDelegate>,
+                queue: None::<&DispatchQueue>
+            ];
+        }
+        queue.barrier_sync(|| {});
+    };
+
+    let Some(session_cls) = any_class(c"AVCaptureSession") else {
+        detach_delegate(&output, &queue);
+        return None;
+    };
     let session: Retained<AnyObject> = unsafe { msg_send![session_cls, new] };
     unsafe {
         let _: () = msg_send![&*session, beginConfiguration];
@@ -537,6 +686,7 @@ fn start_capture(kind: CaptureKind, target: CaptureTarget) -> Option<AvfCaptureS
         let can_add_output: Bool = msg_send![&*session, canAddOutput: &*output];
         if !can_add_input.as_bool() || !can_add_output.as_bool() {
             let _: () = msg_send![&*session, commitConfiguration];
+            detach_delegate(&output, &queue);
             warn!("AVFoundation capture: session rejected input or output");
             return None;
         }
@@ -546,6 +696,7 @@ fn start_capture(kind: CaptureKind, target: CaptureTarget) -> Option<AvfCaptureS
         let _: () = msg_send![&*session, startRunning];
         let running: Bool = msg_send![&*session, isRunning];
         if !running.as_bool() {
+            detach_delegate(&output, &queue);
             warn!("AVFoundation capture: session did not start");
             return None;
         }
@@ -553,8 +704,9 @@ fn start_capture(kind: CaptureKind, target: CaptureTarget) -> Option<AvfCaptureS
 
     Some(AvfCaptureSession {
         session,
+        output,
         _delegate: delegate,
-        _queue: queue,
+        queue,
     })
 }
 
@@ -585,13 +737,14 @@ mod tests {
     use super::{
         AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN, AUDIO_FORMAT_FLAG_IS_FLOAT,
         AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED, AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER,
-        AudioStreamBasicDescription, CMTime, CoreAudioPcmFormat, core_audio_pcm_format,
-        pcm_bytes_to_f32,
+        AUDIO_FORMAT_LINEAR_PCM, AudioStreamBasicDescription, CMTime, CoreAudioPcmFormat,
+        CoreAudioPcmLayout, core_audio_pcm_format, interleave_planar, pcm_bytes_to_f32,
     };
 
     fn asbd(format_flags: u32, bits_per_channel: u32) -> AudioStreamBasicDescription {
         AudioStreamBasicDescription {
             sample_rate: 48_000.0,
+            format_id: AUDIO_FORMAT_LINEAR_PCM,
             format_flags,
             channels_per_frame: 1,
             bits_per_channel,
@@ -625,18 +778,27 @@ mod tests {
     fn core_audio_pcm_format_and_conversion_work() {
         assert_eq!(
             core_audio_pcm_format(&asbd(AUDIO_FORMAT_FLAG_IS_FLOAT, 32)),
-            Some(CoreAudioPcmFormat::F32Le)
+            Some(CoreAudioPcmLayout {
+                format: CoreAudioPcmFormat::F32Le,
+                non_interleaved: false,
+            })
         );
         assert_eq!(
             core_audio_pcm_format(&asbd(
                 AUDIO_FORMAT_FLAG_IS_FLOAT | AUDIO_FORMAT_FLAG_IS_BIG_ENDIAN,
                 64
             )),
-            Some(CoreAudioPcmFormat::F64Be)
+            Some(CoreAudioPcmLayout {
+                format: CoreAudioPcmFormat::F64Be,
+                non_interleaved: false,
+            })
         );
         assert_eq!(
             core_audio_pcm_format(&asbd(AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER, 16)),
-            Some(CoreAudioPcmFormat::S16Le)
+            Some(CoreAudioPcmLayout {
+                format: CoreAudioPcmFormat::S16Le,
+                non_interleaved: false,
+            })
         );
         assert_eq!(
             core_audio_pcm_format(&asbd(AUDIO_FORMAT_FLAG_IS_SIGNED_INTEGER, 24)),
@@ -647,12 +809,24 @@ mod tests {
                 AUDIO_FORMAT_FLAG_IS_FLOAT | AUDIO_FORMAT_FLAG_IS_NON_INTERLEAVED,
                 32
             )),
-            None
+            Some(CoreAudioPcmLayout {
+                format: CoreAudioPcmFormat::F32Le,
+                non_interleaved: true,
+            })
         );
+
+        let mut non_lpcm = asbd(AUDIO_FORMAT_FLAG_IS_FLOAT, 32);
+        non_lpcm.format_id = u32::from_be_bytes(*b"aac ");
+        assert_eq!(core_audio_pcm_format(&non_lpcm), None);
 
         let mut bad = asbd(AUDIO_FORMAT_FLAG_IS_FLOAT, 32);
         bad.channels_per_frame = 0;
         assert_eq!(core_audio_pcm_format(&bad), None);
+
+        assert_eq!(
+            interleave_planar(&[vec![1.0, 2.0], vec![-1.0, -2.0]]),
+            vec![1.0, -1.0, 2.0, -2.0]
+        );
 
         let mut s16_bytes = Vec::new();
         s16_bytes.extend_from_slice(&16_384i16.to_le_bytes());

@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::Builder;
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use servo_media_audio::block::{Chunk, FRAMES_PER_BLOCK_USIZE};
@@ -25,24 +26,27 @@ const BUFFER_FRAMES: u32 = 2 * FRAMES_PER_BLOCK_USIZE as u32;
 const LOW_WATER_QUANTA: usize = 2;
 const HIGH_WATER_QUANTA: usize = 6;
 const RING_CAP_QUANTA: usize = 16;
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct CpalQueueState {
+    queue: VecDeque<f32>,
+    need_data_pending: bool,
+}
 
 struct CpalShared {
-    queue: Mutex<VecDeque<f32>>,
+    state: Mutex<CpalQueueState>,
     channels: AtomicUsize,
-    need_data_pending: AtomicBool,
 }
 
 impl CpalShared {
     fn new() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
+            state: Mutex::new(CpalQueueState {
+                queue: VecDeque::new(),
+                need_data_pending: false,
+            }),
             channels: AtomicUsize::new(0),
-            need_data_pending: AtomicBool::new(false),
         }
-    }
-
-    fn queued_samples(&self) -> usize {
-        lock_or_recover(&self.queue).len()
     }
 
     fn low_water(&self) -> usize {
@@ -138,16 +142,20 @@ fn run_stream_owner(
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let remaining = {
-                        let mut queue = lock_or_recover(&data_shared.queue);
+                    let low_water = data_shared.low_water();
+                    let should_request = {
+                        let mut state = lock_or_recover(&data_shared.state);
                         for sample in data.iter_mut() {
-                            *sample = queue.pop_front().unwrap_or(0.0);
+                            *sample = state.queue.pop_front().unwrap_or(0.0);
                         }
-                        queue.len()
+                        if state.queue.len() < low_water && !state.need_data_pending {
+                            state.need_data_pending = true;
+                            true
+                        } else {
+                            false
+                        }
                     };
-                    if remaining < data_shared.low_water()
-                        && !data_shared.need_data_pending.swap(true, Ordering::AcqRel)
-                    {
+                    if should_request {
                         let _ = need_data.send(AudioRenderThreadMsg::SinkNeedData);
                     }
                 },
@@ -195,7 +203,7 @@ impl CpalSinkState {
         self.control
             .send(make(reply_tx))
             .map_err(|_| AudioSinkError::StateChangeFailed)?;
-        match reply_rx.recv() {
+        match reply_rx.recv_timeout(CONTROL_TIMEOUT) {
             Ok(Ok(())) => Ok(()),
             _ => Err(AudioSinkError::StateChangeFailed),
         }
@@ -235,7 +243,7 @@ impl RustAudioSink {
 fn extract_interleaved(mut chunk: Chunk, dst_channels: usize) -> Vec<f32> {
     if chunk.is_empty() {
         chunk.blocks.push(Default::default());
-        chunk.blocks[0].repeat(dst_channels as u8);
+        chunk.blocks[0].repeat(dst_channels.min(u8::MAX as usize) as u8);
     }
     let src_channels = chunk.blocks[0].chan_count() as usize;
     let interleaved = chunk.blocks[0].interleave();
@@ -341,8 +349,16 @@ impl AudioSink for RustAudioSink {
         match &*lock_or_recover(&self.mode) {
             SinkMode::Uninitialized => false,
             SinkMode::Cpal(cpal_sink) => {
-                cpal_sink.shared.channels.load(Ordering::Acquire) > 0
-                    && cpal_sink.shared.queued_samples() >= cpal_sink.shared.high_water()
+                if cpal_sink.shared.channels.load(Ordering::Acquire) == 0 {
+                    return false;
+                }
+                let high_water = cpal_sink.shared.high_water();
+                let mut state = lock_or_recover(&cpal_sink.shared.state);
+                let enough = state.queue.len() >= high_water;
+                if enough {
+                    state.need_data_pending = false;
+                }
+                enough
             },
             SinkMode::StreamProxy(_) => false,
         }
@@ -358,16 +374,14 @@ impl AudioSink for RustAudioSink {
                 }
                 let samples = extract_interleaved(chunk, dst_channels);
                 let cap = RING_CAP_QUANTA * FRAMES_PER_BLOCK_USIZE * dst_channels;
-                let mut queue = lock_or_recover(&cpal_sink.shared.queue);
-                if queue.len() < cap {
-                    let room = cap - queue.len();
-                    queue.extend(samples.iter().copied().take(room));
+                let low_water = cpal_sink.shared.low_water();
+                let mut state = lock_or_recover(&cpal_sink.shared.state);
+                if state.queue.len() < cap {
+                    let room = ((cap - state.queue.len()) / dst_channels) * dst_channels;
+                    state.queue.extend(samples.iter().copied().take(room));
                 }
-                if queue.len() >= cpal_sink.shared.low_water() {
-                    cpal_sink
-                        .shared
-                        .need_data_pending
-                        .store(false, Ordering::Release);
+                if state.queue.len() >= low_water {
+                    state.need_data_pending = false;
                 }
                 Ok(())
             },
