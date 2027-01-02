@@ -3449,7 +3449,8 @@ impl RustEngine {
             if self.video.is_some() {
                 return true;
             }
-            if let Some(duration) = lock_or_recover(&self.shared.inner).duration {
+            let duration = lock_or_recover(&self.shared.inner).duration;
+            if let Some(duration) = duration {
                 let dur_us = i64::try_from(duration.as_micros()).unwrap_or(i64::MAX);
                 return self.position_us() >= dur_us;
             }
