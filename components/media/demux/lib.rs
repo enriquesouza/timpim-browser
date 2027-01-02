@@ -465,7 +465,11 @@ fn parse_moov_prefix(
 /// this demuxer does not support. `buffered` is how many bytes of the
 /// file the caller has handed us so far; it caps how many samples the
 /// tables may expand to (see [`sample_budget`]).
-fn build_parsed(context: mp4parse::MediaContext, buffered: usize) -> Result<Parsed> {
+fn build_parsed(
+    context: mp4parse::MediaContext,
+    buffered: usize,
+    moov_end: usize,
+) -> Result<Parsed> {
     if context.mvex.is_some() {
         return Err(DemuxError::Unsupported("fragmented MP4 (mvex present)"));
     }
@@ -478,11 +482,13 @@ fn build_parsed(context: mp4parse::MediaContext, buffered: usize) -> Result<Pars
     let mut budget = sample_budget(buffered);
     let mut infos = Vec::with_capacity(context.tracks.len());
     let mut samples = Vec::with_capacity(context.tracks.len());
+    let mut sync_lookups = Vec::with_capacity(context.tracks.len());
     let mut total_samples: usize = 0;
     for (index, track) in context.tracks.iter().enumerate() {
         let track_samples = build_samples(track, budget)?;
         budget = budget.saturating_sub(track_samples.len());
         total_samples += track_samples.len();
+        sync_lookups.push(build_sync_lookup(&track_samples, track.stss.is_some()));
         infos.push(build_track_info(index, track, track_samples.len()));
         samples.push(track_samples);
     }
@@ -493,18 +499,93 @@ fn build_parsed(context: mp4parse::MediaContext, buffered: usize) -> Result<Pars
     }
     let cursors = vec![0; infos.len()];
     Ok(Parsed {
-        context,
+        context: Some(context),
         infos,
         samples,
+        sync_lookups,
         cursors,
+        moov_end,
+    })
+}
+
+enum SyncLookup {
+    /// Every sample in the track is a sync sample (`stss` absent) and `cts`
+    /// is monotonically non-decreasing (`O(log N)` binary search, 0 extra RAM).
+    AllMonotonic,
+    /// Sorted 0-based indices of sync samples whose `cts` values are
+    /// monotonically non-decreasing (`O(log K)` binary search).
+    IndicesMonotonic(Vec<u32>),
+    /// Fallback for tracks whose sync samples have non-monotonic `cts`
+    /// (`ctts` reordering across sync samples): sorted `(cts, prefix_max_idx)`
+    /// preserving exact greatest-index `is_sync && cts <= target` semantics in
+    /// `O(log K)`.
+    ByCtsMaxIndex {
+        first_sync: u32,
+        cts_to_max_idx: Vec<(i64, u32)>,
+    },
+}
+
+fn build_sync_lookup(samples: &[SampleInfo], has_sync_box: bool) -> Option<SyncLookup> {
+    if samples.is_empty() {
+        return None;
+    }
+    if !has_sync_box {
+        if samples.windows(2).all(|w| w[0].cts <= w[1].cts) {
+            return Some(SyncLookup::AllMonotonic);
+        }
+        let mut pairs: Vec<(i64, u32)> = samples
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.cts, idx as u32))
+            .collect();
+        pairs.sort_unstable_by_key(|&(cts, idx)| (cts, idx));
+        let mut max_idx = 0u32;
+        for entry in &mut pairs {
+            max_idx = max_idx.max(entry.1);
+            entry.1 = max_idx;
+        }
+        return Some(SyncLookup::ByCtsMaxIndex {
+            first_sync: 0,
+            cts_to_max_idx: pairs,
+        });
+    }
+
+    let sync_indices: Vec<u32> = samples
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, s)| s.is_sync.then_some(idx as u32))
+        .collect();
+    let first_sync = *sync_indices.first()?;
+    if sync_indices
+        .windows(2)
+        .all(|w| samples[w[0] as usize].cts <= samples[w[1] as usize].cts)
+    {
+        return Some(SyncLookup::IndicesMonotonic(sync_indices));
+    }
+
+    let mut pairs: Vec<(i64, u32)> = sync_indices
+        .into_iter()
+        .map(|idx| (samples[idx as usize].cts, idx))
+        .collect();
+    pairs.sort_unstable_by_key(|&(cts, idx)| (cts, idx));
+    let mut max_idx = 0u32;
+    for entry in &mut pairs {
+        max_idx = max_idx.max(entry.1);
+        entry.1 = max_idx;
+    }
+    Some(SyncLookup::ByCtsMaxIndex {
+        first_sync,
+        cts_to_max_idx: pairs,
     })
 }
 
 struct Parsed {
-    context: mp4parse::MediaContext,
+    context: Option<mp4parse::MediaContext>,
     infos: Vec<TrackInfo>,
     samples: Vec<Vec<SampleInfo>>,
+    sync_lookups: Vec<Option<SyncLookup>>,
     cursors: Vec<usize>,
+    moov_end: usize,
 }
 
 /// An accumulating MP4 demuxer: push bytes as they arrive (the shape
@@ -531,10 +612,18 @@ impl Mp4Demuxer {
         Self::default()
     }
 
+    /// Construct an `Mp4Demuxer` taking ownership of an already-buffered byte
+    /// vector without copying (`try_parse` / `finish` parses in place).
+    pub fn from_buffer(buffer: Vec<u8>) -> Self {
+        Self {
+            buffer,
+            parsed: None,
+        }
+    }
+
     /// Demux a complete in-memory file in one shot.
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
-        let mut demuxer = Self::new();
-        demuxer.push(data);
+        let mut demuxer = Self::from_buffer(data.to_vec());
         demuxer.finish()?;
         Ok(demuxer)
     }
@@ -557,7 +646,80 @@ impl Mp4Demuxer {
         }
     }
 
+    /// Append bytes without triggering an eager `try_parse` pass (useful when
+    /// the caller immediately calls [`Self::try_parse`] or [`Self::finish`]).
+    pub fn append_bytes(&mut self, data: &[u8]) {
+        self.buffer.extend_from_slice(data);
+    }
+
+    /// Borrow the raw bytes buffered so far.
+    #[inline]
+    pub fn buffered_bytes(&self) -> &[u8] {
+        &self.buffer
+    }
+
+    /// Consume the demuxer and return its underlying raw byte buffer without
+    /// copying (e.g. for zero-copy handoff to an fMP4 or audio demuxer).
+    #[inline]
+    pub fn into_buffer(self) -> Vec<u8> {
+        self.buffer
+    }
+
+    /// Drop the retained `mp4parse::MediaContext` once codec setup has been
+    /// extracted, freeing duplicate raw `stbl` vectors while keeping expanded
+    /// [`TrackInfo`] and [`SampleInfo`] tables intact.
+    pub fn drop_context(&mut self) {
+        if let Some(parsed) = self.parsed.as_mut() {
+            parsed.context = None;
+        }
+    }
+
+    /// Release unused `Vec` doubling capacity on the raw byte buffer (e.g. at
+    /// end-of-stream).
+    pub fn shrink_buffer_to_fit(&mut self) {
+        self.buffer.shrink_to_fit();
+    }
+
+    /// Approximate heap bytes owned by this demuxer (raw buffer capacity plus
+    /// expanded sample & sync-index tables), for `MallocSizeOf` accounting.
+    pub fn heap_size_bytes(&self) -> usize {
+        let mut total = self.buffer.capacity();
+        if let Some(parsed) = self.parsed.as_ref() {
+            total = total.saturating_add(
+                parsed
+                    .infos
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<TrackInfo>()),
+            );
+            for track_samples in &parsed.samples {
+                total = total.saturating_add(
+                    track_samples
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<SampleInfo>()),
+                );
+            }
+            for lookup in &parsed.sync_lookups {
+                match lookup {
+                    Some(SyncLookup::IndicesMonotonic(v)) => {
+                        total = total
+                            .saturating_add(v.capacity().saturating_mul(std::mem::size_of::<u32>()))
+                    },
+                    Some(SyncLookup::ByCtsMaxIndex { cts_to_max_idx, .. }) => {
+                        total = total.saturating_add(
+                            cts_to_max_idx
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<(i64, u32)>()),
+                        )
+                    },
+                    Some(SyncLookup::AllMonotonic) | None => {},
+                }
+            }
+        }
+        total
+    }
+
     /// How many bytes have been pushed so far.
+    #[inline]
     pub fn buffered_len(&self) -> usize {
         self.buffer.len()
     }
@@ -568,6 +730,7 @@ impl Mp4Demuxer {
     /// [`tracks`]: Mp4Demuxer::tracks
     /// [`metadata`]: Mp4Demuxer::metadata
     /// [`context`]: Mp4Demuxer::context
+    #[inline]
     pub fn is_ready(&self) -> bool {
         self.parsed.is_some()
     }
@@ -584,18 +747,26 @@ impl Mp4Demuxer {
     ///   sample tables claiming more samples than the buffered bytes
     ///   allow (see [`sample_budget`]).
     pub fn try_parse(&mut self) -> Result<bool> {
-        if has_top_level_box(&self.buffer, b"moof") {
-            self.parsed = None;
-            return Err(DemuxError::Unsupported("fragmented MP4 (moof present)"));
-        }
-        if self.parsed.is_some() {
+        if let Some(parsed) = self.parsed.as_ref() {
+            if parsed.moov_end <= self.buffer.len()
+                && has_top_level_box(&self.buffer[parsed.moov_end..], b"moof")
+            {
+                self.parsed = None;
+                return Err(DemuxError::Unsupported("fragmented MP4 (moof present)"));
+            }
             return Ok(true);
         }
+        // `find_complete_moov` already walks every top-level box from offset 0
+        // and rejects `moof` before `moov`; only scan `moov_end..` if `moov`
+        // was found so incomplete chunks are walked once instead of twice.
         let Some((moov_start, moov_end)) = find_complete_moov(&self.buffer, false)? else {
             return Ok(false);
         };
+        if has_top_level_box(&self.buffer[moov_end..], b"moof") {
+            return Err(DemuxError::Unsupported("fragmented MP4 (moof present)"));
+        }
         let context = parse_moov_prefix(&self.buffer, moov_start, moov_end)?;
-        self.parsed = Some(build_parsed(context, self.buffer.len())?);
+        self.parsed = Some(build_parsed(context, self.buffer.len(), moov_end)?);
         Ok(true)
     }
 
@@ -607,23 +778,24 @@ impl Mp4Demuxer {
     ///
     /// [`try_parse`]: Mp4Demuxer::try_parse
     pub fn finish(&mut self) -> Result<()> {
-        // Fragmented files carry their samples in `moof` segments,
-        // not in the `stbl` tables this demuxer expands; sniff the
-        // top-level box sequence directly so `moof` is caught even
-        // when `mvex` is absent or arrived after `moov`.
-        if has_top_level_box(&self.buffer, b"moof") {
-            self.parsed = None;
-            return Err(DemuxError::Unsupported("fragmented MP4 (moof present)"));
-        }
         if self.try_parse()? {
+            self.buffer.shrink_to_fit();
             return Ok(());
         }
         // A final `moov` box with size 0 ("extends to end of file") can now
         // be bounded because the entire file is buffered.
         if let Some((moov_start, moov_end)) = find_complete_moov(&self.buffer, true)? {
+            if has_top_level_box(&self.buffer[moov_end..], b"moof") {
+                return Err(DemuxError::Unsupported("fragmented MP4 (moof present)"));
+            }
             let context = parse_moov_prefix(&self.buffer, moov_start, moov_end)?;
-            self.parsed = Some(build_parsed(context, self.buffer.len())?);
+            self.parsed = Some(build_parsed(context, self.buffer.len(), moov_end)?);
+            self.buffer.shrink_to_fit();
             return Ok(());
+        }
+        if has_top_level_box(&self.buffer, b"moof") {
+            self.parsed = None;
+            return Err(DemuxError::Unsupported("fragmented MP4 (moof present)"));
         }
         // The top-level walk did not find a complete `moov` (truncated
         // input, or a box layout the walker cannot follow). Feed the
@@ -632,16 +804,21 @@ impl Mp4Demuxer {
         let mut cursor = Cursor::new(self.buffer.as_slice());
         let context =
             mp4parse::read_mp4(&mut cursor).map_err(|e| DemuxError::Parse(format!("{e:?}")))?;
-        self.parsed = Some(build_parsed(context, self.buffer.len())?);
+        self.parsed = Some(build_parsed(context, self.buffer.len(), self.buffer.len())?);
+        self.buffer.shrink_to_fit();
         Ok(())
     }
 
     /// The raw `mp4parse` result, for consumers that need anything
-    /// beyond [`TrackInfo`]; available once [`is_ready`] is true.
+    /// beyond [`TrackInfo`]; available once [`is_ready`] is true (unless
+    /// explicitly released via [`drop_context`]).
     ///
     /// [`is_ready`]: Mp4Demuxer::is_ready
+    /// [`drop_context`]: Mp4Demuxer::drop_context
     pub fn context(&self) -> Option<&mp4parse::MediaContext> {
-        self.parsed.as_ref().map(|parsed| &parsed.context)
+        self.parsed
+            .as_ref()
+            .and_then(|parsed| parsed.context.as_ref())
     }
 
     pub fn tracks(&self) -> Result<&[TrackInfo]> {
@@ -816,13 +993,32 @@ impl Mp4Demuxer {
             .and_then(|units| units.checked_add(subsec_units))
             .and_then(|units| i64::try_from(units).ok())
             .unwrap_or(i64::MAX);
-        let first_sync = samples.iter().position(|s| s.is_sync);
-        let mut candidate = first_sync;
-        for (index, sample) in samples.iter().enumerate() {
-            if sample.is_sync && sample.cts <= target {
-                candidate = Some(index);
-            }
-        }
+        let candidate = match &parsed.sync_lookups[track] {
+            None => None,
+            Some(SyncLookup::AllMonotonic) => {
+                let pos = samples.partition_point(|s| s.cts <= target);
+                Some(if pos == 0 { 0 } else { pos - 1 })
+            },
+            Some(SyncLookup::IndicesMonotonic(indices)) => {
+                let pos = indices.partition_point(|&idx| samples[idx as usize].cts <= target);
+                Some(if pos == 0 {
+                    indices[0] as usize
+                } else {
+                    indices[pos - 1] as usize
+                })
+            },
+            Some(SyncLookup::ByCtsMaxIndex {
+                first_sync,
+                cts_to_max_idx,
+            }) => {
+                let pos = cts_to_max_idx.partition_point(|&(cts, _)| cts <= target);
+                Some(if pos == 0 {
+                    *first_sync as usize
+                } else {
+                    cts_to_max_idx[pos - 1].1 as usize
+                })
+            },
+        };
         Ok(candidate)
     }
 }

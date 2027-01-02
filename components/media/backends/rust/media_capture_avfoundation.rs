@@ -227,56 +227,119 @@ fn core_audio_pcm_format(asbd: &AudioStreamBasicDescription) -> Option<CoreAudio
 }
 
 /// Interleave per-channel `f32` planes into packed interleaved PCM samples.
+#[cfg(test)]
 fn interleave_planar(planes: &[Vec<f32>]) -> Vec<f32> {
+    let mut out = Vec::new();
+    interleave_planar_into(planes, &mut out);
+    out
+}
+
+/// Decode raw interleaved CoreAudio LPCM bytes into normalized `f32` samples,
+/// reusing `out`'s allocation.
+fn pcm_bytes_to_f32_into(format: CoreAudioPcmFormat, bytes: &[u8], out: &mut Vec<f32>) {
+    const INV_I16_SCALE: f32 = 1.0 / 32_768.0;
+    const INV_I32_SCALE: f64 = 1.0 / 2_147_483_648.0;
+
+    out.clear();
+    match format {
+        CoreAudioPcmFormat::F32Le => {
+            let count = bytes.len() / 4;
+            if count == 0 {
+                return;
+            }
+            if out.capacity() < count {
+                out.reserve(count - out.len());
+            }
+            #[cfg(target_endian = "little")]
+            if (bytes.as_ptr() as usize) % std::mem::align_of::<f32>() == 0 {
+                // SAFETY: `bytes` is 4-byte aligned and holds at least
+                // `count * 4` readable bytes; `f32` accepts any bit pattern.
+                let slice =
+                    unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const f32, count) };
+                out.extend_from_slice(slice);
+                return;
+            }
+            out.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+            );
+        },
+        CoreAudioPcmFormat::F32Be => {
+            out.reserve(bytes.len() / 4);
+            out.extend(
+                bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])),
+            );
+        },
+        CoreAudioPcmFormat::F64Le => {
+            out.reserve(bytes.len() / 8);
+            out.extend(bytes.chunks_exact(8).map(|c| {
+                f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32
+            }));
+        },
+        CoreAudioPcmFormat::F64Be => {
+            out.reserve(bytes.len() / 8);
+            out.extend(bytes.chunks_exact(8).map(|c| {
+                f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32
+            }));
+        },
+        CoreAudioPcmFormat::S16Le => {
+            out.reserve(bytes.len() / 2);
+            out.extend(
+                bytes
+                    .chunks_exact(2)
+                    .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) * INV_I16_SCALE),
+            );
+        },
+        CoreAudioPcmFormat::S16Be => {
+            out.reserve(bytes.len() / 2);
+            out.extend(
+                bytes
+                    .chunks_exact(2)
+                    .map(|c| f32::from(i16::from_be_bytes([c[0], c[1]])) * INV_I16_SCALE),
+            );
+        },
+        CoreAudioPcmFormat::S32Le => {
+            out.reserve(bytes.len() / 4);
+            out.extend(bytes.chunks_exact(4).map(|c| {
+                (f64::from(i32::from_le_bytes([c[0], c[1], c[2], c[3]])) * INV_I32_SCALE) as f32
+            }));
+        },
+        CoreAudioPcmFormat::S32Be => {
+            out.reserve(bytes.len() / 4);
+            out.extend(bytes.chunks_exact(4).map(|c| {
+                (f64::from(i32::from_be_bytes([c[0], c[1], c[2], c[3]])) * INV_I32_SCALE) as f32
+            }));
+        },
+    }
+}
+
+/// Decode raw interleaved CoreAudio LPCM bytes into normalized `f32` samples.
+#[cfg(test)]
+fn pcm_bytes_to_f32(format: CoreAudioPcmFormat, bytes: &[u8]) -> Vec<f32> {
+    let mut out = Vec::new();
+    pcm_bytes_to_f32_into(format, bytes, &mut out);
+    out
+}
+
+/// Interleave per-channel `f32` planes into `out`, reusing its allocation.
+fn interleave_planar_into(planes: &[Vec<f32>], out: &mut Vec<f32>) {
+    out.clear();
     let channels = planes.len();
     let frames = planes.iter().map(Vec::len).min().unwrap_or(0);
     if channels == 0 || frames == 0 {
-        return Vec::new();
+        return;
     }
-    let mut out = Vec::with_capacity(frames.saturating_mul(channels));
+    let needed = frames.saturating_mul(channels);
+    if out.capacity() < needed {
+        out.reserve(needed - out.len());
+    }
     for frame in 0..frames {
         for plane in planes {
             out.push(plane[frame]);
         }
-    }
-    out
-}
-
-/// Decode raw interleaved CoreAudio LPCM bytes into normalized `f32` samples.
-fn pcm_bytes_to_f32(format: CoreAudioPcmFormat, bytes: &[u8]) -> Vec<f32> {
-    match format {
-        CoreAudioPcmFormat::F32Le => bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-        CoreAudioPcmFormat::F32Be => bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-        CoreAudioPcmFormat::F64Le => bytes
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32)
-            .collect(),
-        CoreAudioPcmFormat::F64Be => bytes
-            .chunks_exact(8)
-            .map(|c| f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32)
-            .collect(),
-        CoreAudioPcmFormat::S16Le => bytes
-            .chunks_exact(2)
-            .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32_768.0)
-            .collect(),
-        CoreAudioPcmFormat::S16Be => bytes
-            .chunks_exact(2)
-            .map(|c| f32::from(i16::from_be_bytes([c[0], c[1]])) / 32_768.0)
-            .collect(),
-        CoreAudioPcmFormat::S32Le => bytes
-            .chunks_exact(4)
-            .map(|c| (i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 / 2_147_483_648.0) as f32)
-            .collect(),
-        CoreAudioPcmFormat::S32Be => bytes
-            .chunks_exact(4)
-            .map(|c| (i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64 / 2_147_483_648.0) as f32)
-            .collect(),
     }
 }
 
@@ -284,6 +347,8 @@ fn pcm_bytes_to_f32(format: CoreAudioPcmFormat, bytes: &[u8]) -> Vec<f32> {
 struct DelegateState {
     first_pts_nanos: Option<u64>,
     audio_format: Option<(usize, u32)>,
+    audio_scratch: Vec<f32>,
+    planar_scratch: Vec<Vec<f32>>,
 }
 
 enum CaptureTarget {
@@ -334,11 +399,32 @@ impl DelegateIvars {
                 return None;
             }
             let total_bytes = row_bytes.checked_mul(height)?;
-            let mut packed = Vec::with_capacity(total_bytes);
-            for row in 0..height {
-                let offset = row.checked_mul(bytes_per_row)?;
-                let src = unsafe { (base as *const u8).add(offset) };
-                packed.extend_from_slice(unsafe { std::slice::from_raw_parts(src, row_bytes) });
+            let mut packed = lock_or_recover(ring).take_reusable_buffer(total_bytes);
+            if packed.capacity() < total_bytes {
+                packed.reserve(total_bytes - packed.len());
+            }
+            let dst = packed.spare_capacity_mut().as_mut_ptr() as *mut u8;
+            if bytes_per_row == row_bytes {
+                // Unpadded CVPixelBuffer: copy the entire frame in one memcpy.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(base as *const u8, dst, total_bytes);
+                    packed.set_len(total_bytes);
+                }
+            } else {
+                for row in 0..height {
+                    let src_offset = row.checked_mul(bytes_per_row)?;
+                    let dst_offset = row * row_bytes;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (base as *const u8).add(src_offset),
+                            dst.add(dst_offset),
+                            row_bytes,
+                        );
+                    }
+                }
+                unsafe {
+                    packed.set_len(total_bytes);
+                }
             }
             Some((width_u32, height_u32, packed))
         })();
@@ -397,7 +483,14 @@ impl DelegateIvars {
         }
 
         let words = needed_size.div_ceil(std::mem::size_of::<u64>());
-        let mut storage = vec![0u64; words];
+        let mut stack_storage = [0u64; 64];
+        let mut heap_storage: Vec<u64>;
+        let storage: &mut [u64] = if words <= stack_storage.len() {
+            &mut stack_storage[..words]
+        } else {
+            heap_storage = vec![0u64; words];
+            heap_storage.as_mut_slice()
+        };
         let storage_bytes = words * std::mem::size_of::<u64>();
         let mut block_buffer: *mut c_void = std::ptr::null_mut();
         let status = unsafe {
@@ -412,7 +505,9 @@ impl DelegateIvars {
                 &mut block_buffer,
             )
         };
-        let raw_buffers: Option<Vec<Vec<u8>>> = if status == 0 {
+
+        let mut state = lock_or_recover(&self.state);
+        let decoded_channels: Option<usize> = if status == 0 {
             let list = unsafe { &*(storage.as_ptr() as *const AudioBufferList) };
             let num_buffers = list.number_buffers as usize;
             let header_bytes = std::mem::offset_of!(AudioBufferList, buffers);
@@ -422,22 +517,39 @@ impl DelegateIvars {
             if num_buffers > 0 && required_bytes.is_some_and(|req| req <= storage_bytes) {
                 let buffers =
                     unsafe { std::slice::from_raw_parts(list.buffers.as_ptr(), num_buffers) };
-                let mut out = Vec::with_capacity(num_buffers);
-                let mut ok = true;
-                for buf in buffers {
-                    if buf.data.is_null() {
-                        ok = false;
-                        break;
+                if buffers.iter().all(|buf| !buf.data.is_null()) {
+                    let DelegateState {
+                        audio_scratch,
+                        planar_scratch,
+                        ..
+                    } = &mut *state;
+                    if layout.non_interleaved {
+                        planar_scratch.resize_with(num_buffers, Vec::new);
+                        for (plane, buf) in planar_scratch.iter_mut().zip(buffers.iter()) {
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    buf.data as *const u8,
+                                    buf.data_byte_size as usize,
+                                )
+                            };
+                            pcm_bytes_to_f32_into(layout.format, bytes, plane);
+                        }
+                        interleave_planar_into(&planar_scratch[..num_buffers], audio_scratch);
+                        Some(num_buffers.max(1))
+                    } else {
+                        let first = &buffers[0];
+                        let bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                first.data as *const u8,
+                                first.data_byte_size as usize,
+                            )
+                        };
+                        pcm_bytes_to_f32_into(layout.format, bytes, audio_scratch);
+                        Some((asbd.channels_per_frame as usize).max(1))
                     }
-                    out.push(unsafe {
-                        std::slice::from_raw_parts(
-                            buf.data as *const u8,
-                            buf.data_byte_size as usize,
-                        )
-                        .to_vec()
-                    });
+                } else {
+                    None
                 }
-                ok.then_some(out)
             } else {
                 None
             }
@@ -447,43 +559,24 @@ impl DelegateIvars {
         if !block_buffer.is_null() {
             unsafe { CFRelease(block_buffer) };
         }
-        let Some(raw_buffers) = raw_buffers else {
+        let Some(channels) = decoded_channels else {
             return;
         };
-        let (samples, channels) = if layout.non_interleaved {
-            let planes: Vec<Vec<f32>> = raw_buffers
-                .iter()
-                .map(|bytes| pcm_bytes_to_f32(layout.format, bytes))
-                .collect();
-            let ch = planes.len().max(1);
-            (interleave_planar(&planes), ch)
-        } else {
-            let Some(first) = raw_buffers.first() else {
-                return;
-            };
-            (
-                pcm_bytes_to_f32(layout.format, first),
-                (asbd.channels_per_frame as usize).max(1),
-            )
-        };
-        if samples.is_empty() {
+        if state.audio_scratch.is_empty() {
             return;
         }
         let sr_key = asbd.sample_rate.round().max(1.0) as u32;
-        let needs_config = {
-            let mut state = lock_or_recover(&self.state);
-            if state.audio_format != Some((channels, sr_key)) {
-                state.audio_format = Some((channels, sr_key));
-                true
-            } else {
-                false
-            }
+        let needs_config = if state.audio_format != Some((channels, sr_key)) {
+            state.audio_format = Some((channels, sr_key));
+            true
+        } else {
+            false
         };
         let mut guard = lock_or_recover(ring);
         if needs_config {
             guard.configure(channels, asbd.sample_rate as f32);
         }
-        guard.push_interleaved(&samples);
+        guard.push_interleaved(&state.audio_scratch);
     }
 }
 

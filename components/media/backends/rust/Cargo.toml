@@ -20,6 +20,7 @@ log = { workspace = true }
 malloc_size_of = { workspace = true }
 mp4parse = { workspace = true }
 rav1d = { workspace = true }
+rustc-hash = { workspace = true }
 servo-base = { workspace = true }
 servo-media = { workspace = true }
 servo-media-audio = { workspace = true }
@@ -31,6 +32,9 @@ servo-media-webrtc = { workspace = true }
 speexdsp-resampler = { workspace = true }
 symphonia = { workspace = true }
 webrtc = { workspace = true, features = ["str0m"] }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rav1d = { workspace = true, features = ["asm", "asm_arm64_dotprod", "asm_arm64_i8mm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { workspace = true }

@@ -29,10 +29,10 @@
 //! non-AV1 video on platforms without VideoToolbox) report an explicit, honest
 //! [`PlayerEvent::Error`] without panicking or falling back to GStreamer.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::generic_channel::GenericCallback;
 use servo_media::MediaInstanceError;
 use servo_media_demux::fmp4::{
@@ -56,9 +57,11 @@ use servo_media_player::{
     MAX_MEDIA_SOURCE_STREAMS, PlaybackState, Player, PlayerError, PlayerEvent, StreamType,
 };
 use servo_media_streams::MediaStreamType;
-use servo_media_streams::registry::{MediaStreamId, get_stream};
+use servo_media_streams::registry::{MediaStreamId, associate_stream_context, get_stream};
 use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
-use symphonia::core::audio::{Channels, Position};
+use symphonia::core::audio::conv::IntoSample;
+use symphonia::core::audio::sample::Sample as SymphoniaSample;
+use symphonia::core::audio::{Audio, AudioBuffer, Channels, GenericAudioBufferRef, Position};
 use symphonia::core::codecs::audio::well_known::{
     CODEC_ID_AAC, CODEC_ID_ALAC, CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_OPUS, CODEC_ID_VORBIS,
 };
@@ -69,7 +72,7 @@ use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::packet::Packet;
+use symphonia::core::packet::{Packet, PacketRef};
 use symphonia::core::units::{Duration as SymphoniaDuration, Time, TimeBase, Timestamp};
 
 use crate::audio_decoder::{
@@ -79,15 +82,26 @@ use crate::audio_decoder::{
 use crate::av1_decoder::Av1SoftwareDecoder;
 use crate::lock_or_recover;
 use crate::rust_mse::{
-    CodedFrame, DEFAULT_CONTINUOUS_GAP_TOLERANCE_US, MseContainerFormat, MseReadyState,
-    RustMseEngine, TrackBuffer, sniff_container_format, sniff_container_from_mime,
+    CodedFrame, DEFAULT_CONTINUOUS_GAP_TOLERANCE_US, DISCONTINUITY_THRESHOLD_US,
+    MseContainerFormat, MseReadyState, RustMseEngine, TrackBuffer, sniff_container_format,
+    sniff_container_from_mime,
 };
 use crate::streams::{AudioRingBuffer, RustMediaStream, VideoFrameRing};
 use crate::video_toolbox::{DecodedFrame, HardwareVideoDecoder, VideoCodecConfig};
 
-/// Maximum progressive media payload buffered in RAM while probing a
+/// Maximum progressive media payload buffered in RAM while probing or playing a
 /// `StreamType::Seekable` source (64 MiB).
 const MAX_PROGRESSIVE_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard cap on un-sniffed bytes buffered inside `MseStreamDemuxer::Pending`
+/// when an MSE `SourceBuffer` has an unknown MIME and unknown magic (64 KiB).
+const MAX_MSE_PENDING_SNIFF_BYTES: usize = 64 * 1024;
+/// Maximum video frames decoded per playing worker tick so heavy software 4K
+/// frames cannot starve audio refills or presentation deadlines.
+const MAX_VIDEO_DECODES_PER_TICK: usize = 2;
+/// Number of consecutive audio packets coalesced into a single MSE
+/// `CodedFrameGroup` (~500 ms at 48 kHz AAC/Vorbis), cutting audio GOP metadata
+/// count by ~24× while keeping fast MDCT preroll on seek.
+const MSE_AUDIO_GROUP_COALESCE_FRAMES: usize = 24;
 /// Soft cap on queued `push_data` chunks awaiting the worker thread before
 /// returning [`PlayerError::EnoughData`] backpressure (16 MiB).
 const MAX_PENDING_DATA_BYTES: usize = 16 * 1024 * 1024;
@@ -113,8 +127,6 @@ const VIDEO_LOOKAHEAD_US: i64 = 1_500_000;
 const LATE_FRAME_TOLERANCE_US: i64 = 100_000;
 /// Period of [`PlayerEvent::PositionChanged`] while playing (~4 Hz).
 const POSITION_EVENT_INTERVAL: Duration = Duration::from_millis(250);
-/// Worker idle wait while paused, finished, or waiting for data.
-const WORKER_WAIT: Duration = Duration::from_millis(20);
 /// Shorter worker wait while playing when waiting on presentation timing.
 const WORKER_SHORT_WAIT: Duration = Duration::from_millis(5);
 /// Timeout when opening or controlling the `cpal` audio device.
@@ -158,6 +170,7 @@ fn audio_params_support_rate(
     in_rate == out_rate || validate_resample_params(channels, in_rate, out_rate).is_ok()
 }
 
+#[inline]
 fn cts_to_us(cts: i64, timescale: u64) -> i64 {
     if timescale == 0 {
         return 0;
@@ -166,6 +179,7 @@ fn cts_to_us(cts: i64, timescale: u64) -> i64 {
     value.clamp(0, i128::from(i64::MAX)) as i64
 }
 
+#[inline]
 fn units_to_us(units: u64, timescale: u64) -> i64 {
     if timescale == 0 {
         return 0;
@@ -174,6 +188,7 @@ fn units_to_us(units: u64, timescale: u64) -> i64 {
     value.min(i64::MAX as u128) as i64
 }
 
+#[inline]
 fn media_time_offset_us(media_time: Option<u64>, timescale: u64) -> i64 {
     match media_time {
         Some(units) if timescale > 0 => {
@@ -184,10 +199,12 @@ fn media_time_offset_us(media_time: Option<u64>, timescale: u64) -> i64 {
     }
 }
 
+#[inline]
 fn edit_time_us(raw_us: i64, media_time_us: i64) -> i64 {
     raw_us.saturating_sub(media_time_us)
 }
 
+#[inline]
 fn demux_seek_time(target: Duration, media_time_us: i64) -> Duration {
     target.saturating_add(Duration::from_micros(media_time_us.max(0) as u64))
 }
@@ -414,8 +431,10 @@ impl RustVideoDecoder {
                 sw.reset();
                 Ok(())
             },
-            Self::Hardware(_) => {
-                *self = Self::new(config)?;
+            Self::Hardware(hw) => {
+                if hw.reset().is_err() {
+                    *self = Self::new(config)?;
+                }
                 Ok(())
             },
         }
@@ -811,10 +830,62 @@ impl MallocSizeOf for RawFrameBuffer {
     }
 }
 
-fn push_audio_planes(
+#[inline]
+fn sanitize_audio_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
+fn copy_typed_audio_planes<S: SymphoniaSample + IntoSample<f32>>(
+    buf: &AudioBuffer<S>,
+    planes: &mut Vec<Vec<f32>>,
+) {
+    let ch = buf.spec().channels().count();
+    let frames = buf.frames();
+    planes.resize_with(ch, Vec::new);
+    for (idx, dst) in planes.iter_mut().enumerate() {
+        dst.clear();
+        if let Some(src) = buf.plane(idx) {
+            if dst.capacity() < frames {
+                dst.reserve(frames - dst.len());
+            }
+            dst.extend(src.iter().map(|s| (*s).into_sample()));
+        }
+    }
+}
+
+fn copy_decoded_to_planar(decoded: GenericAudioBufferRef<'_>, planes: &mut Vec<Vec<f32>>) {
+    match decoded {
+        GenericAudioBufferRef::F32(buf) => {
+            let ch = buf.spec().channels().count();
+            let frames = buf.frames();
+            planes.resize_with(ch, Vec::new);
+            for (idx, dst) in planes.iter_mut().enumerate() {
+                dst.clear();
+                if let Some(src) = buf.plane(idx) {
+                    if dst.capacity() < frames {
+                        dst.reserve(frames - dst.len());
+                    }
+                    dst.extend_from_slice(src);
+                }
+            }
+        },
+        GenericAudioBufferRef::U8(buf) => copy_typed_audio_planes(buf, planes),
+        GenericAudioBufferRef::U16(buf) => copy_typed_audio_planes(buf, planes),
+        GenericAudioBufferRef::U24(buf) => copy_typed_audio_planes(buf, planes),
+        GenericAudioBufferRef::U32(buf) => copy_typed_audio_planes(buf, planes),
+        GenericAudioBufferRef::S8(buf) => copy_typed_audio_planes(buf, planes),
+        GenericAudioBufferRef::S16(buf) => copy_typed_audio_planes(buf, planes),
+        GenericAudioBufferRef::S24(buf) => copy_typed_audio_planes(buf, planes),
+        GenericAudioBufferRef::S32(buf) => copy_typed_audio_planes(buf, planes),
+        GenericAudioBufferRef::F64(buf) => copy_typed_audio_planes(buf, planes),
+    }
+}
+
+fn push_audio_planes_with_scratch(
     out: Option<&AudioOutput>,
     audio_renderer: Option<&Arc<Mutex<dyn AudioRenderer>>>,
     planes: &[Vec<f32>],
+    interleaved: &mut Vec<f32>,
 ) {
     let src_channels = planes.len();
     let frames = planes.iter().map(Vec::len).max().unwrap_or(0);
@@ -824,10 +895,7 @@ fn push_audio_planes(
     if let Some(renderer) = audio_renderer {
         let mut guard = lock_or_recover(renderer);
         for (channel_idx, plane) in planes.iter().enumerate() {
-            let clean: Vec<f32> = plane
-                .iter()
-                .map(|&s| if s.is_finite() { s } else { 0.0 })
-                .collect();
+            let clean: Vec<f32> = plane.iter().map(|&s| sanitize_audio_sample(s)).collect();
             guard.render(Box::new(clean), channel_idx as u32);
         }
         return;
@@ -836,20 +904,70 @@ fn push_audio_planes(
         return;
     };
     let dst_channels = out.channels.max(1);
-    let mut interleaved = Vec::with_capacity(frames.saturating_mul(dst_channels));
-    for frame in 0..frames {
-        for channel in 0..dst_channels {
-            let value = if src_channels == 1 {
-                planes[0].get(frame).copied().unwrap_or(0.0)
-            } else if channel < src_channels {
-                planes[channel].get(frame).copied().unwrap_or(0.0)
-            } else {
-                0.0
-            };
-            interleaved.push(if value.is_finite() { value } else { 0.0 });
+    let total = frames.saturating_mul(dst_channels);
+    interleaved.clear();
+    if interleaved.capacity() < total {
+        interleaved.reserve(total - interleaved.len());
+    }
+
+    if src_channels == 1 {
+        let mono = &planes[0];
+        if dst_channels == 1 {
+            interleaved.extend(mono.iter().map(|&s| sanitize_audio_sample(s)));
+        } else if dst_channels == 2 {
+            for &s in mono {
+                let clean = sanitize_audio_sample(s);
+                interleaved.push(clean);
+                interleaved.push(clean);
+            }
+        } else {
+            for &s in mono {
+                let clean = sanitize_audio_sample(s);
+                for _ in 0..dst_channels {
+                    interleaved.push(clean);
+                }
+            }
+        }
+    } else if src_channels == 2 && dst_channels == 2 {
+        let left = &planes[0];
+        let right = &planes[1];
+        let min_len = left.len().min(right.len());
+        for (&l, &r) in left[..min_len].iter().zip(right[..min_len].iter()) {
+            interleaved.push(sanitize_audio_sample(l));
+            interleaved.push(sanitize_audio_sample(r));
+        }
+        for frame in min_len..frames {
+            let l = left.get(frame).copied().map_or(0.0, sanitize_audio_sample);
+            let r = right.get(frame).copied().map_or(0.0, sanitize_audio_sample);
+            interleaved.push(l);
+            interleaved.push(r);
+        }
+    } else {
+        let common_ch = src_channels.min(dst_channels);
+        let min_len = planes[..common_ch].iter().map(Vec::len).min().unwrap_or(0);
+        for frame in 0..min_len {
+            for plane in &planes[..common_ch] {
+                interleaved.push(sanitize_audio_sample(plane[frame]));
+            }
+            for _ in common_ch..dst_channels {
+                interleaved.push(0.0);
+            }
+        }
+        for frame in min_len..frames {
+            for channel in 0..dst_channels {
+                let value = if channel < src_channels {
+                    planes[channel]
+                        .get(frame)
+                        .copied()
+                        .map_or(0.0, sanitize_audio_sample)
+                } else {
+                    0.0
+                };
+                interleaved.push(value);
+            }
         }
     }
-    out.push(&interleaved);
+    out.push(interleaved);
 }
 
 struct AudioOutputShared {
@@ -870,6 +988,7 @@ struct AudioOutput {
     channels: usize,
     sample_rate: u32,
     control: Sender<AudioControl>,
+    done_rx: Mutex<mpsc::Receiver<()>>,
     thread: Option<JoinHandle<()>>,
     playing: bool,
     wedged: bool,
@@ -916,7 +1035,16 @@ fn run_audio_thread(
     shared: Arc<AudioOutputShared>,
     init_tx: mpsc::Sender<Result<(u32, usize), String>>,
     control_rx: mpsc::Receiver<AudioControl>,
+    done_tx: mpsc::SyncSender<()>,
 ) {
+    struct DoneGuard(mpsc::SyncSender<()>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(());
+        }
+    }
+    let _done_guard = DoneGuard(done_tx);
+
     let built = (|| -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
         let device = host
@@ -936,24 +1064,35 @@ fn run_audio_thread(
                     let volume =
                         f32::from_bits(callback_shared.volume_bits.load(Ordering::Relaxed));
                     let muted = callback_shared.muted.load(Ordering::Relaxed);
-                    let mut queue = lock_or_recover(&callback_shared.queue);
-                    let mut played_frames = 0u64;
-                    for frame in data.chunks_mut(channels) {
-                        let mut had_data = false;
-                        for sample in frame.iter_mut() {
-                            if let Some(value) = queue.pop_front() {
-                                *sample = if muted { 0.0 } else { value * volume };
-                                had_data = true;
-                            } else {
-                                *sample = 0.0;
+                    let scale = if muted { 0.0 } else { volume };
+                    let played_samples = {
+                        let mut queue = lock_or_recover(&callback_shared.queue);
+                        let (front, back) = queue.as_slices();
+                        let from_front = front.len().min(data.len());
+                        for (dst, &src) in data[..from_front].iter_mut().zip(&front[..from_front]) {
+                            *dst = src * scale;
+                        }
+                        let rem = data.len() - from_front;
+                        let from_back = back.len().min(rem);
+                        if from_back > 0 {
+                            for (dst, &src) in data[from_front..from_front + from_back]
+                                .iter_mut()
+                                .zip(&back[..from_back])
+                            {
+                                *dst = src * scale;
                             }
                         }
-                        if had_data {
-                            played_frames += 1;
+                        let copied = from_front + from_back;
+                        if copied > 0 {
+                            queue.drain(..copied);
                         }
-                    }
-                    drop(queue);
-                    if played_frames > 0 {
+                        if copied < data.len() {
+                            data[copied..].fill(0.0);
+                        }
+                        copied
+                    };
+                    if played_samples > 0 {
+                        let played_frames = played_samples.div_ceil(channels) as u64;
                         callback_shared
                             .frames_played
                             .fetch_add(played_frames, Ordering::Relaxed);
@@ -996,10 +1135,13 @@ impl AudioOutput {
         });
         let (control_tx, control_rx) = mpsc::channel();
         let (init_tx, init_rx) = mpsc::channel::<Result<(u32, usize), String>>();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
         let thread_shared = shared.clone();
         let handle = thread::Builder::new()
             .name("RustPlayerAudio".to_owned())
-            .spawn(move || run_audio_thread(preferred_rate, thread_shared, init_tx, control_rx))
+            .spawn(move || {
+                run_audio_thread(preferred_rate, thread_shared, init_tx, control_rx, done_tx)
+            })
             .map_err(|err| format!("cpal thread spawn failed: {err}"))?;
         let (sample_rate, channels) = match init_rx.recv_timeout(AUDIO_INIT_TIMEOUT) {
             Ok(Ok(values)) => values,
@@ -1013,6 +1155,7 @@ impl AudioOutput {
                 return Err("cpal audio thread exited during init".to_owned());
             },
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = control_tx.send(AudioControl::Shutdown);
                 drop(handle);
                 return Err("cpal audio output initialization timed out".to_owned());
             },
@@ -1022,6 +1165,7 @@ impl AudioOutput {
             channels,
             sample_rate,
             control: control_tx,
+            done_rx: Mutex::new(done_rx),
             thread: Some(handle),
             playing: false,
             wedged: false,
@@ -1044,18 +1188,30 @@ impl AudioOutput {
         lock_or_recover(&self.shared.queue).len() / self.channels.max(1)
     }
 
+    fn heap_size_bytes(&self) -> usize {
+        lock_or_recover(&self.shared.queue)
+            .capacity()
+            .saturating_mul(std::mem::size_of::<f32>())
+    }
+
     fn push(&self, samples: &[f32]) {
         let cap = (self.channels.max(1) as f64 * self.sample_rate as f64 * AUDIO_QUEUE_CAP_SECONDS)
             as usize;
         let mut queue = lock_or_recover(&self.shared.queue);
         if queue.len() < cap {
             let room = cap - queue.len();
-            queue.extend(samples.iter().copied().take(room));
+            queue.extend(samples[..samples.len().min(room)].iter().copied());
         }
     }
 
     fn clear(&self) {
-        lock_or_recover(&self.shared.queue).clear();
+        {
+            let mut queue = lock_or_recover(&self.shared.queue);
+            queue.clear();
+            if queue.capacity() > 16_384 {
+                queue.shrink_to(4096);
+            }
+        }
         self.reset_frames_played();
     }
 
@@ -1126,7 +1282,18 @@ impl Drop for AudioOutput {
     fn drop(&mut self) {
         let _ = self.control.send(AudioControl::Shutdown);
         if let Some(handle) = self.thread.take() {
-            if !self.wedged {
+            let exited = if self.wedged {
+                !matches!(
+                    lock_or_recover(&self.done_rx).recv_timeout(Duration::from_millis(200)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                )
+            } else {
+                !matches!(
+                    lock_or_recover(&self.done_rx).recv_timeout(AUDIO_INIT_TIMEOUT),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                )
+            };
+            if exited {
                 let _ = handle.join();
             }
         }
@@ -1140,6 +1307,7 @@ impl Drop for AudioOutput {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TrackCursor {
     active_group_id: Option<u64>,
+    active_group_idx: usize,
     active_frame_idx: usize,
     last_dts_us: Option<i64>,
     min_start_pts: i64,
@@ -1148,6 +1316,7 @@ pub(crate) struct TrackCursor {
 impl TrackCursor {
     pub(crate) fn seek_to(&mut self, target_us: i64) {
         self.active_group_id = None;
+        self.active_group_idx = 0;
         self.active_frame_idx = 0;
         self.last_dts_us = None;
         self.min_start_pts = target_us.max(0);
@@ -1159,7 +1328,16 @@ impl TrackCursor {
             return None;
         }
         if let Some(gid) = self.active_group_id {
-            if let Some(idx) = groups.iter().position(|g| g.id() == gid) {
+            let found_idx = if groups
+                .get(self.active_group_idx)
+                .is_some_and(|g| g.id() == gid)
+            {
+                Some(self.active_group_idx)
+            } else {
+                groups.iter().position(|g| g.id() == gid)
+            };
+            if let Some(idx) = found_idx {
+                self.active_group_idx = idx;
                 let group = &groups[idx];
                 if self.active_frame_idx < group.frames().len() {
                     let frame = group.frames()[self.active_frame_idx].clone();
@@ -1176,6 +1354,7 @@ impl TrackCursor {
                     if continuous {
                         let frame = next_group.frames()[0].clone();
                         self.active_group_id = Some(next_group.id());
+                        self.active_group_idx = idx + 1;
                         self.active_frame_idx = 1;
                         self.last_dts_us = Some(frame.dts_us);
                         return Some(frame);
@@ -1186,25 +1365,38 @@ impl TrackCursor {
             // Active group was replaced (ABR switch) or evicted; resume only
             // from a surviving keyframe strictly after our last DTS so tail
             // eviction never rewinds back to t=0.
-            let resume_group = match self.last_dts_us {
-                Some(dts) => groups.iter().find(|g| g.start_dts_us() > dts),
-                None => track.group_containing(self.min_start_pts),
-            };
-            let group = resume_group?;
+            let resume_idx = match self.last_dts_us {
+                Some(dts) => groups.iter().position(|g| g.start_dts_us() > dts),
+                None => track
+                    .group_containing(self.min_start_pts)
+                    .and_then(|target| groups.iter().position(|g| g.id() == target.id())),
+            }?;
+            let group = &groups[resume_idx];
             let frame = group.frames()[0].clone();
             self.active_group_id = Some(group.id());
+            self.active_group_idx = resume_idx;
             self.active_frame_idx = 1;
             self.last_dts_us = Some(frame.dts_us);
             return Some(frame);
         }
 
-        let group = track.group_containing(self.min_start_pts).or_else(|| {
-            groups
+        let start_idx = if let Some(containing) = track.group_containing(self.min_start_pts) {
+            let hint = groups.partition_point(|g| g.start_pts_us() < containing.start_pts_us());
+            groups[hint..]
                 .iter()
-                .find(|g| g.start_pts_us() >= self.min_start_pts)
-        })?;
+                .position(|g| g.id() == containing.id())
+                .map(|off| hint + off)?
+        } else {
+            let idx = groups.partition_point(|g| g.start_pts_us() < self.min_start_pts);
+            if idx >= groups.len() {
+                return None;
+            }
+            idx
+        };
+        let group = &groups[start_idx];
         let frame = group.frames()[0].clone();
         self.active_group_id = Some(group.id());
+        self.active_group_idx = start_idx;
         self.active_frame_idx = 1;
         self.last_dts_us = Some(frame.dts_us);
         Some(frame)
@@ -1271,7 +1463,7 @@ fn demux_sample_to_coded_frame(sample: DemuxSample, force_keyframe: bool) -> Cod
         dts_us: sample.dts_us,
         duration_us,
         is_keyframe: force_keyframe || sample.is_keyframe,
-        data: sample.data,
+        data: sample.data.into(),
     }
 }
 
@@ -1501,8 +1693,8 @@ struct SharedInner {
     backpressured_data: bool,
     pending_mse_cmds: VecDeque<MseCmd>,
     pending_mse_bytes: usize,
-    backpressured_mse_streams: HashSet<u64>,
-    mse_stream_ids: HashSet<u64>,
+    backpressured_mse_streams: FxHashSet<u64>,
+    mse_stream_ids: FxHashSet<u64>,
     audio_enabled: bool,
     video_enabled: bool,
     live_audio_ring: Option<Arc<Mutex<AudioRingBuffer>>>,
@@ -1517,6 +1709,7 @@ struct SharedInner {
 struct Shared {
     inner: Mutex<SharedInner>,
     cond: Condvar,
+    live_worker_bytes: AtomicUsize,
 }
 
 impl Shared {
@@ -1538,8 +1731,8 @@ impl Shared {
                 backpressured_data: false,
                 pending_mse_cmds: VecDeque::new(),
                 pending_mse_bytes: 0,
-                backpressured_mse_streams: HashSet::new(),
-                mse_stream_ids: HashSet::new(),
+                backpressured_mse_streams: FxHashSet::default(),
+                mse_stream_ids: FxHashSet::default(),
                 audio_enabled: true,
                 video_enabled: true,
                 live_audio_ring: None,
@@ -1551,15 +1744,82 @@ impl Shared {
                 stopped: false,
             }),
             cond: Condvar::new(),
+            live_worker_bytes: AtomicUsize::new(0),
         }
     }
 
     fn wait_timeout(&self, timeout: Duration) {
         let guard = lock_or_recover(&self.inner);
+        if guard.stopped
+            || !guard.pending_data.is_empty()
+            || !guard.pending_mse_cmds.is_empty()
+            || guard.seek_request.is_some()
+        {
+            return;
+        }
         let (_guard, _) = self
             .cond
             .wait_timeout(guard, timeout)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+
+    /// Block indefinitely on `self.cond` while idle (paused with no preroll, or
+    /// finished at EOS) until state/data/seek/stop changes, burning 0% CPU.
+    fn wait_while_idle(
+        &self,
+        expected_paused: bool,
+        expected_eos: bool,
+        expected_rate: f64,
+        expected_audio_enabled: bool,
+        expected_video_enabled: bool,
+    ) {
+        let mut guard = lock_or_recover(&self.inner);
+        while !guard.stopped
+            && guard.paused == expected_paused
+            && guard.eos == expected_eos
+            && (guard.playback_rate - expected_rate).abs() <= 1e-9
+            && guard.audio_enabled == expected_audio_enabled
+            && guard.video_enabled == expected_video_enabled
+            && guard.pending_data.is_empty()
+            && guard.pending_mse_cmds.is_empty()
+            && guard.seek_request.is_none()
+        {
+            guard = self
+                .cond
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn pending_heap_bytes(&self) -> usize {
+        let c = lock_or_recover(&self.inner);
+        let mse_cmd_bytes: usize = c
+            .pending_mse_cmds
+            .iter()
+            .map(|cmd| match cmd {
+                MseCmd::AddStream { mime, .. } => mime.capacity(),
+                MseCmd::PushData { data, .. } => data.capacity(),
+                MseCmd::RemoveStream { .. } | MseCmd::EndOfStream => 0,
+            })
+            .sum();
+        let data_bytes: usize = c.pending_data.iter().map(Vec::capacity).sum();
+        data_bytes
+            .saturating_add(mse_cmd_bytes)
+            .saturating_add(
+                c.pending_data
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Vec<u8>>()),
+            )
+            .saturating_add(
+                c.pending_mse_cmds
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<MseCmd>()),
+            )
+            .saturating_add(
+                c.buffered_ranges
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Range<f64>>()),
+            )
     }
 }
 
@@ -1595,6 +1855,9 @@ struct AudioState {
     resampler: Option<AudioResampler>,
     drop_before_us: i64,
     decoded_end_us: i64,
+    decode_planes: Vec<Vec<f32>>,
+    resample_planes: Vec<Vec<f32>>,
+    interleaved_scratch: Vec<f32>,
 }
 
 enum DemuxBackend {
@@ -1602,6 +1865,7 @@ enum DemuxBackend {
         demuxer: Mp4Demuxer,
         video_track: Option<ProgressiveTrack>,
         audio_track: Option<ProgressiveTrack>,
+        cap_exceeded: bool,
     },
     Webm {
         demuxer: WebmDemuxer,
@@ -1624,9 +1888,10 @@ enum DemuxBackend {
         format: Box<dyn FormatReader>,
         track_id: u32,
         time_base: Option<TimeBase>,
+        source_bytes: usize,
     },
     Mse {
-        streams: HashMap<u64, MseDemuxStream>,
+        streams: FxHashMap<u64, MseDemuxStream>,
         mse: RustMseEngine,
         video_cursor: TrackCursor,
         audio_cursor: TrackCursor,
@@ -1640,9 +1905,14 @@ enum DemuxBackend {
     },
 }
 
+enum VideoSamplePayload {
+    Scratch,
+    Shared(Arc<[u8]>),
+}
+
 enum PullVideoSample {
     Sample {
-        data: Vec<u8>,
+        payload: VideoSamplePayload,
         raw_pts_us: i64,
         dts_us: i64,
         is_keyframe: bool,
@@ -1651,9 +1921,15 @@ enum PullVideoSample {
     End,
 }
 
+enum AudioPacketPayload {
+    Scratch,
+    Shared(Arc<[u8]>),
+    Owned(Packet),
+}
+
 enum PullAudioSample {
     Sample {
-        packet: Packet,
+        payload: AudioPacketPayload,
         pts_us: i64,
         dur_us: i64,
     },
@@ -1694,6 +1970,16 @@ struct RustEngine {
     eos_emitted: bool,
     audio_enabled: bool,
     video_enabled: bool,
+    buffered_dirty: bool,
+    last_eos_seen: bool,
+    pending_data_scratch: VecDeque<Vec<u8>>,
+    pending_mse_scratch: VecDeque<MseCmd>,
+    video_sample_scratch: Vec<u8>,
+    audio_sample_scratch: Vec<u8>,
+    live_samples_scratch: Vec<f32>,
+    live_planes_scratch: Vec<Vec<f32>>,
+    live_resample_scratch: Vec<Vec<f32>>,
+    live_interleaved_scratch: Vec<f32>,
 }
 
 impl RustEngine {
@@ -1832,12 +2118,85 @@ impl RustEngine {
         }
     }
 
-    fn push_chunks_into_backend(&mut self, chunks: Vec<Vec<u8>>, eos: bool) {
+    fn refresh_live_worker_bytes(&self) {
+        let backend_bytes = match &self.backend {
+            DemuxBackend::ProgressiveMp4 { demuxer, .. } => demuxer.heap_size_bytes(),
+            DemuxBackend::Webm { demuxer, mse, .. } => demuxer
+                .heap_size_bytes()
+                .saturating_add(mse.total_buffered_bytes()),
+            DemuxBackend::Fmp4 { demuxer, mse, .. } => demuxer
+                .heap_size_bytes()
+                .saturating_add(mse.total_buffered_bytes()),
+            DemuxBackend::SymphoniaAudio { source_bytes, .. } => *source_bytes,
+            DemuxBackend::Mse { streams, mse, .. } => {
+                let demux_bytes: usize = streams
+                    .values()
+                    .map(|s| match &s.demuxer {
+                        MseStreamDemuxer::Pending(buf) => buf.capacity(),
+                        MseStreamDemuxer::Fmp4(d) => d.heap_size_bytes(),
+                        MseStreamDemuxer::Webm(d) => d.heap_size_bytes(),
+                    })
+                    .sum();
+                demux_bytes.saturating_add(mse.total_buffered_bytes())
+            },
+            DemuxBackend::LiveStream { .. } => 0,
+        };
+        let video_bytes = self.video.as_ref().map_or(0, |v| {
+            v.queue
+                .iter()
+                .map(|f| f.data.capacity())
+                .sum::<usize>()
+                .saturating_add(
+                    v.queue
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<DecodedFrame>()),
+                )
+        });
+        let audio_out_bytes = self
+            .audio_out
+            .as_ref()
+            .map_or(0, AudioOutput::heap_size_bytes);
+        let scratch_bytes = self
+            .video_sample_scratch
+            .capacity()
+            .saturating_add(self.audio_sample_scratch.capacity());
+        let total = backend_bytes
+            .saturating_add(video_bytes)
+            .saturating_add(audio_out_bytes)
+            .saturating_add(scratch_bytes);
+        self.shared
+            .live_worker_bytes
+            .store(total, Ordering::Relaxed);
+    }
+
+    fn push_chunks_into_backend(&mut self, eos: bool) {
         let pos_us = self.position_us().max(0);
+        let mut progressive_cap_error: Option<String> = None;
         match &mut self.backend {
-            DemuxBackend::ProgressiveMp4 { demuxer, .. } => {
-                for chunk in chunks {
+            DemuxBackend::ProgressiveMp4 {
+                demuxer,
+                cap_exceeded,
+                ..
+            } => {
+                while let Some(chunk) = self.pending_data_scratch.pop_front() {
+                    if *cap_exceeded {
+                        continue;
+                    }
+                    if demuxer.buffered_len().saturating_add(chunk.len()) as u64
+                        > MAX_PROGRESSIVE_BUFFER_BYTES
+                    {
+                        *cap_exceeded = true;
+                        demuxer.shrink_buffer_to_fit();
+                        progressive_cap_error = Some(format!(
+                            "progressive MP4 stream exceeds {} MiB pure-Rust buffer cap",
+                            MAX_PROGRESSIVE_BUFFER_BYTES / (1024 * 1024)
+                        ));
+                        continue;
+                    }
                     demuxer.push(&chunk);
+                }
+                if eos {
+                    demuxer.shrink_buffer_to_fit();
                 }
             },
             DemuxBackend::Webm {
@@ -1848,9 +2207,11 @@ impl RustEngine {
                 ..
             } => {
                 mse.set_current_time_us(pos_us);
-                for chunk in chunks {
+                while let Some(chunk) = self.pending_data_scratch.pop_front() {
                     if let Err(err) = demuxer.push(&chunk) {
                         log::warn!("RustMediaPlayer: WebM demux push error: {err}");
+                        demuxer.reset_for_seek();
+                        self.pending_data_scratch.clear();
                         break;
                     }
                     drain_webm_samples(demuxer, mse, *video_track_number, *audio_track_number);
@@ -1868,9 +2229,11 @@ impl RustEngine {
                 ..
             } => {
                 mse.set_current_time_us(pos_us);
-                for chunk in chunks {
+                while let Some(chunk) = self.pending_data_scratch.pop_front() {
                     if let Err(err) = demuxer.push(&chunk) {
                         log::warn!("RustMediaPlayer: fMP4 demux push error: {err}");
+                        demuxer.reset_parser_state();
+                        self.pending_data_scratch.clear();
                         break;
                     }
                     drain_fmp4_samples(demuxer, mse, *video_track_id, *audio_track_id);
@@ -1884,12 +2247,20 @@ impl RustEngine {
             },
             DemuxBackend::SymphoniaAudio { .. }
             | DemuxBackend::Mse { .. }
-            | DemuxBackend::LiveStream { .. } => {},
+            | DemuxBackend::LiveStream { .. } => {
+                self.pending_data_scratch.clear();
+            },
+        }
+        if let Some(err) = progressive_cap_error {
+            log::warn!("RustMediaPlayer: {err}");
+            self.emit(PlayerEvent::Error(err));
         }
     }
 
-    fn process_mse_commands(&mut self, cmds: Vec<MseCmd>) {
-        if cmds.is_empty() || !matches!(self.backend, DemuxBackend::Mse { .. }) {
+    fn process_mse_commands(&mut self) {
+        if self.pending_mse_scratch.is_empty() || !matches!(self.backend, DemuxBackend::Mse { .. })
+        {
+            self.pending_mse_scratch.clear();
             return;
         }
         let pos_us = self.position_us().max(0);
@@ -1900,7 +2271,7 @@ impl RustEngine {
         let mut metadata_dirty = false;
         let mut error_to_emit: Option<String> = None;
 
-        for cmd in cmds {
+        while let Some(cmd) = self.pending_mse_scratch.pop_front() {
             match cmd {
                 MseCmd::AddStream { id, mime } => {
                     if let DemuxBackend::Mse { streams, mse, .. } = &mut self.backend {
@@ -2004,46 +2375,95 @@ impl RustEngine {
                             continue;
                         };
                         if let MseStreamDemuxer::Pending(buf) = &mut stream.demuxer {
-                            buf.extend_from_slice(&data);
-                            let detected = match sniff_container_format(buf) {
-                                MseContainerFormat::Unknown => {
-                                    sniff_container_from_mime(&stream.mime)
-                                },
-                                fmt => fmt,
+                            // Fast-sniff directly on `data` when `buf` is empty
+                            // so large valid first segments never need a copy or
+                            // hit the 64 KiB Pending sniff cap.
+                            let direct_detected = if buf.is_empty() {
+                                match sniff_container_format(&data) {
+                                    MseContainerFormat::Unknown => {
+                                        sniff_container_from_mime(&stream.mime)
+                                    },
+                                    fmt => fmt,
+                                }
+                            } else {
+                                MseContainerFormat::Unknown
                             };
-                            match detected {
+                            match direct_detected {
                                 MseContainerFormat::FragmentedMp4 => {
-                                    let pending = std::mem::take(buf);
                                     let mut demuxer = Fmp4Demuxer::new();
-                                    if let Err(err) = demuxer.push(&pending) {
+                                    if let Err(err) = demuxer.push(&data) {
+                                        demuxer.reset_parser_state();
                                         error_to_emit =
                                             Some(format!("MSE fMP4 demux error: {err}"));
                                     }
                                     stream.demuxer = MseStreamDemuxer::Fmp4(demuxer);
                                 },
                                 MseContainerFormat::WebM => {
-                                    let pending = std::mem::take(buf);
                                     let mut demuxer = WebmDemuxer::new();
-                                    if let Err(err) = demuxer.push(&pending) {
+                                    if let Err(err) = demuxer.push(&data) {
+                                        demuxer.reset_for_seek();
                                         error_to_emit =
                                             Some(format!("MSE WebM demux error: {err}"));
                                     }
                                     stream.demuxer = MseStreamDemuxer::Webm(demuxer);
                                 },
                                 MseContainerFormat::Unknown => {
-                                    continue;
+                                    if buf.len().saturating_add(data.len())
+                                        > MAX_MSE_PENDING_SNIFF_BYTES
+                                    {
+                                        *buf = Vec::new();
+                                        error_to_emit = Some(format!(
+                                            "MSE stream container format unrecognized within {} KiB cap",
+                                            MAX_MSE_PENDING_SNIFF_BYTES / 1024
+                                        ));
+                                        continue;
+                                    }
+                                    buf.extend_from_slice(&data);
+                                    let detected = match sniff_container_format(buf) {
+                                        MseContainerFormat::Unknown => {
+                                            sniff_container_from_mime(&stream.mime)
+                                        },
+                                        fmt => fmt,
+                                    };
+                                    match detected {
+                                        MseContainerFormat::FragmentedMp4 => {
+                                            let pending = std::mem::take(buf);
+                                            let mut demuxer = Fmp4Demuxer::new();
+                                            if let Err(err) = demuxer.push(&pending) {
+                                                demuxer.reset_parser_state();
+                                                error_to_emit =
+                                                    Some(format!("MSE fMP4 demux error: {err}"));
+                                            }
+                                            stream.demuxer = MseStreamDemuxer::Fmp4(demuxer);
+                                        },
+                                        MseContainerFormat::WebM => {
+                                            let pending = std::mem::take(buf);
+                                            let mut demuxer = WebmDemuxer::new();
+                                            if let Err(err) = demuxer.push(&pending) {
+                                                demuxer.reset_for_seek();
+                                                error_to_emit =
+                                                    Some(format!("MSE WebM demux error: {err}"));
+                                            }
+                                            stream.demuxer = MseStreamDemuxer::Webm(demuxer);
+                                        },
+                                        MseContainerFormat::Unknown => {
+                                            continue;
+                                        },
+                                    }
                                 },
                             }
                         } else {
                             match &mut stream.demuxer {
                                 MseStreamDemuxer::Fmp4(demuxer) => {
                                     if let Err(err) = demuxer.push(&data) {
+                                        demuxer.reset_parser_state();
                                         error_to_emit =
                                             Some(format!("MSE fMP4 demux error: {err}"));
                                     }
                                 },
                                 MseStreamDemuxer::Webm(demuxer) => {
                                     if let Err(err) = demuxer.push(&data) {
+                                        demuxer.reset_for_seek();
                                         error_to_emit =
                                             Some(format!("MSE WebM demux error: {err}"));
                                     }
@@ -2324,6 +2744,9 @@ impl RustEngine {
                                         resampler: None,
                                         drop_before_us,
                                         decoded_end_us,
+                                        decode_planes: Vec::with_capacity(ch),
+                                        resample_planes: Vec::with_capacity(ch),
+                                        interleaved_scratch: Vec::new(),
                                     });
                                     self.ensure_audio_out(sr);
                                     metadata_dirty = true;
@@ -2611,6 +3034,7 @@ impl RustEngine {
                 demuxer,
                 video_track,
                 audio_track,
+                ..
             } => {
                 if let (Some(vtrack), Some(video)) = (video_track.as_ref(), self.video.as_ref()) {
                     let video_target = demux_seek_time(target, video.media_time_us);
@@ -2772,14 +3196,18 @@ impl RustEngine {
                     return PullVideoSample::End;
                 };
                 match demuxer.next_sample_state(track.index) {
-                    Ok(NextSample::Sample(sample)) => PullVideoSample::Sample {
-                        data: sample.data.to_vec(),
-                        raw_pts_us: cts_to_us(sample.info.cts, track.timescale),
-                        dts_us: edit_time_us(
-                            units_to_us(sample.info.dts, track.timescale),
-                            media_time_us,
-                        ),
-                        is_keyframe: sample.info.is_sync,
+                    Ok(NextSample::Sample(sample)) => {
+                        self.video_sample_scratch.clear();
+                        self.video_sample_scratch.extend_from_slice(sample.data);
+                        PullVideoSample::Sample {
+                            payload: VideoSamplePayload::Scratch,
+                            raw_pts_us: cts_to_us(sample.info.cts, track.timescale),
+                            dts_us: edit_time_us(
+                                units_to_us(sample.info.dts, track.timescale),
+                                media_time_us,
+                            ),
+                            is_keyframe: sample.info.is_sync,
+                        }
                     },
                     Ok(NextSample::WaitingForData) => {
                         if eos {
@@ -2807,7 +3235,7 @@ impl RustEngine {
                 let ended = eos || mse.ready_state() == MseReadyState::Ended;
                 match video_cursor.next_frame(mse.video_track(), ended) {
                     Some(frame) => PullVideoSample::Sample {
-                        data: frame.data,
+                        payload: VideoSamplePayload::Shared(frame.data),
                         raw_pts_us: frame.pts_us,
                         dts_us: frame.dts_us,
                         is_keyframe: frame.is_keyframe,
@@ -2839,18 +3267,17 @@ impl RustEngine {
                     return PullAudioSample::End;
                 };
                 match demuxer.next_sample_state(track.index) {
-                    Ok(NextSample::Sample(sample)) => PullAudioSample::Sample {
-                        packet: Packet::new(
-                            0,
-                            Timestamp::new(0),
-                            SymphoniaDuration::new(0),
-                            sample.data.to_vec(),
-                        ),
-                        pts_us: edit_time_us(
-                            cts_to_us(sample.info.cts, track.timescale),
-                            media_time_us,
-                        ),
-                        dur_us: units_to_us(u64::from(sample.info.duration), track.timescale),
+                    Ok(NextSample::Sample(sample)) => {
+                        self.audio_sample_scratch.clear();
+                        self.audio_sample_scratch.extend_from_slice(sample.data);
+                        PullAudioSample::Sample {
+                            payload: AudioPacketPayload::Scratch,
+                            pts_us: edit_time_us(
+                                cts_to_us(sample.info.cts, track.timescale),
+                                media_time_us,
+                            ),
+                            dur_us: units_to_us(u64::from(sample.info.duration), track.timescale),
+                        }
                     },
                     Ok(NextSample::WaitingForData) => {
                         if eos {
@@ -2878,12 +3305,7 @@ impl RustEngine {
                 let ended = eos || mse.ready_state() == MseReadyState::Ended;
                 match audio_cursor.next_frame(mse.audio_track(), ended) {
                     Some(frame) => PullAudioSample::Sample {
-                        packet: Packet::new(
-                            0,
-                            Timestamp::new(0),
-                            SymphoniaDuration::new(0),
-                            frame.data,
-                        ),
+                        payload: AudioPacketPayload::Shared(frame.data),
                         pts_us: frame.pts_us,
                         dur_us: frame.duration_us,
                     },
@@ -2900,6 +3322,7 @@ impl RustEngine {
                 format,
                 track_id,
                 time_base,
+                ..
             } => loop {
                 match format.next_packet() {
                     Ok(Some(packet)) => {
@@ -2915,7 +3338,7 @@ impl RustEngine {
                             .map(|t| i64::try_from(t.as_micros()).unwrap_or(0))
                             .unwrap_or(0);
                         return PullAudioSample::Sample {
-                            packet,
+                            payload: AudioPacketPayload::Owned(packet),
                             pts_us,
                             dur_us,
                         };
@@ -2976,31 +3399,53 @@ impl RustEngine {
             let Some(audio) = self.audio.as_mut() else {
                 break;
             };
-            let decoded = match pulled {
+            let decoded_meta = match pulled {
                 PullAudioSample::Sample {
-                    packet,
+                    payload,
                     pts_us,
                     dur_us,
-                } => match audio.decoder.decode(&packet) {
-                    Ok(buffer) => {
-                        let spec_rate = buffer.spec().rate();
-                        let src_rate = if spec_rate > 0 {
-                            spec_rate
-                        } else {
-                            audio.sample_rate
-                        };
-                        let mut planes: Vec<Vec<f32>> = Vec::new();
-                        buffer.copy_to_vecs_planar(&mut planes);
-                        Some((src_rate, planes, pts_us, dur_us))
-                    },
-                    Err(SymphoniaError::ResetRequired) => {
-                        audio.decoder.reset();
-                        None
-                    },
-                    Err(err) => {
-                        log::debug!("RustMediaPlayer: audio packet decode failed: {err}");
-                        None
-                    },
+                } => {
+                    let decode_res = match &payload {
+                        AudioPacketPayload::Scratch => {
+                            let pkt = PacketRef::new(
+                                0,
+                                Timestamp::new(0),
+                                SymphoniaDuration::new(0),
+                                &self.audio_sample_scratch,
+                            );
+                            audio.decoder.decode_ref(&pkt)
+                        },
+                        AudioPacketPayload::Shared(bytes) => {
+                            let pkt = PacketRef::new(
+                                0,
+                                Timestamp::new(0),
+                                SymphoniaDuration::new(0),
+                                bytes,
+                            );
+                            audio.decoder.decode_ref(&pkt)
+                        },
+                        AudioPacketPayload::Owned(packet) => audio.decoder.decode(packet),
+                    };
+                    match decode_res {
+                        Ok(buffer) => {
+                            let spec_rate = buffer.spec().rate();
+                            let src_rate = if spec_rate > 0 {
+                                spec_rate
+                            } else {
+                                audio.sample_rate
+                            };
+                            copy_decoded_to_planar(buffer, &mut audio.decode_planes);
+                            Some((src_rate, pts_us, dur_us))
+                        },
+                        Err(SymphoniaError::ResetRequired) => {
+                            audio.decoder.reset();
+                            None
+                        },
+                        Err(err) => {
+                            log::debug!("RustMediaPlayer: audio packet decode failed: {err}");
+                            None
+                        },
+                    }
                 },
                 PullAudioSample::WaitingForData => break,
                 PullAudioSample::End => {
@@ -3018,10 +3463,11 @@ impl RustEngine {
                                         audio.decoded_end_us.saturating_add(tail_us);
                                 }
                                 if self.audio_enabled {
-                                    push_audio_planes(
+                                    push_audio_planes_with_scratch(
                                         self.audio_out.as_ref(),
                                         self.audio_renderer.as_ref(),
                                         &tail,
+                                        &mut audio.interleaved_scratch,
                                     );
                                 }
                                 did_work = true;
@@ -3036,12 +3482,12 @@ impl RustEngine {
                 },
             };
 
-            let Some((src_rate, mut planes, pts_us, dur_us)) = decoded else {
+            let Some((src_rate, pts_us, dur_us)) = decoded_meta else {
                 continue;
             };
             did_work = true;
 
-            let decoded_frames = planes.iter().map(Vec::len).max().unwrap_or(0);
+            let decoded_frames = audio.decode_planes.iter().map(Vec::len).max().unwrap_or(0);
             let actual_dur_us = if decoded_frames > 0 && src_rate > 0 {
                 (decoded_frames as u128 * 1_000_000 / u128::from(src_rate)).min(i64::MAX as u128)
                     as i64
@@ -3061,7 +3507,7 @@ impl RustEngine {
                     / 1_000_000;
                 let trim = usize::try_from(trim_u128).unwrap_or(usize::MAX);
                 if trim > 0 {
-                    for plane in planes.iter_mut() {
+                    for plane in audio.decode_planes.iter_mut() {
                         let count = trim.min(plane.len());
                         plane.drain(..count);
                     }
@@ -3073,13 +3519,13 @@ impl RustEngine {
                 audio.decoded_end_us
             };
 
-            let src_channels = planes.len();
-            if src_channels == 0 || planes.iter().all(Vec::is_empty) {
+            let src_channels = audio.decode_planes.len();
+            if src_channels == 0 || audio.decode_planes.iter().all(Vec::is_empty) {
                 continue;
             }
             audio.drop_before_us = 0;
 
-            let kept_frames = planes.iter().map(Vec::len).max().unwrap_or(0);
+            let kept_frames = audio.decode_planes.iter().map(Vec::len).max().unwrap_or(0);
             let kept_dur_us = if kept_frames > 0 && src_rate > 0 {
                 (kept_frames as u128 * 1_000_000 / u128::from(src_rate)).min(i64::MAX as u128)
                     as i64
@@ -3095,9 +3541,16 @@ impl RustEngine {
                 continue;
             }
 
-            let resampled = if in_rate == out_rate {
+            if in_rate == out_rate {
                 audio.resampler = None;
-                planes
+                if self.audio_enabled {
+                    push_audio_planes_with_scratch(
+                        self.audio_out.as_ref(),
+                        self.audio_renderer.as_ref(),
+                        &audio.decode_planes,
+                        &mut audio.interleaved_scratch,
+                    );
+                }
             } else {
                 let needs_new = !audio
                     .resampler
@@ -3120,21 +3573,20 @@ impl RustEngine {
                 let Some(resampler) = audio.resampler.as_mut() else {
                     continue;
                 };
-                match resampler.process_planar(&planes) {
-                    Ok(out_planes) => out_planes,
-                    Err(err) => {
-                        log::warn!("RustMediaPlayer: audio resampling failed: {err}");
-                        continue;
-                    },
+                if let Err(err) =
+                    resampler.process_planar_into(&audio.decode_planes, &mut audio.resample_planes)
+                {
+                    log::warn!("RustMediaPlayer: audio resampling failed: {err}");
+                    continue;
                 }
-            };
-
-            if self.audio_enabled {
-                push_audio_planes(
-                    self.audio_out.as_ref(),
-                    self.audio_renderer.as_ref(),
-                    &resampled,
-                );
+                if self.audio_enabled {
+                    push_audio_planes_with_scratch(
+                        self.audio_out.as_ref(),
+                        self.audio_renderer.as_ref(),
+                        &audio.resample_planes,
+                        &mut audio.interleaved_scratch,
+                    );
+                }
             }
         }
 
@@ -3144,9 +3596,13 @@ impl RustEngine {
         did_work
     }
 
-    fn decode_video(&mut self, eos: bool) -> bool {
+    fn decode_video(&mut self, eos: bool, max_packets: usize) -> bool {
         let mut did_work = false;
+        let mut packets_decoded = 0usize;
         loop {
+            if packets_decoded >= max_packets {
+                break;
+            }
             let (should_stop, last_dts_us) = match self.video.as_ref() {
                 Some(video) => (
                     video.eos || video.queue.len() >= VIDEO_QUEUE_MAX_FRAMES,
@@ -3163,17 +3619,22 @@ impl RustEngine {
             }
             match self.pull_next_video_sample(eos) {
                 PullVideoSample::Sample {
-                    data,
+                    payload,
                     raw_pts_us,
                     dts_us,
                     is_keyframe,
                 } => {
                     did_work = true;
+                    packets_decoded += 1;
+                    let data_slice: &[u8] = match &payload {
+                        VideoSamplePayload::Scratch => &self.video_sample_scratch,
+                        VideoSamplePayload::Shared(bytes) => bytes,
+                    };
                     if let Some(video) = self.video.as_mut() {
                         video.last_dts_us = dts_us;
                         let media_time_us = video.media_time_us;
                         let drop_before_us = video.drop_before_us;
-                        match video.decoder.decode(&data, raw_pts_us, is_keyframe) {
+                        match video.decoder.decode(data_slice, raw_pts_us, is_keyframe) {
                             Ok(frames) => {
                                 for mut frame in frames {
                                     frame.pts_us = edit_time_us(frame.pts_us, media_time_us);
@@ -3319,20 +3780,27 @@ impl RustEngine {
 
         if self.playing && self.audio_enabled {
             if let Some(ring) = audio_ring {
-                let (samples, channels, sample_rate) = {
+                let (channels, sample_rate) = {
                     let mut guard = lock_or_recover(&ring);
                     let ch = guard.channels().max(1);
                     let sr = guard.sample_rate().max(8_000.0) as u32;
-                    let samples = guard.pop_samples(4096 * ch);
-                    (samples, ch, sr)
+                    guard.pop_samples_into(4096 * ch, &mut self.live_samples_scratch);
+                    (ch, sr)
                 };
-                if !samples.is_empty() {
+                if !self.live_samples_scratch.is_empty() {
                     self.ensure_audio_out(sample_rate);
-                    let frames = samples.len() / channels;
-                    let mut planes = vec![Vec::with_capacity(frames); channels];
+                    let frames = self.live_samples_scratch.len() / channels;
+                    self.live_planes_scratch.resize_with(channels, Vec::new);
+                    for plane in &mut self.live_planes_scratch {
+                        plane.clear();
+                        if plane.capacity() < frames {
+                            plane.reserve(frames - plane.len());
+                        }
+                    }
                     for frame in 0..frames {
-                        for ch in 0..channels {
-                            planes[ch].push(samples[frame * channels + ch]);
+                        let base = frame * channels;
+                        for (ch, plane) in self.live_planes_scratch.iter_mut().enumerate() {
+                            plane.push(self.live_samples_scratch[base + ch]);
                         }
                     }
                     let out_rate = self
@@ -3341,7 +3809,7 @@ impl RustEngine {
                         .map(|out| out.sample_rate as usize)
                         .unwrap_or(sample_rate as usize);
                     let in_rate = sample_rate as usize;
-                    let resampled = if self.audio_renderer.is_none()
+                    let use_resampled = if self.audio_renderer.is_none()
                         && in_rate > 0
                         && out_rate > 0
                         && in_rate != out_rate
@@ -3362,30 +3830,39 @@ impl RustEngine {
                                     .ok();
                             }
                             match resampler.as_mut() {
-                                Some(r) => match r.process_planar(&planes) {
-                                    Ok(out_planes) => out_planes,
+                                Some(r) => match r.process_planar_into(
+                                    &self.live_planes_scratch,
+                                    &mut self.live_resample_scratch,
+                                ) {
+                                    Ok(()) => true,
                                     Err(err) => {
                                         log::warn!(
                                             "RustMediaPlayer: live audio resampling failed: {err}"
                                         );
-                                        planes
+                                        false
                                     },
                                 },
-                                None => planes,
+                                None => false,
                             }
                         } else {
-                            planes
+                            false
                         }
                     } else {
                         if let DemuxBackend::LiveStream { resampler, .. } = &mut self.backend {
                             *resampler = None;
                         }
-                        planes
+                        false
                     };
-                    push_audio_planes(
+                    let planes_ref = if use_resampled {
+                        &self.live_resample_scratch
+                    } else {
+                        &self.live_planes_scratch
+                    };
+                    push_audio_planes_with_scratch(
                         self.audio_out.as_ref(),
                         self.audio_renderer.as_ref(),
-                        &resampled,
+                        planes_ref,
+                        &mut self.live_interleaved_scratch,
                     );
                     did_work = true;
                 }
@@ -3401,7 +3878,7 @@ impl RustEngine {
         if self.decode_audio(eos) {
             did_work = true;
         }
-        if self.decode_video(eos) {
+        if self.decode_video(eos, VIDEO_QUEUE_MAX_FRAMES) {
             did_work = true;
         }
         let Some(video) = self.video.as_ref() else {
@@ -3474,6 +3951,8 @@ impl RustEngine {
 
     fn run_loop(&mut self) {
         loop {
+            self.pending_data_scratch.clear();
+            self.pending_mse_scratch.clear();
             let (
                 stopped,
                 paused,
@@ -3484,18 +3963,24 @@ impl RustEngine {
                 audio_enabled,
                 video_enabled,
                 seek_request,
-                chunks,
-                mse_cmds,
                 resume_need_data,
                 resume_mse_streams,
             ) = {
                 let mut c = lock_or_recover(&self.shared.inner);
-                let chunks = std::mem::take(&mut c.pending_data);
+                if !c.pending_data.is_empty() {
+                    std::mem::swap(&mut self.pending_data_scratch, &mut c.pending_data);
+                }
                 c.pending_data_bytes = 0;
                 let resume_need_data = std::mem::take(&mut c.backpressured_data);
-                let mse_cmds = std::mem::take(&mut c.pending_mse_cmds);
+                if !c.pending_mse_cmds.is_empty() {
+                    std::mem::swap(&mut self.pending_mse_scratch, &mut c.pending_mse_cmds);
+                }
                 c.pending_mse_bytes = 0;
-                let resume_mse_streams = std::mem::take(&mut c.backpressured_mse_streams);
+                let resume_mse_streams = if c.backpressured_mse_streams.is_empty() {
+                    FxHashSet::default()
+                } else {
+                    std::mem::take(&mut c.backpressured_mse_streams)
+                };
                 let seek_request = c.seek_request.take();
                 (
                     c.stopped,
@@ -3507,13 +3992,12 @@ impl RustEngine {
                     c.audio_enabled,
                     c.video_enabled,
                     seek_request,
-                    chunks,
-                    mse_cmds,
                     resume_need_data,
                     resume_mse_streams,
                 )
             };
             if stopped {
+                self.shared.live_worker_bytes.store(0, Ordering::Relaxed);
                 break;
             }
 
@@ -3542,12 +4026,18 @@ impl RustEngine {
             }
             self.video_enabled = video_enabled;
 
-            let had_chunks = !chunks.is_empty() || !mse_cmds.is_empty();
-            if !chunks.is_empty() || eos {
-                self.push_chunks_into_backend(chunks.into_iter().collect(), eos);
+            let had_chunks =
+                !self.pending_data_scratch.is_empty() || !self.pending_mse_scratch.is_empty();
+            let eos_changed = eos != self.last_eos_seen;
+            self.last_eos_seen = eos;
+
+            if !self.pending_data_scratch.is_empty() || eos_changed {
+                self.push_chunks_into_backend(eos);
+                self.buffered_dirty = true;
             }
-            if !mse_cmds.is_empty() {
-                self.process_mse_commands(mse_cmds.into_iter().collect());
+            if !self.pending_mse_scratch.is_empty() {
+                self.process_mse_commands();
+                self.buffered_dirty = true;
             }
             if resume_need_data {
                 self.emit(PlayerEvent::NeedData);
@@ -3611,6 +4101,7 @@ impl RustEngine {
 
             if let Some(time) = seek_request {
                 self.perform_seek(time, true);
+                self.buffered_dirty = true;
             }
 
             let want_playing = !paused;
@@ -3646,9 +4137,18 @@ impl RustEngine {
                 self.playing = want_playing;
             }
 
-            self.update_buffered(eos);
+            if self.buffered_dirty {
+                self.buffered_dirty = false;
+                self.update_buffered(eos);
+                self.refresh_live_worker_bytes();
+            }
 
             if matches!(self.backend, DemuxBackend::LiveStream { .. }) {
+                if !self.playing {
+                    self.shared
+                        .wait_while_idle(paused, eos, rate, audio_enabled, video_enabled);
+                    continue;
+                }
                 let live_work = self.tick_live_stream();
                 if live_work {
                     thread::yield_now();
@@ -3660,19 +4160,24 @@ impl RustEngine {
 
             if !self.playing {
                 if self.needs_preroll && (self.video.is_some() || self.audio.is_some()) {
-                    if self.preroll(eos) {
+                    let prerolled = self.preroll(eos);
+                    self.refresh_live_worker_bytes();
+                    if prerolled {
                         thread::yield_now();
                     } else {
                         self.shared.wait_timeout(WORKER_SHORT_WAIT);
                     }
                 } else {
-                    self.shared.wait_timeout(WORKER_WAIT);
+                    self.refresh_live_worker_bytes();
+                    self.shared
+                        .wait_while_idle(paused, eos, rate, audio_enabled, video_enabled);
                 }
                 continue;
             }
 
             if self.eos_emitted {
-                self.shared.wait_timeout(WORKER_WAIT);
+                self.shared
+                    .wait_while_idle(paused, eos, rate, audio_enabled, video_enabled);
                 continue;
             }
 
@@ -3680,13 +4185,16 @@ impl RustEngine {
             if self.decode_audio(eos) {
                 did_work = true;
             }
-            if self.decode_video(eos) {
+            if self.decode_video(eos, MAX_VIDEO_DECODES_PER_TICK) {
                 did_work = true;
             }
             let pos_us = self.position_us();
             if self.present_video(pos_us) {
                 self.needs_preroll = false;
                 did_work = true;
+            }
+            if did_work {
+                self.refresh_live_worker_bytes();
             }
             if let Some(time) = self.pending_seek_event.take() {
                 self.emit(PlayerEvent::SeekDone(time));
@@ -3696,12 +4204,17 @@ impl RustEngine {
             if self.media_finished() {
                 if let Some(out) = &mut self.audio_out {
                     out.pause();
+                    out.clear();
+                }
+                if let Some(video) = &mut self.video {
+                    video.queue.clear();
+                    video.queue.shrink_to_fit();
                 }
                 self.eos_emitted = true;
+                self.refresh_live_worker_bytes();
                 self.emit_position();
                 self.emit(PlayerEvent::EndOfStream);
                 self.emit(PlayerEvent::StateChanged(PlaybackState::Stopped));
-                self.shared.wait_timeout(WORKER_WAIT);
                 continue;
             }
 
@@ -3713,9 +4226,44 @@ impl RustEngine {
             if did_work {
                 thread::yield_now();
             } else {
-                self.shared.wait_timeout(WORKER_SHORT_WAIT);
+                // Sleep only until the next due video frame or position event,
+                // bounded by WORKER_SHORT_WAIT so audio never underruns.
+                let next_video_wait = self
+                    .video
+                    .as_ref()
+                    .and_then(|v| v.queue.first())
+                    .map(|front| {
+                        let delta_us = front.pts_us.saturating_sub(pos_us).max(0);
+                        let scaled_us = if self.rate > 0.0 {
+                            (delta_us as f64 / self.rate) as u64
+                        } else {
+                            delta_us as u64
+                        };
+                        Duration::from_micros(scaled_us)
+                    })
+                    .unwrap_or(WORKER_SHORT_WAIT);
+                self.shared
+                    .wait_timeout(next_video_wait.min(WORKER_SHORT_WAIT));
             }
         }
+    }
+}
+
+fn coalesce_audio_group_keyframes(frames: &mut [CodedFrame]) {
+    let mut in_group = 0usize;
+    let mut prev_end_dts: Option<i64> = None;
+    for frame in frames.iter_mut() {
+        let discontinuous = prev_end_dts.is_some_and(|prev| {
+            frame.dts_us < prev || frame.dts_us.saturating_sub(prev) > DISCONTINUITY_THRESHOLD_US
+        });
+        if in_group == 0 || in_group >= MSE_AUDIO_GROUP_COALESCE_FRAMES || discontinuous {
+            frame.is_keyframe = true;
+            in_group = 1;
+        } else {
+            frame.is_keyframe = false;
+            in_group += 1;
+        }
+        prev_end_dts = Some(frame.dts_us.saturating_add(frame.duration_us.max(0)));
     }
 }
 
@@ -3756,6 +4304,7 @@ fn drain_webm_samples(
     }
     if !audio_frames.is_empty() {
         infer_missing_frame_durations(&mut audio_frames, audio_nominal_us, true);
+        coalesce_audio_group_keyframes(&mut audio_frames);
         let _ = mse.append_audio_frames(audio_frames, 0, (0, i64::MAX));
     }
 }
@@ -3782,6 +4331,7 @@ fn drain_fmp4_samples(
     }
     if !audio_frames.is_empty() {
         infer_missing_frame_durations(&mut audio_frames, None, true);
+        coalesce_audio_group_keyframes(&mut audio_frames);
         let _ = mse.append_audio_frames(audio_frames, 0, (0, i64::MAX));
     }
 }
@@ -3798,7 +4348,7 @@ fn run_worker(init: WorkerInit) {
         observer,
         shared,
     } = init;
-    let (stopped, paused, rate, audio_enabled, video_enabled) = {
+    let (stopped, paused, rate, audio_enabled, video_enabled, eos) = {
         let c = lock_or_recover(&shared.inner);
         (
             c.stopped,
@@ -3806,9 +4356,11 @@ fn run_worker(init: WorkerInit) {
             c.playback_rate,
             c.audio_enabled,
             c.video_enabled,
+            c.eos,
         )
     };
     if stopped {
+        shared.live_worker_bytes.store(0, Ordering::Relaxed);
         return;
     }
     let needs_preroll = video.is_some();
@@ -3837,7 +4389,18 @@ fn run_worker(init: WorkerInit) {
         eos_emitted: false,
         audio_enabled,
         video_enabled,
+        buffered_dirty: true,
+        last_eos_seen: eos,
+        pending_data_scratch: VecDeque::new(),
+        pending_mse_scratch: VecDeque::new(),
+        video_sample_scratch: Vec::new(),
+        audio_sample_scratch: Vec::new(),
+        live_samples_scratch: Vec::new(),
+        live_planes_scratch: Vec::new(),
+        live_resample_scratch: Vec::new(),
+        live_interleaved_scratch: Vec::new(),
     };
+    engine.refresh_live_worker_bytes();
 
     if let Some(metadata) = initial_metadata {
         let duration = metadata.duration;
@@ -3879,11 +4442,16 @@ struct PreparedBackend {
 }
 
 fn prepare_progressive_mp4(
-    demuxer: Mp4Demuxer,
-    raw_bytes: &[u8],
-) -> Result<PreparedBackend, String> {
-    let tracks = demuxer.tracks().map_err(|err| err.to_string())?.to_vec();
-    let mut metadata = demuxer.metadata().map_err(|err| err.to_string())?;
+    mut demuxer: Mp4Demuxer,
+) -> Result<PreparedBackend, (String, Mp4Demuxer)> {
+    let tracks = match demuxer.tracks() {
+        Ok(tracks) => tracks.to_vec(),
+        Err(err) => return Err((err.to_string(), demuxer)),
+    };
+    let mut metadata = match demuxer.metadata() {
+        Ok(metadata) => metadata,
+        Err(err) => return Err((err.to_string(), demuxer)),
+    };
 
     let mut selected_video: Option<(ProgressiveTrack, i64, VideoStreamConfig)> = None;
     let mut selected_audio: Option<(ProgressiveTrack, i64, AudioStreamConfig)> = None;
@@ -3891,14 +4459,17 @@ fn prepare_progressive_mp4(
     let mut last_audio_err: Option<String> = None;
 
     {
-        let context = demuxer
-            .context()
-            .ok_or_else(|| "missing mp4parse context".to_owned())?;
+        let raw_bytes = demuxer.buffered_bytes();
+        let Some(context) = demuxer.context() else {
+            return Err(("missing mp4parse context".to_owned(), demuxer));
+        };
         for info in &tracks {
-            let raw_track = context
-                .tracks
-                .get(info.index)
-                .ok_or_else(|| "track index missing from mp4parse context".to_owned())?;
+            let Some(raw_track) = context.tracks.get(info.index) else {
+                return Err((
+                    "track index missing from mp4parse context".to_owned(),
+                    demuxer,
+                ));
+            };
             match info.kind {
                 TrackKind::Video if selected_video.is_none() => {
                     if info.timescale == 0 || info.sample_count == 0 {
@@ -4092,6 +4663,10 @@ fn prepare_progressive_mp4(
         }
     }
 
+    // Drop duplicate `mp4parse::MediaContext` raw vectors immediately now that
+    // track codec configs have been extracted.
+    demuxer.drop_context();
+
     let mut video_state: Option<VideoState> = None;
     let mut video_track: Option<ProgressiveTrack> = None;
     if let Some((track, media_time_us, cfg)) = selected_video {
@@ -4119,6 +4694,7 @@ fn prepare_progressive_mp4(
         let params = cfg.to_codec_parameters();
         match make_packet_audio_decoder(&params, false) {
             Ok(decoder) => {
+                let ch = usize::from(cfg.channels().max(1));
                 audio_track = Some(track);
                 audio_state = Some(AudioState {
                     config: Some(cfg.clone()),
@@ -4127,11 +4703,14 @@ fn prepare_progressive_mp4(
                     gapless: false,
                     media_time_us,
                     sample_rate: cfg.sample_rate().max(8_000),
-                    channels: usize::from(cfg.channels().max(1)),
+                    channels: ch,
                     eos: false,
                     resampler: None,
                     drop_before_us: 0,
                     decoded_end_us: 0,
+                    decode_planes: Vec::with_capacity(ch),
+                    resample_planes: Vec::with_capacity(ch),
+                    interleaved_scratch: Vec::new(),
                 });
             },
             Err(err) => last_audio_err = Some(err),
@@ -4139,9 +4718,10 @@ fn prepare_progressive_mp4(
     }
 
     if video_state.is_none() && audio_state.is_none() {
-        return Err(last_video_err
+        let err = last_video_err
             .or(last_audio_err)
-            .unwrap_or_else(|| "MP4 has no decodable audio or video track".to_owned()));
+            .unwrap_or_else(|| "MP4 has no decodable audio or video track".to_owned());
+        return Err((err, demuxer));
     }
 
     Ok(PreparedBackend {
@@ -4149,6 +4729,7 @@ fn prepare_progressive_mp4(
             demuxer,
             video_track,
             audio_track,
+            cap_exceeded: false,
         },
         metadata,
         video: video_state,
@@ -4156,11 +4737,10 @@ fn prepare_progressive_mp4(
     })
 }
 
-fn prepare_webm(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, String> {
-    let mut demuxer = WebmDemuxer::new();
-    demuxer
-        .push(bytes)
-        .map_err(|err| format!("WebM demux failed: {err}"))?;
+fn prepare_webm_from_demuxer(
+    mut demuxer: WebmDemuxer,
+    eos: bool,
+) -> Result<Option<PreparedBackend>, String> {
     let Some(tracks) = demuxer.tracks().cloned() else {
         return Ok(None);
     };
@@ -4205,6 +4785,7 @@ fn prepare_webm(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, Stri
                     let params = cfg.to_codec_parameters();
                     match make_packet_audio_decoder(&params, false) {
                         Ok(decoder) => {
+                            let ch = usize::from(cfg.channels().max(1));
                             audio_tracks.push(track.codec_id.clone());
                             audio_track_number = Some(track.track_number);
                             audio_state = Some(AudioState {
@@ -4214,11 +4795,14 @@ fn prepare_webm(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, Stri
                                 gapless: false,
                                 media_time_us: 0,
                                 sample_rate: cfg.sample_rate().max(8_000),
-                                channels: usize::from(cfg.channels().max(1)),
+                                channels: ch,
                                 eos: false,
                                 resampler: None,
                                 drop_before_us: 0,
                                 decoded_end_us: 0,
+                                decode_planes: Vec::with_capacity(ch),
+                                resample_planes: Vec::with_capacity(ch),
+                                interleaved_scratch: Vec::new(),
                             });
                         },
                         Err(err) => last_err = Some(err),
@@ -4283,11 +4867,10 @@ fn prepare_webm(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, Stri
     }))
 }
 
-fn prepare_fmp4(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, String> {
-    let mut demuxer = Fmp4Demuxer::new();
-    demuxer
-        .push(bytes)
-        .map_err(|err| format!("fMP4 demux failed: {err}"))?;
+fn prepare_fmp4_from_demuxer(
+    mut demuxer: Fmp4Demuxer,
+    eos: bool,
+) -> Result<Option<PreparedBackend>, (Option<Fmp4Demuxer>, String)> {
     if eos {
         let _ = demuxer.flush_segment();
     }
@@ -4335,6 +4918,7 @@ fn prepare_fmp4(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, Stri
                     let params = cfg.to_codec_parameters();
                     match make_packet_audio_decoder(&params, false) {
                         Ok(decoder) => {
+                            let ch = usize::from(cfg.channels().max(1));
                             audio_tracks.push(track.codec.clone());
                             audio_track_id = Some(track.track_id);
                             audio_state = Some(AudioState {
@@ -4344,11 +4928,14 @@ fn prepare_fmp4(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, Stri
                                 gapless: false,
                                 media_time_us: 0,
                                 sample_rate: cfg.sample_rate().max(8_000),
-                                channels: usize::from(cfg.channels().max(1)),
+                                channels: ch,
                                 eos: false,
                                 resampler: None,
                                 drop_before_us: 0,
                                 decoded_end_us: 0,
+                                decode_planes: Vec::with_capacity(ch),
+                                resample_planes: Vec::with_capacity(ch),
+                                interleaved_scratch: Vec::new(),
                             });
                         },
                         Err(err) => last_err = Some(err),
@@ -4361,9 +4948,10 @@ fn prepare_fmp4(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, Stri
     }
 
     if video_state.is_none() && audio_state.is_none() {
-        return Err(
-            last_err.unwrap_or_else(|| "fMP4 has no decodable audio or video track".to_owned())
-        );
+        return Err((
+            None,
+            last_err.unwrap_or_else(|| "fMP4 has no decodable audio or video track".to_owned()),
+        ));
     }
 
     let mut mse = RustMseEngine::new();
@@ -4409,7 +4997,9 @@ fn prepare_fmp4(bytes: &[u8], eos: bool) -> Result<Option<PreparedBackend>, Stri
     }))
 }
 
-fn prepare_symphonia_audio(bytes: Vec<u8>) -> Result<PreparedBackend, String> {
+fn prepare_symphonia_audio(mut bytes: Vec<u8>) -> Result<PreparedBackend, String> {
+    bytes.shrink_to_fit();
+    let source_bytes = bytes.capacity();
     let hint = build_probe_hint(&bytes);
     let mss = MediaSourceStream::new(
         Box::new(CursorSource(Cursor::new(bytes))),
@@ -4475,6 +5065,7 @@ fn prepare_symphonia_audio(bytes: Vec<u8>) -> Result<PreparedBackend, String> {
             format,
             track_id,
             time_base,
+            source_bytes,
         },
         metadata,
         video: None,
@@ -4490,6 +5081,9 @@ fn prepare_symphonia_audio(bytes: Vec<u8>) -> Result<PreparedBackend, String> {
             resampler: None,
             drop_before_us: 0,
             decoded_end_us: 0,
+            decode_planes: Vec::with_capacity(channels),
+            resample_planes: Vec::with_capacity(channels),
+            interleaved_scratch: Vec::new(),
         }),
     })
 }
@@ -4498,14 +5092,50 @@ fn prepare_symphonia_audio(bytes: Vec<u8>) -> Result<PreparedBackend, String> {
 // `RustMediaPlayer`
 // ---------------------------------------------------------------------------
 
+/// Single-buffer progressive container probe state: holds at most ONE raw byte
+/// buffer or ONE incremental streaming demuxer (never duplicating bytes across
+/// both `Vec<u8>` and `Mp4Demuxer`).
+enum UndecidedProbe {
+    /// Leading `< 16` bytes awaiting magic-byte classification.
+    Sniffing(Vec<u8>),
+    /// Progressive ISO BMFF (`Mp4Demuxer` owns the single buffer).
+    Mp4(Mp4Demuxer),
+    /// Incremental streaming WebM/Matroska demuxer (compacts parsed clusters).
+    Webm {
+        demuxer: WebmDemuxer,
+        total_bytes: usize,
+    },
+    /// Incremental streaming fragmented MP4 demuxer.
+    Fmp4 {
+        demuxer: Fmp4Demuxer,
+        total_bytes: usize,
+    },
+    /// Standalone audio container (MP3 / WAV / FLAC / Ogg / AIFF / CAF / ADTS).
+    Audio(Vec<u8>),
+}
+
+impl UndecidedProbe {
+    fn total_bytes(&self) -> usize {
+        match self {
+            Self::Sniffing(buf) | Self::Audio(buf) => buf.len(),
+            Self::Mp4(demuxer) => demuxer.buffered_len(),
+            Self::Webm { total_bytes, .. } | Self::Fmp4 { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    fn heap_size_bytes(&self) -> usize {
+        match self {
+            Self::Sniffing(buf) | Self::Audio(buf) => buf.capacity(),
+            Self::Mp4(demuxer) => demuxer.heap_size_bytes(),
+            Self::Webm { demuxer, .. } => demuxer.heap_size_bytes(),
+            Self::Fmp4 { demuxer, .. } => demuxer.heap_size_bytes(),
+        }
+    }
+}
+
 enum PlayerState {
-    Undecided {
-        mp4_demuxer: Mp4Demuxer,
-        bytes: Vec<u8>,
-    },
-    Running {
-        worker: Option<JoinHandle<()>>,
-    },
+    Undecided(UndecidedProbe),
+    Running { worker: Option<JoinHandle<()>> },
     Stopped,
 }
 
@@ -4540,15 +5170,12 @@ impl RustMediaPlayer {
         let initial_state = match stream_type {
             StreamType::Seekable => {
                 let _ = lock_or_recover(&observer).send(PlayerEvent::NeedData);
-                PlayerState::Undecided {
-                    mp4_demuxer: Mp4Demuxer::new(),
-                    bytes: Vec::new(),
-                }
+                PlayerState::Undecided(UndecidedProbe::Sniffing(Vec::new()))
             },
             StreamType::MediaSource => {
                 let init = WorkerInit {
                     backend: DemuxBackend::Mse {
-                        streams: HashMap::new(),
+                        streams: FxHashMap::default(),
                         mse: RustMseEngine::new(),
                         video_cursor: TrackCursor::default(),
                         audio_cursor: TrackCursor::default(),
@@ -4625,12 +5252,12 @@ impl RustMediaPlayer {
         }
     }
 
-    fn take_undecided(state: &mut PlayerState) -> Option<(Mp4Demuxer, Vec<u8>)> {
-        if !matches!(&*state, PlayerState::Undecided { .. }) {
+    fn take_undecided(state: &mut PlayerState) -> Option<UndecidedProbe> {
+        if !matches!(&*state, PlayerState::Undecided(_)) {
             return None;
         }
         match std::mem::replace(state, PlayerState::Stopped) {
-            PlayerState::Undecided { mp4_demuxer, bytes } => Some((mp4_demuxer, bytes)),
+            PlayerState::Undecided(probe) => Some(probe),
             _ => None,
         }
     }
@@ -4638,6 +5265,7 @@ impl RustMediaPlayer {
     fn fail_with_error(&self, slot: &mut PlayerState, reason: String) {
         log::warn!("RustMediaPlayer: {reason}");
         *slot = PlayerState::Stopped;
+        self.shared.live_worker_bytes.store(0, Ordering::Relaxed);
         let _ = lock_or_recover(&self.observer).send(PlayerEvent::Error(reason));
     }
 
@@ -4722,100 +5350,143 @@ impl RustMediaPlayer {
         }
     }
 
+    fn classify_sniff_buffer(raw: Vec<u8>) -> Result<UndecidedProbe, String> {
+        let len = raw.len();
+        if is_webm(&raw) {
+            let mut demuxer = WebmDemuxer::new();
+            demuxer
+                .push(&raw)
+                .map_err(|err| format!("WebM parse failed: {err}"))?;
+            Ok(UndecidedProbe::Webm {
+                demuxer,
+                total_bytes: len,
+            })
+        } else if is_fmp4_media_segment(&raw) {
+            let mut demuxer = Fmp4Demuxer::new();
+            demuxer
+                .push(&raw)
+                .map_err(|err| format!("fMP4 demux failed: {err}"))?;
+            Ok(UndecidedProbe::Fmp4 {
+                demuxer,
+                total_bytes: len,
+            })
+        } else if is_mp4(&raw) || is_fmp4_init_segment(&raw) {
+            // Zero-copy handoff of the single `Vec<u8>` buffer to `Mp4Demuxer`.
+            Ok(UndecidedProbe::Mp4(Mp4Demuxer::from_buffer(raw)))
+        } else {
+            Ok(UndecidedProbe::Audio(raw))
+        }
+    }
+
     fn try_decide_progressive(&self, slot: &mut PlayerState, eos: bool) {
         let input_size = lock_or_recover(&self.shared.inner).input_size;
         let known_size_fits =
             input_size.is_some_and(|size| size > 0 && size <= MAX_PROGRESSIVE_BUFFER_BYTES);
 
-        enum Decision {
-            KeepBuffering,
-            StartMp4,
-            StartWebm,
-            StartFmp4,
-            StartSymphoniaAudio,
-            Error(String),
+        // Step 1: Classify `Sniffing` once we have >= 16 magic bytes (or EOS).
+        if let PlayerState::Undecided(UndecidedProbe::Sniffing(buf)) = &mut *slot {
+            if buf.is_empty() {
+                if eos {
+                    self.fail_with_error(slot, "empty media stream".to_owned());
+                }
+                return;
+            }
+            if buf.len() < 16 && !eos {
+                return;
+            }
+            let raw = std::mem::take(buf);
+            match Self::classify_sniff_buffer(raw) {
+                Ok(classified) => *slot = PlayerState::Undecided(classified),
+                Err(err) => {
+                    self.fail_with_error(slot, err);
+                    return;
+                },
+            }
         }
 
-        let decision = match &mut *slot {
-            PlayerState::Undecided { mp4_demuxer, bytes } => {
-                if bytes.is_empty() {
-                    if eos {
-                        Decision::Error("empty media stream".to_owned())
-                    } else {
-                        Decision::KeepBuffering
-                    }
-                } else if bytes.len() as u64 > MAX_PROGRESSIVE_BUFFER_BYTES {
-                    Decision::Error(format!(
-                        "progressive media exceeds {} MiB pure-Rust buffer cap",
-                        MAX_PROGRESSIVE_BUFFER_BYTES / (1024 * 1024)
-                    ))
-                } else if is_webm(bytes) {
-                    let mut probe = WebmDemuxer::new();
-                    match probe.push(bytes) {
-                        Ok(()) if probe.tracks().is_some() => Decision::StartWebm,
-                        Ok(()) if eos => {
-                            Decision::Error("WebM stream ended before Tracks header".to_owned())
-                        },
-                        Ok(()) => Decision::KeepBuffering,
-                        Err(err) => Decision::Error(format!("WebM parse failed: {err}")),
-                    }
-                } else if is_mp4(bytes)
-                    || is_fmp4_init_segment(bytes)
-                    || is_fmp4_media_segment(bytes)
-                {
-                    let parse_res = if eos {
-                        mp4_demuxer.finish().map(|()| true)
-                    } else {
-                        mp4_demuxer.try_parse()
-                    };
-                    match parse_res {
-                        Ok(true) if known_size_fits || eos => Decision::StartMp4,
-                        Ok(true) => Decision::KeepBuffering,
-                        Ok(false) if !eos => Decision::KeepBuffering,
-                        Ok(false) => {
-                            // Try fMP4 if progressive MP4 had no `stbl` / `moov`.
-                            Decision::StartFmp4
-                        },
-                        Err(DemuxError::Unsupported(_)) => {
-                            // Fragmented MP4 (`mvex` / `moof`) routes to `Fmp4Demuxer`.
-                            Decision::StartFmp4
-                        },
-                        Err(err) => {
-                            if eos {
-                                Decision::Error(format!("MP4 parse failed: {err}"))
-                            } else {
-                                Decision::KeepBuffering
-                            }
-                        },
-                    }
-                } else if eos || input_size.is_some_and(|s| bytes.len() as u64 >= s && s > 0) {
-                    Decision::StartSymphoniaAudio
+        // Step 2: If `Mp4` discovers a fragmented MP4 (`mvex`/`moof` or EOF
+        // without `stbl`), hand its buffer off zero-copy to `Fmp4Demuxer`.
+        let switch_mp4_to_fmp4 =
+            if let PlayerState::Undecided(UndecidedProbe::Mp4(mp4)) = &mut *slot {
+                let parse_res = if eos {
+                    mp4.finish().map(|()| true)
                 } else {
-                    Decision::KeepBuffering
+                    mp4.try_parse()
+                };
+                match parse_res {
+                    Ok(true) if known_size_fits || eos => false,
+                    Ok(true) => return,
+                    Ok(false) if !eos => return,
+                    Ok(false) | Err(DemuxError::Unsupported(_)) => true,
+                    Err(err) => {
+                        if eos {
+                            self.fail_with_error(slot, format!("MP4 parse failed: {err}"));
+                        }
+                        return;
+                    },
+                }
+            } else {
+                false
+            };
+
+        if switch_mp4_to_fmp4 {
+            let Some(UndecidedProbe::Mp4(mp4)) = Self::take_undecided(slot) else {
+                return;
+            };
+            let raw = mp4.into_buffer();
+            let total_bytes = raw.len();
+            let mut fmp4 = Fmp4Demuxer::new();
+            if let Err(err) = fmp4.push(&raw) {
+                drop(raw);
+                self.fail_with_error(slot, format!("fMP4 demux failed: {err}"));
+                return;
+            }
+            drop(raw);
+            *slot = PlayerState::Undecided(UndecidedProbe::Fmp4 {
+                demuxer: fmp4,
+                total_bytes,
+            });
+        }
+
+        // Step 3: Check readiness of the single active probe without re-parsing
+        // from offset 0.
+        let ready = match &*slot {
+            PlayerState::Undecided(UndecidedProbe::Mp4(mp4)) => {
+                mp4.is_ready() && (known_size_fits || eos)
+            },
+            PlayerState::Undecided(UndecidedProbe::Webm { demuxer, .. }) => {
+                if demuxer.tracks().is_some() {
+                    true
+                } else if eos {
+                    self.fail_with_error(slot, "WebM stream ended before Tracks header".to_owned());
+                    return;
+                } else {
+                    false
                 }
             },
-            _ => return,
-        };
-
-        match decision {
-            Decision::KeepBuffering => {},
-            Decision::Error(reason) => {
-                let _ = Self::take_undecided(slot);
-                self.fail_with_error(slot, reason);
+            PlayerState::Undecided(UndecidedProbe::Fmp4 { demuxer, .. }) => {
+                demuxer.init_segment().is_some() || eos
             },
-            Decision::StartMp4 => {
-                let Some((demuxer, bytes)) = Self::take_undecided(slot) else {
-                    return;
-                };
-                let len = bytes.len();
-                match prepare_progressive_mp4(demuxer, &bytes) {
+            PlayerState::Undecided(UndecidedProbe::Audio(bytes)) => {
+                eos || input_size.is_some_and(|s| bytes.len() as u64 >= s && s > 0)
+            },
+            _ => false,
+        };
+        if !ready {
+            return;
+        }
+
+        let Some(probe) = Self::take_undecided(slot) else {
+            return;
+        };
+        match probe {
+            UndecidedProbe::Mp4(demuxer) => {
+                let len = demuxer.buffered_len();
+                match prepare_progressive_mp4(demuxer) {
                     Ok(prepared) => self.launch_prepared(slot, prepared, len),
-                    Err(mp4_err) => {
-                        // Fall back within pure Rust to Symphonia for audio-only
-                        // M4A/MP4 containers whose audio codec Symphonia handles
-                        // directly (e.g. PCM/ADPCM/ALAC/FLAC), without GStreamer.
+                    Err((mp4_err, demuxer)) => {
                         if eos {
-                            match prepare_symphonia_audio(bytes) {
+                            match prepare_symphonia_audio(demuxer.into_buffer()) {
                                 Ok(prepared) => self.launch_prepared(slot, prepared, len),
                                 Err(_) => self.fail_with_error(slot, mp4_err),
                             }
@@ -4825,46 +5496,34 @@ impl RustMediaPlayer {
                     },
                 }
             },
-            Decision::StartWebm => {
-                let Some((_demuxer, bytes)) = Self::take_undecided(slot) else {
-                    return;
-                };
-                let len = bytes.len();
-                match prepare_webm(&bytes, eos) {
-                    Ok(Some(prepared)) => self.launch_prepared(slot, prepared, len),
-                    Ok(None) => {
-                        self.fail_with_error(slot, "WebM stream missing track metadata".to_owned())
-                    },
-                    Err(err) => self.fail_with_error(slot, err),
-                }
+            UndecidedProbe::Webm {
+                demuxer,
+                total_bytes,
+            } => match prepare_webm_from_demuxer(demuxer, eos) {
+                Ok(Some(prepared)) => self.launch_prepared(slot, prepared, total_bytes),
+                Ok(None) => {
+                    self.fail_with_error(slot, "WebM stream missing track metadata".to_owned())
+                },
+                Err(err) => self.fail_with_error(slot, err),
             },
-            Decision::StartFmp4 => {
-                let Some((mp4_demuxer, bytes)) = Self::take_undecided(slot) else {
-                    return;
-                };
-                let len = bytes.len();
-                match prepare_fmp4(&bytes, eos) {
-                    Ok(Some(prepared)) => self.launch_prepared(slot, prepared, len),
-                    Ok(None) if !eos => {
-                        // Init segment not complete yet; keep buffering.
-                        *slot = PlayerState::Undecided { mp4_demuxer, bytes };
-                    },
-                    Ok(None) => {
-                        self.fail_with_error(slot, "fMP4 stream missing init segment".to_owned())
-                    },
-                    Err(err) => self.fail_with_error(slot, err),
-                }
+            UndecidedProbe::Fmp4 {
+                demuxer,
+                total_bytes,
+            } => match prepare_fmp4_from_demuxer(demuxer, eos) {
+                Ok(Some(prepared)) => self.launch_prepared(slot, prepared, total_bytes),
+                Ok(None) => {
+                    self.fail_with_error(slot, "fMP4 stream missing init segment".to_owned())
+                },
+                Err((_, err)) => self.fail_with_error(slot, err),
             },
-            Decision::StartSymphoniaAudio => {
-                let Some((_demuxer, bytes)) = Self::take_undecided(slot) else {
-                    return;
-                };
+            UndecidedProbe::Audio(bytes) => {
                 let len = bytes.len();
                 match prepare_symphonia_audio(bytes) {
                     Ok(prepared) => self.launch_prepared(slot, prepared, len),
                     Err(err) => self.fail_with_error(slot, err),
                 }
             },
+            UndecidedProbe::Sniffing(_) => {},
         }
     }
 }
@@ -4875,16 +5534,19 @@ impl Drop for RustMediaPlayer {
             let mut slot = lock_or_recover(&self.state);
             std::mem::replace(&mut *slot, PlayerState::Stopped)
         };
+        {
+            let mut c = lock_or_recover(&self.shared.inner);
+            c.live_audio_ring = None;
+            c.live_video_ring = None;
+            c.stopped = true;
+            self.shared.cond.notify_all();
+        }
         if let PlayerState::Running { mut worker } = old {
-            {
-                let mut c = lock_or_recover(&self.shared.inner);
-                c.stopped = true;
-                self.shared.cond.notify_all();
-            }
             if let Some(handle) = worker.take() {
                 let _ = handle.join();
             }
         }
+        self.shared.live_worker_bytes.store(0, Ordering::Relaxed);
         let (tx_ack, rx_ack) = mpsc::channel();
         let sent = lock_or_recover(&self.backend_chan)
             .send(BackendMsg::Shutdown {
@@ -4901,13 +5563,17 @@ impl Drop for RustMediaPlayer {
 
 impl MallocSizeOf for RustMediaPlayer {
     fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
-        let state = lock_or_recover(&self.state);
-        match &*state {
-            PlayerState::Undecided { mp4_demuxer, bytes } => {
-                mp4_demuxer.buffered_len() + bytes.capacity()
-            },
-            PlayerState::Running { .. } | PlayerState::Stopped => 0,
-        }
+        let state_bytes = {
+            let state = lock_or_recover(&self.state);
+            match &*state {
+                PlayerState::Undecided(probe) => probe.heap_size_bytes(),
+                PlayerState::Running { .. } => {
+                    self.shared.live_worker_bytes.load(Ordering::Relaxed)
+                },
+                PlayerState::Stopped => 0,
+            }
+        };
+        state_bytes.saturating_add(self.shared.pending_heap_bytes())
     }
 }
 
@@ -4975,18 +5641,26 @@ impl Player for RustMediaPlayer {
             c.paused = true;
             c.can_resume = false;
             c.pending_data.clear();
+            c.pending_data.shrink_to_fit();
             c.pending_data_bytes = 0;
             c.backpressured_data = false;
             c.pending_mse_cmds.clear();
+            c.pending_mse_cmds.shrink_to_fit();
             c.pending_mse_bytes = 0;
             c.backpressured_mse_streams.clear();
+            c.backpressured_mse_streams.shrink_to_fit();
             c.mse_stream_ids.clear();
+            c.mse_stream_ids.shrink_to_fit();
+            c.live_audio_ring = None;
+            c.live_video_ring = None;
+            c.live_only_stream_locked = false;
             c.seek_request = None;
             c.pending_seek = None;
             c.eos = false;
             c.duration = None;
             c.buffered_end_secs = 0.0;
             c.buffered_ranges.clear();
+            c.buffered_ranges.shrink_to_fit();
             c.stopped = true;
             self.shared.cond.notify_all();
         }
@@ -4996,6 +5670,7 @@ impl Player for RustMediaPlayer {
                 let _ = handle.join();
             }
         }
+        self.shared.live_worker_bytes.store(0, Ordering::Relaxed);
         *state = PlayerState::Stopped;
         if was_running {
             let _ = lock_or_recover(&self.observer)
@@ -5079,7 +5754,7 @@ impl Player for RustMediaPlayer {
             let mut c = lock_or_recover(&self.shared.inner);
             c.input_size = Some(size);
         }
-        if matches!(&*state, PlayerState::Undecided { .. }) {
+        if matches!(&*state, PlayerState::Undecided(_)) {
             self.try_decide_progressive(&mut state, false);
         }
         self.shared.cond.notify_all();
@@ -5145,9 +5820,60 @@ impl Player for RustMediaPlayer {
             return Ok(());
         }
 
-        if let PlayerState::Undecided { mp4_demuxer, bytes } = &mut *state {
-            bytes.extend_from_slice(&data);
-            mp4_demuxer.push(&data);
+        if let PlayerState::Undecided(probe) = &mut *state {
+            if probe.total_bytes().saturating_add(data.len()) as u64 > MAX_PROGRESSIVE_BUFFER_BYTES
+            {
+                let _ = Self::take_undecided(&mut state);
+                self.fail_with_error(
+                    &mut state,
+                    format!(
+                        "progressive media exceeds {} MiB pure-Rust buffer cap",
+                        MAX_PROGRESSIVE_BUFFER_BYTES / (1024 * 1024)
+                    ),
+                );
+                return Ok(());
+            }
+            match probe {
+                UndecidedProbe::Sniffing(buf) => {
+                    if buf.is_empty() {
+                        *buf = data;
+                    } else {
+                        buf.extend_from_slice(&data);
+                    }
+                },
+                UndecidedProbe::Mp4(mp4) => {
+                    mp4.append_bytes(&data);
+                },
+                UndecidedProbe::Webm {
+                    demuxer,
+                    total_bytes,
+                } => {
+                    *total_bytes = total_bytes.saturating_add(data.len());
+                    if let Err(err) = demuxer.push(&data) {
+                        let _ = Self::take_undecided(&mut state);
+                        self.fail_with_error(&mut state, format!("WebM parse failed: {err}"));
+                        return Ok(());
+                    }
+                },
+                UndecidedProbe::Fmp4 {
+                    demuxer,
+                    total_bytes,
+                } => {
+                    *total_bytes = total_bytes.saturating_add(data.len());
+                    if let Err(err) = demuxer.push(&data) {
+                        let _ = Self::take_undecided(&mut state);
+                        self.fail_with_error(&mut state, format!("fMP4 demux failed: {err}"));
+                        return Ok(());
+                    }
+                },
+                UndecidedProbe::Audio(bytes) => {
+                    if bytes.is_empty() {
+                        *bytes = data;
+                    } else {
+                        bytes.extend_from_slice(&data);
+                    }
+                },
+            }
         }
         self.try_decide_progressive(&mut state, false);
         Ok(())
@@ -5166,7 +5892,7 @@ impl Player for RustMediaPlayer {
             }
             self.shared.cond.notify_all();
         }
-        if matches!(&*state, PlayerState::Undecided { .. }) {
+        if matches!(&*state, PlayerState::Undecided(_)) {
             self.try_decide_progressive(&mut state, true);
         }
         Ok(())
@@ -5286,6 +6012,7 @@ impl Player for RustMediaPlayer {
                 rust_stream.video_ring(),
             )
         };
+        associate_stream_context(stream, self.context_id);
         let mut c = lock_or_recover(&self.shared.inner);
         if c.live_only_stream_locked {
             return Err(PlayerError::SetStreamFailed);
@@ -5389,7 +6116,9 @@ mod tests {
     #[test]
     fn progressive_av1_mp4_prepares_and_decodes_cross_platform() {
         let demuxer = Mp4Demuxer::from_bytes(AV1_MP4).expect("av1.mp4 parses");
-        let prepared = prepare_progressive_mp4(demuxer, AV1_MP4).expect("av1.mp4 prepares");
+        let prepared = prepare_progressive_mp4(demuxer)
+            .ok()
+            .expect("av1.mp4 prepares");
         assert_eq!(prepared.metadata.width, 320);
         assert_eq!(prepared.metadata.height, 240);
         let mut video = prepared.video.expect("video state");
@@ -5408,7 +6137,7 @@ mod tests {
             dts_us: pts,
             duration_us: 1_000_000,
             is_keyframe: kf,
-            data: vec![1u8; 64],
+            data: vec![1u8; 64].into(),
         };
         track.append_frames(
             vec![make(0, true), make(1_000_000, false)],
@@ -5458,7 +6187,7 @@ mod tests {
                 dts_us: 0,
                 duration_us: 0,
                 is_keyframe: true,
-                data: vec![1],
+                data: vec![1].into(),
             },
             CodedFrame {
                 track_id: 1,
@@ -5466,7 +6195,7 @@ mod tests {
                 dts_us: 20_000,
                 duration_us: 0,
                 is_keyframe: true,
-                data: vec![2],
+                data: vec![2].into(),
             },
         ];
         infer_missing_frame_durations(&mut zero_dur, None, true);

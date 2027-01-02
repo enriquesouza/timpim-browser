@@ -123,6 +123,7 @@ const MAX_BLOCK_ELEMENT_SIZE: u64 = 64 * 1024 * 1024;
 const COMPACT_THRESHOLD: usize = 64 * 1024;
 
 /// Whether `data` starts with the 4-byte EBML header ID (`0x1A 0x45 0xDF 0xA3`).
+#[inline]
 pub fn is_webm(data: &[u8]) -> bool {
     data.len() >= 4 && data[..4] == [0x1A, 0x45, 0xDF, 0xA3]
 }
@@ -251,6 +252,7 @@ enum VintParse<T> {
 }
 
 /// Parse an EBML Element ID (1..=4 bytes; marker bit preserved in the returned `u32`).
+#[inline]
 fn parse_element_id(input: &[u8]) -> Result<VintParse<u32>, DemuxError> {
     let Some(&first) = input.first() else {
         return Ok(VintParse::Incomplete);
@@ -283,6 +285,7 @@ fn parse_element_id(input: &[u8]) -> Result<VintParse<u32>, DemuxError> {
 ///
 /// Returns `Some(size)` for a known size or `None` for the EBML unknown-size
 /// sentinel (all `7 * len` data bits set to `1`, e.g. `0x01FFFFFFFFFFFFFF`).
+#[inline]
 fn parse_element_size(input: &[u8]) -> Result<VintParse<Option<u64>>, DemuxError> {
     let Some(&first) = input.first() else {
         return Ok(VintParse::Incomplete);
@@ -311,6 +314,7 @@ fn parse_element_size(input: &[u8]) -> Result<VintParse<Option<u64>>, DemuxError
 
 /// Parse an unsigned EBML VINT value (1..=8 bytes; used for block TrackNumber
 /// and the first frame size in EBML lacing).
+#[inline]
 fn parse_vint_u64(input: &[u8]) -> Result<(u64, usize), DemuxError> {
     let Some(&first) = input.first() else {
         return Err(DemuxError::Malformed("truncated EBML VINT"));
@@ -331,6 +335,7 @@ fn parse_vint_u64(input: &[u8]) -> Result<(u64, usize), DemuxError> {
 }
 
 /// Parse a signed EBML VINT delta (1..=8 bytes; RFC 9559 §10.3.3.3 EBML lacing).
+#[inline]
 fn parse_vint_i64(input: &[u8]) -> Result<(i64, usize), DemuxError> {
     let (raw, len) = parse_vint_u64(input)?;
     let bias = (1i64 << (7 * len - 1)) - 1;
@@ -341,6 +346,7 @@ fn parse_vint_i64(input: &[u8]) -> Result<(i64, usize), DemuxError> {
 }
 
 /// Parse an EBML element header `(id, size, header_len)`.
+#[inline]
 fn parse_element_header(input: &[u8]) -> Result<VintParse<(u32, Option<u64>)>, DemuxError> {
     let VintParse::Complete {
         value: id,
@@ -884,11 +890,35 @@ fn parse_tracks_body(body: &[u8]) -> Result<Vec<WebmTrack>, DemuxError> {
     Ok(tracks)
 }
 
-/// Split laced block payload into individual frame byte slices.
-fn delace_block_frames(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>, DemuxError> {
+enum DelacedFrames<'a> {
+    Single(&'a [u8]),
+    Laced(Vec<&'a [u8]>),
+}
+
+impl<'a> DelacedFrames<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Laced(frames) => frames.len(),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[&'a [u8]] {
+        match self {
+            Self::Single(frame) => std::slice::from_ref(frame),
+            Self::Laced(frames) => frames.as_slice(),
+        }
+    }
+}
+
+/// Split laced block payload into individual frame byte slices (zero heap
+/// allocation for unlaced `SimpleBlock` / `Block` payloads).
+fn delace_block_frames(payload: &[u8], lacing: u8) -> Result<DelacedFrames<'_>, DemuxError> {
     match lacing {
-        // 0b00: no lacing.
-        0 => Ok(vec![payload]),
+        // 0b00: no lacing (99%+ of WebM blocks -> zero heap allocation).
+        0 => Ok(DelacedFrames::Single(payload)),
         // 0b01: Xiph lacing.
         1 => {
             let Some(&num_minus_1) = payload.first() else {
@@ -935,7 +965,7 @@ fn delace_block_frames(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>, DemuxEr
                 frames.push(slice);
                 pos = end;
             }
-            Ok(frames)
+            Ok(DelacedFrames::Laced(frames))
         },
         // 0b10: fixed-size lacing.
         2 => {
@@ -950,12 +980,15 @@ fn delace_block_frames(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>, DemuxEr
                 ));
             }
             let frame_size = data.len() / num_frames;
+            if num_frames == 1 {
+                return Ok(DelacedFrames::Single(data));
+            }
             let mut frames = Vec::with_capacity(num_frames);
             for i in 0..num_frames {
                 let start = i * frame_size;
                 frames.push(&data[start..start + frame_size]);
             }
-            Ok(frames)
+            Ok(DelacedFrames::Laced(frames))
         },
         // 0b11: EBML lacing.
         3 => {
@@ -1011,7 +1044,7 @@ fn delace_block_frames(payload: &[u8], lacing: u8) -> Result<Vec<&[u8]>, DemuxEr
                 frames.push(slice);
                 pos = end;
             }
-            Ok(frames)
+            Ok(DelacedFrames::Laced(frames))
         },
         _ => Err(DemuxError::Malformed("invalid Matroska block lacing mode")),
     }
@@ -1068,7 +1101,7 @@ fn parse_block_samples(
         _ => track.default_duration_ns,
     };
 
-    for (index, frame_bytes) in frames.into_iter().enumerate() {
+    for (index, &frame_bytes) in frames.as_slice().iter().enumerate() {
         let frame_offset_ns = match per_frame_dur_ns {
             Some(dur) => i128::from(index as u64)
                 .checked_mul(i128::from(dur))
@@ -1257,7 +1290,11 @@ impl WebmDemuxer {
     /// Pull the next demuxed sample in stream order, or `Ok(None)` when more
     /// bytes must be pushed before another complete frame is available.
     pub fn next_sample(&mut self) -> Result<Option<DemuxSample>, DemuxError> {
-        Ok(self.ready_samples.pop_front())
+        let sample = self.ready_samples.pop_front();
+        if self.ready_samples.is_empty() && self.ready_samples.capacity() > 1024 {
+            self.ready_samples.shrink_to(64);
+        }
+        Ok(sample)
     }
 
     /// Drop all buffered cluster bytes and queued samples while keeping parsed
@@ -1265,10 +1302,16 @@ impl WebmDemuxer {
     /// fresh `EBML` initialization segment).
     pub fn reset_for_seek(&mut self) {
         self.buf.clear();
+        if self.buf.capacity() > COMPACT_THRESHOLD {
+            self.buf = Vec::new();
+        }
         self.buf_pos = 0;
         self.stream_pos = 0;
         self.skip_remaining = 0;
         self.ready_samples.clear();
+        if self.ready_samples.capacity() > 64 {
+            self.ready_samples = VecDeque::new();
+        }
         self.state = if self.tracks.is_some() {
             ParserState::InSegment { end: None }
         } else {
@@ -1277,19 +1320,36 @@ impl WebmDemuxer {
     }
 
     /// Number of unparsed bytes currently retained in the input buffer.
+    #[inline]
     pub fn buffered_len(&self) -> usize {
         self.buf.len().saturating_sub(self.buf_pos)
     }
 
     /// Number of demuxed samples currently queued for [`Self::next_sample`].
+    #[inline]
     pub fn queued_samples(&self) -> usize {
         self.ready_samples.len()
     }
 
+    /// Approximate heap bytes currently owned by this streaming demuxer.
+    pub fn heap_size_bytes(&self) -> usize {
+        let samples_payload: usize = self.ready_samples.iter().map(|s| s.data.capacity()).sum();
+        self.buf
+            .capacity()
+            .saturating_add(
+                self.ready_samples
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<DemuxSample>()),
+            )
+            .saturating_add(samples_payload)
+    }
+
+    #[inline]
     fn available(&self) -> &[u8] {
         &self.buf[self.buf_pos..]
     }
 
+    #[inline]
     fn consume(&mut self, n: usize) -> Result<(), DemuxError> {
         self.buf_pos = self
             .buf_pos
@@ -1306,9 +1366,15 @@ impl WebmDemuxer {
         if self.buf_pos == self.buf.len() {
             self.buf.clear();
             self.buf_pos = 0;
+            if self.buf.capacity() > 256 * 1024 {
+                self.buf.shrink_to(COMPACT_THRESHOLD);
+            }
         } else if self.buf_pos >= COMPACT_THRESHOLD {
             self.buf.drain(..self.buf_pos);
             self.buf_pos = 0;
+            if self.buf.capacity() > 256 * 1024 && self.buf.len() * 4 < self.buf.capacity() {
+                self.buf.shrink_to(self.buf.len().max(COMPACT_THRESHOLD));
+            }
         }
     }
 

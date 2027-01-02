@@ -36,13 +36,13 @@ pub mod rust_mse;
 pub mod streams;
 pub mod video_toolbox;
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use log::{debug, warn};
+use rustc_hash::FxHashMap;
 use servo_base::generic_channel::GenericCallback;
 use servo_media::{Backend, BackendDeInit, BackendInit, MediaInstanceError, SupportsMediaType};
 use servo_media_audio::context::{AudioContext, AudioContextOptions};
@@ -55,13 +55,16 @@ use servo_media_player::video::VideoFrameRenderer;
 use servo_media_player::{Player, PlayerEvent, StreamType};
 use servo_media_streams::capture::MediaTrackConstraintSet;
 use servo_media_streams::device_monitor::MediaDeviceMonitor;
-use servo_media_streams::registry::MediaStreamId;
+use servo_media_streams::registry::{
+    MediaStreamId, unregister_streams, unregister_streams_for_context,
+};
 use servo_media_streams::{MediaOutput, MediaSocket, MediaStreamType};
 use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
 use servo_media_webrtc::{WebRtcBackend, WebRtcController, WebRtcSignaller};
 
 pub type WeakMediaInstance = Weak<Mutex<dyn MediaInstance>>;
-pub type WeakMediaInstanceHashMap = HashMap<ClientContextId, Vec<(usize, WeakMediaInstance)>>;
+pub type WeakMediaInstanceHashMap = FxHashMap<ClientContextId, Vec<(usize, WeakMediaInstance)>>;
+type WeakPlayerHashMap = FxHashMap<(ClientContextId, usize), Weak<Mutex<player::RustMediaPlayer>>>;
 
 pub(crate) fn lock_or_recover<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -74,19 +77,25 @@ pub(crate) fn lock_or_recover<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> 
 pub struct RustMediaBackend {
     capture_mocking: AtomicBool,
     instances: Arc<Mutex<WeakMediaInstanceHashMap>>,
+    players: Arc<Mutex<WeakPlayerHashMap>>,
+    owned_streams: Mutex<Vec<MediaStreamId>>,
     next_instance_id: AtomicUsize,
     backend_chan: Arc<Mutex<Sender<BackendMsg>>>,
+    shutdown_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl RustMediaBackend {
     /// Construct a new pure-Rust media backend and start its lightweight
     /// instance-shutdown reaper thread.
     pub fn new() -> Self {
-        let instances: Arc<Mutex<WeakMediaInstanceHashMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let instances: Arc<Mutex<WeakMediaInstanceHashMap>> =
+            Arc::new(Mutex::new(FxHashMap::default()));
+        let players: Arc<Mutex<WeakPlayerHashMap>> = Arc::new(Mutex::new(FxHashMap::default()));
         let instances_for_thread = instances.clone();
+        let players_for_thread = players.clone();
         let (backend_chan, receiver) = mpsc::channel();
 
-        if let Err(err) = thread::Builder::new()
+        let shutdown_thread = match thread::Builder::new()
             .name("RustMediaBackend ShutdownThread".to_owned())
             .spawn(move || {
                 while let Ok(msg) = receiver.recv() {
@@ -96,28 +105,56 @@ impl RustMediaBackend {
                             id,
                             tx_ack,
                         } => {
-                            let mut map = lock_or_recover(&instances_for_thread);
-                            if let Some(entries) = map.get_mut(&context) {
-                                entries.retain(|(instance_id, _)| *instance_id != id);
-                                if entries.is_empty() {
-                                    map.remove(&context);
+                            {
+                                let mut pmap = lock_or_recover(&players_for_thread);
+                                pmap.remove(&(context, id));
+                                if pmap.is_empty() && pmap.capacity() > 0 {
+                                    pmap.shrink_to_fit();
                                 }
+                            }
+                            let mut context_became_empty = false;
+                            {
+                                let mut map = lock_or_recover(&instances_for_thread);
+                                if let Some(entries) = map.get_mut(&context) {
+                                    entries.retain(|(instance_id, _)| *instance_id != id);
+                                    if entries.is_empty() {
+                                        map.remove(&context);
+                                        context_became_empty = true;
+                                    }
+                                }
+                                if map.is_empty() && map.capacity() > 0 {
+                                    map.shrink_to_fit();
+                                }
+                            }
+                            if context_became_empty {
+                                unregister_streams_for_context(&context);
                             }
                             let _ = tx_ack.send(());
                         },
                     }
                 }
-            })
-        {
-            warn!("RustMediaBackend failed to spawn shutdown thread: {err}");
-        }
+            }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                warn!("RustMediaBackend failed to spawn shutdown thread: {err}");
+                None
+            },
+        };
 
         Self {
             capture_mocking: AtomicBool::new(false),
             instances,
+            players,
+            owned_streams: Mutex::new(Vec::new()),
             next_instance_id: AtomicUsize::new(0),
             backend_chan: Arc::new(Mutex::new(backend_chan)),
+            shutdown_thread: Mutex::new(shutdown_thread),
         }
+    }
+
+    fn track_stream(&self, id: MediaStreamId) -> MediaStreamId {
+        lock_or_recover(&self.owned_streams).push(id);
+        id
     }
 
     fn media_instance_action(
@@ -174,26 +211,76 @@ impl BackendInit for RustMediaBackend {
 
 impl BackendDeInit for RustMediaBackend {
     fn deinit(&self) {
-        let to_shutdown: Vec<(ClientContextId, usize)> = {
-            let map = lock_or_recover(&self.instances);
-            map.iter()
-                .flat_map(|(ctx, entries)| entries.iter().map(move |(id, _)| (*ctx, *id)))
-                .collect()
+        // 1. Stop all live players (joins decode/cpal threads and releases
+        //    live capture rings) without holding `self.players` / `self.instances`.
+        let live_players: Vec<Arc<Mutex<player::RustMediaPlayer>>> = {
+            let mut pmap = lock_or_recover(&self.players);
+            let collected = pmap
+                .drain()
+                .filter_map(|(_, weak)| weak.upgrade())
+                .collect();
+            pmap.shrink_to_fit();
+            collected
         };
-
-        for (context, id) in to_shutdown {
-            let (tx_ack, rx_ack) = mpsc::channel();
-            let sent = lock_or_recover(&self.backend_chan)
-                .send(BackendMsg::Shutdown {
-                    context,
-                    id,
-                    tx_ack,
-                })
-                .is_ok();
-            if sent {
-                let _ = rx_ack.recv();
-            }
+        for player_arc in live_players {
+            let _ = player::Player::stop(&*lock_or_recover(&player_arc));
         }
+
+        // 2. Mute & suspend any remaining live media instances (e.g. AudioContexts)
+        //    and collect all tracked `ClientContextId`s.
+        let (contexts, live_instances): (Vec<ClientContextId>, Vec<Arc<Mutex<dyn MediaInstance>>>) = {
+            let mut map = lock_or_recover(&self.instances);
+            let mut contexts = Vec::with_capacity(map.len());
+            let mut live = Vec::new();
+            for (ctx, entries) in map.drain() {
+                contexts.push(ctx);
+                for (_, weak) in entries {
+                    if let Some(inst) = weak.upgrade() {
+                        live.push(inst);
+                    }
+                }
+            }
+            map.shrink_to_fit();
+            (contexts, live)
+        };
+        for instance in live_instances {
+            let guard = lock_or_recover(&instance);
+            let _ = guard.mute(true);
+            let _ = guard.suspend();
+        }
+
+        // 3. Unregister all streams associated with tracked client contexts and
+        //    all streams created by this backend (dropping `AvfCaptureSession`
+        //    keepalives so camera LED and microphone turn off immediately).
+        for ctx in &contexts {
+            unregister_streams_for_context(ctx);
+        }
+        let owned_ids = {
+            let mut owned = lock_or_recover(&self.owned_streams);
+            let ids = std::mem::take(&mut *owned);
+            owned.shrink_to_fit();
+            ids
+        };
+        unregister_streams(&owned_ids);
+
+        // 4. Disconnect `backend_chan` by swapping in a closed dummy `Sender`
+        //    so `"RustMediaBackend ShutdownThread"` sees EOF on `receiver.recv()`
+        //    and exits cleanly, while any late `Player`/`AudioContext` `Drop`
+        //    returns immediately without blocking on `rx_ack.recv()`.
+        {
+            let (closed_tx, closed_rx) = mpsc::channel::<BackendMsg>();
+            drop(closed_rx);
+            *lock_or_recover(&self.backend_chan) = closed_tx;
+        }
+        if let Some(handle) = lock_or_recover(&self.shutdown_thread).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RustMediaBackend {
+    fn drop(&mut self) {
+        self.deinit();
     }
 }
 
@@ -217,21 +304,23 @@ impl Backend for RustMediaBackend {
             video_renderer,
             audio_renderer,
         )));
+        let concrete_weak = Arc::downgrade(&concrete);
         let instance: Arc<Mutex<dyn MediaInstance>> = concrete.clone();
         let weak = Arc::downgrade(&instance);
         let player: Arc<Mutex<dyn Player>> = concrete;
 
+        lock_or_recover(&self.players).insert((*context_id, id), concrete_weak);
         let mut instances = lock_or_recover(&self.instances);
         instances.entry(*context_id).or_default().push((id, weak));
         player
     }
 
     fn create_audiostream(&self) -> MediaStreamId {
-        streams::RustMediaStream::create(MediaStreamType::Audio)
+        self.track_stream(streams::RustMediaStream::create(MediaStreamType::Audio))
     }
 
     fn create_videostream(&self) -> MediaStreamId {
-        streams::RustMediaStream::create(MediaStreamType::Video)
+        self.track_stream(streams::RustMediaStream::create(MediaStreamType::Video))
     }
 
     fn create_stream_output(&self) -> Box<dyn MediaOutput> {
@@ -243,7 +332,7 @@ impl Backend for RustMediaBackend {
         ty: MediaStreamType,
     ) -> (Box<dyn MediaSocket>, MediaStreamId) {
         let (socket, id) = streams::RustMediaStream::create_proxy(ty);
-        (Box::new(socket), id)
+        (Box::new(socket), self.track_stream(id))
     }
 
     fn create_audioinput_stream(&self, set: MediaTrackConstraintSet) -> Option<MediaStreamId> {
@@ -252,7 +341,8 @@ impl Backend for RustMediaBackend {
         }
         #[cfg(target_os = "macos")]
         if servo_config::pref!(media_avfoundation_capture_enabled) {
-            return media_capture_avfoundation::create_audioinput_stream(set);
+            return media_capture_avfoundation::create_audioinput_stream(set)
+                .map(|id| self.track_stream(id));
         }
         #[cfg(not(target_os = "macos"))]
         let _ = set;
@@ -266,7 +356,8 @@ impl Backend for RustMediaBackend {
         }
         #[cfg(target_os = "macos")]
         if servo_config::pref!(media_avfoundation_capture_enabled) {
-            return media_capture_avfoundation::create_videoinput_stream(set);
+            return media_capture_avfoundation::create_videoinput_stream(set)
+                .map(|id| self.track_stream(id));
         }
         #[cfg(not(target_os = "macos"))]
         let _ = set;
@@ -370,12 +461,48 @@ mod capabilities {
     use data_url::mime::Mime;
     use servo_media::SupportsMediaType;
 
+    #[derive(Clone, Copy)]
+    enum ContainerKind {
+        VideoMp4,
+        AudioMp4,
+        VideoWebm,
+        AudioWebm,
+        VideoMatroska,
+        AudioMpeg,
+        AudioFlac,
+        AudioWav,
+        AudioOgg,
+        AudioVorbisOgg,
+    }
+
+    #[inline]
+    fn classify_container(type_: &str, subtype: &str) -> Option<ContainerKind> {
+        match (type_, subtype) {
+            ("video", "mp4" | "x-m4v") => Some(ContainerKind::VideoMp4),
+            ("audio", "mp4" | "x-m4a" | "aac") => Some(ContainerKind::AudioMp4),
+            ("video", "webm") => Some(ContainerKind::VideoWebm),
+            ("audio", "webm") => Some(ContainerKind::AudioWebm),
+            ("video", "x-matroska") => Some(ContainerKind::VideoMatroska),
+            ("audio", "mpeg" | "x-mpeg" | "mp3" | "x-mp3" | "mp1" | "mp2") => {
+                Some(ContainerKind::AudioMpeg)
+            },
+            ("audio", "flac" | "x-flac") => Some(ContainerKind::AudioFlac),
+            ("audio", "wav" | "x-wav" | "vnd.wav" | "wave") => Some(ContainerKind::AudioWav),
+            ("audio" | "application", "ogg") => Some(ContainerKind::AudioOgg),
+            ("audio", "x-vorbis+ogg") => Some(ContainerKind::AudioVorbisOgg),
+            _ => None,
+        }
+    }
+
+    #[inline]
     fn matches_codec_pattern(codec: &str, patterns: &[&str]) -> bool {
         patterns
             .iter()
             .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => codec.starts_with(prefix),
-                None => codec == *pattern,
+                Some(prefix) => codec
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix)),
+                None => codec.eq_ignore_ascii_case(pattern),
             })
     }
 
@@ -417,75 +544,39 @@ mod capabilities {
 
     const VORBIS_AUDIO_CODECS: &[&str] = &["vorbis", "x-vorbis"];
 
-    fn codec_supported_for_container(mime_type: &str, codec: &str) -> bool {
-        match mime_type {
-            "video/mp4" | "video/x-m4v" => {
+    fn codec_supported_for_container(container: ContainerKind, codec: &str) -> bool {
+        match container {
+            ContainerKind::VideoMp4 => {
                 matches_codec_pattern(codec, MP4_VIDEO_CODECS)
                     || matches_codec_pattern(codec, MP4_AUDIO_CODECS)
             },
-            "audio/mp4" | "audio/x-m4a" | "audio/aac" => {
-                matches_codec_pattern(codec, MP4_AUDIO_CODECS)
-            },
-            "video/webm" => {
+            ContainerKind::AudioMp4 => matches_codec_pattern(codec, MP4_AUDIO_CODECS),
+            ContainerKind::VideoWebm => {
                 matches_codec_pattern(codec, WEBM_VIDEO_CODECS)
                     || matches_codec_pattern(codec, WEBM_AUDIO_CODECS)
             },
-            "audio/webm" => matches_codec_pattern(codec, WEBM_AUDIO_CODECS),
-            "video/x-matroska" => {
+            ContainerKind::AudioWebm => matches_codec_pattern(codec, WEBM_AUDIO_CODECS),
+            ContainerKind::VideoMatroska => {
                 matches_codec_pattern(codec, WEBM_VIDEO_CODECS)
                     || matches_codec_pattern(codec, WEBM_AUDIO_CODECS)
                     || matches_codec_pattern(codec, MP4_VIDEO_CODECS)
                     || matches_codec_pattern(codec, MATROSKA_EXTRA_AUDIO_CODECS)
             },
-            "audio/mpeg" | "audio/x-mpeg" | "audio/mp3" | "audio/x-mp3" | "audio/mp1"
-            | "audio/mp2" => matches_codec_pattern(codec, MPEG_AUDIO_CODECS),
-            "audio/flac" | "audio/x-flac" => matches_codec_pattern(codec, FLAC_AUDIO_CODECS),
-            "audio/wav" | "audio/x-wav" | "audio/vnd.wav" | "audio/wave" => {
-                matches_codec_pattern(codec, WAV_AUDIO_CODECS)
-            },
-            "audio/ogg" | "application/ogg" => matches_codec_pattern(codec, OGG_AUDIO_CODECS),
-            "audio/x-vorbis+ogg" => matches_codec_pattern(codec, VORBIS_AUDIO_CODECS),
-            _ => false,
+            ContainerKind::AudioMpeg => matches_codec_pattern(codec, MPEG_AUDIO_CODECS),
+            ContainerKind::AudioFlac => matches_codec_pattern(codec, FLAC_AUDIO_CODECS),
+            ContainerKind::AudioWav => matches_codec_pattern(codec, WAV_AUDIO_CODECS),
+            ContainerKind::AudioOgg => matches_codec_pattern(codec, OGG_AUDIO_CODECS),
+            ContainerKind::AudioVorbisOgg => matches_codec_pattern(codec, VORBIS_AUDIO_CODECS),
         }
-    }
-
-    fn is_supported_container(mime_type: &str) -> bool {
-        matches!(
-            mime_type,
-            "video/mp4"
-                | "video/x-m4v"
-                | "audio/mp4"
-                | "audio/x-m4a"
-                | "audio/aac"
-                | "video/webm"
-                | "audio/webm"
-                | "video/x-matroska"
-                | "audio/mpeg"
-                | "audio/x-mpeg"
-                | "audio/mp3"
-                | "audio/x-mp3"
-                | "audio/mp1"
-                | "audio/mp2"
-                | "audio/flac"
-                | "audio/x-flac"
-                | "audio/wav"
-                | "audio/x-wav"
-                | "audio/vnd.wav"
-                | "audio/wave"
-                | "audio/ogg"
-                | "application/ogg"
-                | "audio/x-vorbis+ogg"
-        )
     }
 
     pub(crate) fn can_play_type(media_type: &str) -> SupportsMediaType {
         let Ok(mime) = media_type.parse::<Mime>() else {
             return SupportsMediaType::No;
         };
-        let mime_type = format!("{}/{}", mime.type_, mime.subtype);
-        if !is_supported_container(&mime_type) {
+        let Some(container) = classify_container(mime.type_.as_str(), mime.subtype.as_str()) else {
             return SupportsMediaType::No;
-        }
+        };
 
         let Some(raw_codecs) = mime.get_parameter("codecs") else {
             return SupportsMediaType::Maybe;
@@ -498,12 +589,12 @@ mod capabilities {
 
         let mut saw_codec = false;
         for token in trimmed.split(',') {
-            let codec = token.trim().to_ascii_lowercase();
+            let codec = token.trim();
             if codec.is_empty() {
                 return SupportsMediaType::No;
             }
             saw_codec = true;
-            if !codec_supported_for_container(&mime_type, &codec) {
+            if !codec_supported_for_container(container, codec) {
                 return SupportsMediaType::No;
             }
         }

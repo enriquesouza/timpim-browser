@@ -571,6 +571,7 @@ pub(crate) fn validate_resample_params(
 /// empty input slice to `process_float`.
 pub(crate) struct AudioResampler {
     states: Vec<speexdsp_resampler::State>,
+    scratch: Vec<f32>,
     channels: usize,
     in_rate: usize,
     out_rate: usize,
@@ -592,6 +593,7 @@ impl AudioResampler {
         }
         Ok(Self {
             states,
+            scratch: vec![0.0f32; 8192],
             channels,
             in_rate,
             out_rate,
@@ -599,6 +601,7 @@ impl AudioResampler {
         })
     }
 
+    #[inline]
     pub(crate) fn matches(&self, channels: usize, in_rate: usize, out_rate: usize) -> bool {
         self.channels == channels && self.in_rate == in_rate && self.out_rate == out_rate
     }
@@ -610,23 +613,28 @@ impl AudioResampler {
         self.has_processed = false;
     }
 
-    fn process_channel(
+    fn process_channel_into(
         state: &mut speexdsp_resampler::State,
         input: &[f32],
         in_rate: usize,
         out_rate: usize,
         scratch: &mut [f32],
-    ) -> Result<Vec<f32>, &'static str> {
+        out: &mut Vec<f32>,
+    ) -> Result<(), &'static str> {
+        out.clear();
         if input.is_empty() || scratch.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let capacity = input
             .len()
             .saturating_mul(out_rate)
             .checked_div(in_rate)
             .unwrap_or(0)
-            .saturating_add(512);
-        let mut out = Vec::with_capacity(capacity.min(1_048_576));
+            .saturating_add(512)
+            .min(1_048_576);
+        if out.capacity() < capacity {
+            out.reserve(capacity - out.len());
+        }
         let mut offset = 0usize;
         let mut dry_rounds = 0usize;
         while offset < input.len() {
@@ -661,32 +669,55 @@ impl AudioResampler {
                 Err(_) => return Err("speexdsp_resampler process_float failed"),
             }
         }
-        Ok(out)
+        Ok(())
     }
 
-    pub(crate) fn process_planar(
+    pub(crate) fn process_planar_into(
         &mut self,
         planes: &[Vec<f32>],
-    ) -> Result<Vec<Vec<f32>>, &'static str> {
+        out_planes: &mut Vec<Vec<f32>>,
+    ) -> Result<(), &'static str> {
         if planes.len() != self.states.len() {
             return Err("resampler channel count mismatch");
         }
-        let mut out_planes = Vec::with_capacity(planes.len());
-        let mut scratch = vec![0.0f32; 8192];
+        out_planes.resize_with(planes.len(), Vec::new);
+        if self.scratch.len() < 8192 {
+            self.scratch.resize(8192, 0.0);
+        }
         let mut any_non_empty = false;
-        for (state, plane) in self.states.iter_mut().zip(planes.iter()) {
+        for ((state, plane), dst) in self
+            .states
+            .iter_mut()
+            .zip(planes.iter())
+            .zip(out_planes.iter_mut())
+        {
             if plane.is_empty() {
-                out_planes.push(Vec::new());
+                dst.clear();
                 continue;
             }
             any_non_empty = true;
-            let out =
-                Self::process_channel(state, plane, self.in_rate, self.out_rate, &mut scratch)?;
-            out_planes.push(out);
+            Self::process_channel_into(
+                state,
+                plane,
+                self.in_rate,
+                self.out_rate,
+                &mut self.scratch,
+                dst,
+            )?;
         }
         if any_non_empty {
             self.has_processed = true;
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn process_planar(
+        &mut self,
+        planes: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>, &'static str> {
+        let mut out_planes = Vec::with_capacity(planes.len());
+        self.process_planar_into(planes, &mut out_planes)?;
         Ok(out_planes)
     }
 
@@ -695,12 +726,28 @@ impl AudioResampler {
             return Ok(Vec::new());
         }
         let latency = self.states[0].get_input_latency().clamp(1, 4096);
-        let silence = vec![0.0f32; latency];
-        let mut scratch = vec![0.0f32; 8192];
+        let silence_chunk = [0.0f32; 256];
+        if self.scratch.len() < 8192 {
+            self.scratch.resize(8192, 0.0);
+        }
         let mut out_planes = Vec::with_capacity(self.states.len());
         for state in &mut self.states {
-            let out =
-                Self::process_channel(state, &silence, self.in_rate, self.out_rate, &mut scratch)?;
+            let mut out = Vec::new();
+            let mut remaining = latency;
+            let mut tmp = Vec::new();
+            while remaining > 0 {
+                let take = remaining.min(silence_chunk.len());
+                Self::process_channel_into(
+                    state,
+                    &silence_chunk[..take],
+                    self.in_rate,
+                    self.out_rate,
+                    &mut self.scratch,
+                    &mut tmp,
+                )?;
+                out.extend_from_slice(&tmp);
+                remaining -= take;
+            }
             out_planes.push(out);
         }
         self.reset();
@@ -751,6 +798,15 @@ fn append_planes<S: Sample + IntoSample<f32>>(buf: &AudioBuffer<S>, channels: &m
     }
 }
 
+#[inline]
+fn append_f32_planes(buf: &AudioBuffer<f32>, channels: &mut [Vec<f32>]) {
+    for (index, channel) in channels.iter_mut().enumerate() {
+        if let Some(plane) = buf.plane(index) {
+            channel.extend_from_slice(plane);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GaplessTrim {
     pub(crate) priming: u32,
@@ -794,8 +850,12 @@ fn itunsmpb_in_revision(revision: &MetadataRevision, track_id: u32) -> Option<Ga
             .flat_map(|track| track.metadata.tags.iter()),
     );
     for tag in tags {
-        let key = tag.raw.key.to_ascii_lowercase();
-        if key != "itunsmpb" && !key.ends_with(":itunsmpb") {
+        let key = tag.raw.key.as_str();
+        let matches_key = key.eq_ignore_ascii_case("itunsmpb")
+            || (key.len() >= 9
+                && key.as_bytes()[key.len() - 9] == b':'
+                && key[key.len() - 8..].eq_ignore_ascii_case("itunsmpb"));
+        if !matches_key {
             continue;
         }
         if let Some(trim) = itunsmpb_text(&tag.raw.value)
@@ -876,6 +936,15 @@ fn mp4_mdhd_timescale(data: &[u8], mdia: (usize, usize)) -> Option<u32> {
     read_u32_be(data, timescale_offset).filter(|timescale| *timescale > 0)
 }
 
+fn mp4_tkhd_track_id(data: &[u8], trak: (usize, usize)) -> Option<u32> {
+    let (start, _) = mp4_find_box(data, trak.0, trak.1, b"tkhd")?;
+    let id_offset = match data.get(start)? {
+        1 => start.checked_add(20)?,
+        _ => start.checked_add(12)?,
+    };
+    read_u32_be(data, id_offset)
+}
+
 fn mp4_is_audio_track(data: &[u8], mdia: (usize, usize)) -> bool {
     match mp4_find_box(data, mdia.0, mdia.1, b"hdlr") {
         Some((start, _)) => data.get(start + 8..start + 12) == Some(b"soun".as_slice()),
@@ -883,7 +952,14 @@ fn mp4_is_audio_track(data: &[u8], mdia: (usize, usize)) -> bool {
     }
 }
 
-fn mp4_trak_priming(data: &[u8], trak: (usize, usize), source_rate: u32) -> Option<u32> {
+#[derive(Clone, Copy)]
+struct Mp4ElstTrack {
+    track_id: Option<u32>,
+    timescale: u64,
+    media_time: u64,
+}
+
+fn mp4_trak_elst_entry(data: &[u8], trak: (usize, usize)) -> Option<(u64, u64)> {
     let mdia = mp4_find_box(data, trak.0, trak.1, b"mdia")?;
     if !mp4_is_audio_track(data, mdia) {
         return None;
@@ -922,49 +998,68 @@ fn mp4_trak_priming(data: &[u8], trak: (usize, usize), source_rate: u32) -> Opti
         if read_i16_be(data, entry.checked_add(media_rate_offset)?) != Some(1) {
             return None;
         }
-        let samples = (media_time as u64)
-            .checked_mul(source_rate as u64)?
-            .checked_add(timescale / 2)?
-            / timescale;
-        return u32::try_from(samples).ok();
+        return Some((timescale, media_time as u64));
     }
     None
 }
 
-fn mp4_tkhd_track_id(data: &[u8], trak: (usize, usize)) -> Option<u32> {
-    let (start, _) = mp4_find_box(data, trak.0, trak.1, b"tkhd")?;
-    let id_offset = match data.get(start)? {
-        1 => start.checked_add(20)?,
-        _ => start.checked_add(12)?,
+fn pre_extract_mp4_elst_tracks(data: &[u8]) -> Vec<Mp4ElstTrack> {
+    let Some(moov) = mp4_find_box(data, 0, data.len(), b"moov") else {
+        return Vec::new();
     };
-    read_u32_be(data, id_offset)
-}
-
-fn mp4_elst_priming(data: &[u8], source_rate: u32, track_id: u32) -> Option<u32> {
-    if source_rate == 0 {
-        return None;
-    }
-    let moov = mp4_find_box(data, 0, data.len(), b"moov")?;
-    let mut audio_traks: Vec<(Option<u32>, (usize, usize))> = Vec::new();
+    let mut audio_traks: Vec<Mp4ElstTrack> = Vec::new();
     let mut offset = moov.0;
     while offset < moov.1 {
-        let (kind, body_start, box_end) = mp4_box(data, offset, moov.1)?;
+        let Some((kind, body_start, box_end)) = mp4_box(data, offset, moov.1) else {
+            break;
+        };
         if kind == *b"trak" {
             let trak = (body_start, box_end);
             if let Some(mdia) = mp4_find_box(data, trak.0, trak.1, b"mdia") {
                 if mp4_is_audio_track(data, mdia) {
-                    audio_traks.push((mp4_tkhd_track_id(data, trak), trak));
+                    let track_id = mp4_tkhd_track_id(data, trak);
+                    let (timescale, media_time) = mp4_trak_elst_entry(data, trak).unwrap_or((0, 0));
+                    audio_traks.push(Mp4ElstTrack {
+                        track_id,
+                        timescale,
+                        media_time,
+                    });
                 }
             }
         }
         offset = box_end;
     }
+    audio_traks
+}
+
+fn resolve_mp4_elst_priming(
+    audio_traks: &[Mp4ElstTrack],
+    source_rate: u32,
+    track_id: u32,
+) -> Option<u32> {
+    if source_rate == 0 || audio_traks.is_empty() {
+        return None;
+    }
     let chosen = if audio_traks.len() == 1 {
         audio_traks.first()
     } else {
-        audio_traks.iter().find(|(id, _)| *id == Some(track_id))
-    };
-    chosen.and_then(|(_, trak)| mp4_trak_priming(data, *trak, source_rate))
+        audio_traks.iter().find(|t| t.track_id == Some(track_id))
+    }?;
+    if chosen.timescale == 0 || chosen.media_time == 0 {
+        return None;
+    }
+    let samples = chosen
+        .media_time
+        .checked_mul(source_rate as u64)?
+        .checked_add(chosen.timescale / 2)?
+        / chosen.timescale;
+    u32::try_from(samples).ok()
+}
+
+#[cfg(test)]
+fn mp4_elst_priming(data: &[u8], source_rate: u32, track_id: u32) -> Option<u32> {
+    let tracks = pre_extract_mp4_elst_tracks(data);
+    resolve_mp4_elst_priming(&tracks, source_rate, track_id)
 }
 
 fn aac_gapless_trim(
@@ -972,7 +1067,7 @@ fn aac_gapless_trim(
     track_id: u32,
     track_delay: Option<u32>,
     track_padding: Option<u32>,
-    data: &[u8],
+    mp4_elst_tracks: &[Mp4ElstTrack],
     source_rate: u32,
 ) -> Option<GaplessTrim> {
     if let Some(trim) = itunsmpb_trim(format, track_id) {
@@ -985,7 +1080,7 @@ fn aac_gapless_trim(
             total_samples: 0,
         });
     }
-    mp4_elst_priming(data, source_rate, track_id).map(|priming| GaplessTrim {
+    resolve_mp4_elst_priming(mp4_elst_tracks, source_rate, track_id).map(|priming| GaplessTrim {
         priming,
         padding: 0,
         total_samples: 0,
@@ -1024,10 +1119,81 @@ pub(crate) fn apply_gapless_trim(channels: &mut [Vec<f32>], trim: GaplessTrim, s
     }
 }
 
+fn resample_single_channel(
+    channel: &[f32],
+    in_rate: usize,
+    out_rate: usize,
+    max_per_channel: usize,
+    scratch: &mut [f32],
+) -> Result<Vec<f32>, AudioDecoderError> {
+    if channel.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expected_u128 = (channel.len() as u128)
+        .saturating_mul(out_rate as u128)
+        .div_ceil(in_rate as u128);
+    let expected = usize::try_from(expected_u128).map_err(|_| {
+        AudioDecoderError::Backend("resampled audio length overflows usize".to_owned())
+    })?;
+    if expected > max_per_channel {
+        return Err(AudioDecoderError::Backend(
+            "resampled audio exceeds memory cap".to_owned(),
+        ));
+    }
+    let mut state = speexdsp_resampler::State::new(1, in_rate, out_rate, RESAMPLER_QUALITY)
+        .map_err(|_| AudioDecoderError::Backend("resampler creation failed".to_owned()))?;
+    let mut resampled = Vec::with_capacity(expected.saturating_add(1024));
+    let mut offset = 0usize;
+    let mut dry_rounds = 0usize;
+    while offset < channel.len() {
+        let end = offset
+            .saturating_add(MAX_RESAMPLER_INPUT_CHUNK)
+            .min(channel.len());
+        let slice = &channel[offset..end];
+        if slice.is_empty() {
+            break;
+        }
+        let (consumed, produced) = state
+            .process_float(0, slice, scratch)
+            .map_err(|_| AudioDecoderError::Backend("resampling failed".to_owned()))?;
+        let produced = produced.min(scratch.len());
+        resampled.extend_from_slice(&scratch[..produced]);
+        offset = offset.saturating_add(consumed.min(slice.len()));
+        if consumed == 0 && produced == 0 {
+            break;
+        }
+        if consumed == 0 {
+            dry_rounds += 1;
+            if dry_rounds > MAX_RESAMPLER_DRAINS {
+                break;
+            }
+        } else {
+            dry_rounds = 0;
+        }
+    }
+    let silence = [0.0f32; 1024];
+    let mut guard = 0;
+    while resampled.len() < expected && guard < 64 {
+        let (_, produced) = state
+            .process_float(0, &silence, scratch)
+            .map_err(|_| AudioDecoderError::Backend("resampling failed".to_owned()))?;
+        let produced = produced.min(scratch.len());
+        resampled.extend_from_slice(&scratch[..produced]);
+        guard += 1;
+        if produced == 0 {
+            break;
+        }
+    }
+    resampled.truncate(expected);
+    Ok(resampled)
+}
+
 /// Resample every channel independently using one mono `speexdsp_resampler`
-/// state per channel.
-pub(crate) fn resample_planar(
-    channels: &[Vec<f32>],
+/// state per channel, freeing each input channel's memory immediately after
+/// resampling it so multi-channel resampling does not hold both full input and
+/// full output PCM arrays simultaneously.
+fn resample_planar_owned(
+    mut channels: Vec<Vec<f32>>,
     in_rate: usize,
     out_rate: usize,
 ) -> Result<Vec<Vec<f32>>, AudioDecoderError> {
@@ -1037,67 +1203,11 @@ pub(crate) fn resample_planar(
     let max_per_channel = MAX_RESAMPLED_TOTAL_SAMPLES / channels.len().max(1);
     let mut output = Vec::with_capacity(channels.len());
     let mut scratch = vec![0.0f32; 8192];
-    for channel in channels {
-        if channel.is_empty() {
-            output.push(Vec::new());
-            continue;
-        }
-        let expected_u128 = (channel.len() as u128)
-            .saturating_mul(out_rate as u128)
-            .div_ceil(in_rate as u128);
-        let expected = usize::try_from(expected_u128).map_err(|_| {
-            AudioDecoderError::Backend("resampled audio length overflows usize".to_owned())
-        })?;
-        if expected > max_per_channel {
-            return Err(AudioDecoderError::Backend(
-                "resampled audio exceeds memory cap".to_owned(),
-            ));
-        }
-        let mut state = speexdsp_resampler::State::new(1, in_rate, out_rate, RESAMPLER_QUALITY)
-            .map_err(|_| AudioDecoderError::Backend("resampler creation failed".to_owned()))?;
-        let mut resampled = Vec::with_capacity(expected.saturating_add(1024));
-        let mut offset = 0usize;
-        let mut dry_rounds = 0usize;
-        while offset < channel.len() {
-            let end = offset
-                .saturating_add(MAX_RESAMPLER_INPUT_CHUNK)
-                .min(channel.len());
-            let slice = &channel[offset..end];
-            if slice.is_empty() {
-                break;
-            }
-            let (consumed, produced) = state
-                .process_float(0, slice, &mut scratch)
-                .map_err(|_| AudioDecoderError::Backend("resampling failed".to_owned()))?;
-            let produced = produced.min(scratch.len());
-            resampled.extend_from_slice(&scratch[..produced]);
-            offset = offset.saturating_add(consumed.min(slice.len()));
-            if consumed == 0 && produced == 0 {
-                break;
-            }
-            if consumed == 0 {
-                dry_rounds += 1;
-                if dry_rounds > MAX_RESAMPLER_DRAINS {
-                    break;
-                }
-            } else {
-                dry_rounds = 0;
-            }
-        }
-        let silence = [0.0f32; 1024];
-        let mut guard = 0;
-        while resampled.len() < expected && guard < 64 {
-            let (_, produced) = state
-                .process_float(0, &silence, &mut scratch)
-                .map_err(|_| AudioDecoderError::Backend("resampling failed".to_owned()))?;
-            let produced = produced.min(scratch.len());
-            resampled.extend_from_slice(&scratch[..produced]);
-            guard += 1;
-            if produced == 0 {
-                break;
-            }
-        }
-        resampled.truncate(expected);
+    for channel in &mut channels {
+        let src = std::mem::take(channel);
+        let resampled =
+            resample_single_channel(&src, in_rate, out_rate, max_per_channel, &mut scratch)?;
+        drop(src);
         output.push(resampled);
     }
     Ok(output)
@@ -1105,13 +1215,22 @@ pub(crate) fn resample_planar(
 
 /// Decode `data` fully in pure Rust into per-channel `f32` samples at
 /// `target_rate`.
+///
+/// Accepts an owned `Vec<u8>` (zero-copy handoff into `MediaSourceStream`,
+/// dropped before resampling) or a `&[u8]` slice.
 pub fn decode_with_symphonia(
-    data: &[u8],
+    data: impl Into<Vec<u8>>,
     target_rate: u32,
 ) -> Result<Vec<Vec<f32>>, AudioDecoderError> {
-    let hint = build_probe_hint(data);
+    let data: Vec<u8> = data.into();
+    let hint = build_probe_hint(&data);
+    let mp4_elst_tracks = if sniff_audio_container(&data) == AudioContainerKind::Mp4 {
+        pre_extract_mp4_elst_tracks(&data)
+    } else {
+        Vec::new()
+    };
     let mss = MediaSourceStream::new(
-        Box::new(CursorSource(Cursor::new(data.to_vec()))),
+        Box::new(CursorSource(Cursor::new(data))),
         Default::default(),
     );
     let mut format = symphonia::default::get_probe()
@@ -1170,6 +1289,7 @@ pub fn decode_with_symphonia(
     let is_opus = codec_params.codec == CODEC_ID_OPUS;
     let track_delay = track.delay;
     let track_padding = track.padding;
+    let track_num_frames = track.num_frames;
 
     let mut channels: Vec<Vec<f32>> = Vec::new();
     let mut source_rate: u32 = 0;
@@ -1198,12 +1318,42 @@ pub fn decode_with_symphonia(
         if pkt_rate == 0 || pkt_channels == 0 || pkt_channels > MAX_RESAMPLE_CHANNELS {
             return Err(AudioDecoderError::InvalidMediaFormat);
         }
+        let max_per_channel = MAX_RESAMPLED_TOTAL_SAMPLES / pkt_channels;
         if channels.is_empty() {
             source_rate = pkt_rate;
-            channels = vec![Vec::new(); pkt_channels];
+            let initial_cap = track_num_frames.map_or(0, |n| {
+                usize::try_from(n)
+                    .unwrap_or(1_048_576)
+                    .min(max_per_channel)
+                    .min(1_048_576)
+            });
+            channels = (0..pkt_channels)
+                .map(|_| Vec::with_capacity(initial_cap))
+                .collect();
         } else if pkt_rate != source_rate || pkt_channels != channels.len() {
             return Err(AudioDecoderError::InvalidMediaFormat);
         }
+
+        // Enforce `MAX_RESAMPLED_TOTAL_SAMPLES` inside the packet decode loop
+        // so long / compressed-silence inputs cannot OOM even when
+        // `source_rate == target_rate`.
+        let new_frames_per_ch = channels[0].len().saturating_add(decoded.frames());
+        if new_frames_per_ch > max_per_channel {
+            return Err(AudioDecoderError::Backend(
+                "decoded audio exceeds memory cap".to_owned(),
+            ));
+        }
+        if target_rate > 0 && target_rate != source_rate {
+            let projected = (new_frames_per_ch as u128)
+                .saturating_mul(target_rate as u128)
+                .div_ceil(source_rate as u128);
+            if projected > max_per_channel as u128 {
+                return Err(AudioDecoderError::Backend(
+                    "resampled audio exceeds memory cap".to_owned(),
+                ));
+            }
+        }
+
         match decoded {
             GenericAudioBufferRef::U8(buf) => append_planes(buf, &mut channels),
             GenericAudioBufferRef::U16(buf) => append_planes(buf, &mut channels),
@@ -1213,7 +1363,7 @@ pub fn decode_with_symphonia(
             GenericAudioBufferRef::S16(buf) => append_planes(buf, &mut channels),
             GenericAudioBufferRef::S24(buf) => append_planes(buf, &mut channels),
             GenericAudioBufferRef::S32(buf) => append_planes(buf, &mut channels),
-            GenericAudioBufferRef::F32(buf) => append_planes(buf, &mut channels),
+            GenericAudioBufferRef::F32(buf) => append_f32_planes(buf, &mut channels),
             GenericAudioBufferRef::F64(buf) => append_planes(buf, &mut channels),
         }
     }
@@ -1228,12 +1378,17 @@ pub fn decode_with_symphonia(
             track_id,
             track_delay,
             track_padding,
-            data,
+            &mp4_elst_tracks,
             source_rate,
         ) {
             apply_gapless_trim(&mut channels, trim, source_rate);
         }
     }
+
+    // Release the codec decoder, container reader, and owned input byte buffer
+    // BEFORE allocating resampled PCM output.
+    drop(decoder);
+    drop(format);
 
     if is_opus && !skipped_packet {
         if let Some(ref head) = opus_head {
@@ -1247,7 +1402,7 @@ pub fn decode_with_symphonia(
     }
 
     if source_rate != target_rate && target_rate > 0 {
-        channels = resample_planar(&channels, source_rate as usize, target_rate as usize)?;
+        channels = resample_planar_owned(channels, source_rate as usize, target_rate as usize)?;
     }
     Ok(channels)
 }
@@ -1262,7 +1417,7 @@ impl AudioDecoder for RustAudioDecoder {
         let target_rate = options
             .as_ref()
             .map_or(44_100, |options| options.sample_rate as u32);
-        match decode_with_symphonia(&data, target_rate) {
+        match decode_with_symphonia(data, target_rate) {
             Ok(channels) => {
                 callbacks.ready(channels.len() as u32);
                 for (index, channel) in channels.into_iter().enumerate() {
@@ -1429,7 +1584,7 @@ mod tests {
             AudioCodecRoute::OpusHook(OpusHead::parse(&opus_head).unwrap())
         );
 
-        let err = decode_with_symphonia(&webm, 48_000).unwrap_err();
+        let err = decode_with_symphonia(webm, 48_000).unwrap_err();
         assert!(matches!(err, AudioDecoderError::Backend(msg) if msg.contains("Opus")));
     }
 

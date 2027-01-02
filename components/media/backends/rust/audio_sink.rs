@@ -8,9 +8,9 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::thread::Builder;
+use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -61,8 +61,39 @@ impl CpalShared {
 enum CpalControl {
     Play(Sender<Result<(), String>>),
     Stop(Sender<Result<(), String>>),
+    Shutdown,
 }
 
+fn adapt_channels_mismatch(
+    interleaved: &[f32],
+    src_channels: usize,
+    dst_channels: usize,
+) -> Vec<f32> {
+    let frames = interleaved.len() / src_channels;
+    let mut out = Vec::with_capacity(frames * dst_channels);
+    if src_channels == 1 {
+        for &sample in &interleaved[..frames] {
+            for _ in 0..dst_channels {
+                out.push(sample);
+            }
+        }
+        return out;
+    }
+    for frame in 0..frames {
+        let base = frame * src_channels;
+        for dst in 0..dst_channels {
+            let sample = if dst < src_channels {
+                interleaved[base + dst]
+            } else {
+                0.0
+            };
+            out.push(sample);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 pub(crate) fn adapt_channels(
     interleaved: &[f32],
     src_channels: usize,
@@ -74,21 +105,24 @@ pub(crate) fn adapt_channels(
     if src_channels == dst_channels {
         return interleaved.to_vec();
     }
-    let frames = interleaved.len() / src_channels;
-    let mut out = Vec::with_capacity(frames * dst_channels);
-    for frame in 0..frames {
-        for dst in 0..dst_channels {
-            let sample = if src_channels == 1 {
-                interleaved[frame]
-            } else if dst < src_channels {
-                interleaved[frame * src_channels + dst]
-            } else {
-                0.0
-            };
-            out.push(sample);
-        }
+    adapt_channels_mismatch(interleaved, src_channels, dst_channels)
+}
+
+/// Zero-copy channel adaptation when `interleaved` is already owned (`src_channels == dst_channels`
+/// returns `interleaved` directly without allocating or copying).
+#[inline]
+fn adapt_channels_owned(
+    interleaved: Vec<f32>,
+    src_channels: usize,
+    dst_channels: usize,
+) -> Vec<f32> {
+    if src_channels == 0 || dst_channels == 0 || interleaved.is_empty() {
+        return Vec::new();
     }
-    out
+    if src_channels == dst_channels {
+        return interleaved;
+    }
+    adapt_channels_mismatch(&interleaved, src_channels, dst_channels)
 }
 
 fn negotiate_config(
@@ -126,8 +160,17 @@ fn run_stream_owner(
     shared: Arc<CpalShared>,
     need_data: Sender<AudioRenderThreadMsg>,
     init_result: Sender<Result<(), AudioSinkError>>,
-    control_rx: mpsc::Receiver<CpalControl>,
+    control_rx: Receiver<CpalControl>,
+    done_tx: SyncSender<()>,
 ) {
+    struct DoneGuard(SyncSender<()>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(());
+        }
+    }
+    let _done_guard = DoneGuard(done_tx);
+
     let stream = (|| -> Result<cpal::Stream, AudioSinkError> {
         let host = cpal::default_host();
         let device = host
@@ -145,8 +188,21 @@ fn run_stream_owner(
                     let low_water = data_shared.low_water();
                     let should_request = {
                         let mut state = lock_or_recover(&data_shared.state);
-                        for sample in data.iter_mut() {
-                            *sample = state.queue.pop_front().unwrap_or(0.0);
+                        let (front, back) = state.queue.as_slices();
+                        let from_front = front.len().min(data.len());
+                        data[..from_front].copy_from_slice(&front[..from_front]);
+                        let rem = data.len() - from_front;
+                        let from_back = back.len().min(rem);
+                        if from_back > 0 {
+                            data[from_front..from_front + from_back]
+                                .copy_from_slice(&back[..from_back]);
+                        }
+                        let copied = from_front + from_back;
+                        if copied > 0 {
+                            state.queue.drain(..copied);
+                        }
+                        if copied < data.len() {
+                            data[copied..].fill(0.0);
                         }
                         if state.queue.len() < low_water && !state.need_data_pending {
                             state.need_data_pending = true;
@@ -185,6 +241,7 @@ fn run_stream_owner(
             CpalControl::Stop(reply) => {
                 let _ = reply.send(stream.pause().map_err(|err| err.to_string()));
             },
+            CpalControl::Shutdown => break,
         }
     }
 }
@@ -192,6 +249,8 @@ fn run_stream_owner(
 struct CpalSinkState {
     shared: Arc<CpalShared>,
     control: Sender<CpalControl>,
+    done_rx: Mutex<Receiver<()>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl CpalSinkState {
@@ -206,6 +265,23 @@ impl CpalSinkState {
         match reply_rx.recv_timeout(CONTROL_TIMEOUT) {
             Ok(Ok(())) => Ok(()),
             _ => Err(AudioSinkError::StateChangeFailed),
+        }
+    }
+}
+
+impl Drop for CpalSinkState {
+    fn drop(&mut self) {
+        let _ = self.control.send(CpalControl::Shutdown);
+        let exited = !matches!(
+            lock_or_recover(&self.done_rx).recv_timeout(CONTROL_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        if let Some(handle) = self.thread.take() {
+            if exited {
+                let _ = handle.join();
+            } else {
+                log::warn!("RustAudioSink: cpal stream owner did not exit within timeout");
+            }
         }
     }
 }
@@ -250,7 +326,7 @@ fn extract_interleaved(mut chunk: Chunk, dst_channels: usize) -> Vec<f32> {
     if interleaved.is_empty() {
         vec![0.0; FRAMES_PER_BLOCK_USIZE * dst_channels]
     } else {
-        adapt_channels(&interleaved, src_channels, dst_channels)
+        adapt_channels_owned(interleaved, src_channels, dst_channels)
     }
 }
 
@@ -262,10 +338,11 @@ impl AudioSink for RustAudioSink {
     ) -> Result<(), AudioSinkError> {
         let (control_tx, control_rx) = mpsc::channel();
         let (init_tx, init_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
         let shared = Arc::new(CpalShared::new());
         let shared_for_thread = shared.clone();
 
-        Builder::new()
+        let handle = Builder::new()
             .name("RustAudioSink".to_owned())
             .spawn(move || {
                 run_stream_owner(
@@ -274,22 +351,37 @@ impl AudioSink for RustAudioSink {
                     render_thread_channel,
                     init_tx,
                     control_rx,
+                    done_tx,
                 )
             })
             .map_err(|err| AudioSinkError::Backend(format!("cpal thread spawn failed: {err}")))?;
 
-        match init_rx.recv() {
+        match init_rx.recv_timeout(CONTROL_TIMEOUT) {
             Ok(Ok(())) => {
                 *lock_or_recover(&self.mode) = SinkMode::Cpal(CpalSinkState {
                     shared,
                     control: control_tx,
+                    done_rx: Mutex::new(done_rx),
+                    thread: Some(handle),
                 });
                 Ok(())
             },
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err(AudioSinkError::Backend(
-                "cpal stream owner exited during init".into(),
-            )),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(err)
+            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = handle.join();
+                Err(AudioSinkError::Backend(
+                    "cpal stream owner exited during init".into(),
+                ))
+            },
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = control_tx.send(CpalControl::Shutdown);
+                Err(AudioSinkError::Backend(
+                    "cpal stream owner timed out during init".into(),
+                ))
+            },
         }
     }
 
@@ -337,7 +429,16 @@ impl AudioSink for RustAudioSink {
     fn stop(&self) -> Result<(), AudioSinkError> {
         match &*lock_or_recover(&self.mode) {
             SinkMode::Uninitialized => Err(AudioSinkError::StateChangeFailed),
-            SinkMode::Cpal(cpal_sink) => cpal_sink.send_control(CpalControl::Stop),
+            SinkMode::Cpal(cpal_sink) => {
+                let res = cpal_sink.send_control(CpalControl::Stop);
+                let mut state = lock_or_recover(&cpal_sink.shared.state);
+                state.queue.clear();
+                if state.queue.capacity() > 4096 {
+                    state.queue.shrink_to_fit();
+                }
+                state.need_data_pending = false;
+                res
+            },
             SinkMode::StreamProxy(proxy) => {
                 proxy.playing.store(false, Ordering::Release);
                 Ok(())

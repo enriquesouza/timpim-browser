@@ -128,6 +128,7 @@ impl Fmp4InitSegment {
 
 // --- Big-endian safe slice readers ---
 
+#[inline]
 fn read_u16(data: &[u8], offset: usize) -> Result<u16, DemuxError> {
     let end = offset
         .checked_add(2)
@@ -140,6 +141,7 @@ fn read_u16(data: &[u8], offset: usize) -> Result<u16, DemuxError> {
     Ok(u16::from_be_bytes(slice))
 }
 
+#[inline]
 fn read_u32(data: &[u8], offset: usize) -> Result<u32, DemuxError> {
     let end = offset
         .checked_add(4)
@@ -152,6 +154,7 @@ fn read_u32(data: &[u8], offset: usize) -> Result<u32, DemuxError> {
     Ok(u32::from_be_bytes(slice))
 }
 
+#[inline]
 fn read_i32(data: &[u8], offset: usize) -> Result<i32, DemuxError> {
     let end = offset
         .checked_add(4)
@@ -164,6 +167,7 @@ fn read_i32(data: &[u8], offset: usize) -> Result<i32, DemuxError> {
     Ok(i32::from_be_bytes(slice))
 }
 
+#[inline]
 fn read_u64(data: &[u8], offset: usize) -> Result<u64, DemuxError> {
     let end = offset
         .checked_add(8)
@@ -176,6 +180,7 @@ fn read_u64(data: &[u8], offset: usize) -> Result<u64, DemuxError> {
     Ok(u64::from_be_bytes(slice))
 }
 
+#[inline]
 fn read_f64(data: &[u8], offset: usize) -> Result<f64, DemuxError> {
     let end = offset
         .checked_add(8)
@@ -188,6 +193,7 @@ fn read_f64(data: &[u8], offset: usize) -> Result<f64, DemuxError> {
     Ok(f64::from_be_bytes(slice))
 }
 
+#[inline]
 fn read_fourcc(data: &[u8], offset: usize) -> Result<[u8; 4], DemuxError> {
     let end = offset
         .checked_add(4)
@@ -198,6 +204,7 @@ fn read_fourcc(data: &[u8], offset: usize) -> Result<[u8; 4], DemuxError> {
         .map_err(|_| DemuxError::Malformed("unexpected EOF reading fourcc"))
 }
 
+#[inline]
 fn read_fullbox_header(body: &[u8]) -> Result<(u8, u32, &[u8]), DemuxError> {
     if body.len() < 4 {
         return Err(DemuxError::Malformed("truncated FullBox header"));
@@ -207,10 +214,12 @@ fn read_fullbox_header(body: &[u8]) -> Result<(u8, u32, &[u8]), DemuxError> {
     Ok((version, flags, &body[4..]))
 }
 
+#[inline]
 fn is_plausible_top_level_fourcc(kind: &[u8; 4]) -> bool {
     kind.iter().all(|b| b.is_ascii_graphic() || *b == b' ')
 }
 
+#[inline]
 fn scaled_duration(units: u64, timescale: u32) -> Option<Duration> {
     if timescale == 0 || units == 0 {
         return None;
@@ -219,6 +228,7 @@ fn scaled_duration(units: u64, timescale: u32) -> Option<Duration> {
     u64::try_from(nanos).ok().map(Duration::from_nanos)
 }
 
+#[inline]
 fn ticks_to_us_signed(ticks: i64, timescale: u32) -> i64 {
     if timescale == 0 {
         return 0;
@@ -227,6 +237,7 @@ fn ticks_to_us_signed(ticks: i64, timescale: u32) -> i64 {
     scaled.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
+#[inline]
 fn ticks_to_us_unsigned(ticks: u64, timescale: u32) -> u64 {
     if timescale == 0 {
         return 0;
@@ -235,6 +246,7 @@ fn ticks_to_us_unsigned(ticks: u64, timescale: u32) -> u64 {
     scaled.min(u128::from(u64::MAX)) as u64
 }
 
+#[inline]
 fn sample_flags_is_keyframe(flags: u32) -> bool {
     let is_non_sync = (flags & 0x0001_0000) != 0;
     let depends_on = (flags >> 24) & 0x03;
@@ -1175,7 +1187,16 @@ fn parse_moof(
     let mut min_offset = u64::MAX;
     let mut max_end: u64 = 0;
     let mut prev_traf_end: Option<u64> = None;
-    let mut updated_decode_times = track_decode_times.to_vec();
+    let mut stack_decode_times = [0u64; 8];
+    let mut heap_decode_times: Vec<u64>;
+    let updated_decode_times: &mut [u64] = if track_decode_times.len() <= stack_decode_times.len() {
+        let slot = &mut stack_decode_times[..track_decode_times.len()];
+        slot.copy_from_slice(track_decode_times);
+        slot
+    } else {
+        heap_decode_times = track_decode_times.to_vec();
+        heap_decode_times.as_mut_slice()
+    };
     let mut zero_size_count: usize = 0;
 
     let mut iter = BoxIter::new(body);
@@ -1395,7 +1416,7 @@ fn parse_moof(
     }
 
     let sequence_number = sequence_number.ok_or(DemuxError::Malformed("moof missing mfhd box"))?;
-    track_decode_times.copy_from_slice(&updated_decode_times);
+    track_decode_times.copy_from_slice(updated_decode_times);
 
     Ok(PendingFragment {
         sequence_number,
@@ -1494,7 +1515,11 @@ impl Fmp4Demuxer {
     /// Pull the next demuxed sample in fragment order, or `Ok(None)` when more
     /// bytes must be pushed before another fragment's samples are ready.
     pub fn next_sample(&mut self) -> Result<Option<DemuxSample>, DemuxError> {
-        Ok(self.ready_samples.pop_front())
+        let sample = self.ready_samples.pop_front();
+        if self.ready_samples.is_empty() && self.ready_samples.capacity() > 1024 {
+            self.ready_samples.shrink_to(64);
+        }
+        Ok(sample)
     }
 
     /// Finalize the current segment boundary (completing an EOF-sized `mdat`
@@ -1508,6 +1533,9 @@ impl Fmp4Demuxer {
             } => {
                 self.buf.clear();
                 self.buf_pos = 0;
+                if self.buf.capacity() > 256 * 1024 {
+                    self.buf.shrink_to(COMPACT_THRESHOLD);
+                }
                 self.state = ParserState::TopLevel;
                 Ok(())
             },
@@ -1544,35 +1572,59 @@ impl Fmp4Demuxer {
     /// active initialization segment (`moov` / `trex` track definitions).
     pub fn reset_parser_state(&mut self) {
         self.buf.clear();
+        if self.buf.capacity() > COMPACT_THRESHOLD {
+            self.buf = Vec::new();
+        }
         self.buf_pos = 0;
         self.stream_pos = 0;
         self.state = ParserState::TopLevel;
         self.pending_fragment = None;
         self.ready_samples.clear();
+        if self.ready_samples.capacity() > 64 {
+            self.ready_samples = VecDeque::new();
+        }
         for dt in &mut self.track_decode_times {
             *dt = 0;
         }
     }
 
     /// Number of unparsed bytes currently retained in the input buffer.
+    #[inline]
     pub fn buffered_len(&self) -> usize {
         self.buf.len().saturating_sub(self.buf_pos)
     }
 
     /// Number of demuxed samples currently queued for [`Self::next_sample`].
+    #[inline]
     pub fn queued_samples(&self) -> usize {
         self.ready_samples.len()
     }
 
+    /// Approximate heap bytes currently owned by this streaming demuxer.
+    pub fn heap_size_bytes(&self) -> usize {
+        let samples_payload: usize = self.ready_samples.iter().map(|s| s.data.capacity()).sum();
+        self.buf
+            .capacity()
+            .saturating_add(
+                self.ready_samples
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<DemuxSample>()),
+            )
+            .saturating_add(samples_payload)
+    }
+
     /// `mfhd.sequence_number` from the most recently parsed `moof`, if any.
+    #[inline]
     pub fn last_sequence_number(&self) -> Option<u32> {
         self.last_sequence_number
     }
 
+    #[inline]
     fn available(&self) -> &[u8] {
         &self.buf[self.buf_pos..]
     }
 
+    #[inline]
     fn consume(&mut self, n: usize) -> Result<(), DemuxError> {
         self.buf_pos = self
             .buf_pos
@@ -1589,9 +1641,15 @@ impl Fmp4Demuxer {
         if self.buf_pos == self.buf.len() {
             self.buf.clear();
             self.buf_pos = 0;
+            if self.buf.capacity() > 256 * 1024 {
+                self.buf.shrink_to(COMPACT_THRESHOLD);
+            }
         } else if self.buf_pos >= COMPACT_THRESHOLD {
             self.buf.drain(..self.buf_pos);
             self.buf_pos = 0;
+            if self.buf.capacity() > 256 * 1024 && self.buf.len() * 4 < self.buf.capacity() {
+                self.buf.shrink_to(self.buf.len().max(COMPACT_THRESHOLD));
+            }
         }
     }
 

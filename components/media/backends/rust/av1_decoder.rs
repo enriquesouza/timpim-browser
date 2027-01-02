@@ -26,6 +26,7 @@
 use std::ffi::c_int;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
+use std::sync::LazyLock;
 
 use rav1d::Dav1dResult;
 use rav1d::include::dav1d::data::Dav1dData;
@@ -192,6 +193,9 @@ pub struct Av1SoftwareDecoder {
     config_obus: Vec<u8>,
     config_obus_pending: bool,
     max_frame_delay: c_int,
+    /// Cached H.273 inverse-transfer LUT `(transfer, lut)` reused across HDR /
+    /// wide-gamut frames so `powf` is not recomputed 4,096 times per frame.
+    linearize_lut_cache: Option<(u16, Box<[f32; LUT_SIZE]>)>,
 }
 
 // SAFETY: `rav1d`'s underlying `Rav1dContext` is `Send + Sync` and
@@ -199,11 +203,18 @@ pub struct Av1SoftwareDecoder {
 // access occurs and moving the decoder across worker threads is sound.
 unsafe impl Send for Av1SoftwareDecoder {}
 
+fn default_tile_threads() -> u32 {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8) as u32)
+        .unwrap_or(2)
+}
+
 impl Av1SoftwareDecoder {
-    /// Creates a low-latency AV1 software decoder (`n_threads = 1`,
-    /// `max_frame_delay = 1`, film grain synthesis enabled).
+    /// Creates a low-latency multi-threaded AV1 software decoder
+    /// (`max_frame_delay = 1` for immediate single-frame output with tile
+    /// parallelism across 2..=8 worker threads, film grain synthesis enabled).
     pub fn new() -> Result<Self, String> {
-        Self::with_threads(1, 1)
+        Self::with_threads(default_tile_threads(), 1)
     }
 
     /// Creates an AV1 software decoder with explicit thread count and maximum
@@ -231,7 +242,7 @@ impl Av1SoftwareDecoder {
             ));
         }
         let config_obus = av1c[4..].to_vec();
-        Self::open_internal(1, 1, config_obus)
+        Self::open_internal(default_tile_threads(), 1, config_obus)
     }
 
     fn open_internal(
@@ -270,6 +281,7 @@ impl Av1SoftwareDecoder {
             config_obus,
             config_obus_pending,
             max_frame_delay: clamped_delay,
+            linearize_lut_cache: None,
         })
     }
 
@@ -386,7 +398,11 @@ impl Av1SoftwareDecoder {
                 // SAFETY: zero status guarantees `out` was initialized with a
                 // live picture reference.
                 let picture = OwnedDav1dPicture(unsafe { out.assume_init() });
-                frames.push(picture_to_decoded_frame(&picture.0, 0)?);
+                frames.push(picture_to_decoded_frame(
+                    &picture.0,
+                    0,
+                    &mut self.linearize_lut_cache,
+                )?);
                 seen_eagain = false;
                 continue;
             }
@@ -419,7 +435,7 @@ impl Av1SoftwareDecoder {
     }
 
     fn drain_ready_pictures(
-        &self,
+        &mut self,
         ctx: Dav1dContext,
         fallback_pts_us: i64,
         frames: &mut Vec<DecodedFrame>,
@@ -436,7 +452,11 @@ impl Av1SoftwareDecoder {
             if res.0 == 0 {
                 // SAFETY: zero status guarantees `out` holds a live picture.
                 let picture = OwnedDav1dPicture(unsafe { out.assume_init() });
-                frames.push(picture_to_decoded_frame(&picture.0, fallback_pts_us)?);
+                frames.push(picture_to_decoded_frame(
+                    &picture.0,
+                    fallback_pts_us,
+                    &mut self.linearize_lut_cache,
+                )?);
                 continue;
             }
             if is_try_again(res) {
@@ -464,10 +484,40 @@ fn is_try_again(result: Dav1dResult) -> bool {
     }
 }
 
-/// Copies a live `Dav1dPicture` into a packed top-down BGRA [`DecodedFrame`].
+static SRGB_ENCODE_LUT: LazyLock<[f32; LUT_SIZE]> = LazyLock::new(|| build_lut(srgb_encode));
+
+#[derive(Clone, Copy)]
+struct StridedPlane {
+    base: *const u8,
+    stride: usize,
+}
+
+trait PlaneSample: Copy {
+    unsafe fn read_at_f32(base: *const u8, row_offset: usize, col: usize) -> f32;
+}
+
+impl PlaneSample for u8 {
+    #[inline(always)]
+    unsafe fn read_at_f32(base: *const u8, row_offset: usize, col: usize) -> f32 {
+        unsafe { *base.add(row_offset + col) as f32 }
+    }
+}
+
+impl PlaneSample for [u8; 2] {
+    #[inline(always)]
+    unsafe fn read_at_f32(base: *const u8, row_offset: usize, col: usize) -> f32 {
+        let bytes = unsafe { *(base.add(row_offset + col * 2) as *const [u8; 2]) };
+        u16::from_ne_bytes(bytes) as f32
+    }
+}
+
+/// Converts a live `Dav1dPicture` directly from its strided `rav1d` planes into
+/// a packed top-down BGRA [`DecodedFrame`] without intermediate `Vec<u16>`
+/// plane copies.
 fn picture_to_decoded_frame(
     picture: &Dav1dPicture,
     fallback_pts_us: i64,
+    linearize_lut_cache: &mut Option<(u16, Box<[f32; LUT_SIZE]>)>,
 ) -> Result<DecodedFrame, String> {
     let raw_w = picture.p.w;
     let raw_h = picture.p.h;
@@ -507,9 +557,12 @@ fn picture_to_decoded_frame(
         3
     };
     let bytes_per_sample: usize = if bit_depth > 8 { 2 } else { 1 };
-    let mut owned_planes: Vec<Vec<u16>> = Vec::with_capacity(plane_count);
+    let mut strided_planes = [StridedPlane {
+        base: std::ptr::null(),
+        stride: 0,
+    }; 3];
 
-    for plane in 0..plane_count {
+    for (plane, slot) in strided_planes.iter_mut().enumerate().take(plane_count) {
         let (plane_width, plane_height) = plane_sizes[plane.min(1)];
         let stride = picture.stride[plane.min(1)];
         let Some(base) = picture.data[plane] else {
@@ -527,32 +580,15 @@ fn picture_to_decoded_frame(
                 "rav1d plane {plane} stride {stride_usize} is smaller than row width {row_bytes}"
             ));
         }
-        let sample_count = (plane_width as usize)
-            .checked_mul(plane_height as usize)
-            .ok_or_else(|| "AV1 plane sample count overflows usize".to_owned())?;
-        let base_ptr = base.as_ptr() as *const u8;
-        let mut samples = Vec::with_capacity(sample_count);
-
-        for row in 0..plane_height as usize {
-            let row_offset = row
-                .checked_mul(stride_usize)
-                .ok_or_else(|| "AV1 plane row offset overflows usize".to_owned())?;
-            // SAFETY: rav1d guarantees `plane_height` rows spaced by
-            // `stride_usize` bytes starting at `base_ptr`, and each row holds
-            // at least `row_bytes` readable bytes.
-            let row_slice =
-                unsafe { std::slice::from_raw_parts(base_ptr.add(row_offset), row_bytes) };
-            if bytes_per_sample == 1 {
-                samples.extend(row_slice.iter().map(|&byte| u16::from(byte)));
-            } else {
-                samples.extend(
-                    row_slice
-                        .chunks_exact(2)
-                        .map(|pair| u16::from_ne_bytes([pair[0], pair[1]])),
-                );
-            }
-        }
-        owned_planes.push(samples);
+        let last_row = (plane_height as usize).saturating_sub(1);
+        let _ = last_row
+            .checked_mul(stride_usize)
+            .and_then(|off| off.checked_add(row_bytes))
+            .ok_or_else(|| "AV1 plane row offset overflows usize".to_owned())?;
+        *slot = StridedPlane {
+            base: base.as_ptr() as *const u8,
+            stride: stride_usize,
+        };
     }
 
     let color = picture
@@ -579,8 +615,31 @@ fn picture_to_decoded_frame(
         })
         .unwrap_or_default();
 
-    let plane_refs: Vec<&[u16]> = owned_planes.iter().map(Vec::as_slice).collect();
-    let data = yuv_to_bgra(width, height, bit_depth, layout, &plane_refs, &color)?;
+    // SAFETY: Every plane in `strided_planes[..plane_count]` was validated
+    // above to span `plane_height` rows of at least `row_bytes` bytes.
+    let data = unsafe {
+        if bytes_per_sample == 1 {
+            convert_strided_to_bgra::<u8>(
+                width,
+                height,
+                bit_depth,
+                layout,
+                &strided_planes[..plane_count],
+                &color,
+                linearize_lut_cache,
+            )?
+        } else {
+            convert_strided_to_bgra::<[u8; 2]>(
+                width,
+                height,
+                bit_depth,
+                layout,
+                &strided_planes[..plane_count],
+                &color,
+                linearize_lut_cache,
+            )?
+        }
+    };
     let pts_us = if picture.m.timestamp == i64::MIN {
         fallback_pts_us
     } else {
@@ -624,7 +683,7 @@ pub fn yuv_to_bgra(
     let luma_len = width_usize
         .checked_mul(height_usize)
         .ok_or_else(|| "YUV luma plane size overflows usize".to_owned())?;
-    let bgra_len = luma_len
+    let _ = luma_len
         .checked_mul(4)
         .ok_or_else(|| "BGRA output buffer size overflows usize".to_owned())?;
 
@@ -649,6 +708,10 @@ pub fn yuv_to_bgra(
     let (ssx, ssy) = layout.subsampling();
     let chroma_width = width.div_ceil(ssx.max(1));
     let chroma_height = height.div_ceil(ssy.max(1));
+    let mut strided = [StridedPlane {
+        base: planes[0].as_ptr() as *const u8,
+        stride: width_usize * 2,
+    }; 3];
     if layout != PixelLayout::Monochrome {
         let chroma_len = (chroma_width as usize)
             .checked_mul(chroma_height as usize)
@@ -660,11 +723,180 @@ pub fn yuv_to_bgra(
                     planes[idx].len()
                 ));
             }
+            strided[idx] = StridedPlane {
+                base: planes[idx].as_ptr() as *const u8,
+                stride: (chroma_width as usize) * 2,
+            };
         }
     }
 
+    let mut lut_cache = None;
+    // SAFETY: `planes` lengths were checked against `luma_len` and `chroma_len`,
+    // and each `&[u16]` slice has `2 * plane_width` bytes per row.
+    unsafe {
+        convert_strided_to_bgra::<[u8; 2]>(
+            width,
+            height,
+            bit_depth,
+            layout,
+            &strided[..required_planes],
+            color,
+            &mut lut_cache,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MatrixKind {
+    Identity {
+        inv_max: f32,
+    },
+    YCgCo {
+        y_offset: f32,
+        y_scale: f32,
+        c_offset: f32,
+        c_scale: f32,
+    },
+    YCbCr {
+        y_offset: f32,
+        y_scale: f32,
+        c_offset: f32,
+        c_scale: f32,
+        r_cr: f32,
+        g_cr: f32,
+        g_cb: f32,
+        b_cb: f32,
+    },
+}
+
+impl MatrixKind {
+    #[inline(always)]
+    fn to_rgb(self, y_sample: f32, u_sample: f32, v_sample: f32) -> (f32, f32, f32) {
+        match self {
+            Self::Identity { inv_max } => {
+                (v_sample * inv_max, y_sample * inv_max, u_sample * inv_max)
+            },
+            Self::YCgCo {
+                y_offset,
+                y_scale,
+                c_offset,
+                c_scale,
+            } => {
+                let y = (y_sample - y_offset) * y_scale;
+                let cg = (u_sample - c_offset) * c_scale;
+                let co = (v_sample - c_offset) * c_scale;
+                let g = y + cg;
+                let b = y - cg - co;
+                let r = b + 2.0 * co;
+                (r, g, b)
+            },
+            Self::YCbCr {
+                y_offset,
+                y_scale,
+                c_offset,
+                c_scale,
+                r_cr,
+                g_cr,
+                g_cb,
+                b_cb,
+            } => {
+                let y = (y_sample - y_offset) * y_scale;
+                let cb = (u_sample - c_offset) * c_scale;
+                let cr = (v_sample - c_offset) * c_scale;
+                let r = y + r_cr * cr;
+                let g = y + g_cr * cr + g_cb * cb;
+                let b = y + b_cb * cb;
+                (r, g, b)
+            },
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn write_bgra_pixel(dst: *mut u8, pixel_idx: usize, r: f32, g: f32, b: f32) {
+    let px = [float_to_u8(b), float_to_u8(g), float_to_u8(r), 255];
+    unsafe {
+        std::ptr::copy_nonoverlapping(px.as_ptr(), dst.add(pixel_idx * 4), 4);
+    }
+}
+
+#[inline(always)]
+fn apply_color_mgmt(
+    r: f32,
+    g: f32,
+    b: f32,
+    lin_lut: &[f32; LUT_SIZE],
+    enc_lut: &[f32; LUT_SIZE],
+    mat: &Option<Mat3>,
+) -> (f32, f32, f32) {
+    let (mut lr, mut lg, mut lb) = (
+        lut_lookup(lin_lut, r),
+        lut_lookup(lin_lut, g),
+        lut_lookup(lin_lut, b),
+    );
+    if let Some(m) = mat {
+        (lr, lg, lb) = (
+            m[0][0] * lr + m[0][1] * lg + m[0][2] * lb,
+            m[1][0] * lr + m[1][1] * lg + m[1][2] * lb,
+            m[2][0] * lr + m[2][1] * lg + m[2][2] * lb,
+        );
+    }
+    (
+        lut_lookup(enc_lut, lr),
+        lut_lookup(enc_lut, lg),
+        lut_lookup(enc_lut, lb),
+    )
+}
+
+#[inline(always)]
+unsafe fn sample_bilinear_precomputed<S: PlaneSample>(
+    plane: StridedPlane,
+    row0_off: usize,
+    row1_off: usize,
+    ty: f32,
+    x0: usize,
+    x1: usize,
+    tx: f32,
+) -> f32 {
+    let (a, b, c, d) = unsafe {
+        (
+            S::read_at_f32(plane.base, row0_off, x0),
+            S::read_at_f32(plane.base, row0_off, x1),
+            S::read_at_f32(plane.base, row1_off, x0),
+            S::read_at_f32(plane.base, row1_off, x1),
+        )
+    };
+    let top = a + (b - a) * tx;
+    let bot = c + (d - c) * tx;
+    top + (bot - top) * ty
+}
+
+/// # Safety
+/// Every `StridedPlane` in `planes` must point to readable memory spanning the
+/// luma or subsampled chroma dimensions for sample type `S`.
+unsafe fn convert_strided_to_bgra<S: PlaneSample>(
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    layout: PixelLayout,
+    planes: &[StridedPlane],
+    color: &YuvColorInfo,
+    linearize_lut_cache: &mut Option<(u16, Box<[f32; LUT_SIZE]>)>,
+) -> Result<Vec<u8>, String> {
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let luma_len = width_usize
+        .checked_mul(height_usize)
+        .ok_or_else(|| "YUV luma plane size overflows usize".to_owned())?;
+    let bgra_len = luma_len
+        .checked_mul(4)
+        .ok_or_else(|| "BGRA output buffer size overflows usize".to_owned())?;
+
+    let (ssx, ssy) = layout.subsampling();
+    let chroma_width = width.div_ceil(ssx.max(1));
+    let chroma_height = height.div_ceil(ssy.max(1));
+
     let matrix = match color.matrix {
-        // Unspecified: follow H.273 / browser convention (BT.709 for HD, BT.601 for SD).
         2 => {
             if width > 1024 || height > 576 {
                 1 // BT.709
@@ -680,14 +912,10 @@ pub fn yuv_to_bgra(
     let kg = 1.0 - kr - kb;
 
     let max_value = ((1u32 << bit_depth) - 1) as f32;
+    let inv_max = 1.0 / max_value;
     let shift = bit_depth.saturating_sub(8);
     let (y_offset, y_scale, c_offset, c_scale) = if color.full_range || identity {
-        (
-            0.0f32,
-            1.0 / max_value,
-            (1u32 << (bit_depth - 1)) as f32,
-            1.0 / max_value,
-        )
+        (0.0f32, inv_max, (1u32 << (bit_depth - 1)) as f32, inv_max)
     } else {
         (
             (16u32 << shift) as f32,
@@ -697,127 +925,229 @@ pub fn yuv_to_bgra(
         )
     };
 
-    // Standard SDR video (BT.709 / BT.601 / sRGB / unspecified primaries and
-    // transfers) maps directly from decoded R'G'B' to 8-bit BGRA without an
-    // unnecessary transfer round-trip. Wide-gamut (BT.2020, Display P3, etc.)
-    // and HDR transfers (PQ, HLG, linear) run through the full H.273
-    // linearization + chromaticity matrix + sRGB encode pipeline.
+    let matrix_kind = if identity {
+        MatrixKind::Identity { inv_max }
+    } else if ycgco {
+        MatrixKind::YCgCo {
+            y_offset,
+            y_scale,
+            c_offset,
+            c_scale,
+        }
+    } else {
+        // Algebraically precompute green chroma multipliers once per frame so
+        // the inner pixel loop executes zero divisions (`/ kg` eliminated).
+        let r_cr = 2.0 * (1.0 - kr);
+        let b_cb = 2.0 * (1.0 - kb);
+        let g_cr = -2.0 * kr * (1.0 - kr) / kg;
+        let g_cb = -2.0 * kb * (1.0 - kb) / kg;
+        MatrixKind::YCbCr {
+            y_offset,
+            y_scale,
+            c_offset,
+            c_scale,
+            r_cr,
+            g_cr,
+            g_cb,
+            b_cb,
+        }
+    };
+
     let needs_color_management =
         !matches!(color.primaries, 1 | 2 | 5 | 6) || !matches!(color.transfer, 1 | 2 | 6 | 13);
-    let color_mgmt = if needs_color_management {
-        let linearize_lut = build_lut(|v| linearize(color.transfer, v));
-        let encode_lut = build_lut(srgb_encode);
-        let primaries_matrix = if matches!(color.primaries, 1 | 2) {
-            None
-        } else {
-            Some(mat_mul(
-                &mat_invert(&primaries_to_xyz(1)),
-                &primaries_to_xyz(color.primaries),
-            ))
-        };
-        Some((linearize_lut, encode_lut, primaries_matrix))
+    let primaries_matrix = if needs_color_management && !matches!(color.primaries, 1 | 2) {
+        Some(mat_mul(
+            &mat_invert(&primaries_to_xyz(1)),
+            &primaries_to_xyz(color.primaries),
+        ))
     } else {
         None
     };
+    let lin_lut_ref: Option<&[f32; LUT_SIZE]> = if needs_color_management {
+        let needs_build = linearize_lut_cache
+            .as_ref()
+            .is_none_or(|(trc, _)| *trc != color.transfer);
+        if needs_build {
+            let built = Box::new(build_lut(|v| linearize(color.transfer, v)));
+            *linearize_lut_cache = Some((color.transfer, built));
+        }
+        linearize_lut_cache.as_ref().map(|(_, lut)| &**lut)
+    } else {
+        None
+    };
+    let enc_lut_ref: &[f32; LUT_SIZE] = &SRGB_ENCODE_LUT;
 
     let y_plane = planes[0];
-    let mut bgra = vec![0u8; bgra_len];
-    for row in 0..height_usize {
-        let row_base = row * width_usize;
-        for col in 0..width_usize {
-            let y_sample = y_plane[row_base + col] as f32;
-            let (r, g, b) = if layout == PixelLayout::Monochrome {
-                let y = (y_sample - y_offset) * y_scale;
-                (y, y, y)
-            } else {
-                let (u_sample, v_sample) = if ssx == 1 && ssy == 1 {
-                    let idx = row_base + col;
-                    (planes[1][idx] as f32, planes[2][idx] as f32)
-                } else {
-                    let cx = (col as f32 + 0.5) / ssx as f32 - 0.5;
-                    let cy = (row as f32 + 0.5) / ssy as f32 - 0.5;
-                    (
-                        sample_bilinear(planes[1], chroma_width, chroma_height, cx, cy),
-                        sample_bilinear(planes[2], chroma_width, chroma_height, cx, cy),
-                    )
-                };
-                if identity {
-                    // H.273 identity matrix: planes are G, B, R.
-                    (
-                        v_sample / max_value,
-                        y_sample / max_value,
-                        u_sample / max_value,
-                    )
-                } else {
-                    let y = (y_sample - y_offset) * y_scale;
-                    let cb = (u_sample - c_offset) * c_scale;
-                    let cr = (v_sample - c_offset) * c_scale;
-                    if ycgco {
-                        let (cg, co) = (cb, cr);
-                        let g = y + cg;
-                        let b = y - cg - co;
-                        let r = b + 2.0 * co;
-                        (r, g, b)
-                    } else {
-                        let r = y + 2.0 * (1.0 - kr) * cr;
-                        let b = y + 2.0 * (1.0 - kb) * cb;
-                        let g = (y - kr * r - kb * b) / kg;
-                        (r, g, b)
+    let mut bgra: Vec<u8> = Vec::with_capacity(bgra_len);
+    let dst = bgra.spare_capacity_mut().as_mut_ptr() as *mut u8;
+
+    match layout {
+        PixelLayout::Monochrome => {
+            if let Some(lin_lut) = lin_lut_ref {
+                for row in 0..height_usize {
+                    let y_row_off = row * y_plane.stride;
+                    let row_base = row * width_usize;
+                    for col in 0..width_usize {
+                        let y_sample = unsafe { S::read_at_f32(y_plane.base, y_row_off, col) };
+                        let y = (y_sample - y_offset) * y_scale;
+                        let (r, g, b) =
+                            apply_color_mgmt(y, y, y, lin_lut, enc_lut_ref, &primaries_matrix);
+                        unsafe { write_bgra_pixel(dst, row_base + col, r, g, b) };
                     }
                 }
-            };
-
-            let (out_r, out_g, out_b) = if let Some((lin_lut, enc_lut, mat)) = &color_mgmt {
-                let (mut lr, mut lg, mut lb) = (
-                    lut_lookup(lin_lut, r),
-                    lut_lookup(lin_lut, g),
-                    lut_lookup(lin_lut, b),
-                );
-                if let Some(m) = mat {
-                    (lr, lg, lb) = (
-                        m[0][0] * lr + m[0][1] * lg + m[0][2] * lb,
-                        m[1][0] * lr + m[1][1] * lg + m[1][2] * lb,
-                        m[2][0] * lr + m[2][1] * lg + m[2][2] * lb,
-                    );
-                }
-                (
-                    lut_lookup(enc_lut, lr),
-                    lut_lookup(enc_lut, lg),
-                    lut_lookup(enc_lut, lb),
-                )
             } else {
-                (r, g, b)
-            };
+                for row in 0..height_usize {
+                    let y_row_off = row * y_plane.stride;
+                    let row_base = row * width_usize;
+                    for col in 0..width_usize {
+                        let y_sample = unsafe { S::read_at_f32(y_plane.base, y_row_off, col) };
+                        let y = (y_sample - y_offset) * y_scale;
+                        let gray = float_to_u8(y);
+                        let px = [gray, gray, gray, 255];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                px.as_ptr(),
+                                dst.add((row_base + col) * 4),
+                                4,
+                            );
+                        }
+                    }
+                }
+            }
+        },
+        PixelLayout::Yuv444 => {
+            let (u_plane, v_plane) = (planes[1], planes[2]);
+            if let Some(lin_lut) = lin_lut_ref {
+                for row in 0..height_usize {
+                    let y_row_off = row * y_plane.stride;
+                    let u_row_off = row * u_plane.stride;
+                    let v_row_off = row * v_plane.stride;
+                    let row_base = row * width_usize;
+                    for col in 0..width_usize {
+                        let (y_s, u_s, v_s) = unsafe {
+                            (
+                                S::read_at_f32(y_plane.base, y_row_off, col),
+                                S::read_at_f32(u_plane.base, u_row_off, col),
+                                S::read_at_f32(v_plane.base, v_row_off, col),
+                            )
+                        };
+                        let (r, g, b) = matrix_kind.to_rgb(y_s, u_s, v_s);
+                        let (r, g, b) =
+                            apply_color_mgmt(r, g, b, lin_lut, enc_lut_ref, &primaries_matrix);
+                        unsafe { write_bgra_pixel(dst, row_base + col, r, g, b) };
+                    }
+                }
+            } else {
+                for row in 0..height_usize {
+                    let y_row_off = row * y_plane.stride;
+                    let u_row_off = row * u_plane.stride;
+                    let v_row_off = row * v_plane.stride;
+                    let row_base = row * width_usize;
+                    for col in 0..width_usize {
+                        let (y_s, u_s, v_s) = unsafe {
+                            (
+                                S::read_at_f32(y_plane.base, y_row_off, col),
+                                S::read_at_f32(u_plane.base, u_row_off, col),
+                                S::read_at_f32(v_plane.base, v_row_off, col),
+                            )
+                        };
+                        let (r, g, b) = matrix_kind.to_rgb(y_s, u_s, v_s);
+                        unsafe { write_bgra_pixel(dst, row_base + col, r, g, b) };
+                    }
+                }
+            }
+        },
+        PixelLayout::Yuv420 | PixelLayout::Yuv422 => {
+            let (u_plane, v_plane) = (planes[1], planes[2]);
+            let max_cx = chroma_width.saturating_sub(1);
+            let max_cy = chroma_height.saturating_sub(1);
+            let inv_ssx = 1.0 / ssx as f32;
+            let inv_ssy = 1.0 / ssy as f32;
 
-            let pixel_offset = (row_base + col) * 4;
-            bgra[pixel_offset] = float_to_u8(out_b);
-            bgra[pixel_offset + 1] = float_to_u8(out_g);
-            bgra[pixel_offset + 2] = float_to_u8(out_r);
-            bgra[pixel_offset + 3] = 255;
-        }
+            // Precompute horizontal bilinear weights once per frame (fits in L1).
+            let mut x_coords: Vec<(usize, usize, f32)> = Vec::with_capacity(width_usize);
+            for col in 0..width_usize {
+                let cx = ((col as f32 + 0.5) * inv_ssx - 0.5).clamp(0.0, max_cx as f32);
+                let x0 = cx.floor() as usize;
+                let x1 = (x0 + 1).min(max_cx as usize);
+                x_coords.push((x0, x1, cx - x0 as f32));
+            }
+
+            if let Some(lin_lut) = lin_lut_ref {
+                for row in 0..height_usize {
+                    let cy = ((row as f32 + 0.5) * inv_ssy - 0.5).clamp(0.0, max_cy as f32);
+                    let y0 = cy.floor() as usize;
+                    let y1 = (y0 + 1).min(max_cy as usize);
+                    let ty = cy - y0 as f32;
+                    let y_row_off = row * y_plane.stride;
+                    let u_row0 = y0 * u_plane.stride;
+                    let u_row1 = y1 * u_plane.stride;
+                    let v_row0 = y0 * v_plane.stride;
+                    let v_row1 = y1 * v_plane.stride;
+                    let row_base = row * width_usize;
+
+                    for (col, &(x0, x1, tx)) in x_coords.iter().enumerate() {
+                        let (y_s, u_s, v_s) = unsafe {
+                            (
+                                S::read_at_f32(y_plane.base, y_row_off, col),
+                                sample_bilinear_precomputed::<S>(
+                                    u_plane, u_row0, u_row1, ty, x0, x1, tx,
+                                ),
+                                sample_bilinear_precomputed::<S>(
+                                    v_plane, v_row0, v_row1, ty, x0, x1, tx,
+                                ),
+                            )
+                        };
+                        let (r, g, b) = matrix_kind.to_rgb(y_s, u_s, v_s);
+                        let (r, g, b) =
+                            apply_color_mgmt(r, g, b, lin_lut, enc_lut_ref, &primaries_matrix);
+                        unsafe { write_bgra_pixel(dst, row_base + col, r, g, b) };
+                    }
+                }
+            } else {
+                for row in 0..height_usize {
+                    let cy = ((row as f32 + 0.5) * inv_ssy - 0.5).clamp(0.0, max_cy as f32);
+                    let y0 = cy.floor() as usize;
+                    let y1 = (y0 + 1).min(max_cy as usize);
+                    let ty = cy - y0 as f32;
+                    let y_row_off = row * y_plane.stride;
+                    let u_row0 = y0 * u_plane.stride;
+                    let u_row1 = y1 * u_plane.stride;
+                    let v_row0 = y0 * v_plane.stride;
+                    let v_row1 = y1 * v_plane.stride;
+                    let row_base = row * width_usize;
+
+                    for (col, &(x0, x1, tx)) in x_coords.iter().enumerate() {
+                        let (y_s, u_s, v_s) = unsafe {
+                            (
+                                S::read_at_f32(y_plane.base, y_row_off, col),
+                                sample_bilinear_precomputed::<S>(
+                                    u_plane, u_row0, u_row1, ty, x0, x1, tx,
+                                ),
+                                sample_bilinear_precomputed::<S>(
+                                    v_plane, v_row0, v_row1, ty, x0, x1, tx,
+                                ),
+                            )
+                        };
+                        let (r, g, b) = matrix_kind.to_rgb(y_s, u_s, v_s);
+                        unsafe { write_bgra_pixel(dst, row_base + col, r, g, b) };
+                    }
+                }
+            }
+        },
     }
 
+    // SAFETY: Every pixel `[0..width_usize * height_usize)` wrote 4 initialized
+    // bytes (`bgra_len` total) into `bgra`'s allocation.
+    unsafe {
+        bgra.set_len(bgra_len);
+    }
     Ok(bgra)
 }
 
-#[inline]
+#[inline(always)]
 fn float_to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-}
-
-/// Bilinear sample of a packed plane at fractional coordinates.
-fn sample_bilinear(plane: &[u16], width: u32, height: u32, x: f32, y: f32) -> f32 {
-    let max_x = width.saturating_sub(1);
-    let max_y = height.saturating_sub(1);
-    let x = x.clamp(0.0, max_x as f32);
-    let y = y.clamp(0.0, max_y as f32);
-    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
-    let (x1, y1) = ((x0 + 1).min(max_x as usize), (y0 + 1).min(max_y as usize));
-    let (tx, ty) = (x - x0 as f32, y - y0 as f32);
-    let w = width as usize;
-    let (a, b) = (plane[y0 * w + x0] as f32, plane[y0 * w + x1] as f32);
-    let (c, d) = (plane[y1 * w + x0] as f32, plane[y1 * w + x1] as f32);
-    (a * (1.0 - tx) + b * tx) * (1.0 - ty) + (c * (1.0 - tx) + d * tx) * ty
 }
 
 /// `(Kr, Kb)` luma coefficients for an H.273 matrix code.
@@ -899,6 +1229,7 @@ fn build_lut(f: impl Fn(f32) -> f32) -> [f32; LUT_SIZE] {
     lut
 }
 
+#[inline(always)]
 fn lut_lookup(lut: &[f32; LUT_SIZE], v: f32) -> f32 {
     let index = (v.clamp(0.0, 1.0) * (LUT_SIZE - 1) as f32).round() as usize;
     lut[index]

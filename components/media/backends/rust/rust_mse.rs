@@ -11,9 +11,11 @@
 //! frame-accurate A/V seek planning, and active audio/video buffered range
 //! intersection without any GStreamer dependency.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 /// Microseconds per second.
 pub const MICROS_PER_SECOND: i64 = 1_000_000;
@@ -45,7 +47,7 @@ pub struct CodedFrame {
     pub dts_us: i64,
     pub duration_us: i64,
     pub is_keyframe: bool,
-    pub data: Vec<u8>,
+    pub data: Arc<[u8]>,
 }
 
 impl CodedFrame {
@@ -447,6 +449,7 @@ pub struct TrackBuffer {
     groups: Vec<CodedFrameGroup>,
     next_group_id: u64,
     active_group_id: Option<u64>,
+    active_group_idx: Option<usize>,
     last_decode_timestamp_us: Option<i64>,
     last_frame_duration_us: Option<i64>,
     highest_end_timestamp_us: Option<i64>,
@@ -454,6 +457,8 @@ pub struct TrackBuffer {
     continuous_gap_tolerance_us: i64,
     total_bytes: usize,
     total_frames: usize,
+    has_open_gop: bool,
+    monotonic_bounds: bool,
 }
 
 impl Default for TrackBuffer {
@@ -472,6 +477,7 @@ impl TrackBuffer {
             groups: Vec::new(),
             next_group_id: 1,
             active_group_id: None,
+            active_group_idx: None,
             last_decode_timestamp_us: None,
             last_frame_duration_us: None,
             highest_end_timestamp_us: None,
@@ -479,6 +485,8 @@ impl TrackBuffer {
             continuous_gap_tolerance_us: continuous_gap_tolerance_us.max(0),
             total_bytes: 0,
             total_frames: 0,
+            has_open_gop: false,
+            monotonic_bounds: true,
         }
     }
 
@@ -512,10 +520,45 @@ impl TrackBuffer {
         self.highest_end_timestamp_us
     }
 
+    fn recompute_invariants(&mut self) {
+        self.has_open_gop = self
+            .groups
+            .iter()
+            .any(|g| g.start_pts_us < g.keyframe().pts_us);
+        self.monotonic_bounds = self.groups.windows(2).all(|w| {
+            w[0].start_pts_us <= w[1].start_pts_us
+                && w[0].max_pts_us <= w[1].max_pts_us
+                && w[0].end_pts_us <= w[1].end_pts_us
+        });
+    }
+
+    fn maybe_shrink_groups(&mut self) {
+        if self.groups.is_empty() {
+            if self.groups.capacity() > 0 {
+                self.groups.shrink_to_fit();
+            }
+        } else if self.groups.capacity() > 256 && self.groups.len() * 4 < self.groups.capacity() {
+            self.groups.shrink_to_fit();
+        }
+    }
+
+    #[inline]
+    fn find_active_group_index(&mut self, active_id: u64) -> Option<usize> {
+        if let Some(idx) = self.active_group_idx {
+            if self.groups.get(idx).is_some_and(|g| g.id == active_id) {
+                return Some(idx);
+            }
+        }
+        let found = self.groups.iter().position(|g| g.id == active_id);
+        self.active_group_idx = found;
+        found
+    }
+
     /// Reset W3C MSE parser continuity state (e.g. on `abort()`, discontinuity,
     /// or a new initialization segment) without dropping already buffered GOPs.
     pub fn reset_parser_state(&mut self) {
         self.active_group_id = None;
+        self.active_group_idx = None;
         self.last_decode_timestamp_us = None;
         self.last_frame_duration_us = None;
         self.highest_end_timestamp_us = None;
@@ -525,8 +568,11 @@ impl TrackBuffer {
     /// Remove all buffered frames and reset parser state.
     pub fn clear(&mut self) {
         self.groups.clear();
+        self.groups.shrink_to_fit();
         self.total_bytes = 0;
         self.total_frames = 0;
+        self.has_open_gop = false;
+        self.monotonic_bounds = true;
         self.reset_parser_state();
     }
 
@@ -551,6 +597,7 @@ impl TrackBuffer {
             if !frames.is_empty() {
                 self.need_random_access_point = true;
                 self.active_group_id = None;
+                self.active_group_idx = None;
             }
             return outcome;
         }
@@ -582,6 +629,7 @@ impl TrackBuffer {
             if outside_window {
                 self.need_random_access_point = true;
                 self.active_group_id = None;
+                self.active_group_idx = None;
                 outcome.frames_dropped += 1;
                 continue;
             }
@@ -604,11 +652,12 @@ impl TrackBuffer {
                 self.next_group_id = self.next_group_id.wrapping_add(1).max(1);
                 id
             } else if let Some(active_id) = self.active_group_id {
-                if self.groups.iter().any(|g| g.id == active_id) {
+                if self.find_active_group_index(active_id).is_some() {
                     active_id
                 } else {
                     self.need_random_access_point = true;
                     self.active_group_id = None;
+                    self.active_group_idx = None;
                     outcome.frames_dropped += 1;
                     continue;
                 }
@@ -639,21 +688,55 @@ impl TrackBuffer {
             // presentation-sorted order across groups.
             let frame_bytes = frame.byte_size();
             let frame_dts = frame.dts_us;
+            let frame_pts = frame.pts_us;
             let frame_dur = frame.duration_us;
 
             if frame.is_keyframe {
                 let group = CodedFrameGroup::new(target_group_id, frame);
-                let insert_at = self.groups.partition_point(|g| {
-                    (g.start_pts_us, g.start_dts_us) <= (group.start_pts_us, group.start_dts_us)
-                });
+                let insert_at = if self.groups.last().is_none_or(|last| {
+                    (last.start_pts_us, last.start_dts_us)
+                        <= (group.start_pts_us, group.start_dts_us)
+                }) {
+                    self.groups.len()
+                } else {
+                    self.groups.partition_point(|g| {
+                        (g.start_pts_us, g.start_dts_us) <= (group.start_pts_us, group.start_dts_us)
+                    })
+                };
                 self.groups.insert(insert_at, group);
                 self.active_group_id = Some(target_group_id);
-            } else if let Some(idx) = self.groups.iter().position(|g| g.id == target_group_id) {
+                self.active_group_idx = Some(insert_at);
+                if self.monotonic_bounds {
+                    if let Some(prev_idx) = insert_at.checked_sub(1) {
+                        let prev = &self.groups[prev_idx];
+                        let cur = &self.groups[insert_at];
+                        if prev.max_pts_us > cur.max_pts_us || prev.end_pts_us > cur.end_pts_us {
+                            self.monotonic_bounds = false;
+                        }
+                    }
+                    if let Some(next) = self.groups.get(insert_at + 1) {
+                        let cur = &self.groups[insert_at];
+                        if cur.max_pts_us > next.max_pts_us || cur.end_pts_us > next.end_pts_us {
+                            self.monotonic_bounds = false;
+                        }
+                    }
+                }
+            } else if let Some(idx) = self.find_active_group_index(target_group_id) {
                 let prev_key = (self.groups[idx].start_pts_us, self.groups[idx].start_dts_us);
+                if frame_pts < self.groups[idx].keyframe().pts_us {
+                    self.has_open_gop = true;
+                }
                 self.groups[idx].push(frame);
                 let new_key = (self.groups[idx].start_pts_us, self.groups[idx].start_dts_us);
                 if new_key != prev_key {
                     self.sort_groups();
+                } else if self.monotonic_bounds {
+                    if let Some(next) = self.groups.get(idx + 1) {
+                        let cur = &self.groups[idx];
+                        if cur.max_pts_us > next.max_pts_us || cur.end_pts_us > next.end_pts_us {
+                            self.monotonic_bounds = false;
+                        }
+                    }
                 }
             } else {
                 // Unreachable because we verified `target_group_id` exists above.
@@ -690,7 +773,9 @@ impl TrackBuffer {
         if window_start_us >= window_end_us || frames.is_empty() || self.groups.is_empty() {
             return 0;
         }
-        let mut ranges: Vec<(i64, i64)> = Vec::new();
+        let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(frames.len());
+        let mut min_start = i64::MAX;
+        let mut max_end = i64::MIN;
         for frame in frames {
             let pts = frame.pts_us.saturating_add(timestamp_offset_us);
             let dur = frame.duration_us.max(0);
@@ -701,14 +786,28 @@ impl TrackBuffer {
             {
                 continue;
             }
+            min_start = min_start.min(pts);
+            max_end = max_end.max(end);
             ranges.push((pts, end));
         }
         if ranges.is_empty() {
             return 0;
         }
 
+        let start_group = if self.monotonic_bounds {
+            self.groups.partition_point(|g| g.max_pts_us < min_start)
+        } else {
+            0
+        };
+
         let mut evicted = 0usize;
-        for group in &self.groups {
+        for group in &self.groups[start_group..] {
+            if group.start_pts_us > max_end {
+                break;
+            }
+            if group.max_pts_us < min_start {
+                continue;
+            }
             let mut cut_idx: Option<usize> = None;
             for (idx, existing) in group.frames.iter().enumerate() {
                 if ranges
@@ -735,20 +834,40 @@ impl TrackBuffer {
         start_us: i64,
         end_us: i64,
     ) -> usize {
+        if self.groups.is_empty() {
+            return 0;
+        }
+        // Fast O(1) bailout when appending strictly past all existing frames.
+        if self.monotonic_bounds {
+            if let Some(last) = self.groups.last() {
+                if last.max_pts_us < start_us {
+                    return 0;
+                }
+            }
+        }
+
         let mut bytes_removed = 0usize;
+        let mut mutated = false;
         let mut order_changed = false;
-        let mut idx = 0;
+        let mut idx = if self.monotonic_bounds {
+            self.groups.partition_point(|g| g.max_pts_us < start_us)
+        } else {
+            0
+        };
         while idx < self.groups.len() {
             if self.groups[idx].id == exclude_group_id {
                 idx += 1;
                 continue;
             }
 
-            // Fast skip when the group lies strictly outside `[start_us, end_us]`.
-            if self.groups[idx].max_pts_us < start_us
-                || (end_us > start_us && self.groups[idx].start_pts_us >= end_us)
+            if (end_us > start_us && self.groups[idx].start_pts_us >= end_us)
                 || (end_us == start_us && self.groups[idx].start_pts_us > start_us)
             {
+                // Since `self.groups` is always sorted by `start_pts_us`, no
+                // later group can overlap `[start_us, end_us)`.
+                break;
+            }
+            if self.groups[idx].max_pts_us < start_us {
                 idx += 1;
                 continue;
             }
@@ -764,6 +883,8 @@ impl TrackBuffer {
                 },
                 Some(0) => {
                     let removed = self.groups.remove(idx);
+                    mutated = true;
+                    self.active_group_idx = None;
                     bytes_removed = bytes_removed.saturating_add(removed.byte_size);
                     self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
                     self.total_frames = self.total_frames.saturating_sub(removed.frames.len());
@@ -777,7 +898,13 @@ impl TrackBuffer {
                     let old_bytes = group.byte_size;
                     let old_frames = group.frames.len();
                     group.frames.truncate(cut);
+                    if group.frames.capacity() > 64
+                        && group.frames.len() * 4 < group.frames.capacity()
+                    {
+                        group.frames.shrink_to_fit();
+                    }
                     group.recompute_bounds();
+                    mutated = true;
                     if (group.start_pts_us, group.start_dts_us) != old_key {
                         order_changed = true;
                     }
@@ -792,6 +919,9 @@ impl TrackBuffer {
         }
         if order_changed {
             self.sort_groups();
+        } else if mutated {
+            self.recompute_invariants();
+            self.maybe_shrink_groups();
         }
         bytes_removed
     }
@@ -799,6 +929,8 @@ impl TrackBuffer {
     fn sort_groups(&mut self) {
         self.groups
             .sort_by_key(|g| (g.start_pts_us, g.start_dts_us, g.id));
+        self.active_group_idx = None;
+        self.recompute_invariants();
     }
 
     /// Merged contiguous buffered presentation intervals in microseconds.
@@ -850,11 +982,19 @@ impl TrackBuffer {
         let mut bytes_removed = 0usize;
         let mut active_touched = false;
         let mut order_changed = false;
-        let mut idx = 0;
+        let mut mutated = false;
+        let mut idx = if self.monotonic_bounds {
+            self.groups.partition_point(|g| g.max_pts_us < start_us)
+        } else {
+            0
+        };
 
         while idx < self.groups.len() {
+            if self.groups[idx].start_pts_us >= end_us {
+                break;
+            }
             // Fast skip when the group's PTS span does not intersect `[start_us, end_us)`.
-            if self.groups[idx].max_pts_us < start_us || self.groups[idx].start_pts_us >= end_us {
+            if self.groups[idx].max_pts_us < start_us {
                 idx += 1;
                 continue;
             }
@@ -870,6 +1010,8 @@ impl TrackBuffer {
                 },
                 Some(0) => {
                     let removed = self.groups.remove(idx);
+                    mutated = true;
+                    self.active_group_idx = None;
                     if self.active_group_id == Some(removed.id) {
                         active_touched = true;
                     }
@@ -886,7 +1028,13 @@ impl TrackBuffer {
                     let old_bytes = group.byte_size;
                     let old_frames = group.frames.len();
                     group.frames.truncate(cut);
+                    if group.frames.capacity() > 64
+                        && group.frames.len() * 4 < group.frames.capacity()
+                    {
+                        group.frames.shrink_to_fit();
+                    }
                     group.recompute_bounds();
+                    mutated = true;
                     if (group.start_pts_us, group.start_dts_us) != old_key {
                         order_changed = true;
                     }
@@ -902,6 +1050,11 @@ impl TrackBuffer {
 
         if order_changed {
             self.sort_groups();
+        } else if mutated {
+            self.recompute_invariants();
+        }
+        if mutated {
+            self.maybe_shrink_groups();
         }
         if active_touched {
             self.reset_parser_state();
@@ -924,40 +1077,104 @@ impl TrackBuffer {
         let mut bytes_evicted = 0usize;
         let mut active_evicted = false;
 
-        while self.total_bytes > max_bytes {
-            // Find the non-playhead GOP farthest from `current_time_us`.
-            // Ties prefer evicting past GOPs (`is_past == true`) before future
-            // GOPs (`is_past == false`), then the earliest start PTS.
-            let candidate = self
-                .groups
-                .iter()
-                .enumerate()
-                .filter(|(_, g)| !g.contains_time_us(current_time_us))
-                .max_by(|(_, a), (_, b)| {
-                    let (dist_a, past_a) = a.distance_from_playhead(current_time_us);
-                    let (dist_b, past_b) = b.distance_from_playhead(current_time_us);
-                    dist_a
-                        .cmp(&dist_b)
-                        .then_with(|| past_a.cmp(&past_b))
-                        .then_with(|| b.start_pts_us.cmp(&a.start_pts_us))
-                })
-                .map(|(idx, _)| idx);
+        if self.monotonic_bounds {
+            // When `start_pts_us` and `end_pts_us` are monotonic across GOPs,
+            // the non-playhead GOP farthest from `current_time_us` is always one
+            // of the two endpoints (`front_drop` or `groups.len() - 1`).
+            // Batch front removals into a single `drain(..front_drop)` so
+            // evicting hundreds of audio groups executes one `memmove` instead
+            // of O(K * G) shifts.
+            let mut front_drop = 0usize;
+            while self.total_bytes > max_bytes && front_drop < self.groups.len() {
+                let back_idx = self.groups.len() - 1;
+                let front_eligible = !self.groups[front_drop].contains_time_us(current_time_us);
+                let back_eligible = !self.groups[back_idx].contains_time_us(current_time_us);
 
-            let Some(victim_idx) = candidate else {
-                // Only the active playhead GOP remains; keep it intact so
-                // playback at `current_time_us` never stalls.
-                break;
-            };
+                let evict_front = match (front_eligible, back_eligible) {
+                    (false, false) => break,
+                    (true, false) => true,
+                    (false, true) => false,
+                    (true, true) if front_drop == back_idx => true,
+                    (true, true) => {
+                        let a = &self.groups[front_drop];
+                        let b = &self.groups[back_idx];
+                        let (dist_a, past_a) = a.distance_from_playhead(current_time_us);
+                        let (dist_b, past_b) = b.distance_from_playhead(current_time_us);
+                        let ord = dist_a
+                            .cmp(&dist_b)
+                            .then_with(|| past_a.cmp(&past_b))
+                            .then_with(|| b.start_pts_us.cmp(&a.start_pts_us));
+                        // Match `Iterator::max_by` (which returns the later
+                        // element on `Ordering::Equal`).
+                        ord == std::cmp::Ordering::Greater
+                    },
+                };
 
-            let removed = self.groups.remove(victim_idx);
-            if self.active_group_id == Some(removed.id) {
-                active_evicted = true;
+                if evict_front {
+                    let g = &self.groups[front_drop];
+                    if self.active_group_id == Some(g.id) {
+                        active_evicted = true;
+                    }
+                    bytes_evicted = bytes_evicted.saturating_add(g.byte_size);
+                    self.total_bytes = self.total_bytes.saturating_sub(g.byte_size);
+                    self.total_frames = self.total_frames.saturating_sub(g.frames.len());
+                    front_drop += 1;
+                } else if let Some(removed) = self.groups.pop() {
+                    if self.active_group_id == Some(removed.id) {
+                        active_evicted = true;
+                    }
+                    bytes_evicted = bytes_evicted.saturating_add(removed.byte_size);
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+                    self.total_frames = self.total_frames.saturating_sub(removed.frames.len());
+                }
             }
-            bytes_evicted = bytes_evicted.saturating_add(removed.byte_size);
-            self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
-            self.total_frames = self.total_frames.saturating_sub(removed.frames.len());
+            if front_drop > 0 {
+                self.groups.drain(..front_drop);
+                self.active_group_idx = self
+                    .active_group_idx
+                    .and_then(|idx| idx.checked_sub(front_drop));
+            }
+            if let Some(idx) = self.active_group_idx {
+                if idx >= self.groups.len() {
+                    self.active_group_idx = None;
+                }
+            }
+        } else {
+            while self.total_bytes > max_bytes {
+                let candidate = self
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| !g.contains_time_us(current_time_us))
+                    .max_by(|(_, a), (_, b)| {
+                        let (dist_a, past_a) = a.distance_from_playhead(current_time_us);
+                        let (dist_b, past_b) = b.distance_from_playhead(current_time_us);
+                        dist_a
+                            .cmp(&dist_b)
+                            .then_with(|| past_a.cmp(&past_b))
+                            .then_with(|| b.start_pts_us.cmp(&a.start_pts_us))
+                    })
+                    .map(|(idx, _)| idx);
+
+                let Some(victim_idx) = candidate else {
+                    break;
+                };
+
+                let removed = self.groups.remove(victim_idx);
+                self.active_group_idx = None;
+                if self.active_group_id == Some(removed.id) {
+                    active_evicted = true;
+                }
+                bytes_evicted = bytes_evicted.saturating_add(removed.byte_size);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+                self.total_frames = self.total_frames.saturating_sub(removed.frames.len());
+            }
+            self.recompute_invariants();
         }
 
+        if bytes_evicted > 0 {
+            self.maybe_shrink_groups();
+        }
         if active_evicted {
             self.reset_parser_state();
         }
@@ -967,8 +1184,13 @@ impl TrackBuffer {
     /// Return the frame with the earliest presentation timestamp `>= pos_us`,
     /// handling B-frame reordering within GOPs accurately.
     pub fn next_frame_at_or_after(&self, pos_us: i64) -> Option<&CodedFrame> {
+        let start_idx = if self.monotonic_bounds {
+            self.groups.partition_point(|g| g.max_pts_us < pos_us)
+        } else {
+            0
+        };
         let mut best: Option<&CodedFrame> = None;
-        for group in &self.groups {
+        for group in &self.groups[start_idx..] {
             if group.max_pts_us < pos_us {
                 continue;
             }
@@ -998,13 +1220,21 @@ impl TrackBuffer {
     /// for instant seek preroll.
     pub fn keyframe_at_or_before(&self, pos_us: i64) -> Option<&CodedFrame> {
         let upper = self.groups.partition_point(|g| g.start_pts_us <= pos_us);
+        if !self.has_open_gop {
+            return self.groups[..upper].last().map(CodedFrameGroup::keyframe);
+        }
         let mut best: Option<&CodedFrame> = None;
-        for group in &self.groups[..upper] {
+        for group in self.groups[..upper].iter().rev() {
+            if let Some(current) = best {
+                if self.monotonic_bounds && group.max_pts_us < current.pts_us {
+                    break;
+                }
+            }
             let kf = group.keyframe();
             if kf.pts_us <= pos_us {
                 let replace = match best {
                     None => true,
-                    Some(current) => (kf.pts_us, kf.dts_us) >= (current.pts_us, current.dts_us),
+                    Some(current) => (kf.pts_us, kf.dts_us) > (current.pts_us, current.dts_us),
                 };
                 if replace {
                     best = Some(kf);
@@ -1147,7 +1377,7 @@ pub struct MseSeekResult {
 /// intersection.
 #[derive(Clone, Debug)]
 pub struct RustMseEngine {
-    streams: HashMap<u64, MseStreamInfo>,
+    streams: FxHashMap<u64, MseStreamInfo>,
     video: TrackBuffer,
     audio: TrackBuffer,
     video_active: bool,
@@ -1173,7 +1403,7 @@ impl RustMseEngine {
     /// Create a new open MSE engine with explicit per-track quotas.
     pub fn with_quota(quota: MseQuotaConfig) -> Self {
         Self {
-            streams: HashMap::new(),
+            streams: FxHashMap::default(),
             video: TrackBuffer::new(),
             audio: TrackBuffer::new(),
             video_active: false,
@@ -1331,6 +1561,9 @@ impl RustMseEngine {
                     },
                 }
             }
+        }
+        if self.streams.is_empty() && self.streams.capacity() > 0 {
+            self.streams.shrink_to_fit();
         }
         true
     }
@@ -1701,7 +1934,7 @@ mod tests {
             dts_us,
             duration_us,
             is_keyframe,
-            data: vec![fill; payload_len],
+            data: vec![fill; payload_len].into(),
         }
     }
 
@@ -2111,7 +2344,7 @@ mod tests {
                     dts_us: 1_000_000,
                     duration_us: 100_000,
                     is_keyframe: true,
-                    data: vec![1; 32],
+                    data: vec![1; 32].into(),
                 },
                 CodedFrame {
                     track_id: 1,
@@ -2119,7 +2352,7 @@ mod tests {
                     dts_us: 1_050_000,
                     duration_us: 100_000,
                     is_keyframe: false,
-                    data: vec![2; 32],
+                    data: vec![2; 32].into(),
                 },
             ],
             0,
@@ -2133,7 +2366,7 @@ mod tests {
                 dts_us: 700_000,
                 duration_us: 100_000,
                 is_keyframe: true,
-                data: vec![3; 32],
+                data: vec![3; 32].into(),
             }],
             0,
             (0, i64::MAX),

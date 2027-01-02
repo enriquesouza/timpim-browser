@@ -48,24 +48,64 @@ pub struct CapturedVideoFrame {
 #[derive(Default)]
 pub struct VideoFrameRing {
     frames: VecDeque<CapturedVideoFrame>,
+    recycle_pool: Vec<Vec<u8>>,
 }
 
 impl VideoFrameRing {
     pub fn new() -> Self {
         Self {
             frames: VecDeque::with_capacity(MAX_VIDEO_RING_FRAMES),
+            recycle_pool: Vec::with_capacity(MAX_VIDEO_RING_FRAMES),
+        }
+    }
+
+    /// Obtain a recycled BGRA byte buffer sized for `capacity` bytes (or
+    /// allocate a fresh one when the pool is empty).
+    pub fn take_reusable_buffer(&mut self, capacity: usize) -> Vec<u8> {
+        if let Some(idx) = self
+            .recycle_pool
+            .iter()
+            .position(|buf| buf.capacity() >= capacity)
+        {
+            let mut buf = self.recycle_pool.swap_remove(idx);
+            buf.clear();
+            return buf;
+        }
+        if let Some(mut buf) = self.recycle_pool.pop() {
+            buf.clear();
+            buf.reserve(capacity);
+            return buf;
+        }
+        Vec::with_capacity(capacity)
+    }
+
+    /// Return a consumed frame buffer to the bounded pool so camera capture
+    /// avoids 8–33 MB page-fault churn on every frame.
+    pub fn recycle_buffer(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0 && self.recycle_pool.len() < MAX_VIDEO_RING_FRAMES {
+            buf.clear();
+            self.recycle_pool.push(buf);
         }
     }
 
     pub fn push_frame(&mut self, frame: CapturedVideoFrame) {
         if self.frames.len() >= MAX_VIDEO_RING_FRAMES {
-            self.frames.pop_front();
+            if let Some(dropped) = self.frames.pop_front() {
+                self.recycle_buffer(dropped.data);
+            }
         }
         self.frames.push_back(frame);
     }
 
     pub fn pop_frame(&mut self) -> Option<CapturedVideoFrame> {
         self.frames.pop_front()
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.frames.shrink_to_fit();
+        self.recycle_pool.clear();
+        self.recycle_pool.shrink_to_fit();
     }
 
     pub fn len(&self) -> usize {
@@ -99,15 +139,27 @@ impl AudioRingBuffer {
         let channels = channels.max(1);
         if self.channels != channels {
             self.samples.clear();
+            if self.samples.capacity() > 4096 {
+                self.samples.shrink_to_fit();
+            }
             self.channels = channels;
         }
         self.sample_rate = sample_rate;
     }
 
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        if self.samples.capacity() > 4096 {
+            self.samples.shrink_to_fit();
+        }
+    }
+
+    #[inline]
     pub fn channels(&self) -> usize {
         self.channels
     }
 
+    #[inline]
     pub fn sample_rate(&self) -> f32 {
         self.sample_rate
     }
@@ -121,13 +173,39 @@ impl AudioRingBuffer {
         let room = ((max_aligned - self.samples.len()) / ch) * ch;
         let aligned_data_len = (data.len() / ch) * ch;
         let to_push = room.min(aligned_data_len);
-        self.samples.extend(data.iter().copied().take(to_push));
+        self.samples.extend(data[..to_push].iter().copied());
+    }
+
+    pub fn pop_samples_into(&mut self, max_samples: usize, out: &mut Vec<f32>) {
+        out.clear();
+        let ch = self.channels.max(1);
+        let count = (self.samples.len().min(max_samples) / ch) * ch;
+        if count == 0 {
+            if self.samples.is_empty() && self.samples.capacity() > 8192 {
+                self.samples.shrink_to(4096);
+            }
+            return;
+        }
+        if out.capacity() < count {
+            out.reserve(count - out.len());
+        }
+        let (front, back) = self.samples.as_slices();
+        let from_front = front.len().min(count);
+        out.extend_from_slice(&front[..from_front]);
+        let rem = count - from_front;
+        if rem > 0 {
+            out.extend_from_slice(&back[..rem]);
+        }
+        self.samples.drain(..count);
+        if self.samples.is_empty() && self.samples.capacity() > 16_384 {
+            self.samples.shrink_to(4096);
+        }
     }
 
     pub fn pop_samples(&mut self, max_samples: usize) -> Vec<f32> {
-        let ch = self.channels.max(1);
-        let count = (self.samples.len().min(max_samples) / ch) * ch;
-        self.samples.drain(..count).collect()
+        let mut out = Vec::new();
+        self.pop_samples_into(max_samples, &mut out);
+        out
     }
 
     pub fn pop_block(&mut self) -> Block {
@@ -137,16 +215,17 @@ impl AudioRingBuffer {
             return Block::default();
         }
 
-        let mut planar = vec![vec![0.0f32; FRAMES_PER_BLOCK_USIZE]; channels];
-        for frame in 0..FRAMES_PER_BLOCK_USIZE {
-            for channel in planar.iter_mut() {
-                channel[frame] = self.samples.pop_front().unwrap_or(0.0);
-            }
-        }
-
         let mut block = Block::empty();
-        for channel in &planar {
-            block.push_chan(channel);
+        let mut chan_buf = [0.0f32; FRAMES_PER_BLOCK_USIZE];
+        for ch in 0..channels {
+            for (frame, slot) in chan_buf.iter_mut().enumerate() {
+                *slot = self.samples[frame * channels + ch];
+            }
+            block.push_chan(&chan_buf);
+        }
+        self.samples.drain(..needed);
+        if self.samples.is_empty() && self.samples.capacity() > 16_384 {
+            self.samples.shrink_to(4096);
         }
         block
     }
@@ -306,6 +385,9 @@ impl MediaOutput for RustMediaOutput {
 struct ReaderResampleState {
     resampler: Option<AudioResampler>,
     out_planes: Vec<VecDeque<f32>>,
+    raw_samples: Vec<f32>,
+    in_planes: Vec<Vec<f32>>,
+    resampled_planes: Vec<Vec<f32>>,
     channels: usize,
 }
 
@@ -313,6 +395,13 @@ impl ReaderResampleState {
     fn clear(&mut self) {
         self.resampler = None;
         self.out_planes.clear();
+        self.out_planes.shrink_to_fit();
+        self.raw_samples.clear();
+        self.raw_samples.shrink_to_fit();
+        self.in_planes.clear();
+        self.in_planes.shrink_to_fit();
+        self.resampled_planes.clear();
+        self.resampled_planes.shrink_to_fit();
         self.channels = 0;
     }
 }
@@ -355,24 +444,28 @@ impl AudioStreamReader for RustAudioStreamReader {
         let Some(ring) = &self.audio_ring else {
             return Block::default();
         };
-        let (src_channels, src_rate) = {
-            let guard = lock_or_recover(ring);
+        let (src_channels, src_rate, direct_block) = {
+            let mut guard = lock_or_recover(ring);
             let sr = guard.sample_rate();
             let src_rate = if sr.is_finite() && sr > 0.0 {
                 sr.round().min(usize::MAX as f32) as usize
             } else {
                 0
             };
-            (guard.channels().max(1), src_rate)
-        };
-        if self.target_sample_rate == 0 || src_rate == 0 || src_rate == self.target_sample_rate {
+            let src_channels = guard.channels().max(1);
+            if self.target_sample_rate == 0 || src_rate == 0 || src_rate == self.target_sample_rate
             {
-                let mut rs = lock_or_recover(&self.resample_state);
-                if rs.resampler.is_some() || !rs.out_planes.is_empty() {
-                    rs.clear();
-                }
+                (src_channels, src_rate, Some(guard.pop_block()))
+            } else {
+                (src_channels, src_rate, None)
             }
-            return lock_or_recover(ring).pop_block();
+        };
+        if let Some(block) = direct_block {
+            let mut rs = lock_or_recover(&self.resample_state);
+            if rs.resampler.is_some() || !rs.out_planes.is_empty() {
+                rs.clear();
+            }
+            return block;
         }
 
         let mut rs = lock_or_recover(&self.resample_state);
@@ -386,7 +479,9 @@ impl AudioStreamReader for RustAudioStreamReader {
                 Ok(resampler) => {
                     rs.resampler = Some(resampler);
                     rs.channels = src_channels;
-                    rs.out_planes = vec![VecDeque::new(); src_channels];
+                    rs.out_planes = vec![VecDeque::with_capacity(512); src_channels];
+                    rs.in_planes = vec![Vec::new(); src_channels];
+                    rs.resampled_planes = vec![Vec::new(); src_channels];
                 },
                 Err(_) => {
                     rs.clear();
@@ -405,24 +500,42 @@ impl AudioStreamReader for RustAudioStreamReader {
                 .div_ceil(self.target_sample_rate as u128)
                 .min(4096) as usize)
                 .max(32);
-            let samples = lock_or_recover(ring).pop_samples(in_frames * src_channels);
-            if samples.is_empty() {
+            let ReaderResampleState {
+                resampler,
+                out_planes,
+                raw_samples,
+                in_planes,
+                resampled_planes,
+                ..
+            } = &mut *rs;
+            lock_or_recover(ring).pop_samples_into(in_frames * src_channels, raw_samples);
+            if raw_samples.is_empty() {
                 break;
             }
-            let frames = samples.len() / src_channels;
-            let mut in_planes = vec![Vec::with_capacity(frames); src_channels];
-            for frame in 0..frames {
-                for (ch, plane) in in_planes.iter_mut().enumerate() {
-                    plane.push(samples[frame * src_channels + ch]);
+            let frames = raw_samples.len() / src_channels;
+            in_planes.resize_with(src_channels, Vec::new);
+            for plane in in_planes.iter_mut() {
+                plane.clear();
+                if plane.capacity() < frames {
+                    plane.reserve(frames - plane.len());
                 }
             }
-            let Some(resampler) = rs.resampler.as_mut() else {
+            for frame in 0..frames {
+                let base = frame * src_channels;
+                for (ch, plane) in in_planes.iter_mut().enumerate() {
+                    plane.push(raw_samples[base + ch]);
+                }
+            }
+            let Some(resampler) = resampler.as_mut() else {
                 break;
             };
-            let Ok(produced) = resampler.process_planar(&in_planes) else {
+            if resampler
+                .process_planar_into(in_planes, resampled_planes)
+                .is_err()
+            {
                 break;
-            };
-            for (dst, src) in rs.out_planes.iter_mut().zip(produced.iter()) {
+            }
+            for (dst, src) in out_planes.iter_mut().zip(resampled_planes.iter()) {
                 dst.extend(src.iter().copied());
             }
         }
@@ -437,10 +550,18 @@ impl AudioStreamReader for RustAudioStreamReader {
         }
 
         let mut block = Block::empty();
-        let mut frame_buf = vec![0.0f32; FRAMES_PER_BLOCK_USIZE];
+        let mut frame_buf = [0.0f32; FRAMES_PER_BLOCK_USIZE];
         for plane in &mut rs.out_planes {
-            for slot in &mut frame_buf {
-                *slot = plane.pop_front().unwrap_or(0.0);
+            let (front, back) = plane.as_slices();
+            let from_front = front.len().min(FRAMES_PER_BLOCK_USIZE);
+            frame_buf[..from_front].copy_from_slice(&front[..from_front]);
+            let rem = FRAMES_PER_BLOCK_USIZE - from_front;
+            if rem > 0 {
+                frame_buf[from_front..].copy_from_slice(&back[..rem]);
+            }
+            plane.drain(..FRAMES_PER_BLOCK_USIZE);
+            if plane.is_empty() && plane.capacity() > 4096 {
+                plane.shrink_to(512);
             }
             block.push_chan(&frame_buf);
         }

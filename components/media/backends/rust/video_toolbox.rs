@@ -436,6 +436,8 @@ mod sys {
     pub const BLOCK_BUFFER_ASSURE_MEMORY_NOW: u32 = 1;
     /// `kCFStringEncodingUTF8`.
     pub const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    /// `kCFNumberSInt32Type`.
+    pub const CF_NUMBER_SINT32_TYPE: isize = 3;
 
     /// `CMTime` (`CoreMedia/CMTime.h`).
     #[repr(C)]
@@ -548,6 +550,11 @@ mod sys {
             num_bytes: isize,
             encoding: u32,
             is_external_representation: u8,
+        ) -> *const c_void;
+        pub fn CFNumberCreate(
+            allocator: *const c_void,
+            the_type: isize,
+            value_ptr: *const c_void,
         ) -> *const c_void;
         pub fn CFDictionaryCreate(
             allocator: *const c_void,
@@ -663,10 +670,6 @@ mod imp {
     use std::sync::{Arc, Mutex, MutexGuard, Once};
 
     use log::debug;
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::{AnyClass, AnyObject};
-    use objc2_foundation::{NSNumber, NSString};
 
     use super::config_validation::{AvcConfig, parse_avc_config, validate_video_codec_config};
     use super::{CODEC_TYPE_AV1, CODEC_TYPE_VP9, DecodedFrame, VideoCodecConfig, sys};
@@ -1077,18 +1080,33 @@ mod imp {
             .checked_mul(height)
             .ok_or_else(|| "decoded frame size overflows usize".to_owned())?;
         // CVPixelBuffer rows are top-down (row 0 is the top of the
-        // image) and may be padded to `bytesPerRow`; copy row by row
-        // into a tightly packed buffer. `0 <= row < height` and
-        // `row * bytes_per_row + row_bytes <= height * bytes_per_row`,
-        // so every source range stays inside the locked buffer.
+        // image) and may be padded to `bytesPerRow`. When unpadded
+        // (`bytes_per_row == row_bytes`), copy the whole frame in a
+        // single `memcpy`; otherwise copy each row directly into the
+        // uninitialized output capacity without zero-filling first.
         let mut data = Vec::with_capacity(total_bytes);
-        for row in 0..height_u32 as usize {
-            let offset = row
-                .checked_mul(bytes_per_row)
-                .ok_or_else(|| "CVPixelBuffer row offset overflows usize".to_owned())?;
-            let src = unsafe { (base as *const u8).add(offset) };
-            let slice = unsafe { std::slice::from_raw_parts(src, row_bytes) };
-            data.extend_from_slice(slice);
+        let dst = data.spare_capacity_mut().as_mut_ptr() as *mut u8;
+        if bytes_per_row == row_bytes {
+            unsafe {
+                ptr::copy_nonoverlapping(base as *const u8, dst, total_bytes);
+                data.set_len(total_bytes);
+            }
+        } else {
+            for row in 0..height_u32 as usize {
+                let offset = row
+                    .checked_mul(bytes_per_row)
+                    .ok_or_else(|| "CVPixelBuffer row offset overflows usize".to_owned())?;
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        (base as *const u8).add(offset),
+                        dst.add(row * row_bytes),
+                        row_bytes,
+                    );
+                }
+            }
+            unsafe {
+                data.set_len(total_bytes);
+            }
         }
         Ok(Some(DecodedFrame {
             data,
@@ -1099,30 +1117,58 @@ mod imp {
     }
 
     /// Builds the `destinationImageBufferAttributes` dictionary for
-    /// `VTDecompressionSessionCreate`: asks for packed 32BGRA frames
+    /// `VTDecompressionSessionCreate` using pure CoreFoundation (+1 RAII
+    /// `CFDictionaryRef`, zero Objective-C message sends or autoreleased
+    /// objects on worker threads): asks for packed 32BGRA frames
     /// (`kCVPixelBufferPixelFormatTypeKey`) backed by IOSurfaces
-    /// (`kCVPixelBufferIOSurfacePropertiesKey`), which is what enables
-    /// the hardware decoder path.
-    fn destination_image_buffer_attributes() -> Result<Retained<AnyObject>, String> {
-        let cls = AnyClass::get(c"NSMutableDictionary")
-            .ok_or_else(|| "NSMutableDictionary class is not available".to_owned())?;
-        // SAFETY: `+new` on NSMutableDictionary returns an empty mutable
-        // dictionary, and every object passed to `setObject:forKey:`
-        // below is a live string/number/dictionary object.
-        unsafe {
-            let attributes: Retained<AnyObject> = msg_send![cls, new];
-            let format_key = NSString::from_str(PIXEL_FORMAT_TYPE_KEY);
-            let iosurface_key = NSString::from_str(IOSURFACE_PROPERTIES_KEY);
-            let format_number = NSNumber::new_u32(sys::PIXEL_FORMAT_32BGRA);
-            let iosurface_properties: Retained<AnyObject> = msg_send![cls, new];
-            let _: () = msg_send![&*attributes, setObject: &*format_number, forKey: &*format_key];
-            let _: () = msg_send![
-                &*attributes,
-                setObject: &*iosurface_properties,
-                forKey: &*iosurface_key
-            ];
-            Ok(attributes)
+    /// (`kCVPixelBufferIOSurfacePropertiesKey`), enabling hardware decode.
+    fn destination_image_buffer_attributes() -> Result<CfOwned, String> {
+        let format_key = create_cf_string(PIXEL_FORMAT_TYPE_KEY)?;
+        let iosurface_key = create_cf_string(IOSURFACE_PROPERTIES_KEY)?;
+        let pixel_format_i32 = sys::PIXEL_FORMAT_32BGRA as i32;
+        // SAFETY: `pixel_format_i32` points to a valid 32-bit integer for
+        // `kCFNumberSInt32Type`, and `CFNumberCreate` returns a +1 CFNumberRef.
+        let format_number = unsafe {
+            let raw = sys::CFNumberCreate(
+                ptr::null(),
+                sys::CF_NUMBER_SINT32_TYPE,
+                &raw const pixel_format_i32 as *const c_void,
+            );
+            CfOwned::from_raw(raw)
         }
+        .ok_or_else(|| "CFNumberCreate failed for pixel format".to_owned())?;
+
+        // SAFETY: 0 entries with standard CFType callbacks creates a +1 empty
+        // CFDictionaryRef for `kCVPixelBufferIOSurfacePropertiesKey`.
+        let iosurface_properties = unsafe {
+            let raw = sys::CFDictionaryCreate(
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                &raw const sys::kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &raw const sys::kCFTypeDictionaryValueCallBacks as *const c_void,
+            );
+            CfOwned::from_raw(raw)
+        }
+        .ok_or_else(|| "CFDictionaryCreate failed for IOSurfaceProperties".to_owned())?;
+
+        let keys = [format_key.as_ptr(), iosurface_key.as_ptr()];
+        let values = [format_number.as_ptr(), iosurface_properties.as_ptr()];
+        // SAFETY: `keys` and `values` hold 2 live CFTypeRefs each, retained by
+        // the new +1 CFDictionaryRef.
+        unsafe {
+            let raw = sys::CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                2,
+                &raw const sys::kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &raw const sys::kCFTypeDictionaryValueCallBacks as *const c_void,
+            );
+            CfOwned::from_raw(raw)
+        }
+        .ok_or_else(|| "CFDictionaryCreate failed for destination attributes".to_owned())
     }
 
     /// Builds the `videoDecoderSpecification` dictionary requesting hardware
@@ -1156,17 +1202,16 @@ mod imp {
         };
         let mut session: *mut c_void = ptr::null_mut();
         // SAFETY: `format` is a live CMVideoFormatDescriptionRef,
-        // `decoder_spec` (if present) is a valid CFDictionaryRef, `attributes`
-        // is an NSMutableDictionary (toll-free bridged to CFDictionary) alive
-        // across the call, `callback_record` names a function and refcon that
-        // stay valid for the whole session lifetime, and `session` receives a
-        // +1 CF object on success.
+        // `decoder_spec` (if present) and `attributes` are valid
+        // CFDictionaryRefs alive across the call, `callback_record` names a
+        // function and refcon that stay valid for the whole session lifetime,
+        // and `session` receives a +1 CF object on success.
         let status = unsafe {
             sys::VTDecompressionSessionCreate(
                 ptr::null(),
                 format.as_ptr(),
                 decoder_spec.as_ref().map_or(ptr::null(), CfOwned::as_ptr),
-                &*attributes as *const AnyObject as *const c_void,
+                attributes.as_ptr(),
                 &callback_record,
                 &mut session,
             )
@@ -1423,6 +1468,26 @@ mod imp {
             self.drain_sink()
         }
 
+        pub fn reset(&mut self) -> Result<(), String> {
+            let finish_status =
+                unsafe { sys::VTDecompressionSessionFinishDelayedFrames(self.session.as_ptr()) };
+            let wait_status = unsafe {
+                sys::VTDecompressionSessionWaitForAsynchronousFrames(self.session.as_ptr())
+            };
+            self.clear_sink();
+            if finish_status != sys::NO_ERR {
+                return Err(format!(
+                    "VTDecompressionSessionFinishDelayedFrames failed on reset (status {finish_status})"
+                ));
+            }
+            if wait_status != sys::NO_ERR {
+                return Err(format!(
+                    "VTDecompressionSessionWaitForAsynchronousFrames failed on reset (status {wait_status})"
+                ));
+            }
+            Ok(())
+        }
+
         fn clear_sink(&mut self) {
             let mut state = self.sink.lock();
             state.frames.clear();
@@ -1432,7 +1497,8 @@ mod imp {
         fn drain_sink(&mut self) -> Result<Vec<DecodedFrame>, String> {
             let (frames, error) = {
                 let mut state = self.sink.lock();
-                (std::mem::take(&mut state.frames), state.error.take())
+                let frames: Vec<DecodedFrame> = state.frames.drain(..).collect();
+                (frames, state.error.take())
             };
             match error {
                 Some(error) => Err(error),
@@ -1618,11 +1684,11 @@ mod imp {
         /// Moves whatever the callback produced into `self.pending`;
         /// surfaces the first callback error.
         fn collect_sink(&mut self) -> Result<(), String> {
-            let (frames, error) = {
+            let error = {
                 let mut state = self.sink.lock();
-                (std::mem::take(&mut state.frames), state.error.take())
+                self.pending.extend(state.frames.drain(..));
+                state.error.take()
             };
-            self.pending.extend(frames);
             match error {
                 Some(error) => Err(error),
                 None => Ok(()),
@@ -1703,6 +1769,20 @@ impl HardwareVideoDecoder {
         #[cfg(target_os = "macos")]
         {
             self.inner.flush()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(UNSUPPORTED.to_owned())
+        }
+    }
+
+    /// Flushes and discards any delayed frames buffered inside the session (for
+    /// example on seek) without destroying or recreating the underlying
+    /// `VTDecompressionSession`.
+    pub fn reset(&mut self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.reset()
         }
         #[cfg(not(target_os = "macos"))]
         {
