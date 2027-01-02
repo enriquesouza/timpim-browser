@@ -50,22 +50,28 @@ impl WebXRBridge {
         &mut self,
         contexts: &mut dyn WebXRContexts<WebXRSurfman>,
     ) -> Result<WebXRLayerManagerId, WebXRError> {
+        let next_manager_id = self
+            .next_manager_id
+            .checked_add(1)
+            .ok_or(WebXRError::NoMatchingDevice)?;
         let factory = self
             .factory_receiver
             .recv()
             .map_err(|_| WebXRError::CommunicationError)?;
         let manager = factory.build(contexts)?;
         let manager_id = WebXRLayerManagerId::new(self.next_manager_id);
-        self.next_manager_id = self
-            .next_manager_id
-            .checked_add(1)
-            .expect("next_manager_id should not overflow");
+        self.next_manager_id = next_manager_id;
         self.managers.insert(manager_id, manager);
         Ok(manager_id)
     }
 
     pub(crate) fn destroy_layer_manager(&mut self, manager_id: WebXRLayerManagerId) {
         self.managers.remove(&manager_id);
+        let cap = self.managers.capacity();
+        let len = self.managers.len();
+        if cap > 16 && len * 4 < cap {
+            self.managers.shrink_to((len * 2).max(8));
+        }
     }
 
     pub(crate) fn create_layer(

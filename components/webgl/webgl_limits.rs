@@ -216,6 +216,19 @@ trait GLExt {
 }
 
 #[expect(unsafe_code)]
+fn gl_parameter<T, U>(gl: &Gl, parameter: GLenum, f: unsafe fn(&Gl, GLenum, &mut [T])) -> U
+where
+    T: 'static + Default + Copy + AsPrimitive<U>,
+    U: 'static + Copy,
+{
+    let mut value = [T::default()];
+    unsafe {
+        f(gl, parameter, &mut value);
+    }
+    value[0].as_()
+}
+
+#[expect(unsafe_code)]
 fn try_gl_parameter<T, U>(
     gl: &Gl,
     parameter: GLenum,
@@ -242,7 +255,7 @@ impl GLExt for &Gl {
     }
 
     fn get_integer(self, parameter: GLenum) -> u32 {
-        self.try_get_integer(parameter).unwrap()
+        gl_parameter::<i32, _>(self, parameter, Gl::get_parameter_i32_slice)
     }
 
     fn try_get_integer64(self, parameter: GLenum) -> Option<u64> {
@@ -250,7 +263,7 @@ impl GLExt for &Gl {
     }
 
     fn get_integer64(self, parameter: GLenum) -> u64 {
-        self.try_get_integer64(parameter).unwrap()
+        gl_parameter::<i64, _>(self, parameter, Gl::get_parameter_i64_slice)
     }
 
     fn try_get_signed_integer(self, parameter: GLenum) -> Option<i32> {
@@ -258,7 +271,7 @@ impl GLExt for &Gl {
     }
 
     fn get_signed_integer(self, parameter: GLenum) -> i32 {
-        self.try_get_signed_integer(parameter).unwrap()
+        gl_parameter::<i32, _>(self, parameter, Gl::get_parameter_i32_slice)
     }
 
     fn try_get_float(self, parameter: GLenum) -> Option<f32> {
@@ -266,6 +279,6 @@ impl GLExt for &Gl {
     }
 
     fn get_float(self, parameter: GLenum) -> f32 {
-        self.try_get_float(parameter).unwrap()
+        gl_parameter::<f32, _>(self, parameter, Gl::get_parameter_f32_slice)
     }
 }

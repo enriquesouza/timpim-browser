@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::{cmp, ptr};
@@ -91,6 +91,37 @@ use crate::dom::webgl::webgluniformlocation::WebGLUniformLocation;
 use crate::dom::webgl::webglvertexarrayobject::WebGLVertexArrayObject;
 use crate::dom::webgl::webglvertexarrayobjectoes::WebGLVertexArrayObjectOES;
 use crate::dom::window::Window;
+
+fn validate_uniform_slice<'a, T>(
+    slice: &'a [T],
+    offset: u32,
+    length: u32,
+    uniform_size: usize,
+    uniform_location: &WebGLUniformLocation,
+) -> WebGLResult<&'a [T]> {
+    let offset = offset as usize;
+    if offset > slice.len() {
+        return Err(InvalidValue);
+    }
+
+    let length = if length > 0 {
+        length as usize
+    } else {
+        slice.len() - offset
+    };
+    if length > slice.len() - offset {
+        return Err(InvalidValue);
+    }
+
+    if length < uniform_size || length % uniform_size != 0 {
+        return Err(InvalidValue);
+    }
+    if uniform_location.size().is_none() && length != uniform_size {
+        return Err(InvalidOperation);
+    }
+
+    Ok(&slice[offset..offset + length])
+}
 
 fn has_invalid_blend_constants(arg1: u32, arg2: u32) -> bool {
     match (arg1, arg2) {
@@ -267,6 +298,17 @@ pub(crate) struct WebGLRenderingContext {
     texture_unpacking_alignment: Cell<u32>,
     texture_unpack_layout: Cell<UnpackLayout>,
     bound_draw_framebuffer: MutNullableDom<WebGLFramebuffer>,
+    default_framebuffer_bound: Cell<bool>,
+    is_window_global: bool,
+    #[ignore_malloc_size_of = "Defined in servo_canvas_traits"]
+    #[no_trace]
+    attributes: GLContextAttributes,
+    #[ignore_malloc_size_of = "Cached driver string"]
+    #[no_trace]
+    unmasked_vendor: OnceCell<String>,
+    #[ignore_malloc_size_of = "Cached driver string"]
+    #[no_trace]
+    unmasked_renderer: OnceCell<String>,
     // TODO(mmatyas): This was introduced in WebGL2, but listed here because it's used by
     // Textures and Renderbuffers, but such WebGLObjects have access only to the GL1 context.
     bound_read_framebuffer: MutNullableDom<WebGLFramebuffer>,
@@ -315,6 +357,7 @@ impl WebGLRenderingContext {
             None => return Err("WebGL initialization failed: no WebViewId".into()),
         };
 
+        let is_window_global = global.is::<Window>();
         let (sender, receiver) = webgl_channel().unwrap();
         let default_framebuffer_has_stencil = attrs.stencil;
         webgl_chan
@@ -342,6 +385,11 @@ impl WebGLRenderingContext {
                 texture_unpacking_alignment: Cell::new(4),
                 texture_unpack_layout: Cell::default(),
                 bound_draw_framebuffer: MutNullableDom::new(None),
+                default_framebuffer_bound: Cell::new(true),
+                is_window_global,
+                attributes: attrs,
+                unmasked_vendor: OnceCell::new(),
+                unmasked_renderer: OnceCell::new(),
                 bound_read_framebuffer: MutNullableDom::new(None),
                 bound_buffer_array: MutNullableDom::new(None),
                 bound_renderbuffer: MutNullableDom::new(None),
@@ -390,11 +438,11 @@ impl WebGLRenderingContext {
             size,
             attrs,
         ) {
-            Ok(ctx) => Some(reflect_weak_referenceable_dom_object(
-                cx,
-                Rc::new(ctx),
-                global,
-            )),
+            Ok(ctx) => {
+                let context = reflect_weak_referenceable_dom_object(cx, Rc::new(ctx), global);
+                context.update_associated_memory_size();
+                Some(context)
+            },
             Err(msg) => {
                 error!("Couldn't create WebGLRenderingContext: {}", msg);
                 let event = WebGLContextEvent::new(
@@ -418,12 +466,19 @@ impl WebGLRenderingContext {
         }
     }
 
+    fn update_associated_memory_size(&self) {
+        let area = self.size.get().cast::<usize>().area();
+        // Estimate color swapchains + depth/stencil GPU backing memory for SpiderMonkey GC.
+        self.reflector_
+            .update_memory_size(self, area.saturating_mul(4 * 3));
+    }
+
     pub(crate) fn set_image_key(&self, image_key: ImageKey) {
         self.droppable.webgl_sender.set_image_key(image_key);
     }
 
     pub(crate) fn update_rendering(&self, canvas_epoch: Epoch) -> bool {
-        if !self.onscreen() {
+        if !self.is_window_global || !self.onscreen() {
             return false;
         }
 
@@ -609,6 +664,8 @@ impl WebGLRenderingContext {
         self.send_with_fallibility(command, Operation::Fallible);
     }
 
+    #[cold]
+    #[inline(never)]
     #[track_caller]
     pub(crate) fn webgl_error(&self, err: WebGLError) {
         // TODO(emilio): Add useful debug messages to this
@@ -645,6 +702,9 @@ impl WebGLRenderingContext {
     // The WebGL spec mentions a couple more operations that trigger
     // this: clear() and getParameter(IMPLEMENTATION_COLOR_READ_*).
     pub(crate) fn validate_framebuffer(&self) -> WebGLResult<()> {
+        if self.default_framebuffer_bound.get() {
+            return Ok(());
+        }
         match self.bound_draw_framebuffer.get() {
             Some(fb) => match fb.check_status_for_rendering() {
                 CompleteForRendering::Complete => Ok(()),
@@ -677,19 +737,8 @@ impl WebGLRenderingContext {
     /// actually has a stencil buffer.
     ///
     /// <https://registry.khronos.org/webgl/specs/latest/1.0/#STENCIL_SEPARATE_LIMIT>
-    fn validate_stencil_settings(&self) -> WebGLResult<()> {
-        if !self.capabilities.is_enabled(constants::STENCIL_TEST)? {
-            return Ok(());
-        }
-
-        let has_stencil = self
-            .bound_draw_framebuffer
-            .get()
-            .map_or(self.default_framebuffer_has_stencil, |framebuffer| {
-                framebuffer.has_stencil_attachment()
-            });
-        // > (When no stencil bits are present, these checks always pass.)
-        if !has_stencil {
+    fn validate_stencil_settings_for(&self, has_stencil: bool) -> WebGLResult<()> {
+        if !self.capabilities.is_enabled(constants::STENCIL_TEST)? || !has_stencil {
             return Ok(());
         }
 
@@ -708,15 +757,41 @@ impl WebGLRenderingContext {
         Ok(())
     }
 
+    /// Validates both framebuffer completeness and stencil settings while rooting
+    /// `bound_draw_framebuffer` at most once (and zero times when default framebuffer is bound).
+    fn validate_framebuffer_and_stencil(&self) -> WebGLResult<()> {
+        if self.default_framebuffer_bound.get() {
+            return self.validate_stencil_settings_for(self.default_framebuffer_has_stencil);
+        }
+        let fb = self.bound_draw_framebuffer.get();
+        if let Some(ref fb) = fb
+            && fb.check_status_for_rendering() == CompleteForRendering::Incomplete
+        {
+            return Err(InvalidFramebufferOperation);
+        }
+        let has_stencil = fb.map_or(self.default_framebuffer_has_stencil, |framebuffer| {
+            framebuffer.has_stencil_attachment()
+        });
+        self.validate_stencil_settings_for(has_stencil)
+    }
+
     /// Validates the bound framebuffer for an operation that reads its color; returns
     /// `INVALID_OPERATION` when the framebuffer has no color attachment.
     ///
     /// <https://registry.khronos.org/webgl/specs/latest/1.0/#READING_FROM_MISSING_ATTACHMENT>
     pub(crate) fn validate_read_framebuffer(&self) -> WebGLResult<()> {
-        self.validate_framebuffer()?;
+        if self.default_framebuffer_bound.get() {
+            return Ok(());
+        }
         match self.bound_draw_framebuffer.get() {
-            Some(framebuffer) if !framebuffer.has_color_attachment() => Err(InvalidOperation),
-            _ => Ok(()),
+            Some(framebuffer) => match framebuffer.check_status_for_rendering() {
+                CompleteForRendering::Incomplete => Err(InvalidFramebufferOperation),
+                CompleteForRendering::Complete if !framebuffer.has_color_attachment() => {
+                    Err(InvalidOperation)
+                },
+                CompleteForRendering::Complete => Ok(()),
+            },
+            None => Ok(()),
         }
     }
 
@@ -733,6 +808,7 @@ impl WebGLRenderingContext {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn with_location<F>(&self, location: Option<&WebGLUniformLocation>, f: F)
     where
         F: FnOnce(&WebGLUniformLocation) -> WebGLResult<()>,
@@ -831,6 +907,9 @@ impl WebGLRenderingContext {
     }
 
     pub(crate) fn get_current_framebuffer_size(&self) -> Option<(i32, i32)> {
+        if self.default_framebuffer_bound.get() {
+            return Some((self.DrawingBufferWidth(), self.DrawingBufferHeight()));
+        }
         match self.bound_draw_framebuffer.get() {
             Some(fb) => fb.size(),
 
@@ -887,11 +966,9 @@ impl WebGLRenderingContext {
         // Handle validation failed: LINEAR filtering not valid for this texture
         // WebGL Conformance tests expect to fallback to [0, 0, 0, 255] RGBA UNSIGNED_BYTE
         let data_type = TexDataType::UnsignedByte;
-        let expected_byte_length = size.area() * 4;
-        let mut pixels = vec![0u8; expected_byte_length as usize];
-        for rgba8 in pixels.chunks_mut(4) {
-            rgba8[3] = 255u8;
-        }
+        let pixels = u32::from_ne_bytes([0, 0, 0, 255])
+            .to_ne_bytes()
+            .repeat(size.area() as usize);
 
         // TODO(nox): AFAICT here we construct a RGBA8 array and then we
         // convert it to whatever actual format we need, we should probably
@@ -1400,8 +1477,7 @@ impl WebGLRenderingContext {
             )?,
         };
 
-        self.validate_framebuffer()?;
-        self.validate_stencil_settings()?;
+        self.validate_framebuffer_and_stencil()?;
 
         if count == 0 || primcount == 0 {
             return Ok(());
@@ -1489,8 +1565,7 @@ impl WebGLRenderingContext {
             )?,
         };
 
-        self.validate_framebuffer()?;
-        self.validate_stencil_settings()?;
+        self.validate_framebuffer_and_stencil()?;
 
         if count == 0 || primcount == 0 {
             return Ok(());
@@ -1881,31 +1956,15 @@ impl WebGLRenderingContext {
         uniform_size: usize,
         uniform_location: &WebGLUniformLocation,
     ) -> WebGLResult<Vec<T>> {
-        let offset = offset as usize;
-        if offset > vec.len() {
-            return Err(InvalidValue);
-        }
+        let validated =
+            validate_uniform_slice(&vec, offset, length, uniform_size, uniform_location)?;
+        let validated_len = validated.len();
+        let start = offset as usize;
 
-        let length = if length > 0 {
-            length as usize
-        } else {
-            vec.len() - offset
-        };
-        if length > vec.len() - offset {
-            return Err(InvalidValue);
-        }
-
-        if length < uniform_size || length % uniform_size != 0 {
-            return Err(InvalidValue);
-        }
-        if uniform_location.size().is_none() && length != uniform_size {
-            return Err(InvalidOperation);
-        }
-
-        Ok(if offset == 0 && length == vec.len() {
+        Ok(if start == 0 && validated_len == vec.len() {
             vec.into_owned()
         } else {
-            vec[offset..offset + length].to_vec()
+            validated.to_vec()
         })
     }
 
@@ -1968,6 +2027,9 @@ impl WebGLRenderingContext {
             },
         }
         slot.set(framebuffer);
+        if ptr::eq(slot, &self.bound_draw_framebuffer) {
+            self.default_framebuffer_bound.set(framebuffer.is_none());
+        }
     }
 
     pub(crate) fn renderbuffer_storage(
@@ -2130,26 +2192,46 @@ impl WebGLRenderingContext {
         src_length: u32,
     ) {
         self.with_location(location, |location| {
-            match location.type_() {
-                constants::BOOL | constants::INT => {},
-                type_ if is_sampler_uniform_type(type_) => {},
+            let is_sampler = match location.type_() {
+                constants::BOOL | constants::INT => false,
+                type_ if is_sampler_uniform_type(type_) => true,
                 _ => return Err(InvalidOperation),
+            };
+            let max_units = self.limits.max_combined_texture_image_units;
+            let validate_samplers = |slice: &[i32]| -> WebGLResult<()> {
+                if is_sampler {
+                    for &v in slice
+                        .iter()
+                        .take(cmp::min(location.size().unwrap_or(1) as usize, slice.len()))
+                    {
+                        if v < 0 || v as u32 >= max_units {
+                            return Err(InvalidValue);
+                        }
+                    }
+                }
+                Ok(())
+            };
+
+            if let Int32ArrayOrLongSequence::Int32Array(arr) = &val {
+                let slice = arr.as_slice_safe(no_gc).unwrap_or(&[]);
+                let validated = validate_uniform_slice(slice, src_offset, src_length, 1, location)?;
+                validate_samplers(validated)?;
+                if validated.len() == 1 {
+                    self.send_command(WebGLCommand::Uniform1i(location.id(), validated[0]));
+                } else {
+                    self.send_command(WebGLCommand::Uniform1iv(location.id(), validated.to_vec()));
+                }
+                return Ok(());
             }
 
             let val =
                 self.uniform_vec_section_int(no_gc, val, src_offset, src_length, 1, location)?;
-
-            if is_sampler_uniform_type(location.type_()) {
-                for &v in val
-                    .iter()
-                    .take(cmp::min(location.size().unwrap_or(1) as usize, val.len()))
-                {
-                    if v < 0 || v as u32 >= self.limits.max_combined_texture_image_units {
-                        return Err(InvalidValue);
-                    }
-                }
+            validate_samplers(&val)?;
+            if val.len() == 1 {
+                self.send_command(WebGLCommand::Uniform1i(location.id(), val[0]));
+            } else {
+                self.send_command(WebGLCommand::Uniform1iv(location.id(), val));
             }
-            self.send_command(WebGLCommand::Uniform1iv(location.id(), val));
             Ok(())
         });
     }
@@ -2167,9 +2249,30 @@ impl WebGLRenderingContext {
                 constants::BOOL | constants::FLOAT => {},
                 _ => return Err(InvalidOperation),
             }
+            match &val {
+                Float32ArrayOrUnrestrictedFloatSequence::Float32Array(arr) => {
+                    let slice = arr.as_slice_safe(no_gc).unwrap_or(&[]);
+                    let validated =
+                        validate_uniform_slice(slice, src_offset, src_length, 1, location)?;
+                    if validated.len() == 1 {
+                        self.send_command(WebGLCommand::Uniform1f(location.id(), validated[0]));
+                    } else {
+                        self.send_command(WebGLCommand::Uniform1fv(
+                            location.id(),
+                            validated.to_vec(),
+                        ));
+                    }
+                    return Ok(());
+                },
+                Float32ArrayOrUnrestrictedFloatSequence::UnrestrictedFloatSequence(_) => {},
+            }
             let val =
                 self.uniform_vec_section_float(no_gc, val, src_offset, src_length, 1, location)?;
-            self.send_command(WebGLCommand::Uniform1fv(location.id(), val));
+            if val.len() == 1 {
+                self.send_command(WebGLCommand::Uniform1f(location.id(), val[0]));
+            } else {
+                self.send_command(WebGLCommand::Uniform1fv(location.id(), val));
+            }
             Ok(())
         });
     }
@@ -2187,9 +2290,27 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC2 | constants::FLOAT_VEC2 => {},
                 _ => return Err(InvalidOperation),
             }
+            if let Float32ArrayOrUnrestrictedFloatSequence::Float32Array(arr) = &val {
+                let slice = arr.as_slice_safe(no_gc).unwrap_or(&[]);
+                let validated = validate_uniform_slice(slice, src_offset, src_length, 2, location)?;
+                if validated.len() == 2 {
+                    self.send_command(WebGLCommand::Uniform2f(
+                        location.id(),
+                        validated[0],
+                        validated[1],
+                    ));
+                } else {
+                    self.send_command(WebGLCommand::Uniform2fv(location.id(), validated.to_vec()));
+                }
+                return Ok(());
+            }
             let val =
                 self.uniform_vec_section_float(no_gc, val, src_offset, src_length, 2, location)?;
-            self.send_command(WebGLCommand::Uniform2fv(location.id(), val));
+            if val.len() == 2 {
+                self.send_command(WebGLCommand::Uniform2f(location.id(), val[0], val[1]));
+            } else {
+                self.send_command(WebGLCommand::Uniform2fv(location.id(), val));
+            }
             Ok(())
         });
     }
@@ -2207,9 +2328,27 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC2 | constants::INT_VEC2 => {},
                 _ => return Err(InvalidOperation),
             }
+            if let Int32ArrayOrLongSequence::Int32Array(arr) = &val {
+                let slice = arr.as_slice_safe(no_gc).unwrap_or(&[]);
+                let validated = validate_uniform_slice(slice, src_offset, src_length, 2, location)?;
+                if validated.len() == 2 {
+                    self.send_command(WebGLCommand::Uniform2i(
+                        location.id(),
+                        validated[0],
+                        validated[1],
+                    ));
+                } else {
+                    self.send_command(WebGLCommand::Uniform2iv(location.id(), validated.to_vec()));
+                }
+                return Ok(());
+            }
             let val =
                 self.uniform_vec_section_int(no_gc, val, src_offset, src_length, 2, location)?;
-            self.send_command(WebGLCommand::Uniform2iv(location.id(), val));
+            if val.len() == 2 {
+                self.send_command(WebGLCommand::Uniform2i(location.id(), val[0], val[1]));
+            } else {
+                self.send_command(WebGLCommand::Uniform2iv(location.id(), val));
+            }
             Ok(())
         });
     }
@@ -2227,9 +2366,33 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC3 | constants::FLOAT_VEC3 => {},
                 _ => return Err(InvalidOperation),
             }
+            if let Float32ArrayOrUnrestrictedFloatSequence::Float32Array(arr) = &val {
+                let slice = arr.as_slice_safe(no_gc).unwrap_or(&[]);
+                let validated = validate_uniform_slice(slice, src_offset, src_length, 3, location)?;
+                if validated.len() == 3 {
+                    self.send_command(WebGLCommand::Uniform3f(
+                        location.id(),
+                        validated[0],
+                        validated[1],
+                        validated[2],
+                    ));
+                } else {
+                    self.send_command(WebGLCommand::Uniform3fv(location.id(), validated.to_vec()));
+                }
+                return Ok(());
+            }
             let val =
                 self.uniform_vec_section_float(no_gc, val, src_offset, src_length, 3, location)?;
-            self.send_command(WebGLCommand::Uniform3fv(location.id(), val));
+            if val.len() == 3 {
+                self.send_command(WebGLCommand::Uniform3f(
+                    location.id(),
+                    val[0],
+                    val[1],
+                    val[2],
+                ));
+            } else {
+                self.send_command(WebGLCommand::Uniform3fv(location.id(), val));
+            }
             Ok(())
         });
     }
@@ -2247,9 +2410,33 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC3 | constants::INT_VEC3 => {},
                 _ => return Err(InvalidOperation),
             }
+            if let Int32ArrayOrLongSequence::Int32Array(arr) = &val {
+                let slice = arr.as_slice_safe(no_gc).unwrap_or(&[]);
+                let validated = validate_uniform_slice(slice, src_offset, src_length, 3, location)?;
+                if validated.len() == 3 {
+                    self.send_command(WebGLCommand::Uniform3i(
+                        location.id(),
+                        validated[0],
+                        validated[1],
+                        validated[2],
+                    ));
+                } else {
+                    self.send_command(WebGLCommand::Uniform3iv(location.id(), validated.to_vec()));
+                }
+                return Ok(());
+            }
             let val =
                 self.uniform_vec_section_int(no_gc, val, src_offset, src_length, 3, location)?;
-            self.send_command(WebGLCommand::Uniform3iv(location.id(), val));
+            if val.len() == 3 {
+                self.send_command(WebGLCommand::Uniform3i(
+                    location.id(),
+                    val[0],
+                    val[1],
+                    val[2],
+                ));
+            } else {
+                self.send_command(WebGLCommand::Uniform3iv(location.id(), val));
+            }
             Ok(())
         });
     }
@@ -2267,9 +2454,35 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC4 | constants::INT_VEC4 => {},
                 _ => return Err(InvalidOperation),
             }
+            if let Int32ArrayOrLongSequence::Int32Array(arr) = &val {
+                let slice = arr.as_slice_safe(no_gc).unwrap_or(&[]);
+                let validated = validate_uniform_slice(slice, src_offset, src_length, 4, location)?;
+                if validated.len() == 4 {
+                    self.send_command(WebGLCommand::Uniform4i(
+                        location.id(),
+                        validated[0],
+                        validated[1],
+                        validated[2],
+                        validated[3],
+                    ));
+                } else {
+                    self.send_command(WebGLCommand::Uniform4iv(location.id(), validated.to_vec()));
+                }
+                return Ok(());
+            }
             let val =
                 self.uniform_vec_section_int(no_gc, val, src_offset, src_length, 4, location)?;
-            self.send_command(WebGLCommand::Uniform4iv(location.id(), val));
+            if val.len() == 4 {
+                self.send_command(WebGLCommand::Uniform4i(
+                    location.id(),
+                    val[0],
+                    val[1],
+                    val[2],
+                    val[3],
+                ));
+            } else {
+                self.send_command(WebGLCommand::Uniform4iv(location.id(), val));
+            }
             Ok(())
         });
     }
@@ -2287,9 +2500,35 @@ impl WebGLRenderingContext {
                 constants::BOOL_VEC4 | constants::FLOAT_VEC4 => {},
                 _ => return Err(InvalidOperation),
             }
+            if let Float32ArrayOrUnrestrictedFloatSequence::Float32Array(arr) = &val {
+                let slice = arr.as_slice_safe(no_gc).unwrap_or(&[]);
+                let validated = validate_uniform_slice(slice, src_offset, src_length, 4, location)?;
+                if validated.len() == 4 {
+                    self.send_command(WebGLCommand::Uniform4f(
+                        location.id(),
+                        validated[0],
+                        validated[1],
+                        validated[2],
+                        validated[3],
+                    ));
+                } else {
+                    self.send_command(WebGLCommand::Uniform4fv(location.id(), validated.to_vec()));
+                }
+                return Ok(());
+            }
             let val =
                 self.uniform_vec_section_float(no_gc, val, src_offset, src_length, 4, location)?;
-            self.send_command(WebGLCommand::Uniform4fv(location.id(), val));
+            if val.len() == 4 {
+                self.send_command(WebGLCommand::Uniform4f(
+                    location.id(),
+                    val[0],
+                    val[1],
+                    val[2],
+                    val[3],
+                ));
+            } else {
+                self.send_command(WebGLCommand::Uniform4fv(location.id(), val));
+            }
             Ok(())
         });
     }
@@ -2406,11 +2645,10 @@ impl CanvasContext for WebGLRenderingContext {
         let size = size_receiver
             .recv()
             .expect("Could not receive size from webgl thread");
-        let area = size.cast::<usize>().area();
 
         self.size.set(size);
 
-        self.reflector_.update_memory_size(self, area * 4);
+        self.update_associated_memory_size();
 
         if let Err(msg) = receiver.recv().unwrap() {
             error!("Error resizing WebGLContext: {}", msg);
@@ -2448,7 +2686,9 @@ impl CanvasContext for WebGLRenderingContext {
         // Bound framebuffer must not change when the canvas is resized.
         // Right now surfman generates a new FBO on resize.
         // Send a command to re-bind the framebuffer, if any.
-        if let Some(fbo) = self.bound_draw_framebuffer.get() {
+        if !self.default_framebuffer_bound.get()
+            && let Some(fbo) = self.bound_draw_framebuffer.get()
+        {
             let id = WebGLFramebufferBindingRequest::Explicit(fbo.id());
             self.send_command(WebGLCommand::BindFramebuffer(constants::FRAMEBUFFER, id));
         }
@@ -2500,18 +2740,21 @@ impl CanvasContext for WebGLRenderingContext {
         ))
     }
 
+    #[inline]
     fn mark_as_dirty(&self) {
         // If we have a bound framebuffer, then don't mark the canvas as dirty.
-        if self.bound_draw_framebuffer.get().is_some() {
+        if !self.default_framebuffer_bound.get() {
             return;
         }
 
         // Dirtying the canvas is unnecessary if we're actively displaying immersive
         // XR content right now. Offscreen contexts/workers have no window.
-        if self
-            .global()
-            .downcast::<Window>()
-            .is_some_and(|window| window.in_immersive_xr_session())
+        #[cfg(feature = "webxr")]
+        if self.is_window_global
+            && self
+                .global()
+                .downcast::<Window>()
+                .is_some_and(|window| window.in_immersive_xr_session())
         {
             return;
         }
@@ -2688,16 +2931,28 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
                 "Mozilla/Servo".to_jsval(cx, retval);
                 return;
             },
-            WEBGLDebugRendererInfoConstants::UNMASKED_VENDOR_WEBGL |
+            WEBGLDebugRendererInfoConstants::UNMASKED_VENDOR_WEBGL => {
+                let value = self.unmasked_vendor.get_or_init(|| {
+                    let (sender, receiver) = webgl_channel().unwrap();
+                    self.send_command(WebGLCommand::GetParameterString(
+                        ParameterString::UnmaskedVendor,
+                        sender,
+                    ));
+                    receiver.recv().unwrap()
+                });
+                value.as_str().to_jsval(cx, retval);
+                return;
+            },
             WEBGLDebugRendererInfoConstants::UNMASKED_RENDERER_WEBGL => {
-                let param = if parameter == WEBGLDebugRendererInfoConstants::UNMASKED_VENDOR_WEBGL {
-                    ParameterString::UnmaskedVendor
-                } else {
-                    ParameterString::UnmaskedRenderer
-                };
-                let (sender, receiver) = webgl_channel().unwrap();
-                self.send_command(WebGLCommand::GetParameterString(param, sender));
-                receiver.recv().unwrap().to_jsval(cx, retval);
+                let value = self.unmasked_renderer.get_or_init(|| {
+                    let (sender, receiver) = webgl_channel().unwrap();
+                    self.send_command(WebGLCommand::GetParameterString(
+                        ParameterString::UnmaskedRenderer,
+                        sender,
+                    ));
+                    receiver.recv().unwrap()
+                });
+                value.as_str().to_jsval(cx, retval);
                 return;
             },
             constants::SHADING_LANGUAGE_VERSION => {
@@ -2935,30 +3190,15 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.2>
     fn GetContextAttributes(&self) -> Option<WebGLContextAttributes> {
-        let (sender, receiver) = webgl_channel().unwrap();
-
-        // If the send does not succeed, assume context lost
-        let backtrace = capture_webgl_backtrace();
-        if self
-            .droppable
-            .webgl_sender
-            .send(WebGLCommand::GetContextAttributes(sender), backtrace)
-            .is_err()
-        {
-            return None;
-        }
-
-        let attrs = receiver.recv().unwrap();
-
         Some(WebGLContextAttributes {
-            alpha: attrs.alpha,
-            antialias: attrs.antialias,
-            depth: attrs.depth,
+            alpha: self.attributes.alpha,
+            antialias: self.attributes.antialias,
+            depth: self.attributes.depth,
             failIfMajorPerformanceCaveat: false,
             preferLowPowerToHighPerformance: false,
-            premultipliedAlpha: attrs.premultiplied_alpha,
-            preserveDrawingBuffer: attrs.preserve_drawing_buffer,
-            stencil: attrs.stencil,
+            premultipliedAlpha: self.attributes.premultiplied_alpha,
+            preserveDrawingBuffer: self.attributes.preserve_drawing_buffer,
+            stencil: self.attributes.stencil,
         })
     }
 
@@ -3098,6 +3338,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.5>
+    #[inline]
     fn BindBuffer(&self, cx: &mut JSContext, target: u32, buffer: Option<&WebGLBuffer>) {
         let slot = match target {
             constants::ARRAY_BUFFER => &self.bound_buffer_array,
@@ -3110,6 +3351,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.6>
+    #[inline]
     fn BindFramebuffer(&self, target: u32, framebuffer: Option<&WebGLFramebuffer>) {
         if let Err(error) = self.validate_new_framebuffer_binding(framebuffer) {
             return self.webgl_error(error);
@@ -3123,6 +3365,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.7>
+    #[inline]
     fn BindRenderbuffer(&self, target: u32, renderbuffer: Option<&WebGLRenderbuffer>) {
         if let Some(rb) = renderbuffer &&
             let Err(error) = self.validate_ownership(rb)
@@ -3155,6 +3398,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.8>
+    #[inline]
     fn BindTexture(&self, target: u32, texture: Option<&WebGLTexture>) {
         if let Some(texture) = texture &&
             let Err(error) = self.validate_ownership(texture)
@@ -3321,16 +3565,21 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             return self.webgl_error(InvalidOperation);
         }
 
-        let source_format = match self.bound_draw_framebuffer.get() {
-            Some(fb) => fb.attachment_effective_format(fb.read_buffer()),
-            None => {
-                let attrs = self.GetContextAttributes().unwrap();
-                Some(if attrs.alpha {
+        let source_format = if self.default_framebuffer_bound.get() {
+            Some(if self.attributes.alpha {
+                TexFormat::RGBA8
+            } else {
+                TexFormat::RGB8
+            })
+        } else {
+            match self.bound_draw_framebuffer.get() {
+                Some(fb) => fb.attachment_effective_format(fb.read_buffer()),
+                None => Some(if self.attributes.alpha {
                     TexFormat::RGBA8
                 } else {
                     TexFormat::RGB8
-                })
-            },
+                }),
+            }
         };
         let Some(source_format) = source_format else {
             return self.webgl_error(InvalidOperation);
@@ -3637,10 +3886,12 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
             if let Err(error) = self.validate_ownership(framebuffer) {
                 return self.webgl_error(error);
             }
-            if let Some(bound_object) = self.bound_draw_framebuffer.get() &&
-                bound_object.id() == framebuffer.id()
+            if !self.default_framebuffer_bound.get()
+                && let Some(bound_object) = self.bound_draw_framebuffer.get()
+                && bound_object.id() == framebuffer.id()
             {
                 self.bound_draw_framebuffer.set(None);
+                self.default_framebuffer_bound.set(true);
                 self.send_command(WebGLCommand::BindFramebuffer(
                     framebuffer.target().unwrap(),
                     WebGLFramebufferBindingRequest::Default,
@@ -4484,12 +4735,19 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
         let (src, _) = receiver.recv().unwrap();
 
         let src_row_len = src_rect.size.width as usize * bytes_per_pixel as usize;
-        for i in 0..src_rect.size.height {
-            let dest_start = dest_offset as usize + i as usize * dest_stride as usize;
-            let dest_end = dest_start + src_row_len;
-            let src_start = i as usize * src_row_len;
-            let src_end = src_start + src_row_len;
-            dest[dest_start..dest_end].copy_from_slice(&src[src_start..src_end]);
+        let dest_offset = dest_offset as usize;
+        let dest_stride = dest_stride as usize;
+        if dest_stride == src_row_len {
+            let total_bytes = src_rect.size.height as usize * src_row_len;
+            dest[dest_offset..dest_offset + total_bytes].copy_from_slice(&src[..total_bytes]);
+        } else {
+            for i in 0..src_rect.size.height as usize {
+                let dest_start = dest_offset + i * dest_stride;
+                let dest_end = dest_start + src_row_len;
+                let src_start = i * src_row_len;
+                let src_end = src_start + src_row_len;
+                dest[dest_start..dest_end].copy_from_slice(&src[src_start..src_end]);
+            }
         }
     }
 
@@ -4614,6 +4872,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
+    #[inline]
     fn Uniform1f(&self, location: Option<&WebGLUniformLocation>, val: f32) {
         self.with_location(location, |location| {
             match location.type_() {
@@ -4626,6 +4885,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
+    #[inline]
     fn Uniform1i(&self, location: Option<&WebGLUniformLocation>, val: i32) {
         self.with_location(location, |location| {
             match location.type_() {
@@ -4663,6 +4923,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
+    #[inline]
     fn Uniform2f(&self, location: Option<&WebGLUniformLocation>, x: f32, y: f32) {
         self.with_location(location, |location| {
             match location.type_() {
@@ -4685,6 +4946,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
+    #[inline]
     fn Uniform2i(&self, location: Option<&WebGLUniformLocation>, x: i32, y: i32) {
         self.with_location(location, |location| {
             match location.type_() {
@@ -4707,6 +4969,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
+    #[inline]
     fn Uniform3f(&self, location: Option<&WebGLUniformLocation>, x: f32, y: f32, z: f32) {
         self.with_location(location, |location| {
             match location.type_() {
@@ -4729,6 +4992,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
+    #[inline]
     fn Uniform3i(&self, location: Option<&WebGLUniformLocation>, x: i32, y: i32, z: i32) {
         self.with_location(location, |location| {
             match location.type_() {
@@ -4751,6 +5015,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
+    #[inline]
     fn Uniform4i(&self, location: Option<&WebGLUniformLocation>, x: i32, y: i32, z: i32, w: i32) {
         self.with_location(location, |location| {
             match location.type_() {
@@ -4773,6 +5038,7 @@ impl WebGLRenderingContextMethods<crate::DomTypeHolder> for WebGLRenderingContex
     }
 
     /// <https://www.khronos.org/registry/webgl/specs/latest/1.0/#5.14.10>
+    #[inline]
     fn Uniform4f(&self, location: Option<&WebGLUniformLocation>, x: f32, y: f32, z: f32, w: f32) {
         self.with_location(location, |location| {
             match location.type_() {

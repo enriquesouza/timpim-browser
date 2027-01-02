@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::{slice, thread};
 
-use byteorder::{ByteOrder, NativeEndian, WriteBytesExt};
+use byteorder::{ByteOrder, NativeEndian};
 use euclid::default::Size2D;
 use glow::{
     self as gl, ActiveTransformFeedback, Context as Gl, HasContext, NativeTransformFeedback,
@@ -62,20 +62,31 @@ use crate::webxr::{WebXRBridge, WebXRBridgeInit};
 
 type GLint = i32;
 
+#[inline]
 fn native_uniform_location(location: i32) -> Option<NativeUniformLocation> {
     location.try_into().ok().map(NativeUniformLocation)
+}
+
+#[inline]
+fn shrink_map_if_oversized<K, V, S>(map: &mut HashMap<K, V, S>) {
+    let cap = map.capacity();
+    let len = map.len();
+    if cap > 16 && len * 4 < cap {
+        map.shrink_to((len * 2).max(8));
+    }
 }
 
 /// A map which tracks whether a given WebGL context is "busy" ie whether WebRender has
 /// currently taken a surface from its [`SwapChain`] for rendering purposes. Contexts will
 /// only be deleted once no WebRender instance is using it for rendering. This ensures
 /// that all Surfman `Surface`s can be released properly on the [`WebGLThread`].
-pub type WebGLContextBusyMap = Arc<RwLock<HashMap<WebGLContextId, usize>>>;
+pub type WebGLContextBusyMap = Arc<RwLock<FxHashMap<WebGLContextId, usize>>>;
 
 pub(crate) struct GLContextData {
     pub(crate) ctx: Context,
     pub(crate) gl: Rc<glow::Context>,
     device: Rc<Device>,
+    painter_id: PainterId,
     state: GLState,
     attributes: GLContextAttributes,
     /// The context should be removed, but the [`WebGLThread`] is currently waiting on
@@ -108,6 +119,7 @@ pub struct GLState {
     // True when the default framebuffer is bound to DRAW_FRAMEBUFFER
     drawing_to_default_framebuffer: bool,
     default_vao: Option<NativeVertexArray>,
+    pack_alignment: i32,
 }
 
 impl GLState {
@@ -218,6 +230,7 @@ impl Default for GLState {
             depth_clear_value: 1.,
             default_vao: None,
             drawing_to_default_framebuffer: true,
+            pack_alignment: 1,
         }
     }
 }
@@ -226,7 +239,7 @@ impl Default for GLState {
 /// a set of WebGLContexts living in the same thread.
 pub(crate) struct WebGLThread {
     /// The GPU device.
-    device_map: HashMap<PainterId, Rc<Device>>,
+    device_map: FxHashMap<PainterId, Rc<Device>>,
     /// Channel used to generate/update or delete `ImageKey`s.
     paint_api: CrossProcessPaintApi,
     /// Map of live WebGLContexts.
@@ -249,6 +262,8 @@ pub(crate) struct WebGLThread {
     /// A usage map used to delay the deletion of WebGL contexts until all WebRender
     /// rendering is finished, so that any existing `Surface`s can be properly released.
     busy_webgl_context_map: WebGLContextBusyMap,
+    /// Reusable zero-initialized scratch buffer for `texStorage2D`/`texStorage3D`.
+    zero_init_scratch: Vec<u8>,
 
     #[cfg(feature = "webxr")]
     /// The bridge to WebXR
@@ -298,6 +313,7 @@ impl WebGLThread {
             webrender_swap_chains,
             painter_surfman_details_map,
             busy_webgl_context_map,
+            zero_init_scratch: Vec::new(),
             #[cfg(feature = "webxr")]
             webxr_bridge: Some(WebXRBridge::new(webxr_init)),
         }
@@ -411,7 +427,7 @@ impl WebGLThread {
                 self.handle_finished_rendering_to_context(context_id);
             },
             WebGLMsg::ClearPainterResources(painter_id, sender) => {
-                self.device_map.remove(&painter_id);
+                self.clear_painter_resources(painter_id);
                 if let Err(error) = sender.send(()) {
                     warn!("Failed to send response to WebGLMsg::ClearPainterResources ({error})");
                 }
@@ -422,6 +438,27 @@ impl WebGLThread {
                 for id in context_ids {
                     self.remove_webgl_context(id);
                 }
+                // Force-reclaim any remaining contexts whose WebRender unlock never arrived.
+                let remaining_ids: Vec<WebGLContextId> = self.contexts.keys().copied().collect();
+                if !remaining_ids.is_empty() {
+                    {
+                        let mut busy_webgl_context_map = self.busy_webgl_context_map.write();
+                        for &id in &remaining_ids {
+                            busy_webgl_context_map.remove(&id);
+                        }
+                        shrink_map_if_oversized(&mut busy_webgl_context_map);
+                    }
+                    for id in remaining_ids {
+                        self.destroy_webgl_context(id);
+                    }
+                }
+                #[cfg(feature = "webxr")]
+                {
+                    self.webxr_bridge = None;
+                }
+                self.device_map.clear();
+                self.zero_init_scratch = Vec::new();
+                self.bound_context_id = None;
                 return true;
             },
         }
@@ -491,14 +528,8 @@ impl WebGLThread {
         self.webxr_bridge.replace(webxr_bridge);
     }
 
-    fn device_for_context(&self, context_id: WebGLContextId) -> Rc<Device> {
-        self.maybe_device_for_context(context_id)
-            .expect("Should be called with a valid WebGLContextId")
-    }
-
-    /// A function like `Self::device_for_context`, except that it does not panic if the context
-    /// cannot be found. This is useful for WebXR, which might try to access WebGL contexts after
-    /// they have been cleaned up.
+    /// Returns the surfman [`Device`] for a WebGL context if it has not yet been cleaned up.
+    /// This is useful for WebXR, which might try to access WebGL contexts after cleanup.
     pub(crate) fn maybe_device_for_context(
         &self,
         context_id: WebGLContextId,
@@ -515,24 +546,27 @@ impl WebGLThread {
         command: WebGLCommand,
         backtrace: WebGLCommandBacktrace,
     ) {
-        if self.cached_context_info.get_mut(&context_id).is_none() {
+        let Some(data) = self.contexts.get_mut(&context_id) else {
             return;
+        };
+        if Some(context_id) != self.bound_context_id {
+            data.device.make_context_current(&data.ctx).unwrap();
+            self.bound_context_id = Some(context_id);
         }
-        let data = self.make_current_if_needed_mut(context_id);
-        if let Some(data) = data {
-            WebGLImpl::apply(
-                &data.device,
-                &data.ctx,
-                &data.gl,
-                &mut data.state,
-                &data.attributes,
-                command,
-                backtrace,
-            );
-        }
+        WebGLImpl::apply_with_scratch(
+            &data.device,
+            &data.ctx,
+            &data.gl,
+            &mut data.state,
+            &data.attributes,
+            command,
+            backtrace,
+            &mut self.zero_init_scratch,
+        );
     }
 
     /// Creates a new WebGLContext
+    #[cold]
     fn create_webgl_context(
         &mut self,
         painter_id: PainterId,
@@ -683,6 +717,7 @@ impl WebGLThread {
             gl.bind_framebuffer(gl::FRAMEBUFFER, framebuffer);
             gl.viewport(0, 0, size.width as i32, size.height as i32);
             gl.scissor(0, 0, size.width as i32, size.height as i32);
+            gl.pixel_store_i32(gl::PACK_ALIGNMENT, 1);
             gl.clear_color(0., 0., 0., !has_alpha as u32 as f32);
             gl.clear_depth(1.);
             gl.clear_stencil(0);
@@ -716,6 +751,7 @@ impl WebGLThread {
             GLContextData {
                 ctx,
                 device,
+                painter_id,
                 gl,
                 state,
                 attributes,
@@ -804,7 +840,7 @@ impl WebGLThread {
         let _ = size_returner.send(size);
 
         // Reset framebuffer bindings as appropriate.
-        framebuffer_rebinding_info.apply(&data.device, &data.ctx, &data.gl);
+        let _ = framebuffer_rebinding_info.apply(&data.device, &data.ctx, &data.gl);
         debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
 
         let has_alpha = data
@@ -816,9 +852,34 @@ impl WebGLThread {
         Ok(())
     }
 
+    #[cold]
+    fn clear_painter_resources(&mut self, painter_id: PainterId) {
+        self.device_map.remove(&painter_id);
+        shrink_map_if_oversized(&mut self.device_map);
+
+        let context_ids: Vec<WebGLContextId> = self
+            .contexts
+            .iter()
+            .filter_map(|(&id, data)| (data.painter_id == painter_id).then_some(id))
+            .collect();
+        for id in context_ids {
+            self.remove_webgl_context(id);
+        }
+        self.zero_init_scratch = Vec::new();
+    }
+
     /// Note that rendering has finished in WebRender for this context. If the context
     /// is marked for deletion, it will now be deleted.
     fn handle_finished_rendering_to_context(&mut self, context_id: WebGLContextId) {
+        {
+            let mut busy_webgl_context_map = self.busy_webgl_context_map.write();
+            if let Entry::Occupied(entry) = busy_webgl_context_map.entry(context_id)
+                && *entry.get() == 0
+            {
+                entry.remove();
+                shrink_map_if_oversized(&mut busy_webgl_context_map);
+            }
+        }
         let marked_for_deletion = self
             .contexts
             .get(&context_id)
@@ -829,6 +890,7 @@ impl WebGLThread {
     }
 
     /// Removes a WebGLContext and releases attached resources.
+    #[cold]
     fn remove_webgl_context(&mut self, context_id: WebGLContextId) {
         {
             let mut busy_webgl_context_map = self.busy_webgl_context_map.write();
@@ -845,17 +907,22 @@ impl WebGLThread {
                 },
                 Entry::Occupied(occupied_entry) => {
                     occupied_entry.remove();
+                    shrink_map_if_oversized(&mut busy_webgl_context_map);
                 },
             }
         }
 
+        self.destroy_webgl_context(context_id);
+    }
+
+    #[cold]
+    fn destroy_webgl_context(&mut self, context_id: WebGLContextId) {
         // Release webrender image keys.
-        if let Some(image_key) = self
-            .cached_context_info
-            .remove(&context_id)
-            .and_then(|info| info.image_key)
-        {
-            self.paint_api.delete_image(image_key);
+        if let Some(info) = self.cached_context_info.remove(&context_id) {
+            shrink_map_if_oversized(&mut self.cached_context_info);
+            if let Some(image_key) = info.image_key {
+                self.paint_api.delete_image(image_key);
+            }
         }
 
         if !self.contexts.contains_key(&context_id) {
@@ -881,14 +948,20 @@ impl WebGLThread {
         let Some(mut data) = self.contexts.remove(&context_id) else {
             return;
         };
+        shrink_map_if_oversized(&mut self.contexts);
 
         // Destroy the swap chains
-        self.webrender_swap_chains
-            .destroy(context_id, &data.device, &mut data.ctx)
-            .unwrap();
+        if let Err(err) =
+            self.webrender_swap_chains
+                .destroy(context_id, &data.device, &mut data.ctx)
+        {
+            warn!("Failed to destroy swap chain for {context_id:?}: {err:?}");
+        }
 
         // Destroy the context
-        data.device.destroy_context(&mut data.ctx).unwrap();
+        if let Err(err) = data.device.destroy_context(&mut data.ctx) {
+            warn!("Failed to destroy GL context for {context_id:?}: {err:?}");
+        }
 
         // Removing a GLContext may make the current bound context_id dirty.
         self.bound_context_id = None;
@@ -958,19 +1031,13 @@ impl WebGLThread {
 
             // Rebind framebuffers as appropriate.
             debug!("Rebinding {:?}", context_id);
-            framebuffer_rebinding_info.apply(&data.device, &data.ctx, &data.gl);
-            debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
-
             let SurfaceInfo {
                 size,
                 framebuffer_object,
                 id,
                 ..
-            } = data
-                .device
-                .context_surface_info(&data.ctx)
-                .unwrap()
-                .unwrap();
+            } = framebuffer_rebinding_info.apply(&data.device, &data.ctx, &data.gl);
+            debug_assert_eq!(unsafe { data.gl.get_error() }, gl::NO_ERROR);
             debug!(
                 "... rebound framebuffer {:?}, new back buffer surface is {:?}",
                 framebuffer_object, id
@@ -990,14 +1057,15 @@ impl WebGLThread {
     }
 
     /// Gets a reference to a Context for a given WebGLContextId and makes it current if required.
+    #[inline]
     pub(crate) fn make_current_if_needed(
         &mut self,
         context_id: WebGLContextId,
     ) -> Option<&GLContextData> {
         let data = self.contexts.get(&context_id);
 
-        if let Some(data) = data &&
-            Some(context_id) != self.bound_context_id
+        if let Some(data) = data
+            && Some(context_id) != self.bound_context_id
         {
             data.device.make_context_current(&data.ctx).unwrap();
             self.bound_context_id = Some(context_id);
@@ -1007,13 +1075,14 @@ impl WebGLThread {
     }
 
     /// Gets a mutable reference to a GLContextWrapper for a WebGLContextId and makes it current if required.
+    #[inline]
     pub(crate) fn make_current_if_needed_mut(
         &mut self,
         context_id: WebGLContextId,
     ) -> Option<&mut GLContextData> {
         let data = self.contexts.get_mut(&context_id);
-        if let Some(ref data) = data &&
-            Some(context_id) != self.bound_context_id
+        if let Some(ref data) = data
+            && Some(context_id) != self.bound_context_id
         {
             data.device.make_context_current(&data.ctx).unwrap();
             self.bound_context_id = Some(context_id);
@@ -1049,7 +1118,11 @@ impl WebGLThread {
     /// Helper function to create a `ImageData::External` instance.
     fn external_image_data(&self, context_id: WebGLContextId) -> SerializableImageData {
         // TODO(pcwalton): Add `GL_TEXTURE_EXTERNAL_OES`?
-        let device = self.device_for_context(context_id);
+        let device = &self
+            .contexts
+            .get(&context_id)
+            .expect("Should be called with a valid WebGLContextId")
+            .device;
         let image_buffer_kind = match device.surface_gl_texture_target() {
             gl::TEXTURE_RECTANGLE => ImageBufferKind::TextureRect,
             _ => ImageBufferKind::Texture2D,
@@ -1082,23 +1155,23 @@ impl WebGLThread {
     }
 
     fn handle_set_image_key(&mut self, context_id: WebGLContextId, image_key: ImageKey) {
-        let external_image_data = self.external_image_data(context_id);
-        let Some(info) = self.cached_context_info.get_mut(&context_id) else {
+        let Some((descriptor, old_image_key)) =
+            self.cached_context_info.get_mut(&context_id).map(|info| {
+                let old_image_key = info.image_key.replace(image_key);
+                (info.image_descriptor(), old_image_key)
+            })
+        else {
             self.paint_api.delete_image(image_key);
             return;
         };
 
-        if let Some(old_image_key) = info.image_key.replace(image_key) {
+        if let Some(old_image_key) = old_image_key {
             self.paint_api.delete_image(old_image_key);
-            return;
         }
 
-        self.paint_api.add_image(
-            image_key,
-            info.image_descriptor(),
-            external_image_data,
-            false,
-        );
+        let external_image_data = self.external_image_data(context_id);
+        self.paint_api
+            .add_image(image_key, descriptor, external_image_data, false);
     }
 }
 
@@ -1128,6 +1201,7 @@ impl WebGLContextInfo {
 pub struct WebGLImpl;
 
 impl WebGLImpl {
+    #[expect(unused)]
     pub fn apply(
         device: &Device,
         ctx: &Context,
@@ -1135,7 +1209,31 @@ impl WebGLImpl {
         state: &mut GLState,
         attributes: &GLContextAttributes,
         command: WebGLCommand,
+        backtrace: WebGLCommandBacktrace,
+    ) {
+        let mut scratch = Vec::new();
+        Self::apply_with_scratch(
+            device,
+            ctx,
+            gl,
+            state,
+            attributes,
+            command,
+            backtrace,
+            &mut scratch,
+        );
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn apply_with_scratch(
+        device: &Device,
+        ctx: &Context,
+        gl: &Gl,
+        state: &mut GLState,
+        attributes: &GLContextAttributes,
+        command: WebGLCommand,
         _backtrace: WebGLCommandBacktrace,
+        zero_init_scratch: &mut Vec<u8>,
     ) {
         // Ensure there are no pending GL errors from other parts of the pipeline.
         debug_assert_eq!(unsafe { gl.get_error() }, gl::NO_ERROR);
@@ -1321,7 +1419,15 @@ impl WebGLImpl {
                     let _ = unsafe { gl.get_error() };
                 }
             },
-            WebGLCommand::PixelStorei(name, val) => unsafe { gl.pixel_store_i32(name, val) },
+            WebGLCommand::PixelStorei(name, val) => {
+                if name == gl::PACK_ALIGNMENT {
+                    if state.pack_alignment == val {
+                        return;
+                    }
+                    state.pack_alignment = val;
+                }
+                unsafe { gl.pixel_store_i32(name, val) };
+            },
             WebGLCommand::PolygonOffset(factor, units) => unsafe {
                 gl.polygon_offset(factor, units)
             },
@@ -1329,9 +1435,12 @@ impl WebGLImpl {
                 let len =
                     read_pixels_bytes_per_pixel(format, pixel_type) * rect.size.area() as usize;
                 let mut pixels = GenericSharedMemory::from_byte(0, len);
-                unsafe {
+                if state.pack_alignment != 1 {
+                    state.pack_alignment = 1;
                     // We don't want any alignment padding on pixel rows.
-                    gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+                    unsafe { gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1) };
+                }
+                unsafe {
                     gl.read_pixels(
                         rect.origin.x as i32,
                         rect.origin.y as i32,
@@ -1459,22 +1568,13 @@ impl WebGLImpl {
                 let ActiveTransformFeedback { size, tftype, name } =
                     unsafe { gl.get_transform_feedback_varying(program.glow(), index) }.unwrap();
                 // We need to split, because the name starts with '_u' prefix.
-                let name = from_name_in_compiled_shader(&name);
+                let name = from_name_in_compiled_shader(&name).into_owned();
                 sender.send((size, tftype, name)).unwrap();
             },
             WebGLCommand::TransformFeedbackVaryings(program, ref varyings, buffer_mode) => {
-                let varyings: Vec<String> = varyings
-                    .iter()
-                    .map(|varying| to_name_in_compiled_shader(varying))
-                    .collect();
-                let varyings_refs: Vec<&str> = varyings.iter().map(String::as_ref).collect();
-                unsafe {
-                    gl.transform_feedback_varyings(
-                        program.glow(),
-                        varyings_refs.as_slice(),
-                        buffer_mode,
-                    )
-                };
+                with_compiled_shader_names(varyings, |varyings_refs| unsafe {
+                    gl.transform_feedback_varyings(program.glow(), varyings_refs, buffer_mode);
+                });
             },
             WebGLCommand::GetFramebufferAttachmentParameter(
                 target,
@@ -1980,6 +2080,7 @@ impl WebGLImpl {
                     height,
                     1,
                     levels,
+                    zero_init_scratch,
                 );
             },
             WebGLCommand::TexStorage3D(target, levels, internal_format, width, height, depth) => unsafe {
@@ -2000,6 +2101,7 @@ impl WebGLImpl {
                     height,
                     depth,
                     levels,
+                    zero_init_scratch,
                 );
             },
             WebGLCommand::Finish(ref sender) => Self::finish(gl, sender),
@@ -2516,17 +2618,12 @@ impl WebGLImpl {
                 sender.send(index.unwrap_or(gl::INVALID_INDEX)).unwrap();
             },
             WebGLCommand::GetUniformIndices(program_id, ref names, ref sender) => {
-                let names = names
-                    .iter()
-                    .map(|name| to_name_in_compiled_shader(name))
-                    .collect::<Vec<_>>();
-                let name_strs = names.iter().map(|name| name.as_str()).collect::<Vec<_>>();
-                let indices = unsafe {
-                    gl.get_uniform_indices(program_id.glow(), &name_strs)
+                let indices = with_compiled_shader_names(names, |name_strs| unsafe {
+                    gl.get_uniform_indices(program_id.glow(), name_strs)
                         .iter()
                         .map(|index| index.unwrap_or(gl::INVALID_INDEX))
                         .collect()
-                };
+                });
                 sender.send(indices).unwrap();
             },
             WebGLCommand::GetActiveUniforms(program_id, ref indices, pname, ref sender) => {
@@ -2537,7 +2634,9 @@ impl WebGLImpl {
             WebGLCommand::GetActiveUniformBlockName(program_id, block_idx, ref sender) => {
                 let name =
                     unsafe { gl.get_active_uniform_block_name(program_id.glow(), block_idx) };
-                sender.send(from_name_in_compiled_shader(&name)).unwrap();
+                sender
+                    .send(from_name_in_compiled_shader(&name).into_owned())
+                    .unwrap();
             },
             WebGLCommand::GetActiveUniformBlockParameter(
                 program_id,
@@ -2675,45 +2774,72 @@ impl WebGLImpl {
                 gl.read_buffer(Self::default_framebuffer_color_buffer(buffer, ctx, device))
             },
             WebGLCommand::DrawBuffers(ref buffers) => {
-                let buffers: Vec<_> = buffers
-                    .iter()
-                    .map(|&buffer| Self::default_framebuffer_color_buffer(buffer, ctx, device))
-                    .collect();
-                unsafe { gl.draw_buffers(&buffers) }
+                let mut stack_buf = [0u32; 16];
+                let mut surface_back = None;
+                let mut map_buf = |buffer: u32| {
+                    if buffer == gl::BACK {
+                        *surface_back.get_or_insert_with(|| {
+                            Self::default_framebuffer_color_buffer(gl::BACK, ctx, device)
+                        })
+                    } else {
+                        buffer
+                    }
+                };
+                if buffers.len() <= stack_buf.len() {
+                    for (dst, &buffer) in stack_buf.iter_mut().zip(buffers.iter()) {
+                        *dst = map_buf(buffer);
+                    }
+                    unsafe { gl.draw_buffers(&stack_buf[..buffers.len()]) }
+                } else {
+                    let buffers: Vec<_> = buffers.iter().map(|&b| map_buf(b)).collect();
+                    unsafe { gl.draw_buffers(&buffers) }
+                }
             },
         }
 
-        // If debug asertions are enabled, then check the error state.
+        // If debug assertions are enabled, then check the error state.
         #[cfg(debug_assertions)]
         {
             let error = unsafe { gl.get_error() };
             if error != gl::NO_ERROR {
-                error!("Last GL operation failed: {:?}", command);
-                if error == gl::INVALID_FRAMEBUFFER_OPERATION {
-                    let framebuffer_bindings =
-                        unsafe { gl.get_parameter_framebuffer(gl::DRAW_FRAMEBUFFER_BINDING) };
-                    debug!(
-                        "(thread {:?}) Current draw framebuffer binding: {:?}",
-                        ::std::thread::current().id(),
-                        framebuffer_bindings
-                    );
-                }
-                #[cfg(feature = "webgl_backtrace")]
-                {
-                    error!("Backtrace from failed WebGL API:\n{}", _backtrace.backtrace);
-                    if let Some(backtrace) = _backtrace.js_backtrace {
-                        error!("JS backtrace from failed WebGL API:\n{}", backtrace);
-                    }
-                }
-                // TODO(servo#30568) revert to panic!() once underlying bug is fixed
-                log::warn!(
-                    "debug assertion failed! Unexpected WebGL error: 0x{:x} ({}) [{:?}]",
-                    error,
-                    error,
-                    command
-                );
+                Self::log_debug_gl_error(gl, error, &command, &_backtrace);
             }
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[cold]
+    #[inline(never)]
+    fn log_debug_gl_error(
+        gl: &Gl,
+        error: u32,
+        command: &WebGLCommand,
+        _backtrace: &WebGLCommandBacktrace,
+    ) {
+        error!("Last GL operation failed: {:?}", command);
+        if error == gl::INVALID_FRAMEBUFFER_OPERATION {
+            let framebuffer_bindings =
+                unsafe { gl.get_parameter_framebuffer(gl::DRAW_FRAMEBUFFER_BINDING) };
+            debug!(
+                "(thread {:?}) Current draw framebuffer binding: {:?}",
+                ::std::thread::current().id(),
+                framebuffer_bindings
+            );
+        }
+        #[cfg(feature = "webgl_backtrace")]
+        {
+            error!("Backtrace from failed WebGL API:\n{}", _backtrace.backtrace);
+            if let Some(backtrace) = &_backtrace.js_backtrace {
+                error!("JS backtrace from failed WebGL API:\n{}", backtrace);
+            }
+        }
+        // TODO(servo#30568) revert to panic!() once underlying bug is fixed
+        log::warn!(
+            "debug assertion failed! Unexpected WebGL error: 0x{:x} ({}) [{:?}]",
+            error,
+            error,
+            command
+        );
     }
 
     /// Zero-initializes a texture after texStorage allocation using tex_sub_image_2d or tex_sub_image_3d.
@@ -2727,6 +2853,7 @@ impl WebGLImpl {
         height: u32,
         depth: u32,
         levels: u32,
+        zeros: &mut Vec<u8>,
     ) {
         // TODO: Zero-initialize compressed formats with compressedTexSubImage2D/3D.
         if internal_format.is_compressed() {
@@ -2751,9 +2878,8 @@ impl WebGLImpl {
         }
         unsafe { gl.pixel_store_i32(gl::UNPACK_ALIGNMENT, 1) };
 
-        // Upload in bands of rows using a buffer capped to at most 1 MiB to avoid OOM crashes on huge textures.
+        // Upload in bands of rows using a reusable buffer capped to at most 1 MiB to avoid OOM crashes on huge textures.
         const MAX_CHUNK_BYTES: usize = 1024 * 1024;
-        let mut zeros = Vec::new();
 
         let is_3d_target = target == gl::TEXTURE_3D || target == gl::TEXTURE_2D_ARRAY;
 
@@ -2827,6 +2953,11 @@ impl WebGLImpl {
             }
         }
 
+        if zeros.capacity() > MAX_CHUNK_BYTES {
+            zeros.truncate(MAX_CHUNK_BYTES);
+            zeros.shrink_to(MAX_CHUNK_BYTES);
+        }
+
         if prev_pbo != 0 {
             unsafe {
                 gl.bind_buffer(
@@ -2889,7 +3020,7 @@ impl WebGLImpl {
                     unsafe { gl.get_attrib_location(program.glow(), name) }
                 };
                 ActiveAttribInfo {
-                    name: from_name_in_compiled_shader(name),
+                    name: from_name_in_compiled_shader(name).into_owned(),
                     size: active_attribute.size,
                     type_: active_attribute.atype,
                     location,
@@ -2908,8 +3039,12 @@ impl WebGLImpl {
                     .name
                     .strip_suffix("[0]")
                     .unwrap_or_else(|| &active_uniform.name);
+                let base_name = match from_name_in_compiled_shader(active_uniform_name) {
+                    Cow::Borrowed(s) => Box::from(s),
+                    Cow::Owned(s) => s.into_boxed_str(),
+                };
                 ActiveUniformInfo {
-                    base_name: from_name_in_compiled_shader(active_uniform_name).into(),
+                    base_name,
                     size: if is_array {
                         Some(active_uniform.size)
                     } else {
@@ -2927,7 +3062,7 @@ impl WebGLImpl {
         let active_uniform_blocks = (0..num_active_uniform_blocks as u32)
             .map(|i| {
                 let raw_name = unsafe { gl.get_active_uniform_block_name(program.glow(), i) };
-                let name = from_name_in_compiled_shader(&raw_name);
+                let name = from_name_in_compiled_shader(&raw_name).into_owned();
                 let size = unsafe {
                     gl.get_active_uniform_block_parameter_i32(
                         program.glow(),
@@ -3166,32 +3301,77 @@ const ANGLE_NAME_PREFIX: &str = "_u";
 
 /// Adds `_u` prefix to variable names
 fn to_name_in_compiled_shader(s: &str) -> String {
-    map_dot_separated(s, |s, mapped| {
+    let extra = 2 + s.bytes().filter(|&b| b == b'.').count() * 2;
+    let mut mapped = String::with_capacity(s.len() + extra);
+    push_name_in_compiled_shader(s, &mut mapped);
+    mapped
+}
+
+#[inline]
+fn push_name_in_compiled_shader(s: &str, mapped: &mut String) {
+    let mut iter = s.split('.');
+    if let Some(first) = iter.next() {
         mapped.push_str(ANGLE_NAME_PREFIX);
-        mapped.push_str(s);
-    })
+        mapped.push_str(first);
+        for part in iter {
+            mapped.push('.');
+            mapped.push_str(ANGLE_NAME_PREFIX);
+            mapped.push_str(part);
+        }
+    }
+}
+
+fn with_compiled_shader_names<R>(names: &[String], f: impl FnOnce(&[&str]) -> R) -> R {
+    let total_len: usize = names
+        .iter()
+        .map(|s| s.len() + 2 + s.bytes().filter(|&b| b == b'.').count() * 2)
+        .sum();
+    let mut packed = String::with_capacity(total_len);
+    if names.len() <= 16 {
+        let mut ranges = [(0usize, 0usize); 16];
+        for (i, name) in names.iter().enumerate() {
+            let start = packed.len();
+            push_name_in_compiled_shader(name, &mut packed);
+            ranges[i] = (start, packed.len());
+        }
+        let mut refs = [""; 16];
+        for (i, &(start, end)) in ranges[..names.len()].iter().enumerate() {
+            refs[i] = &packed[start..end];
+        }
+        f(&refs[..names.len()])
+    } else {
+        let mut ranges = Vec::with_capacity(names.len());
+        for name in names {
+            let start = packed.len();
+            push_name_in_compiled_shader(name, &mut packed);
+            ranges.push((start, packed.len()));
+        }
+        let refs: Vec<&str> = ranges
+            .iter()
+            .map(|&(start, end)| &packed[start..end])
+            .collect();
+        f(&refs)
+    }
 }
 
 /// Removes `_u` prefix from variable names
-fn from_name_in_compiled_shader(s: &str) -> String {
-    map_dot_separated(s, |s, mapped| {
-        mapped.push_str(if let Some(stripped) = s.strip_prefix(ANGLE_NAME_PREFIX) {
-            stripped
-        } else {
-            s
-        })
-    })
-}
-
-fn map_dot_separated<F: Fn(&str, &mut String)>(s: &str, f: F) -> String {
-    let mut iter = s.split('.');
-    let mut mapped = String::new();
-    f(iter.next().unwrap(), &mut mapped);
-    for s in iter {
-        mapped.push('.');
-        f(s, &mut mapped);
+fn from_name_in_compiled_shader(s: &str) -> Cow<'_, str> {
+    if !s.contains('.') {
+        return Cow::Borrowed(s.strip_prefix(ANGLE_NAME_PREFIX).unwrap_or(s));
     }
-    mapped
+    if !s.split('.').any(|part| part.starts_with(ANGLE_NAME_PREFIX)) {
+        return Cow::Borrowed(s);
+    }
+    let mut mapped = String::with_capacity(s.len());
+    let mut iter = s.split('.');
+    if let Some(first) = iter.next() {
+        mapped.push_str(first.strip_prefix(ANGLE_NAME_PREFIX).unwrap_or(first));
+        for part in iter {
+            mapped.push('.');
+            mapped.push_str(part.strip_prefix(ANGLE_NAME_PREFIX).unwrap_or(part));
+        }
+    }
+    Cow::Owned(mapped)
 }
 
 /// WebGL 2 keeps accepting the legacy unsized formats (`ALPHA`, `LUMINANCE` and
@@ -3237,23 +3417,43 @@ fn expand_legacy_format_to_rgba(
     let source_row_bytes = width * source_components;
     let alignment = unpacking_alignment.max(1) as usize;
     let source_stride = (source_row_bytes + alignment - 1) & !(alignment - 1);
-    let mut rgba = Vec::with_capacity(width * height * 4);
+    let mut rgba = vec![0u8; width * height * 4];
     for row_index in 0..height {
         let row_start = row_index * source_stride;
-        let row = pixels
-            .get(row_start..row_start + source_row_bytes)
-            .unwrap_or(&[]);
-        for x in 0..width {
-            let (luminance, alpha) = match format {
-                TexFormat::Alpha => (0, row.get(x).copied().unwrap_or(0)),
-                TexFormat::Luminance => (row.get(x).copied().unwrap_or(0), u8::MAX),
-                TexFormat::LuminanceAlpha => (
-                    row.get(2 * x).copied().unwrap_or(0),
-                    row.get(2 * x + 1).copied().unwrap_or(0),
-                ),
+        let row_out = &mut rgba[row_index * width * 4..(row_index + 1) * width * 4];
+        if let Some(row) = pixels.get(row_start..row_start + source_row_bytes) {
+            match format {
+                TexFormat::Alpha => {
+                    for (&a, dst) in row.iter().zip(row_out.chunks_exact_mut(4)) {
+                        dst.copy_from_slice(&[0, 0, 0, a]);
+                    }
+                },
+                TexFormat::Luminance => {
+                    for (&l, dst) in row.iter().zip(row_out.chunks_exact_mut(4)) {
+                        dst.copy_from_slice(&[l, l, l, u8::MAX]);
+                    }
+                },
+                TexFormat::LuminanceAlpha => {
+                    for (pair, dst) in row.chunks_exact(2).zip(row_out.chunks_exact_mut(4)) {
+                        dst.copy_from_slice(&[pair[0], pair[0], pair[0], pair[1]]);
+                    }
+                },
                 _ => unreachable!(),
-            };
-            rgba.extend_from_slice(&[luminance, luminance, luminance, alpha]);
+            }
+        } else {
+            let row = pixels.get(row_start..).unwrap_or(&[]);
+            for (x, dst) in row_out.chunks_exact_mut(4).enumerate() {
+                let (luminance, alpha) = match format {
+                    TexFormat::Alpha => (0, row.get(x).copied().unwrap_or(0)),
+                    TexFormat::Luminance => (row.get(x).copied().unwrap_or(0), u8::MAX),
+                    TexFormat::LuminanceAlpha => (
+                        row.get(2 * x).copied().unwrap_or(0),
+                        row.get(2 * x + 1).copied().unwrap_or(0),
+                    ),
+                    _ => unreachable!(),
+                };
+                dst.copy_from_slice(&[luminance, luminance, luminance, alpha]);
+            }
         }
     }
     Some(rgba)
@@ -3453,42 +3653,28 @@ fn image_to_tex_image_data<'a>(
             pixels
         },
         (TexFormat::RGBA, TexDataType::Float) => {
-            let mut rgbaf32 = Vec::<u8>::with_capacity(pixel_count * 16);
-            for rgba8 in pixels.chunks(4) {
-                rgbaf32
-                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
-                    .unwrap();
-                rgbaf32
-                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
-                    .unwrap();
-                rgbaf32
-                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[2]))
-                    .unwrap();
-                rgbaf32
-                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[3]))
-                    .unwrap();
+            let mut rgbaf32 = vec![0u8; pixel_count * 16];
+            for (rgba8, dst) in pixels.chunks_exact(4).zip(rgbaf32.chunks_exact_mut(16)) {
+                dst[0..4].copy_from_slice(&unorm8_to_float(rgba8[0]).to_ne_bytes());
+                dst[4..8].copy_from_slice(&unorm8_to_float(rgba8[1]).to_ne_bytes());
+                dst[8..12].copy_from_slice(&unorm8_to_float(rgba8[2]).to_ne_bytes());
+                dst[12..16].copy_from_slice(&unorm8_to_float(rgba8[3]).to_ne_bytes());
             }
             Cow::Owned(rgbaf32)
         },
 
         (TexFormat::RGB, TexDataType::Float) => {
-            let mut rgbf32 = Vec::<u8>::with_capacity(pixel_count * 12);
-            for rgba8 in pixels.chunks(4) {
-                rgbf32
-                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
-                    .unwrap();
-                rgbf32
-                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
-                    .unwrap();
-                rgbf32
-                    .write_f32::<NativeEndian>(unorm8_to_float(rgba8[2]))
-                    .unwrap();
+            let mut rgbf32 = vec![0u8; pixel_count * 12];
+            for (rgba8, dst) in pixels.chunks_exact(4).zip(rgbf32.chunks_exact_mut(12)) {
+                dst[0..4].copy_from_slice(&unorm8_to_float(rgba8[0]).to_ne_bytes());
+                dst[4..8].copy_from_slice(&unorm8_to_float(rgba8[1]).to_ne_bytes());
+                dst[8..12].copy_from_slice(&unorm8_to_float(rgba8[2]).to_ne_bytes());
             }
             Cow::Owned(rgbf32)
         },
 
         (TexFormat::Alpha, TexDataType::Float) => {
-            for rgba8 in pixels.to_mut().chunks_mut(4) {
+            for rgba8 in pixels.to_mut().chunks_exact_mut(4) {
                 let p = unorm8_to_float(rgba8[3]);
                 NativeEndian::write_f32(rgba8, p);
             }
@@ -3496,7 +3682,7 @@ fn image_to_tex_image_data<'a>(
         },
 
         (TexFormat::Luminance, TexDataType::Float) | (TexFormat::Red, TexDataType::Float) => {
-            for rgba8 in pixels.to_mut().chunks_mut(4) {
+            for rgba8 in pixels.to_mut().chunks_exact_mut(4) {
                 let p = unorm8_to_float(rgba8[0]);
                 NativeEndian::write_f32(rgba8, p);
             }
@@ -3504,93 +3690,75 @@ fn image_to_tex_image_data<'a>(
         },
 
         (TexFormat::LuminanceAlpha, TexDataType::Float) => {
-            let mut data = Vec::<u8>::with_capacity(pixel_count * 8);
-            for rgba8 in pixels.chunks(4) {
-                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
-                    .unwrap();
-                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[3]))
-                    .unwrap();
+            let mut data = vec![0u8; pixel_count * 8];
+            for (rgba8, dst) in pixels.chunks_exact(4).zip(data.chunks_exact_mut(8)) {
+                dst[0..4].copy_from_slice(&unorm8_to_float(rgba8[0]).to_ne_bytes());
+                dst[4..8].copy_from_slice(&unorm8_to_float(rgba8[3]).to_ne_bytes());
             }
             Cow::Owned(data)
         },
 
         (TexFormat::RG, TexDataType::Float) => {
-            let mut data = Vec::<u8>::with_capacity(pixel_count * 8);
-            for rgba8 in pixels.chunks(4) {
-                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[0]))
-                    .expect("Writing to a Vec cannot fail");
-                data.write_f32::<NativeEndian>(unorm8_to_float(rgba8[1]))
-                    .expect("Writing to a Vec cannot fail");
+            let mut data = vec![0u8; pixel_count * 8];
+            for (rgba8, dst) in pixels.chunks_exact(4).zip(data.chunks_exact_mut(8)) {
+                dst[0..4].copy_from_slice(&unorm8_to_float(rgba8[0]).to_ne_bytes());
+                dst[4..8].copy_from_slice(&unorm8_to_float(rgba8[1]).to_ne_bytes());
             }
             Cow::Owned(data)
         },
 
         (TexFormat::RGBA, TexDataType::HalfFloat) => {
-            let mut rgbaf16 = Vec::<u8>::with_capacity(pixel_count * 8);
-            for rgba8 in pixels.chunks(4) {
-                rgbaf16
-                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[0])).to_bits())
-                    .unwrap();
-                rgbaf16
-                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[1])).to_bits())
-                    .unwrap();
-                rgbaf16
-                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[2])).to_bits())
-                    .unwrap();
-                rgbaf16
-                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[3])).to_bits())
-                    .unwrap();
+            let mut rgbaf16 = vec![0u8; pixel_count * 8];
+            for (rgba8, dst) in pixels.chunks_exact(4).zip(rgbaf16.chunks_exact_mut(8)) {
+                dst[0..2].copy_from_slice(&unorm8_to_half_bits(rgba8[0]).to_ne_bytes());
+                dst[2..4].copy_from_slice(&unorm8_to_half_bits(rgba8[1]).to_ne_bytes());
+                dst[4..6].copy_from_slice(&unorm8_to_half_bits(rgba8[2]).to_ne_bytes());
+                dst[6..8].copy_from_slice(&unorm8_to_half_bits(rgba8[3]).to_ne_bytes());
             }
             Cow::Owned(rgbaf16)
         },
 
         (TexFormat::RGB, TexDataType::HalfFloat) => {
-            let mut rgbf16 = Vec::<u8>::with_capacity(pixel_count * 6);
-            for rgba8 in pixels.chunks(4) {
-                rgbf16
-                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[0])).to_bits())
-                    .unwrap();
-                rgbf16
-                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[1])).to_bits())
-                    .unwrap();
-                rgbf16
-                    .write_u16::<NativeEndian>(f16::from_f32(unorm8_to_float(rgba8[2])).to_bits())
-                    .unwrap();
+            let mut rgbf16 = vec![0u8; pixel_count * 6];
+            for (rgba8, dst) in pixels.chunks_exact(4).zip(rgbf16.chunks_exact_mut(6)) {
+                dst[0..2].copy_from_slice(&unorm8_to_half_bits(rgba8[0]).to_ne_bytes());
+                dst[2..4].copy_from_slice(&unorm8_to_half_bits(rgba8[1]).to_ne_bytes());
+                dst[4..6].copy_from_slice(&unorm8_to_half_bits(rgba8[2]).to_ne_bytes());
             }
             Cow::Owned(rgbf16)
         },
         (TexFormat::Alpha, TexDataType::HalfFloat) => {
             let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
-                let p = f16::from_f32(unorm8_to_float(pixels[i * 4 + 3])).to_bits();
+                let p = unorm8_to_half_bits(pixels[i * 4 + 3]);
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
             Cow::Owned(pixels)
         },
-        (TexFormat::Luminance, TexDataType::HalfFloat) |
-        (TexFormat::Red, TexDataType::HalfFloat) => {
+        (TexFormat::Luminance, TexDataType::HalfFloat)
+        | (TexFormat::Red, TexDataType::HalfFloat) => {
             let mut pixels = pixels.into_owned();
             for i in 0..pixel_count {
-                let p = f16::from_f32(unorm8_to_float(pixels[i * 4])).to_bits();
+                let p = unorm8_to_half_bits(pixels[i * 4]);
                 NativeEndian::write_u16(&mut pixels[i * 2..i * 2 + 2], p);
             }
             pixels.truncate(pixel_count * 2);
             Cow::Owned(pixels)
         },
         (TexFormat::LuminanceAlpha, TexDataType::HalfFloat) => {
-            for rgba8 in pixels.to_mut().chunks_mut(4) {
-                let lum = f16::from_f32(unorm8_to_float(rgba8[0])).to_bits();
-                let a = f16::from_f32(unorm8_to_float(rgba8[3])).to_bits();
+            for rgba8 in pixels.to_mut().chunks_exact_mut(4) {
+                let lum = unorm8_to_half_bits(rgba8[0]);
+                let a = unorm8_to_half_bits(rgba8[3]);
                 NativeEndian::write_u16(&mut rgba8[0..2], lum);
                 NativeEndian::write_u16(&mut rgba8[2..4], a);
             }
             pixels
         },
         (TexFormat::RG, TexDataType::HalfFloat) => {
-            for rgba8 in pixels.to_mut().chunks_mut(4) {
-                let r = f16::from_f32(unorm8_to_float(rgba8[0])).to_bits();
-                let g = f16::from_f32(unorm8_to_float(rgba8[1])).to_bits();
+            for rgba8 in pixels.to_mut().chunks_exact_mut(4) {
+                let r = unorm8_to_half_bits(rgba8[0]);
+                let g = unorm8_to_half_bits(rgba8[1]);
                 NativeEndian::write_u16(&mut rgba8[0..2], r);
                 NativeEndian::write_u16(&mut rgba8[2..4], g);
             }
@@ -3604,9 +3772,36 @@ fn image_to_tex_image_data<'a>(
     }
 }
 
+const UNORM8_TO_F32_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = i as f32 / u8::MAX as f32;
+        i += 1;
+    }
+    lut
+};
+
+const UNORM8_TO_F16_BITS_LUT: [u16; 256] = {
+    let mut lut = [0u16; 256];
+    let mut i = 0;
+    while i < 256 {
+        lut[i] = f16::from_f32_const(UNORM8_TO_F32_LUT[i]).to_bits();
+        i += 1;
+    }
+    lut
+};
+
 /// Converts an 8-bit normalized value to a float in `0.0..=1.0`.
+#[inline(always)]
 fn unorm8_to_float(value: u8) -> f32 {
-    value as f32 / u8::MAX as f32
+    UNORM8_TO_F32_LUT[value as usize]
+}
+
+/// Converts an 8-bit normalized value to IEEE-754 binary16 bits in `0.0..=1.0`.
+#[inline(always)]
+fn unorm8_to_half_bits(value: u8) -> u16 {
+    UNORM8_TO_F16_BITS_LUT[value as usize]
 }
 
 /// Rescales an 8-bit normalized value to `bits` bits, rounded to nearest.
@@ -3618,7 +3813,7 @@ fn rescale_unorm8(value: u8, bits: u32) -> u32 {
 /// Encodes an 8-bit normalized value as an unsigned float with the half-float exponent and
 /// `mantissa_bits` mantissa bits, rounded to nearest.
 fn unorm8_to_ufloat_bits(value: u8, mantissa_bits: u32) -> u32 {
-    let half = f16::from_f32(unorm8_to_float(value)).to_bits() as u32;
+    let half = unorm8_to_half_bits(value) as u32;
     let dropped_bits = f16::MANTISSA_DIGITS - 1 - mantissa_bits;
     (half + (1 << (dropped_bits - 1))) >> dropped_bits
 }
@@ -3804,12 +3999,9 @@ impl FramebufferRebindingInfo {
 
     /// Restore the saved framebuffer bindings and viewport rectngle.
     /// Remap old surface FBO binding to the current surface FBO.
-    fn apply(self, device: &Device, context: &Context, gl: &Gl) {
-        let current_surface_framebuffer = device
-            .context_surface_info(context)
-            .unwrap()
-            .unwrap()
-            .framebuffer_object;
+    fn apply(self, device: &Device, context: &Context, gl: &Gl) -> SurfaceInfo {
+        let surface_info = device.context_surface_info(context).unwrap().unwrap();
+        let current_surface_framebuffer = surface_info.framebuffer_object;
         // If previously bound to surface FBO, bind to current one.
         // Don't change Offscreen FBO.
         let remap = |framebuffer| {
@@ -3830,11 +4022,13 @@ impl FramebufferRebindingInfo {
                 self.viewport[3],
             );
         }
+        surface_info
     }
 }
 
 /// Returns the bytes per pixel of a `readPixels` format and type, including the integer
 /// formats and the packed types that glow's size helpers reject.
+#[inline]
 fn read_pixels_bytes_per_pixel(format: u32, pixel_type: u32) -> usize {
     let components = match format {
         gl::RED | gl::RED_INTEGER | gl::ALPHA | gl::LUMINANCE => 1,

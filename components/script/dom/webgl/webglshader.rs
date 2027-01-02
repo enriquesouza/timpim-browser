@@ -3,14 +3,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 // https://www.khronos.org/registry/webgl/specs/latest/1.0/webgl.idl
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::cell::DomRefCell;
-use script_bindings::domstring::TracedDOMString;
-use script_bindings::reflector::reflect_weak_referenceable_dom_object;
+use script_bindings::domstring::{EncodedBytes, TracedDOMString};
+use script_bindings::reflector::{DomObject, reflect_weak_referenceable_dom_object};
 use script_bindings::weakref::WeakRef;
 use servo_canvas_traits::webgl::{
     GLLimits, GlType, WebGLCommand, WebGLError, WebGLResult, WebGLSLVersion, WebGLShaderId,
@@ -136,6 +137,48 @@ impl WebGLShader {
         self.gl_type
     }
 
+    fn update_associated_memory_size(&self) {
+        let total_bytes =
+            self.source.borrow().len_utf8_or_latin1() + self.info_log.borrow().len_utf8_or_latin1();
+        self.reflector().update_memory_size(self, total_bytes);
+    }
+
+    #[expect(unsafe_code)]
+    fn translate_source(
+        &self,
+        api_type: GlType,
+        webgl_version: WebGLVersion,
+        glsl_version: WebGLSLVersion,
+        extensions: naga_translator::WebGLExtensionFlags,
+    ) -> Result<naga_translator::TranslationOutput, String> {
+        let source_ref = self.source.borrow();
+        // SAFETY: `translate_shader` is pure Rust and never triggers SpiderMonkey GC.
+        let no_gc = unsafe { NoGC::new() };
+        let encoded = source_ref.encoded_bytes(&no_gc);
+        let source_str: Cow<'_, str> = match &encoded {
+            EncodedBytes::Utf8((_, bytes)) => std::str::from_utf8(bytes)
+                .expect("DOMString UTF-8 bytes must be valid UTF-8")
+                .into(),
+            EncodedBytes::Latin1((_, bytes)) => {
+                if bytes.is_ascii() {
+                    std::str::from_utf8(bytes)
+                        .expect("ASCII bytes must be valid UTF-8")
+                        .into()
+                } else {
+                    Cow::Owned(bytes.iter().map(|&b| b as char).collect())
+                }
+            },
+        };
+        naga_translator::translate_shader(
+            &source_str,
+            self.gl_type,
+            api_type,
+            webgl_version,
+            glsl_version,
+            extensions,
+        )
+    }
+
     /// glCompileShader
     pub(crate) fn compile(
         &self,
@@ -152,7 +195,6 @@ impl WebGLShader {
             debug!("Compiling already compiled shader {}", self.id());
         }
 
-        let source = self.source.borrow();
         let extensions = naga_translator::WebGLExtensionFlags {
             oes_standard_derivatives: ext.is_enabled::<OESStandardDerivatives>(),
             ext_shader_texture_lod: ext.is_enabled::<EXTShaderTextureLod>(),
@@ -164,14 +206,7 @@ impl WebGLShader {
             },
         };
 
-        match naga_translator::translate_shader(
-            &source.str(),
-            self.gl_type,
-            api_type,
-            webgl_version,
-            glsl_version,
-            extensions,
-        ) {
+        match self.translate_source(api_type, webgl_version, glsl_version, extensions) {
             Ok(output) => {
                 debug!("Shader translated (naga): {}", output.translated_source);
                 self.upcast().send_command(WebGLCommand::CompileShader(
@@ -192,6 +227,7 @@ impl WebGLShader {
                 *self.info_log.borrow_mut() = error_log.into();
             },
         }
+        self.update_associated_memory_size();
 
         Ok(())
     }
@@ -237,6 +273,7 @@ impl WebGLShader {
     /// glShaderSource
     pub(crate) fn set_source(&self, source: DOMString) {
         *self.source.borrow_mut() = source.traced();
+        self.update_associated_memory_size();
     }
 
     pub(crate) fn successfully_compiled(&self) -> bool {

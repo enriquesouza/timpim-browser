@@ -29,12 +29,14 @@
 //!    back into plain `uniform` declarations and restore `_u`-prefixed symbol
 //!    names matching `components/webgl/webgl_thread.rs`'s ANGLE naming contract.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use naga::back::glsl as glsl_back;
 use naga::front::glsl as glsl_front;
 use naga::proc::{BoundsCheckPolicies, BoundsCheckPolicy};
 use naga::valid::{Capabilities, ValidationFlags, Validator};
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo_canvas_traits::webgl::{GlType, WebGLSLVersion, WebGLVersion};
 
 /// Prefix expected by `components/webgl/webgl_thread.rs` (`ANGLE_NAME_PREFIX`)
@@ -124,6 +126,39 @@ pub(crate) fn select_target_version(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn format_unsupported_shader_type(other: u32) -> String {
+    format!("ERROR: Unsupported WebGL shader type: 0x{other:X}\n")
+}
+
+#[cold]
+#[inline(never)]
+fn format_parse_error(errors: glsl_front::ParseErrors, source: &str) -> String {
+    format!(
+        "ERROR: GLSL parse failed:\n{}",
+        errors.emit_to_string(source)
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn format_validation_error(
+    error: naga::WithSpan<naga::valid::ValidationError>,
+    source: &str,
+) -> String {
+    format!(
+        "ERROR: GLSL validation failed:\n{}",
+        error.emit_to_string_with_path(source, "glsl")
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn format_writer_error(label: &str, error: glsl_back::Error) -> String {
+    format!("ERROR: {label}: {error}\n")
+}
+
 /// Validates and translates a WebGL 1 or WebGL 2 GLSL shader into target desktop
 /// OpenGL Core or OpenGL ES GLSL using `naga`.
 ///
@@ -140,11 +175,7 @@ pub(crate) fn translate_shader(
     let stage = match shader_type {
         glow::VERTEX_SHADER => naga::ShaderStage::Vertex,
         glow::FRAGMENT_SHADER => naga::ShaderStage::Fragment,
-        other => {
-            return Err(format!(
-                "ERROR: Unsupported WebGL shader type: 0x{other:X}\n"
-            ));
-        },
+        other => return Err(format_unsupported_shader_type(other)),
     };
 
     let target_version = select_target_version(api_type, glsl_version);
@@ -155,12 +186,7 @@ pub(crate) fn translate_shader(
     let parse_options = glsl_front::Options::from(stage);
     let mut module = frontend
         .parse(&parse_options, &preprocessed.source)
-        .map_err(|errors| {
-            format!(
-                "ERROR: GLSL parse failed:\n{}",
-                errors.emit_to_string(&preprocessed.source)
-            )
-        })?;
+        .map_err(|errors| format_parse_error(errors, &preprocessed.source))?;
 
     // WebGL (GLSL ES 1.00 / 3.00) permits derivatives and texture sampling inside
     // non-uniform control flow and allows scalar/vec2 default-block uniform arrays
@@ -172,12 +198,9 @@ pub(crate) fn translate_shader(
         | ValidationFlags::CONSTANTS
         | ValidationFlags::BINDINGS;
     let mut validator = Validator::new(validation_flags, Capabilities::empty());
-    let module_info = validator.validate(&module).map_err(|error| {
-        format!(
-            "ERROR: GLSL validation failed:\n{}",
-            error.emit_to_string_with_path(&preprocessed.source, "glsl")
-        )
-    })?;
+    let module_info = validator
+        .validate(&module)
+        .map_err(|error| format_validation_error(error, &preprocessed.source))?;
 
     // Replace user struct / UBO member names with collision-free sentinels so
     // Naga's `Namer` preserves them verbatim (even for digit-ending names like
@@ -212,7 +235,7 @@ pub(crate) fn translate_shader(
         binding_array: BoundsCheckPolicy::Unchecked,
     };
 
-    let mut raw_glsl = String::new();
+    let mut raw_glsl = String::with_capacity(preprocessed.source.len());
     {
         let mut writer = glsl_back::Writer::new(
             &mut raw_glsl,
@@ -222,10 +245,10 @@ pub(crate) fn translate_shader(
             &pipeline_options,
             bounds_check_policies,
         )
-        .map_err(|error| format!("ERROR: GLSL writer setup failed: {error}\n"))?;
+        .map_err(|error| format_writer_error("GLSL writer setup failed", error))?;
         writer
             .write()
-            .map_err(|error| format!("ERROR: GLSL code generation failed: {error}\n"))?;
+            .map_err(|error| format_writer_error("GLSL code generation failed", error))?;
     }
 
     let translated_source =
@@ -246,8 +269,8 @@ struct RestoredBoolMember {
 
 #[derive(Default)]
 struct StructMemberPrefixInfo {
-    renames: HashMap<String, String>,
-    restored_bool_members: HashMap<String, RestoredBoolMember>,
+    renames: FxHashMap<String, String>,
+    restored_bool_members: FxHashMap<String, RestoredBoolMember>,
 }
 
 /// Picks a per-shader prefix that appears nowhere in `source` or `module.types`,
@@ -287,7 +310,7 @@ fn prefix_user_struct_members(
     source: &str,
     symbols: &SymbolTable,
 ) -> StructMemberPrefixInfo {
-    let predeclared: HashSet<naga::Handle<naga::Type>> = module
+    let predeclared: FxHashSet<naga::Handle<naga::Type>> = module
         .special_types
         .predeclared_types
         .values()
@@ -419,10 +442,12 @@ struct Token {
 }
 
 impl Token {
+    #[inline(always)]
     fn text<'a>(&self, source: &'a str) -> &'a str {
         &source[self.start..self.end]
     }
 
+    #[inline(always)]
     fn is_trivia(&self) -> bool {
         matches!(self.kind, TokenKind::Whitespace | TokenKind::Comment)
     }
@@ -694,7 +719,7 @@ struct UboBlockBinding {
     instance_name: Option<String>,
     array_suffix: String,
     layout_prefix: String,
-    member_matrix_layouts: HashMap<String, String>,
+    member_matrix_layouts: FxHashMap<String, String>,
 }
 
 #[derive(Debug, Default)]
@@ -708,7 +733,7 @@ struct SymbolTable {
     ubo_blocks: Vec<UboBlockBinding>,
     depth_range_binding: Option<u32>,
     kw_mangle_prefix: String,
-    restore_bool_structs: HashMap<String, HashMap<String, BoolUniformEntry>>,
+    restore_bool_structs: FxHashMap<String, FxHashMap<String, BoolUniformEntry>>,
 }
 
 struct PreprocessedShader {
@@ -754,13 +779,15 @@ fn unmangle_keyword<'a>(ident: &'a str, kw_prefix: &str) -> &'a str {
 /// Mangles GLSL 450-only keywords (`sample`, `buffer`, `shared`, `noperspective`,
 /// `restrict`, `readonly`, `writeonly`) when used as identifiers in ESSL 100/300 es,
 /// leaving `layout(...)` arguments (such as `layout(shared)`) untouched.
-fn mangle_glsl450_only_keywords(source: &str) -> (String, String) {
+/// Returns `(normalized_source, prefix, tokens)` so callers reuse the token stream
+/// without a second tokenization pass when no keywords needed mangling.
+fn mangle_glsl450_only_keywords(source: &str) -> (Cow<'_, str>, String, Vec<Token>) {
     let tokens = tokenize(source);
     let has_any = tokens
         .iter()
         .any(|t| t.kind == TokenKind::Ident && is_glsl450_only_keyword(t.text(source)));
     if !has_any {
-        return (source.to_string(), String::new());
+        return (Cow::Borrowed(source), String::new(), tokens);
     }
 
     let prefix = choose_unique_prefix_for_source(source, "_naga_kw_");
@@ -816,22 +843,23 @@ fn mangle_glsl450_only_keywords(source: &str) -> (String, String) {
         idx += 1;
     }
 
-    (out, prefix)
+    let mangled_tokens = tokenize(&out);
+    (Cow::Owned(out), prefix, mangled_tokens)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PpToken {
-    Ident(String),
-    Number(String),
-    Punct(String),
+enum PpToken<'src> {
+    Ident(Cow<'src, str>),
+    Number(Cow<'src, str>),
+    Punct(Cow<'src, str>),
     Space,
     Newline,
 }
 
 #[derive(Clone, Debug)]
-struct MacroDef {
-    params: Option<Vec<String>>,
-    body: Vec<PpToken>,
+struct MacroDef<'src> {
+    params: Option<Vec<&'src str>>,
+    body: Vec<PpToken<'src>>,
 }
 
 struct CondFrame {
@@ -843,20 +871,36 @@ struct CondFrame {
 
 /// Normalizes line endings, splices `\\\n` continuations, and strips `//` and
 /// `/* ... */` comments while preserving directive line boundaries.
-fn strip_comments_and_splice_lines(raw: &str) -> String {
-    let lf = raw.replace("\r\n", "\n").replace('\r', "\n");
-    // Translation phase 2: splice backslash-newline continuations.
-    let lf_bytes = lf.as_bytes();
-    let mut spliced = String::with_capacity(lf.len());
-    let mut i = 0usize;
-    while i < lf_bytes.len() {
-        if lf_bytes[i] == b'\\' && i + 1 < lf_bytes.len() && lf_bytes[i + 1] == b'\n' {
-            i += 2;
-            continue;
+fn strip_comments_and_splice_lines(raw: &str) -> Cow<'_, str> {
+    let lf: Cow<'_, str> = if raw.as_bytes().contains(&b'\r') {
+        Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    // Translation phase 2: splice backslash-newline continuations only when present.
+    let spliced: Cow<'_, str> = if lf.contains("\\\n") {
+        let lf_bytes = lf.as_bytes();
+        let mut s = String::with_capacity(lf.len());
+        let mut i = 0usize;
+        while i < lf_bytes.len() {
+            if lf_bytes[i] == b'\\' && i + 1 < lf_bytes.len() && lf_bytes[i + 1] == b'\n' {
+                i += 2;
+                continue;
+            }
+            let ch_len = lf[i..].chars().next().map_or(1, char::len_utf8);
+            s.push_str(&lf[i..i + ch_len]);
+            i += ch_len;
         }
-        let ch_len = lf[i..].chars().next().map_or(1, char::len_utf8);
-        spliced.push_str(&lf[i..i + ch_len]);
-        i += ch_len;
+        Cow::Owned(s)
+    } else {
+        lf
+    };
+
+    if !spliced.contains("//") && !spliced.contains("/*") {
+        return match spliced {
+            Cow::Borrowed(s) => Cow::Borrowed(s),
+            Cow::Owned(s) => Cow::Owned(s),
+        };
     }
 
     // Translation phase 3: replace comments with spaces while keeping directives
@@ -923,23 +967,27 @@ fn strip_comments_and_splice_lines(raw: &str) -> String {
         idx += ch_len;
     }
 
-    out
+    Cow::Owned(out)
 }
 
 /// Validates and strips the leading `#version` directive (if present) before
 /// running conditional / macro preprocessing.
-fn extract_version_directive(
-    cleaned: &str,
+fn extract_version_directive<'a>(
+    cleaned: &'a str,
     webgl_version: WebGLVersion,
-) -> Result<(ShaderDialect, String), String> {
+) -> Result<(ShaderDialect, Cow<'a, str>), String> {
     let mut dialect = ShaderDialect::Essl100;
     let mut seen_non_empty = false;
-    let mut out_lines: Vec<&str> = Vec::new();
+    let mut version_line_range: Option<(usize, usize)> = None;
+    let mut offset = 0usize;
 
-    for line in cleaned.split('\n') {
-        let trimmed = line.trim();
+    for raw_line in cleaned.split('\n') {
+        let line_start = offset;
+        let line_end = offset + raw_line.len();
+        offset = line_end + 1;
+
+        let trimmed = raw_line.trim();
         if trimmed.is_empty() {
-            out_lines.push("");
             continue;
         }
         if let Some(after_hash) = trimmed.strip_prefix('#') {
@@ -953,12 +1001,12 @@ fn extract_version_directive(
                         "ERROR: #version directive must occur before any other tokens\n",
                     ));
                 }
-                let ver_parts: Vec<&str> = rest.split_whitespace().collect();
-                match ver_parts.as_slice() {
-                    ["100"] => {
+                let mut ver_parts = rest.split_whitespace();
+                match (ver_parts.next(), ver_parts.next(), ver_parts.next()) {
+                    (Some("100"), None, None) => {
                         dialect = ShaderDialect::Essl100;
                     },
-                    ["300", "es"] => {
+                    (Some("300"), Some("es"), None) => {
                         if webgl_version == WebGLVersion::WebGL1 {
                             return Err(String::from(
                                 "ERROR: #version 300 es is not supported in WebGL 1\n",
@@ -973,18 +1021,26 @@ fn extract_version_directive(
                     },
                 }
                 seen_non_empty = true;
-                out_lines.push("");
+                version_line_range = Some((line_start, line_end));
                 continue;
             }
         }
         seen_non_empty = true;
-        out_lines.push(line);
     }
 
-    Ok((dialect, out_lines.join("\n")))
+    let out = match version_line_range {
+        None => Cow::Borrowed(cleaned),
+        Some((start, end)) => {
+            let mut stripped = String::with_capacity(cleaned.len() - (end - start));
+            stripped.push_str(&cleaned[..start]);
+            stripped.push_str(&cleaned[end..]);
+            Cow::Owned(stripped)
+        },
+    };
+    Ok((dialect, out))
 }
 
-fn lex_pp_tokens(text: &str) -> Vec<PpToken> {
+fn lex_pp_tokens<'src>(text: &'src str) -> Vec<PpToken<'src>> {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut tokens = Vec::new();
@@ -1010,7 +1066,7 @@ fn lex_pp_tokens(text: &str) -> Vec<PpToken> {
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            tokens.push(PpToken::Ident(text[start..i].to_string()));
+            tokens.push(PpToken::Ident(Cow::Borrowed(&text[start..i])));
             continue;
         }
         if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
@@ -1029,13 +1085,13 @@ fn lex_pp_tokens(text: &str) -> Vec<PpToken> {
                     break;
                 }
             }
-            tokens.push(PpToken::Number(text[start..i].to_string()));
+            tokens.push(PpToken::Number(Cow::Borrowed(&text[start..i])));
             continue;
         }
         if i + 2 < len {
             let three = &text[i..i + 3];
             if matches!(three, "<<=" | ">>=") {
-                tokens.push(PpToken::Punct(three.to_string()));
+                tokens.push(PpToken::Punct(Cow::Borrowed(three)));
                 i += 3;
                 continue;
             }
@@ -1064,36 +1120,36 @@ fn lex_pp_tokens(text: &str) -> Vec<PpToken> {
                     | "|="
                     | "^="
             ) {
-                tokens.push(PpToken::Punct(two.to_string()));
+                tokens.push(PpToken::Punct(Cow::Borrowed(two)));
                 i += 2;
                 continue;
             }
         }
         let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-        tokens.push(PpToken::Punct(text[i..i + ch_len].to_string()));
+        tokens.push(PpToken::Punct(Cow::Borrowed(&text[i..i + ch_len])));
         i += ch_len;
     }
 
     tokens
 }
 
-fn parse_macro_call_args(
-    tokens: &[PpToken],
+fn parse_macro_call_args<'src>(
+    tokens: &[PpToken<'src>],
     lparen_idx: usize,
-) -> Result<(Vec<Vec<PpToken>>, usize), String> {
-    let mut args: Vec<Vec<PpToken>> = vec![Vec::new()];
+) -> Result<(Vec<Vec<PpToken<'src>>>, usize), String> {
+    let mut args: Vec<Vec<PpToken<'src>>> = vec![Vec::new()];
     let mut depth = 1usize;
     let mut idx = lparen_idx + 1;
 
     while idx < tokens.len() {
         match &tokens[idx] {
-            PpToken::Punct(p) if p == "(" => {
+            PpToken::Punct(p) if p.as_ref() == "(" => {
                 depth += 1;
                 if let Some(cur) = args.last_mut() {
                     cur.push(tokens[idx].clone());
                 }
             },
-            PpToken::Punct(p) if p == ")" => {
+            PpToken::Punct(p) if p.as_ref() == ")" => {
                 depth -= 1;
                 if depth == 0 {
                     return Ok((args, idx + 1));
@@ -1102,7 +1158,7 @@ fn parse_macro_call_args(
                     cur.push(tokens[idx].clone());
                 }
             },
-            PpToken::Punct(p) if p == "," && depth == 1 => {
+            PpToken::Punct(p) if p.as_ref() == "," && depth == 1 => {
                 args.push(Vec::new());
             },
             PpToken::Newline => {
@@ -1124,18 +1180,18 @@ fn parse_macro_call_args(
     ))
 }
 
-fn expand_function_like_macro(
-    name: &str,
-    params: &[String],
-    body: &[PpToken],
-    raw_args: Vec<Vec<PpToken>>,
-    macros: &HashMap<String, MacroDef>,
-    expanding: &mut HashSet<String>,
+fn expand_function_like_macro<'src>(
+    name: &'src str,
+    params: &[&'src str],
+    body: &[PpToken<'src>],
+    raw_args: Vec<Vec<PpToken<'src>>>,
+    macros: &FxHashMap<&'src str, MacroDef<'src>>,
+    expanding: &mut FxHashSet<&'src str>,
     line_no: usize,
     depth: usize,
     budget: &mut usize,
-) -> Result<Vec<PpToken>, String> {
-    let effective_args: Vec<Vec<PpToken>> = if params.is_empty()
+) -> Result<Vec<PpToken<'src>>, String> {
+    let effective_args: Vec<Vec<PpToken<'src>>> = if params.is_empty()
         && raw_args.len() == 1
         && raw_args[0]
             .iter()
@@ -1153,7 +1209,7 @@ fn expand_function_like_macro(
         ));
     }
 
-    let mut expanded_args: Vec<Vec<PpToken>> = Vec::with_capacity(effective_args.len());
+    let mut expanded_args: Vec<Vec<PpToken<'src>>> = Vec::with_capacity(effective_args.len());
     for arg in &effective_args {
         expanded_args.push(expand_pp_tokens(
             arg,
@@ -1168,7 +1224,7 @@ fn expand_function_like_macro(
     let mut substituted = Vec::with_capacity(body.len());
     for tok in body {
         if let PpToken::Ident(id) = tok {
-            if let Some(pos) = params.iter().position(|p| p == id) {
+            if let Some(pos) = params.iter().position(|&p| p == id.as_ref()) {
                 substituted.extend(expanded_args[pos].iter().cloned());
                 continue;
             }
@@ -1176,20 +1232,20 @@ fn expand_function_like_macro(
         substituted.push(tok.clone());
     }
 
-    expanding.insert(name.to_string());
+    expanding.insert(name);
     let expanded = expand_pp_tokens(&substituted, macros, expanding, line_no, depth + 1, budget);
     expanding.remove(name);
     expanded
 }
 
-fn expand_pp_tokens(
-    input: &[PpToken],
-    macros: &HashMap<String, MacroDef>,
-    expanding: &mut HashSet<String>,
+fn expand_pp_tokens<'src>(
+    input: &[PpToken<'src>],
+    macros: &FxHashMap<&'src str, MacroDef<'src>>,
+    expanding: &mut FxHashSet<&'src str>,
     line_no: usize,
     depth: usize,
     budget: &mut usize,
-) -> Result<Vec<PpToken>, String> {
+) -> Result<Vec<PpToken<'src>>, String> {
     if depth > MAX_PP_EXPANSION_DEPTH {
         return Err(String::from(
             "ERROR: Preprocessor macro recursion depth exceeded\n",
@@ -1206,23 +1262,23 @@ fn expand_pp_tokens(
         }
         match &input[i] {
             PpToken::Ident(name) => {
-                if name == "__LINE__" {
+                if name.as_ref() == "__LINE__" {
                     *budget -= 1;
-                    out.push(PpToken::Number(line_no.to_string()));
+                    out.push(PpToken::Number(Cow::Owned(line_no.to_string())));
                     i += 1;
                     continue;
                 }
-                if name == "__FILE__" {
+                if name.as_ref() == "__FILE__" {
                     *budget -= 1;
-                    out.push(PpToken::Number(String::from("0")));
+                    out.push(PpToken::Number(Cow::Borrowed("0")));
                     i += 1;
                     continue;
                 }
-                if !expanding.contains(name) {
-                    if let Some(def) = macros.get(name) {
+                if !expanding.contains(name.as_ref()) {
+                    if let Some((&macro_key, def)) = macros.get_key_value(name.as_ref()) {
                         match &def.params {
                             None => {
-                                expanding.insert(name.clone());
+                                expanding.insert(macro_key);
                                 let mut expanded = expand_pp_tokens(
                                     &def.body,
                                     macros,
@@ -1231,7 +1287,7 @@ fn expand_pp_tokens(
                                     depth + 1,
                                     budget,
                                 )?;
-                                expanding.remove(name);
+                                expanding.remove(macro_key);
 
                                 // Handle object-like macro expanding to a function-like
                                 // macro name immediately followed by `(` in caller input.
@@ -1240,11 +1296,14 @@ fn expand_pp_tokens(
                                     .rposition(|t| !matches!(t, PpToken::Space | PpToken::Newline));
                                 if let Some(last_idx) = last_non_ws {
                                     if let PpToken::Ident(callee) = &expanded[last_idx] {
-                                        if !expanding.contains(callee) {
-                                            if let Some(MacroDef {
-                                                params: Some(callee_params),
-                                                body: callee_body,
-                                            }) = macros.get(callee)
+                                        if !expanding.contains(callee.as_ref()) {
+                                            if let Some((
+                                                &callee_key,
+                                                MacroDef {
+                                                    params: Some(callee_params),
+                                                    body: callee_body,
+                                                },
+                                            )) = macros.get_key_value(callee.as_ref())
                                             {
                                                 let mut lp = i + 1;
                                                 while lp < input.len()
@@ -1258,16 +1317,15 @@ fn expand_pp_tokens(
                                                 if lp < input.len()
                                                     && matches!(
                                                         &input[lp],
-                                                        PpToken::Punct(p) if p == "("
+                                                        PpToken::Punct(p) if p.as_ref() == "("
                                                     )
                                                 {
-                                                    let callee_name = callee.clone();
                                                     let (raw_args, after_rparen) =
                                                         parse_macro_call_args(input, lp)?;
                                                     expanded.truncate(last_idx);
                                                     out.extend(expanded);
                                                     let call_expanded = expand_function_like_macro(
-                                                        &callee_name,
+                                                        callee_key,
                                                         callee_params,
                                                         callee_body,
                                                         raw_args,
@@ -1298,12 +1356,12 @@ fn expand_pp_tokens(
                                     lp += 1;
                                 }
                                 if lp < input.len()
-                                    && matches!(&input[lp], PpToken::Punct(p) if p == "(")
+                                    && matches!(&input[lp], PpToken::Punct(p) if p.as_ref() == "(")
                                 {
                                     let (raw_args, after_rparen) =
                                         parse_macro_call_args(input, lp)?;
                                     let expanded = expand_function_like_macro(
-                                        name,
+                                        macro_key,
                                         params,
                                         &def.body,
                                         raw_args,
@@ -1365,7 +1423,7 @@ fn needs_separator_space(prev: &str, next: &str) -> bool {
     )
 }
 
-fn serialize_pp_tokens(tokens: &[PpToken], out: &mut String) {
+fn serialize_pp_tokens(tokens: &[PpToken<'_>], out: &mut String) {
     let mut last_non_ws: Option<&str> = None;
     let mut separated = true;
 
@@ -1385,19 +1443,21 @@ fn serialize_pp_tokens(tokens: &[PpToken], out: &mut String) {
             PpToken::Ident(s) | PpToken::Number(s) | PpToken::Punct(s) => {
                 if !separated {
                     if let Some(prev) = last_non_ws {
-                        if needs_separator_space(prev, s) {
+                        if needs_separator_space(prev, s.as_ref()) {
                             out.push(' ');
                         }
                     }
                 }
-                out.push_str(s);
-                last_non_ws = Some(s.as_str());
+                out.push_str(s.as_ref());
+                last_non_ws = Some(s.as_ref());
                 separated = false;
             },
         }
     }
 }
 
+#[cold]
+#[inline(never)]
 fn parse_glsl_int_literal(raw: &str) -> Result<i64, String> {
     let trimmed = raw.trim_end_matches(['u', 'U']);
     if trimmed.is_empty() {
@@ -1420,22 +1480,22 @@ fn parse_glsl_int_literal(raw: &str) -> Result<i64, String> {
     i64::try_from(val).map_err(|_| format!("ERROR: Integer literal '{raw}' out of range\n"))
 }
 
-struct ConstIntParser<'a> {
-    tokens: &'a [PpToken],
+struct ConstIntParser<'a, 'src> {
+    tokens: &'a [PpToken<'src>],
     pos: usize,
 }
 
-impl<'a> ConstIntParser<'a> {
-    fn new(tokens: &'a [PpToken]) -> Self {
+impl<'a, 'src> ConstIntParser<'a, 'src> {
+    fn new(tokens: &'a [PpToken<'src>]) -> Self {
         Self { tokens, pos: 0 }
     }
 
-    fn peek(&self) -> Option<&'a PpToken> {
+    fn peek(&self) -> Option<&'a PpToken<'src>> {
         self.tokens.get(self.pos)
     }
 
     fn eat_punct(&mut self, expected: &str) -> bool {
-        if matches!(self.peek(), Some(PpToken::Punct(p)) if p == expected) {
+        if matches!(self.peek(), Some(PpToken::Punct(p)) if p.as_ref() == expected) {
             self.pos += 1;
             true
         } else {
@@ -1689,9 +1749,10 @@ impl<'a> ConstIntParser<'a> {
     }
 }
 
-fn eval_pp_if_expr(
-    raw_expr: &str,
-    macros: &HashMap<String, MacroDef>,
+fn eval_pp_if_expr<'src>(
+    raw_expr: &'src str,
+    macros: &FxHashMap<&'src str, MacroDef<'src>>,
+    expanding: &mut FxHashSet<&'src str>,
     line_no: usize,
     budget: &mut usize,
 ) -> Result<i64, String> {
@@ -1701,7 +1762,7 @@ fn eval_pp_if_expr(
     let mut resolved = Vec::with_capacity(raw_tokens.len());
     let mut i = 0usize;
     while i < raw_tokens.len() {
-        if matches!(&raw_tokens[i], PpToken::Ident(id) if id == "defined") {
+        if matches!(&raw_tokens[i], PpToken::Ident(id) if id.as_ref() == "defined") {
             let mut cur = i + 1;
             while cur < raw_tokens.len()
                 && matches!(raw_tokens[cur], PpToken::Space | PpToken::Newline)
@@ -1709,7 +1770,7 @@ fn eval_pp_if_expr(
                 cur += 1;
             }
             let (name, next_i) = if cur < raw_tokens.len()
-                && matches!(&raw_tokens[cur], PpToken::Punct(p) if p == "(")
+                && matches!(&raw_tokens[cur], PpToken::Punct(p) if p.as_ref() == "(")
             {
                 cur += 1;
                 while cur < raw_tokens.len()
@@ -1728,24 +1789,22 @@ fn eval_pp_if_expr(
                 {
                     cur += 1;
                 }
-                if !matches!(raw_tokens.get(cur), Some(PpToken::Punct(p)) if p == ")") {
+                if !matches!(raw_tokens.get(cur), Some(PpToken::Punct(p)) if p.as_ref() == ")") {
                     return Err(String::from(
                         "ERROR: Expected ')' after defined(identifier) in #if directive\n",
                     ));
                 }
-                (id.as_str(), cur + 1)
+                (id.as_ref(), cur + 1)
             } else if let Some(PpToken::Ident(id)) = raw_tokens.get(cur) {
-                (id.as_str(), cur + 1)
+                (id.as_ref(), cur + 1)
             } else {
                 return Err(String::from(
                     "ERROR: Expected identifier after 'defined' in #if directive\n",
                 ));
             };
-            resolved.push(PpToken::Number(if macros.contains_key(name) {
-                String::from("1")
-            } else {
-                String::from("0")
-            }));
+            resolved.push(PpToken::Number(Cow::Borrowed(
+                if macros.contains_key(name) { "1" } else { "0" },
+            )));
             i = next_i;
             continue;
         }
@@ -1753,14 +1812,14 @@ fn eval_pp_if_expr(
         i += 1;
     }
 
-    let mut expanding = HashSet::new();
-    let expanded = expand_pp_tokens(&resolved, macros, &mut expanding, line_no, 0, budget)?;
+    expanding.clear();
+    let expanded = expand_pp_tokens(&resolved, macros, expanding, line_no, 0, budget)?;
     let mut eval_tokens = Vec::with_capacity(expanded.len());
     for tok in expanded {
         match tok {
             PpToken::Space | PpToken::Newline => {},
             // Undefined identifiers in GLSL `#if` expressions evaluate to 0.
-            PpToken::Ident(_) => eval_tokens.push(PpToken::Number(String::from("0"))),
+            PpToken::Ident(_) => eval_tokens.push(PpToken::Number(Cow::Borrowed("0"))),
             other => eval_tokens.push(other),
         }
     }
@@ -1784,12 +1843,41 @@ fn eval_pp_if_expr(
 fn eval_const_int_expr(
     tokens: &[Token],
     source: &str,
-    const_ints: &HashMap<String, i64>,
+    const_ints: &FxHashMap<String, i64>,
 ) -> Result<Option<i64>, String> {
-    if tokens.is_empty() {
-        return Ok(None);
+    let mut single_tok = None;
+    let mut multiple = false;
+    for &tok in tokens {
+        if !tok.is_trivia() {
+            if single_tok.is_some() {
+                multiple = true;
+                break;
+            }
+            single_tok = Some(tok);
+        }
     }
-    let mut slice_str = String::new();
+    let Some(first_tok) = single_tok else {
+        return Ok(None);
+    };
+    if !multiple {
+        return match first_tok.kind {
+            TokenKind::Number => {
+                let raw = first_tok.text(source);
+                if raw.contains('.')
+                    || (!raw.starts_with("0x")
+                        && !raw.starts_with("0X")
+                        && (raw.contains('e') || raw.contains('E')))
+                {
+                    return Ok(None);
+                }
+                parse_glsl_int_literal(raw).map(Some)
+            },
+            TokenKind::Ident => Ok(const_ints.get(first_tok.text(source)).copied()),
+            _ => Ok(None),
+        };
+    }
+
+    let mut slice_str = String::with_capacity(tokens.len() * 4);
     for tok in tokens {
         if !tok.is_trivia() {
             slice_str.push_str(tok.text(source));
@@ -1804,14 +1892,15 @@ fn eval_const_int_expr(
         match tok {
             PpToken::Space | PpToken::Newline => {},
             PpToken::Ident(name) => {
-                if let Some(&val) = const_ints.get(&name) {
+                if let Some(&val) = const_ints.get(name.as_ref()) {
                     if val < 0 {
-                        eval_tokens.push(PpToken::Punct(String::from("(")));
-                        eval_tokens.push(PpToken::Punct(String::from("-")));
-                        eval_tokens.push(PpToken::Number(val.unsigned_abs().to_string()));
-                        eval_tokens.push(PpToken::Punct(String::from(")")));
+                        eval_tokens.push(PpToken::Punct(Cow::Borrowed("(")));
+                        eval_tokens.push(PpToken::Punct(Cow::Borrowed("-")));
+                        eval_tokens
+                            .push(PpToken::Number(Cow::Owned(val.unsigned_abs().to_string())));
+                        eval_tokens.push(PpToken::Punct(Cow::Borrowed(")")));
                     } else {
-                        eval_tokens.push(PpToken::Number(val.to_string()));
+                        eval_tokens.push(PpToken::Number(Cow::Owned(val.to_string())));
                     }
                 } else {
                     return Ok(None);
@@ -1842,7 +1931,7 @@ fn eval_const_int_expr(
     Ok(Some(val))
 }
 
-fn parse_define_directive(rest: &str) -> Result<(String, MacroDef), String> {
+fn parse_define_directive<'src>(rest: &'src str) -> Result<(&'src str, MacroDef<'src>), String> {
     let trimmed = rest.trim_start();
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
@@ -1854,7 +1943,7 @@ fn parse_define_directive(rest: &str) -> Result<(String, MacroDef), String> {
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
         i += 1;
     }
-    let name = trimmed[..i].to_string();
+    let name = &trimmed[..i];
 
     // Function-like macro ONLY when '(' immediately follows name with no whitespace.
     let (params, body_str) = if i < bytes.len() && bytes[i] == b'(' {
@@ -1884,7 +1973,7 @@ fn parse_define_directive(rest: &str) -> Result<(String, MacroDef), String> {
                         "ERROR: Invalid macro parameter '{p}' in #define {name}\n"
                     ));
                 }
-                params.push(p.to_string());
+                params.push(p);
             }
         }
         (Some(params), trimmed[i + 1..].trim())
@@ -1900,6 +1989,24 @@ struct GlslPreprocessResult {
     dialect: ShaderDialect,
     source: String,
     shader_exts: ShaderEnabledExtensions,
+}
+
+fn flush_pending_pp<'src>(
+    pending: &mut Vec<PpToken<'src>>,
+    macros: &FxHashMap<&'src str, MacroDef<'src>>,
+    expanding: &mut FxHashSet<&'src str>,
+    line_no: usize,
+    budget: &mut usize,
+    out: &mut String,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    expanding.clear();
+    let expanded = expand_pp_tokens(pending, macros, expanding, line_no, 0, budget)?;
+    serialize_pp_tokens(&expanded, out);
+    pending.clear();
+    Ok(())
 }
 
 /// Runs a full GLSL ES 1.00 / 3.00 preprocessor pass (`#version`, `#extension`,
@@ -1918,16 +2025,17 @@ fn run_glsl_preprocessor(
 
     let (dialect, after_version) = extract_version_directive(&cleaned, webgl_version)?;
 
-    let mut macros: HashMap<String, MacroDef> = HashMap::new();
-    let define_int = |map: &mut HashMap<String, MacroDef>, name: &str, val: &str| {
-        map.insert(
-            name.to_string(),
-            MacroDef {
-                params: None,
-                body: vec![PpToken::Number(val.to_string())],
-            },
-        );
-    };
+    let mut macros: FxHashMap<&str, MacroDef<'_>> = FxHashMap::default();
+    let define_int =
+        |map: &mut FxHashMap<&str, MacroDef<'_>>, name: &'static str, val: &'static str| {
+            map.insert(
+                name,
+                MacroDef {
+                    params: None,
+                    body: vec![PpToken::Number(Cow::Borrowed(val))],
+                },
+            );
+        };
     define_int(&mut macros, "GL_ES", "1");
     define_int(&mut macros, "GL_FRAGMENT_PRECISION_HIGH", "1");
     define_int(
@@ -1955,28 +2063,15 @@ fn run_glsl_preprocessor(
 
     let mut cond_stack: Vec<CondFrame> = Vec::new();
     let mut shader_exts = ShaderEnabledExtensions::default();
-    let mut pending_tokens: Vec<PpToken> = Vec::new();
+    let mut pending_tokens: Vec<PpToken<'_>> = Vec::new();
+    let mut expanding: FxHashSet<&str> = FxHashSet::default();
     let mut output = String::with_capacity(after_version.len() + 64);
     let mut budget = MAX_PP_TOKEN_BUDGET;
 
-    let flush_pending = |pending: &mut Vec<PpToken>,
-                         macros: &HashMap<String, MacroDef>,
-                         line_no: usize,
-                         budget: &mut usize,
-                         out: &mut String|
-     -> Result<(), String> {
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let mut expanding = HashSet::new();
-        let expanded = expand_pp_tokens(pending, macros, &mut expanding, line_no, 0, budget)?;
-        serialize_pp_tokens(&expanded, out);
-        pending.clear();
-        Ok(())
-    };
-
+    let mut line_count = 0usize;
     for (line_idx, line) in after_version.split('\n').enumerate() {
-        let line_no = line_idx + 1;
+        line_count = line_idx + 1;
+        let line_no = line_count;
         let is_active = cond_stack.last().is_none_or(|f| f.currently_active);
         let trimmed = line.trim();
 
@@ -2024,7 +2119,7 @@ fn run_glsl_preprocessor(
                         ));
                     }
                     let cond = if is_active {
-                        eval_pp_if_expr(rest, &macros, line_no, &mut budget)? != 0
+                        eval_pp_if_expr(rest, &macros, &mut expanding, line_no, &mut budget)? != 0
                     } else {
                         false
                     };
@@ -2050,7 +2145,9 @@ fn run_glsl_preprocessor(
                     if !frame.parent_active || frame.branch_taken {
                         frame.currently_active = false;
                     } else {
-                        let cond = eval_pp_if_expr(rest, &macros, line_no, &mut budget)? != 0;
+                        let cond =
+                            eval_pp_if_expr(rest, &macros, &mut expanding, line_no, &mut budget)?
+                                != 0;
                         frame.currently_active = cond;
                         if cond {
                             frame.branch_taken = true;
@@ -2081,9 +2178,10 @@ fn run_glsl_preprocessor(
                 },
                 "define" => {
                     if is_active {
-                        flush_pending(
+                        flush_pending_pp(
                             &mut pending_tokens,
                             &macros,
+                            &mut expanding,
                             line_no,
                             &mut budget,
                             &mut output,
@@ -2095,9 +2193,10 @@ fn run_glsl_preprocessor(
                 },
                 "undef" => {
                     if is_active {
-                        flush_pending(
+                        flush_pending_pp(
                             &mut pending_tokens,
                             &macros,
+                            &mut expanding,
                             line_no,
                             &mut budget,
                             &mut output,
@@ -2111,9 +2210,10 @@ fn run_glsl_preprocessor(
                 },
                 "extension" => {
                     if is_active {
-                        flush_pending(
+                        flush_pending_pp(
                             &mut pending_tokens,
                             &macros,
+                            &mut expanding,
                             line_no,
                             &mut budget,
                             &mut output,
@@ -2244,10 +2344,11 @@ fn run_glsl_preprocessor(
         ));
     }
 
-    flush_pending(
+    flush_pending_pp(
         &mut pending_tokens,
         &macros,
-        after_version.lines().count() + 1,
+        &mut expanding,
+        line_count + 1,
         &mut budget,
         &mut output,
     )?;
@@ -2399,6 +2500,7 @@ fn tokenize(source: &str) -> Vec<Token> {
     tokens
 }
 
+#[inline(always)]
 fn next_non_trivia(tokens: &[Token], mut idx: usize) -> Option<usize> {
     while idx < tokens.len() {
         if !tokens[idx].is_trivia() {
@@ -2441,7 +2543,7 @@ fn parse_layout_parens(
     tokens: &[Token],
     source: &str,
     open_paren_idx: usize,
-    const_ints: &HashMap<String, i64>,
+    const_ints: &FxHashMap<String, i64>,
 ) -> Result<Option<(ParsedLayout, usize)>, String> {
     let Some(open_tok) = tokens.get(open_paren_idx) else {
         return Ok(None);
@@ -2546,7 +2648,7 @@ fn parse_top_level_qualifiers(
     tokens: &[Token],
     source: &str,
     start: usize,
-    const_ints: &HashMap<String, i64>,
+    const_ints: &FxHashMap<String, i64>,
 ) -> Result<ParsedQualifiers, String> {
     let mut layout: Option<ParsedLayout> = None;
     let mut storage: Option<StorageKind> = None;
@@ -2677,7 +2779,7 @@ fn parse_array_suffix(
     tokens: &[Token],
     source: &str,
     start: usize,
-    const_ints: &HashMap<String, i64>,
+    const_ints: &FxHashMap<String, i64>,
 ) -> (String, ParsedArrayLen, usize) {
     let mut suffix = String::new();
     let mut total_len = ParsedArrayLen::Scalar;
@@ -2753,7 +2855,7 @@ fn parse_typed_declarators(
     tokens: &[Token],
     source: &str,
     start: usize,
-    const_ints: &HashMap<String, i64>,
+    const_ints: &FxHashMap<String, i64>,
 ) -> Option<(ParsedType, Vec<ParsedDeclarator>, usize)> {
     let ty_idx = next_non_trivia(tokens, start)?;
     let (parsed_type, type_arr_suffix, type_arr_len, mut cur) =
@@ -2897,7 +2999,7 @@ fn find_ubo_block_end(
 }
 
 fn reserve_explicit_slots(
-    used: &mut HashSet<u32>,
+    used: &mut FxHashSet<u32>,
     base: u32,
     count: u32,
     max_slot: u32,
@@ -2918,7 +3020,7 @@ fn reserve_explicit_slots(
 }
 
 fn alloc_free_slots(
-    used: &mut HashSet<u32>,
+    used: &mut FxHashSet<u32>,
     next_cursor: &mut u32,
     count: u32,
     max_slot: u32,
@@ -3112,39 +3214,52 @@ fn split_top_level_commas<'a>(tokens: &'a [Token], source: &str) -> Vec<&'a [Tok
 }
 
 fn extract_single_ident<'a>(tokens: &[Token], source: &'a str) -> Option<&'a str> {
-    let mut non_trivia: Vec<Token> = tokens.iter().copied().filter(|t| !t.is_trivia()).collect();
-    while non_trivia.len() >= 2
-        && non_trivia
-            .first()
-            .is_some_and(|t| t.kind == TokenKind::Punct && t.text(source) == "(")
-        && non_trivia
-            .last()
-            .is_some_and(|t| t.kind == TokenKind::Punct && t.text(source) == ")")
-    {
-        // Only strip outer parens if the opening '(' matches the final ')'.
-        let mut depth = 0usize;
-        let mut wraps_whole = true;
-        for (i, tok) in non_trivia.iter().enumerate() {
-            if tok.kind == TokenKind::Punct {
-                if tok.text(source) == "(" {
-                    depth += 1;
-                } else if tok.text(source) == ")" {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 && i + 1 < non_trivia.len() {
-                        wraps_whole = false;
-                        break;
+    let mut start = 0usize;
+    let mut end = tokens.len();
+    loop {
+        while start < end && tokens[start].is_trivia() {
+            start += 1;
+        }
+        while end > start && tokens[end - 1].is_trivia() {
+            end -= 1;
+        }
+        if end - start >= 2
+            && tokens[start].kind == TokenKind::Punct
+            && tokens[start].text(source) == "("
+            && tokens[end - 1].kind == TokenKind::Punct
+            && tokens[end - 1].text(source) == ")"
+        {
+            // Only strip outer parens if the opening '(' matches the final ')'.
+            let mut depth = 0usize;
+            let mut wraps_whole = true;
+            for (offset, tok) in tokens[start..end].iter().enumerate() {
+                if tok.is_trivia() {
+                    continue;
+                }
+                if tok.kind == TokenKind::Punct {
+                    let t = tok.text(source);
+                    if t == "(" {
+                        depth += 1;
+                    } else if t == ")" {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 && start + offset + 1 < end {
+                            wraps_whole = false;
+                            break;
+                        }
                     }
                 }
             }
+            if !wraps_whole {
+                break;
+            }
+            start += 1;
+            end -= 1;
+            continue;
         }
-        if !wraps_whole {
-            break;
-        }
-        non_trivia.remove(0);
-        non_trivia.pop();
+        break;
     }
-    if non_trivia.len() == 1 && non_trivia[0].kind == TokenKind::Ident {
-        Some(non_trivia[0].text(source))
+    if end - start == 1 && tokens[start].kind == TokenKind::Ident {
+        Some(tokens[start].text(source))
     } else {
         None
     }
@@ -3177,7 +3292,7 @@ fn parse_top_level_function_header(
     tokens: &[Token],
     source: &str,
     start: usize,
-    const_ints: &HashMap<String, i64>,
+    const_ints: &FxHashMap<String, i64>,
 ) -> Option<ParsedFunctionHeader> {
     let mut cur = next_non_trivia(tokens, start)?;
     if tokens[cur].kind != TokenKind::Ident {
@@ -3331,7 +3446,7 @@ fn parse_ubo_instance_tail(
     source: &str,
     close_brace: usize,
     end_idx: usize,
-    const_ints: &HashMap<String, i64>,
+    const_ints: &FxHashMap<String, i64>,
 ) -> (Option<String>, String) {
     let semi_idx = end_idx.saturating_sub(1);
     let Some(inst_idx) = next_non_trivia(tokens, close_brace + 1) else {
@@ -3349,7 +3464,7 @@ struct RewrittenUboMembers {
     source: String,
     bool_members: Vec<(String, BoolUniformEntry)>,
     struct_members: Vec<(String, String)>,
-    matrix_layouts: HashMap<String, String>,
+    matrix_layouts: FxHashMap<String, String>,
 }
 
 /// Strips member qualifiers (`lowp`/`mediump`/`highp`/`row_major`/`column_major`/
@@ -3358,14 +3473,14 @@ struct RewrittenUboMembers {
 /// members inside UBO blocks to `int`/`ivecN`.
 fn rewrite_ubo_members(
     raw: &str,
-    const_ints: &HashMap<String, i64>,
+    const_ints: &FxHashMap<String, i64>,
     kw_prefix: &str,
 ) -> Result<RewrittenUboMembers, String> {
     let tokens = tokenize(raw);
     let mut out = String::with_capacity(raw.len());
     let mut bool_members = Vec::new();
     let mut struct_members = Vec::new();
-    let mut matrix_layouts = HashMap::new();
+    let mut matrix_layouts = FxHashMap::default();
     let mut idx = 0usize;
     let mut pending_matrix_order: Option<String> = None;
 
@@ -3472,7 +3587,7 @@ fn rewrite_ubo_members(
 }
 
 /// Parses members of a `struct` body for field type & bool-member metadata.
-fn parse_struct_members(raw: &str, const_ints: &HashMap<String, i64>) -> StructDefInfo {
+fn parse_struct_members(raw: &str, const_ints: &FxHashMap<String, i64>) -> StructDefInfo {
     let tokens = tokenize(raw);
     let mut fields = Vec::new();
     let mut idx = 0usize;
@@ -3520,7 +3635,7 @@ fn parse_struct_members(raw: &str, const_ints: &HashMap<String, i64>) -> StructD
 fn rewrite_struct_members(
     raw: &str,
     lower_bools: bool,
-    const_ints: &HashMap<String, i64>,
+    const_ints: &FxHashMap<String, i64>,
 ) -> String {
     let tokens = tokenize(raw);
     let mut out = String::with_capacity(raw.len());
@@ -3571,19 +3686,19 @@ struct BodyRewriteCtx<'a> {
     stage: naga::ShaderStage,
     shader_exts: ShaderEnabledExtensions,
     target_version: glsl_back::Version,
-    samplers: &'a HashMap<String, SamplerRef>,
-    bool_uniforms: &'a HashMap<String, BoolUniformEntry>,
-    ubo_instances: &'a HashSet<String>,
-    ubo_bool_members: &'a HashMap<(String, String), BoolUniformEntry>,
-    ubo_struct_members: &'a HashMap<(String, String), String>,
-    struct_defs: &'a HashMap<String, StructDefInfo>,
-    lowered_bool_structs: &'a HashSet<String>,
-    global_struct_vars: &'a HashMap<String, String>,
-    user_types: &'a HashSet<String>,
-    user_functions: &'a HashSet<String>,
-    helper_sampler_sigs: &'a HashMap<String, Vec<HelperSamplerSig>>,
-    initial_shadowed: &'a HashSet<String>,
-    initial_local_struct_vars: &'a HashMap<String, String>,
+    samplers: &'a FxHashMap<String, SamplerRef>,
+    bool_uniforms: &'a FxHashMap<String, BoolUniformEntry>,
+    ubo_instances: &'a FxHashSet<String>,
+    ubo_bool_members: &'a FxHashMap<(String, String), BoolUniformEntry>,
+    ubo_struct_members: &'a FxHashMap<(String, String), String>,
+    struct_defs: &'a FxHashMap<String, StructDefInfo>,
+    lowered_bool_structs: &'a FxHashSet<String>,
+    global_struct_vars: &'a FxHashMap<String, String>,
+    user_types: &'a FxHashSet<String>,
+    user_functions: &'a FxHashSet<String>,
+    helper_sampler_sigs: &'a FxHashMap<String, Vec<HelperSamplerSig>>,
+    initial_shadowed: &'a FxHashSet<String>,
+    initial_local_struct_vars: &'a FxHashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -3599,6 +3714,8 @@ struct BodyRewriteState {
 }
 
 impl BodyRewriteState {
+    #[cold]
+    #[inline(never)]
     fn set_error(&mut self, msg: String) {
         if self.error.is_none() {
             self.error = Some(msg);
@@ -3606,40 +3723,92 @@ impl BodyRewriteState {
     }
 }
 
-#[derive(Default)]
-struct LexicalScope {
-    shadowed: HashSet<String>,
-    struct_vars: HashMap<String, String>,
+struct ScopeStack<'src, 'ctx> {
+    initial_shadowed: &'ctx FxHashSet<String>,
+    initial_struct_vars: &'ctx FxHashMap<String, String>,
+    shadowed: Vec<&'src str>,
+    struct_vars: Vec<(&'src str, Option<&'src str>)>,
+    checkpoints: Vec<(usize, usize)>,
 }
 
-fn is_scope_shadowed(scopes: &[LexicalScope], name: &str) -> bool {
-    scopes.iter().any(|s| s.shadowed.contains(name))
+impl<'src, 'ctx> ScopeStack<'src, 'ctx> {
+    #[inline]
+    fn new(
+        initial_shadowed: &'ctx FxHashSet<String>,
+        initial_struct_vars: &'ctx FxHashMap<String, String>,
+    ) -> Self {
+        Self {
+            initial_shadowed,
+            initial_struct_vars,
+            shadowed: Vec::new(),
+            struct_vars: Vec::new(),
+            checkpoints: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self) {
+        self.checkpoints
+            .push((self.shadowed.len(), self.struct_vars.len()));
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if let Some((shadow_len, struct_len)) = self.checkpoints.pop() {
+            self.shadowed.truncate(shadow_len);
+            self.struct_vars.truncate(struct_len);
+        }
+    }
+
+    #[inline]
+    fn declare(&mut self, name: &'src str, struct_ty: Option<&'src str>) {
+        self.shadowed.push(name);
+        if struct_ty.is_some()
+            || self.struct_vars.iter().any(|&(k, _)| k == name)
+            || self.initial_struct_vars.contains_key(name)
+        {
+            self.struct_vars.push((name, struct_ty));
+        }
+    }
 }
 
+#[inline(always)]
+fn is_scope_shadowed(scopes: &ScopeStack<'_, '_>, name: &str) -> bool {
+    scopes.initial_shadowed.contains(name) || scopes.shadowed.contains(&name)
+}
+
+#[inline]
 fn lookup_struct_var_type<'a>(
-    scopes: &'a [LexicalScope],
-    global_struct_vars: &'a HashMap<String, String>,
+    scopes: &'a ScopeStack<'a, 'a>,
+    global_struct_vars: &'a FxHashMap<String, String>,
     name: &str,
 ) -> Option<&'a str> {
-    for scope in scopes.iter().rev() {
-        if let Some(ty) = scope.struct_vars.get(name) {
-            return Some(ty.as_str());
+    for &(var_name, ty) in scopes.struct_vars.iter().rev() {
+        if var_name == name {
+            return ty;
         }
-        if scope.shadowed.contains(name) {
-            return None;
-        }
+    }
+    if let Some(ty) = scopes.initial_struct_vars.get(name) {
+        return Some(ty.as_str());
+    }
+    if scopes.initial_shadowed.contains(name) || scopes.shadowed.contains(&name) {
+        return None;
     }
     global_struct_vars.get(name).map(String::as_str)
 }
 
+#[inline]
 fn emit_bool_expr(spec: BoolUniformSpec, expr: &str, out: &mut String) {
     if let Some(ivec_ty) = spec.zero_vec_type {
-        out.push_str(&format!("notEqual({expr}, {ivec_ty}(0))"));
+        let _ = write!(out, "notEqual({expr}, {ivec_ty}(0))");
     } else {
-        out.push_str(&format!("({expr} != 0)"));
+        out.push('(');
+        out.push_str(expr);
+        out.push_str(" != 0)");
     }
 }
 
+#[inline(always)]
 fn is_single_assign_op(tokens: &[Token], source: &str, idx: usize) -> bool {
     if tokens
         .get(idx)
@@ -3706,12 +3875,12 @@ fn find_expr_end(tokens: &[Token], source: &str, start: usize, stop_at_comma: bo
 /// `[const|lowp|mediump|highp]* <Type>[arr] <var1>[arr] [= init], <var2>...;`
 /// and emits it while recording newly declared variable names in the active
 /// lexical scope. Returns `Some(next_idx)` if matched and emitted.
-fn try_rewrite_local_var_decl(
+fn try_rewrite_local_var_decl<'src, 'ctx>(
     tokens: &[Token],
-    source: &str,
+    source: &'src str,
     start: usize,
-    ctx: &BodyRewriteCtx<'_>,
-    scopes: &mut Vec<LexicalScope>,
+    ctx: &BodyRewriteCtx<'ctx>,
+    scopes: &mut ScopeStack<'src, 'ctx>,
     state: &mut BodyRewriteState,
     out: &mut String,
 ) -> Option<usize> {
@@ -3841,16 +4010,7 @@ fn try_rewrite_local_var_decl(
             }
         }
 
-        if let Some(scope) = scopes.last_mut() {
-            scope.shadowed.insert(var_name.to_string());
-            if is_user_struct {
-                scope
-                    .struct_vars
-                    .insert(var_name.to_string(), ty_text.to_string());
-            } else {
-                scope.struct_vars.remove(var_name);
-            }
-        }
+        scopes.declare(var_name, is_user_struct.then_some(ty_text));
 
         let Some(sep_idx) = next_non_trivia(tokens, after_var) else {
             return Some(after_var);
@@ -3881,14 +4041,14 @@ fn try_rewrite_local_var_decl(
 /// `start_struct_ty`. If the chain terminates at a lowered `bool`/`bvecN` field
 /// on a uniform struct, emits the rewritten bool expression (or assignment) and
 /// returns `Some((last_consumed_token_idx, next_token_idx))`.
-fn try_rewrite_struct_bool_chain(
+fn try_rewrite_struct_bool_chain<'src, 'ctx>(
     tokens: &[Token],
-    source: &str,
+    source: &'src str,
     mut base_expr: String,
     mut cur_struct_ty: String,
     mut cur_idx: usize,
-    ctx: &BodyRewriteCtx<'_>,
-    scopes: &mut Vec<LexicalScope>,
+    ctx: &BodyRewriteCtx<'ctx>,
+    scopes: &mut ScopeStack<'src, 'ctx>,
     state: &mut BodyRewriteState,
     out: &mut String,
 ) -> Option<(usize, usize)> {
@@ -3944,10 +4104,7 @@ fn try_rewrite_struct_bool_chain(
                         state,
                         &mut rhs_out,
                     );
-                    out.push_str(&format!(
-                        "{base_expr} = {}({rhs_out})",
-                        bool_entry.spec.int_type
-                    ));
+                    let _ = write!(out, "{base_expr} = {}({rhs_out})", bool_entry.spec.int_type);
                     return Some((rhs_end.saturating_sub(1), rhs_end));
                 }
             }
@@ -3987,25 +4144,22 @@ fn try_rewrite_struct_bool_chain(
 /// Rewrites identifier references, local declarations, UBO array bool accesses,
 /// uniform struct bool accesses, extension gates, and helper calls inside shader
 /// bodies and top-level statements.
-fn rewrite_body_tokens(
+fn rewrite_body_tokens<'src, 'ctx>(
     tokens: &[Token],
-    source: &str,
-    ctx: &BodyRewriteCtx<'_>,
+    source: &'src str,
+    ctx: &BodyRewriteCtx<'ctx>,
     state: &mut BodyRewriteState,
     out: &mut String,
 ) {
-    let mut scopes = vec![LexicalScope {
-        shadowed: ctx.initial_shadowed.clone(),
-        struct_vars: ctx.initial_local_struct_vars.clone(),
-    }];
+    let mut scopes = ScopeStack::new(ctx.initial_shadowed, ctx.initial_local_struct_vars);
     rewrite_body_tokens_with_scopes(tokens, source, ctx, &mut scopes, state, out);
 }
 
-fn rewrite_body_tokens_with_scopes(
+fn rewrite_body_tokens_with_scopes<'src, 'ctx>(
     tokens: &[Token],
-    source: &str,
-    ctx: &BodyRewriteCtx<'_>,
-    scopes: &mut Vec<LexicalScope>,
+    source: &'src str,
+    ctx: &BodyRewriteCtx<'ctx>,
+    scopes: &mut ScopeStack<'src, 'ctx>,
     state: &mut BodyRewriteState,
     out: &mut String,
 ) {
@@ -4024,8 +4178,8 @@ fn rewrite_body_tokens_with_scopes(
 
         if tok.kind == TokenKind::Punct {
             if text == "{" {
-                scopes.push(LexicalScope::default());
-            } else if text == "}" && scopes.len() > 1 {
+                scopes.push();
+            } else if text == "}" {
                 scopes.pop();
             }
             out.push_str(text);
@@ -4051,7 +4205,7 @@ fn rewrite_body_tokens_with_scopes(
                             find_matching_delim(tokens, source, lparen_idx, "(", ")")
                         {
                             out.push_str("for (");
-                            scopes.push(LexicalScope::default());
+                            scopes.push();
                             rewrite_body_tokens_with_scopes(
                                 &tokens[lparen_idx + 1..rparen_idx],
                                 source,
@@ -4159,10 +4313,11 @@ fn rewrite_body_tokens_with_scopes(
                                         );
                                         if let Some(bool_entry) = def.fields[arg_i].bool_entry {
                                             if !bool_entry.is_array {
-                                                out.push_str(&format!(
+                                                let _ = write!(
+                                                    out,
                                                     "{}({arg_out})",
                                                     bool_entry.spec.int_type
-                                                ));
+                                                );
                                                 continue;
                                             }
                                         }
@@ -4301,10 +4456,12 @@ fn rewrite_body_tokens_with_scopes(
                 // 3. Direct reference to a sampler uniform or helper sampler parameter.
                 if !shadowed_now {
                     if let Some(binding) = ctx.samplers.get(text) {
-                        out.push_str(&format!(
-                            "{}({}, {})",
-                            binding.ctor, binding.tex, binding.smp
-                        ));
+                        out.push_str(binding.ctor);
+                        out.push('(');
+                        out.push_str(&binding.tex);
+                        out.push_str(", ");
+                        out.push_str(&binding.smp);
+                        out.push(')');
                         prev_non_trivia = Some(idx);
                         idx += 1;
                         continue;
@@ -4577,7 +4734,8 @@ fn rewrite_body_tokens_with_scopes(
 
 fn emit_pack_unpack_polyfills(state: &BodyRewriteState, out: &mut String) {
     if state.uses_pack_half_2x16 {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "uint _naga_polyfill_f32_to_f16(float val) {{\n\
              \x20   uint bits = floatBitsToUint(val);\n\
              \x20   uint s_bit = (bits >> 16u) & 0x8000u;\n\
@@ -4607,10 +4765,11 @@ fn emit_pack_unpack_polyfills(state: &BodyRewriteState, out: &mut String) {
              \x20   uint hi = _naga_polyfill_f32_to_f16(v.y);\n\
              \x20   return lo | (hi << 16u);\n\
              }}\n"
-        ));
+        );
     }
     if state.uses_unpack_half_2x16 {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "float _naga_polyfill_f16_to_f32(uint h) {{\n\
              \x20   uint s_bit = (h & 0x8000u) << 16u;\n\
              \x20   uint e_bits = (h >> 10u) & 0x1Fu;\n\
@@ -4633,35 +4792,37 @@ fn emit_pack_unpack_polyfills(state: &BodyRewriteState, out: &mut String) {
              vec2 {POLYFILL_UNPACK_HALF_2X16}(uint v) {{\n\
              \x20   return vec2(_naga_polyfill_f16_to_f32(v & 0xFFFFu), _naga_polyfill_f16_to_f32(v >> 16u));\n\
              }}\n"
-        ));
+        );
     }
     if state.uses_pack_snorm_2x16 {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "uint {POLYFILL_PACK_SNORM_2X16}(vec2 v) {{\n\
              \x20   ivec2 iv = ivec2(round(clamp(v, vec2(-1.0), vec2(1.0)) * 32767.0));\n\
              \x20   uint lo = uint(iv.x) & 0xFFFFu;\n\
              \x20   uint hi = (uint(iv.y) & 0xFFFFu) << 16u;\n\
              \x20   return lo | hi;\n\
              }}\n"
-        ));
+        );
     }
     if state.uses_pack_unorm_2x16 {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "uint {POLYFILL_PACK_UNORM_2X16}(vec2 v) {{\n\
              \x20   uvec2 uv = uvec2(round(clamp(v, vec2(0.0), vec2(1.0)) * 65535.0));\n\
              \x20   uint lo = uv.x & 0xFFFFu;\n\
              \x20   uint hi = (uv.y & 0xFFFFu) << 16u;\n\
              \x20   return lo | hi;\n\
              }}\n"
-        ));
+        );
     }
 }
 
 fn collect_reachable_structs(
-    roots: &HashSet<String>,
-    struct_defs: &HashMap<String, StructDefInfo>,
-) -> HashSet<String> {
-    let mut visited = HashSet::new();
+    roots: &FxHashSet<String>,
+    struct_defs: &FxHashMap<String, StructDefInfo>,
+) -> FxHashSet<String> {
+    let mut visited = FxHashSet::default();
     let mut worklist: Vec<String> = roots.iter().cloned().collect();
     while let Some(name) = worklist.pop() {
         if !visited.insert(name.clone()) {
@@ -4722,7 +4883,7 @@ fn try_collect_top_level_const_ints(
     tokens: &[Token],
     source: &str,
     start: usize,
-    const_ints: &mut HashMap<String, i64>,
+    const_ints: &mut FxHashMap<String, i64>,
 ) -> Option<usize> {
     let mut cur = start;
     let mut has_const = false;
@@ -4799,33 +4960,32 @@ fn preprocess_webgl_glsl(
 
     // Mangle GLSL 450-only keywords (`sample`, `buffer`, `shared`, `noperspective`, ...)
     // that are valid user identifiers in ESSL 100/300 es, leaving `layout(...)` intact.
-    let (normalized, kw_mangle_prefix) = mangle_glsl450_only_keywords(&pp.source);
-    let tokens = tokenize(&normalized);
+    let (normalized, kw_mangle_prefix, tokens) = mangle_glsl450_only_keywords(&pp.source);
 
     // Phase 1: Pre-scan top-level declarations for constant ints, structs (named,
     // inline, and anonymous), explicit locations/bindings, sampler uniforms,
     // boolean uniforms, UBO blocks, and helper functions taking sampler parameters.
-    let mut const_ints: HashMap<String, i64> = HashMap::new();
-    let mut struct_defs: HashMap<String, StructDefInfo> = HashMap::new();
-    let mut user_types: HashSet<String> = HashSet::new();
-    let mut user_functions: HashSet<String> = HashSet::new();
-    let mut anon_struct_names: HashMap<usize, String> = HashMap::new();
+    let mut const_ints: FxHashMap<String, i64> = FxHashMap::default();
+    let mut struct_defs: FxHashMap<String, StructDefInfo> = FxHashMap::default();
+    let mut user_types: FxHashSet<String> = FxHashSet::default();
+    let mut user_functions: FxHashSet<String> = FxHashSet::default();
+    let mut anon_struct_names: FxHashMap<usize, String> = FxHashMap::default();
     let anon_struct_prefix = choose_unique_prefix_for_source(&normalized, "_naga_anon_struct_");
     let mut next_anon_struct_id = 0usize;
 
-    let mut default_uniform_root_structs: HashSet<String> = HashSet::new();
-    let mut ubo_root_structs: HashSet<String> = HashSet::new();
-    let mut global_struct_vars: HashMap<String, String> = HashMap::new();
+    let mut default_uniform_root_structs: FxHashSet<String> = FxHashSet::default();
+    let mut ubo_root_structs: FxHashSet<String> = FxHashSet::default();
+    let mut global_struct_vars: FxHashMap<String, String> = FxHashMap::default();
 
-    let mut used_in_locations: HashSet<u32> = HashSet::new();
-    let mut used_out_locations: HashSet<u32> = HashSet::new();
-    let mut used_bindings: HashSet<u32> = HashSet::new();
-    let mut global_samplers: HashMap<String, SamplerRef> = HashMap::new();
-    let mut bool_uniforms: HashMap<String, BoolUniformEntry> = HashMap::new();
-    let mut ubo_instances: HashSet<String> = HashSet::new();
-    let mut ubo_bool_members: HashMap<(String, String), BoolUniformEntry> = HashMap::new();
-    let mut ubo_struct_members: HashMap<(String, String), String> = HashMap::new();
-    let mut helper_sampler_sigs: HashMap<String, Vec<HelperSamplerSig>> = HashMap::new();
+    let mut used_in_locations: FxHashSet<u32> = FxHashSet::default();
+    let mut used_out_locations: FxHashSet<u32> = FxHashSet::default();
+    let mut used_bindings: FxHashSet<u32> = FxHashSet::default();
+    let mut global_samplers: FxHashMap<String, SamplerRef> = FxHashMap::default();
+    let mut bool_uniforms: FxHashMap<String, BoolUniformEntry> = FxHashMap::default();
+    let mut ubo_instances: FxHashSet<String> = FxHashSet::default();
+    let mut ubo_bool_members: FxHashMap<(String, String), BoolUniformEntry> = FxHashMap::default();
+    let mut ubo_struct_members: FxHashMap<(String, String), String> = FxHashMap::default();
+    let mut helper_sampler_sigs: FxHashMap<String, Vec<HelperSamplerSig>> = FxHashMap::default();
 
     {
         let mut idx = 0usize;
@@ -5142,16 +5302,16 @@ fn preprocess_webgl_glsl(
     let default_uniform_structs =
         collect_reachable_structs(&default_uniform_root_structs, &struct_defs);
     let ubo_structs = collect_reachable_structs(&ubo_root_structs, &struct_defs);
-    let mut lowered_bool_structs: HashSet<String> = HashSet::new();
-    let mut restore_bool_structs: HashMap<String, HashMap<String, BoolUniformEntry>> =
-        HashMap::new();
+    let mut lowered_bool_structs: FxHashSet<String> = FxHashSet::default();
+    let mut restore_bool_structs: FxHashMap<String, FxHashMap<String, BoolUniformEntry>> =
+        FxHashMap::default();
     for (struct_name, def) in &struct_defs {
         let in_default_uniform = default_uniform_structs.contains(struct_name);
         let in_ubo = ubo_structs.contains(struct_name);
         if !in_default_uniform && !in_ubo {
             continue;
         }
-        let bool_fields: HashMap<String, BoolUniformEntry> = def
+        let bool_fields: FxHashMap<String, BoolUniformEntry> = def
             .fields
             .iter()
             .filter_map(|f| f.bool_entry.map(|entry| (f.name.clone(), entry)))
@@ -5176,8 +5336,8 @@ fn preprocess_webgl_glsl(
     let mut rewrite_state = BodyRewriteState::default();
     let mut matrix_inputs: Vec<MatrixIoVar> = Vec::new();
     let mut matrix_outputs: Vec<MatrixIoVar> = Vec::new();
-    let empty_shadowed: HashSet<String> = HashSet::new();
-    let empty_local_structs: HashMap<String, String> = HashMap::new();
+    let empty_shadowed: FxHashSet<String> = FxHashSet::default();
+    let empty_local_structs: FxHashMap<String, String> = FxHashMap::default();
     let mut default_ubo_packing = String::from("std140");
     let mut default_ubo_matrix_order: Option<String> = None;
 
@@ -5213,7 +5373,7 @@ fn preprocess_webgl_glsl(
                     let clean_members =
                         rewrite_struct_members(raw_members, lower_bools, &const_ints);
                     let tail = &normalized[tokens[close_brace].end..tokens[end_idx - 1].end];
-                    body.push_str(&format!("struct {struct_name} {{{clean_members}}}{tail}"));
+                    let _ = write!(body, "struct {struct_name} {{{clean_members}}}{tail}");
                     idx = end_idx;
                     continue;
                 }
@@ -5366,10 +5526,11 @@ fn preprocess_webgl_glsl(
                             // bypass Naga's `UnsupportedMatrixWithTwoRowsInStd140` error;
                             // Naga's GLSL backend and our postprocessor emit valid
                             // `layout(std140[, row_major])` (or user packing) for the target driver.
-                            body.push_str(&format!(
+                            let _ = write!(
+                                body,
                                 "layout(std430, set = {set}, binding = {binding}) uniform {block_name} {{{}}}{tail}",
                                 ubo_info.source
-                            ));
+                            );
                             symbols.ubo_blocks.push(UboBlockBinding {
                                 set,
                                 binding,
@@ -5413,9 +5574,10 @@ fn preprocess_webgl_glsl(
                                         &const_ints,
                                     );
                                     // Hoist the inline struct ONCE before all declarators.
-                                    body.push_str(&format!(
-                                        "struct {hoisted_name} {{{clean_members}}};\n"
-                                    ));
+                                    let _ = writeln!(
+                                        body,
+                                        "struct {hoisted_name} {{{clean_members}}};"
+                                    );
                                     hoisted_name
                                 },
                             };
@@ -5440,14 +5602,12 @@ fn preprocess_webgl_glsl(
                                         1,
                                         MAX_BINDING_SLOT,
                                     )?;
-                                    body.push_str(&format!(
+                                    let _ = write!(
+                                        body,
                                         "layout(set = 0, binding = {tex_binding}) uniform {} _naga_tex_{};\n\
                                          layout(set = 0, binding = {smp_binding}) uniform {} _naga_smp_{};",
-                                        spec.texture_type,
-                                        decl.name,
-                                        spec.sampler_type,
-                                        decl.name,
-                                    ));
+                                        spec.texture_type, decl.name, spec.sampler_type, decl.name,
+                                    );
                                     symbols.samplers.push(SamplerBinding {
                                         tex_binding,
                                         orig_name: unmangle_keyword(&decl.name, &kw_mangle_prefix)
@@ -5490,10 +5650,11 @@ fn preprocess_webgl_glsl(
                                 if decl_i > 0 {
                                     body.push('\n');
                                 }
-                                body.push_str(&format!(
+                                let _ = write!(
+                                    body,
                                     "layout(set = {set}, binding = {binding}) uniform {prec_prefix}{emitted_ty} {}{};",
                                     decl.name, decl.array_suffix
-                                ));
+                                );
                                 symbols.default_uniforms.push(DefaultUniformBinding {
                                     set,
                                     binding,
@@ -5607,16 +5768,17 @@ fn preprocess_webgl_glsl(
                                                     )
                                                 },
                                             )?;
-                                            body.push_str(&format!(
-                                                "layout(location = {slot}) {interp_prefix}{sampling_prefix}{dir_kw} {prec_prefix}{} {}_col{col};\n",
-                                                mspec.col_vec_type,
-                                                decl.name,
-                                            ));
+                                            let _ = writeln!(
+                                                body,
+                                                "layout(location = {slot}) {interp_prefix}{sampling_prefix}{dir_kw} {prec_prefix}{} {}_col{col};",
+                                                mspec.col_vec_type, decl.name,
+                                            );
                                         }
-                                        body.push_str(&format!(
+                                        let _ = write!(
+                                            body,
                                             "{prec_prefix}{} {};",
                                             mspec.mat_type, decl.name
-                                        ));
+                                        );
 
                                         let mat_var = MatrixIoVar {
                                             orig_name: decl.name.clone(),
@@ -5696,10 +5858,11 @@ fn preprocess_webgl_glsl(
                                 if decl_i > 0 {
                                     body.push('\n');
                                 }
-                                body.push_str(&format!(
+                                let _ = write!(
+                                    body,
                                     "layout(location = {location}) {interp_prefix}{sampling_prefix}{dir_kw} {prec_prefix}{ty} {}{};",
                                     decl.name, decl.array_suffix
-                                ));
+                                );
 
                                 let entry = LocationBinding {
                                     location,
@@ -5723,7 +5886,7 @@ fn preprocess_webgl_glsl(
             } else if let Some(header) =
                 parse_top_level_function_header(&tokens, &normalized, idx, &const_ints)
             {
-                let param_names: HashSet<&str> = header
+                let param_names: FxHashSet<&str> = header
                     .params
                     .iter()
                     .filter_map(|p| p.name.as_deref())
@@ -5731,8 +5894,8 @@ fn preprocess_webgl_glsl(
 
                 let mut emitted_params: Vec<String> = Vec::new();
                 let mut local_samplers = global_samplers.clone();
-                let mut local_shadowed: HashSet<String> = HashSet::new();
-                let mut local_struct_vars: HashMap<String, String> = HashMap::new();
+                let mut local_shadowed: FxHashSet<String> = FxHashSet::default();
+                let mut local_struct_vars: FxHashMap<String, String> = FxHashMap::default();
 
                 for param in &header.params {
                     if let Some(spec) = param.sampler {
@@ -5800,12 +5963,13 @@ fn preprocess_webgl_glsl(
                 };
 
                 if !header.is_definition {
-                    body.push_str(&format!(
+                    let _ = write!(
+                        body,
                         "{ret_ty}{} {}({});",
                         header.return_array_suffix,
                         header.name,
                         emitted_params.join(", ")
-                    ));
+                    );
                     idx = header.body_or_semi_idx + 1;
                     continue;
                 }
@@ -5848,15 +6012,18 @@ fn preprocess_webgl_glsl(
 
                         let mut reconstruct_stmts = String::new();
                         for mat in &matrix_inputs {
-                            let cols_args: Vec<String> = (0..mat.cols)
-                                .map(|c| format!("{}_col{c}", mat.orig_name))
-                                .collect();
-                            reconstruct_stmts.push_str(&format!(
-                                "    {} = {}({});\n",
-                                mat.orig_name,
-                                mat.mat_type,
-                                cols_args.join(", ")
-                            ));
+                            let _ = write!(
+                                reconstruct_stmts,
+                                "    {} = {}(",
+                                mat.orig_name, mat.mat_type
+                            );
+                            for c in 0..mat.cols {
+                                if c > 0 {
+                                    reconstruct_stmts.push_str(", ");
+                                }
+                                let _ = write!(reconstruct_stmts, "{}_col{c}", mat.orig_name);
+                            }
+                            reconstruct_stmts.push_str(");\n");
                         }
 
                         if matrix_outputs.is_empty() {
@@ -5872,21 +6039,23 @@ fn preprocess_webgl_glsl(
                             body.push_str("    _naga_webgl_main();\n");
                             for mat in &matrix_outputs {
                                 for col in 0..mat.cols {
-                                    body.push_str(&format!(
-                                        "    {}_col{col} = {}[{col}];\n",
+                                    let _ = writeln!(
+                                        body,
+                                        "    {}_col{col} = {}[{col}];",
                                         mat.orig_name, mat.orig_name
-                                    ));
+                                    );
                                 }
                             }
                             body.push('}');
                         }
                     } else {
-                        body.push_str(&format!(
+                        let _ = write!(
+                            body,
                             "{ret_ty}{} {}({}) ",
                             header.return_array_suffix,
                             header.name,
                             emitted_params.join(", ")
-                        ));
+                        );
                         rewrite_body_tokens(
                             &tokens[header.body_or_semi_idx..=close_brace],
                             &normalized,
@@ -5974,10 +6143,11 @@ fn preprocess_webgl_glsl(
         let depth_binding =
             alloc_free_slots(&mut used_bindings, &mut next_binding, 1, MAX_BINDING_SLOT)?;
         symbols.depth_range_binding = Some(depth_binding);
-        final_source.push_str(&format!(
+        let _ = writeln!(
+            final_source,
             "struct {DEPTH_RANGE_STRUCT_NAME} {{\n    float near;\n    float far;\n    float diff;\n}};\n\
-             layout(set = 0, binding = {depth_binding}) uniform {DEPTH_RANGE_STRUCT_NAME} {DEPTH_RANGE_UNIFORM_NAME};\n"
-        ));
+             layout(set = 0, binding = {depth_binding}) uniform {DEPTH_RANGE_STRUCT_NAME} {DEPTH_RANGE_UNIFORM_NAME};"
+        );
     }
     if rewrite_state.uses_frag_color {
         final_source.push_str("layout(location = 0) out vec4 _naga_gl_FragColor;\n");
@@ -5992,9 +6162,10 @@ fn preprocess_webgl_glsl(
         let draw_buffers = extensions
             .max_draw_buffers
             .clamp(1, MAX_INTERFACE_ARRAY_LEN);
-        final_source.push_str(&format!(
-            "layout(location = 0) out vec4 _naga_gl_FragData[{draw_buffers}];\n"
-        ));
+        let _ = writeln!(
+            final_source,
+            "layout(location = 0) out vec4 _naga_gl_FragData[{draw_buffers}];"
+        );
         symbols.outputs.push(LocationBinding {
             location: 0,
             orig_name: String::from("webgl_FragData"),
@@ -6014,14 +6185,18 @@ fn preprocess_webgl_glsl(
 
 /// Replaces whole-identifier matches using a lookup table so prefixes like
 /// `_p2vs_location1` never match `_p2vs_location10`.
-fn replace_identifiers(source: &str, replacements: &HashMap<String, String>) -> String {
+fn replace_identifiers<'a>(
+    source: &'a str,
+    replacements: &FxHashMap<String, String>,
+) -> Cow<'a, str> {
     if replacements.is_empty() {
-        return source.to_string();
+        return Cow::Borrowed(source);
     }
     let bytes = source.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
+    let mut out: Option<String> = None;
+    let mut copied_until = 0usize;
+    let mut i = 0usize;
 
     while i < len {
         let b = bytes[i];
@@ -6033,17 +6208,23 @@ fn replace_identifiers(source: &str, replacements: &HashMap<String, String>) -> 
             }
             let ident = &source[start..i];
             if let Some(replacement) = replacements.get(ident) {
-                out.push_str(replacement);
-            } else {
-                out.push_str(ident);
+                let buf = out.get_or_insert_with(|| String::with_capacity(source.len()));
+                buf.push_str(&source[copied_until..start]);
+                buf.push_str(replacement);
+                copied_until = i;
             }
         } else {
             let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
-            out.push_str(&source[i..i + ch_len]);
             i += ch_len;
         }
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&source[copied_until..]);
+            Cow::Owned(buf)
+        },
+        None => Cow::Borrowed(source),
+    }
 }
 
 struct NagaStructBlock {
@@ -6092,10 +6273,33 @@ enum MatrixDeclAction {
     Replace(String),
 }
 
+fn split_io_decl_words<'a>(
+    after_layout: &'a str,
+    words_buf: &mut [&'a str; 8],
+) -> Option<(usize, usize)> {
+    let mut word_count = 0usize;
+    let mut dir_idx = None;
+    for word in after_layout.split_whitespace() {
+        if word_count == words_buf.len() {
+            return None;
+        }
+        if dir_idx.is_none() && (word == "in" || word == "out") {
+            dir_idx = Some(word_count);
+        }
+        words_buf[word_count] = word;
+        word_count += 1;
+    }
+    let dir_idx = dir_idx?;
+    if word_count != dir_idx + 3 {
+        return None;
+    }
+    Some((dir_idx, word_count))
+}
+
 fn rewrite_matrix_io_decl_line(
     trimmed: &str,
-    col0_map: &HashMap<String, &MatrixLocationBinding>,
-    drop_cols: &HashSet<String>,
+    col0_map: &FxHashMap<String, &MatrixLocationBinding>,
+    drop_cols: &FxHashSet<String>,
 ) -> MatrixDeclAction {
     if col0_map.is_empty() && drop_cols.is_empty() {
         return MatrixDeclAction::Keep;
@@ -6111,13 +6315,11 @@ fn rewrite_matrix_io_decl_line(
     } else {
         (false, no_semi)
     };
-    let words: Vec<&str> = after_layout.split_whitespace().collect();
-    let Some(dir_idx) = words.iter().position(|&w| w == "in" || w == "out") else {
+    let mut words_buf = [""; 8];
+    let Some((dir_idx, word_count)) = split_io_decl_words(after_layout, &mut words_buf) else {
         return MatrixDeclAction::Keep;
     };
-    if words.len() != dir_idx + 3 {
-        return MatrixDeclAction::Keep;
-    }
+    let words = &words_buf[..word_count];
     let var_name = words[dir_idx + 2];
     if drop_cols.contains(var_name) {
         return MatrixDeclAction::Drop;
@@ -6125,9 +6327,9 @@ fn rewrite_matrix_io_decl_line(
     let Some(mat) = col0_map.get(var_name) else {
         return MatrixDeclAction::Keep;
     };
-    let mut rebuilt = String::new();
+    let mut rebuilt = String::with_capacity(trimmed.len() + 16);
     if had_layout && mat.explicit_location {
-        rebuilt.push_str(&format!("layout(location = {}) ", mat.base_location));
+        let _ = write!(rebuilt, "layout(location = {}) ", mat.base_location);
     }
     for &qual in &words[..dir_idx] {
         rebuilt.push_str(qual);
@@ -6152,8 +6354,8 @@ struct ArrayIoCollapse {
 
 fn rewrite_array_io_decl_line(
     trimmed: &str,
-    elem0_map: &HashMap<String, ArrayIoCollapse>,
-    drop_elems: &HashSet<String>,
+    elem0_map: &FxHashMap<String, ArrayIoCollapse>,
+    drop_elems: &FxHashSet<String>,
 ) -> MatrixDeclAction {
     if elem0_map.is_empty() && drop_elems.is_empty() {
         return MatrixDeclAction::Keep;
@@ -6169,13 +6371,11 @@ fn rewrite_array_io_decl_line(
     } else {
         (false, no_semi)
     };
-    let words: Vec<&str> = after_layout.split_whitespace().collect();
-    let Some(dir_idx) = words.iter().position(|&w| w == "in" || w == "out") else {
+    let mut words_buf = [""; 8];
+    let Some((dir_idx, word_count)) = split_io_decl_words(after_layout, &mut words_buf) else {
         return MatrixDeclAction::Keep;
     };
-    if words.len() != dir_idx + 3 {
-        return MatrixDeclAction::Keep;
-    }
+    let words = &words_buf[..word_count];
     let var_name = words[dir_idx + 2];
     if drop_elems.contains(var_name) {
         return MatrixDeclAction::Drop;
@@ -6183,9 +6383,9 @@ fn rewrite_array_io_decl_line(
     let Some(arr) = elem0_map.get(var_name) else {
         return MatrixDeclAction::Keep;
     };
-    let mut rebuilt = String::new();
+    let mut rebuilt = String::with_capacity(trimmed.len() + 16);
     if had_layout && arr.keep_layout {
-        rebuilt.push_str(&format!("layout(location = {}) ", arr.base_location));
+        let _ = write!(rebuilt, "layout(location = {}) ", arr.base_location);
     }
     for &qual in &words[..dir_idx] {
         rebuilt.push_str(qual);
@@ -6196,7 +6396,7 @@ fn rewrite_array_io_decl_line(
     rebuilt.push_str(words[dir_idx + 1]);
     rebuilt.push(' ');
     rebuilt.push_str(&arr.target_base);
-    rebuilt.push_str(&format!("[{}];", arr.array_len));
+    let _ = write!(rebuilt, "[{}];", arr.array_len);
     MatrixDeclAction::Replace(rebuilt)
 }
 
@@ -6224,13 +6424,13 @@ fn parse_naga_struct_member_line(line: &str) -> Option<(&str, &str, &str, &str, 
 
 /// Injects per-member `layout(row_major)` / `layout(column_major)` qualifiers
 /// onto matching UBO block members emitted by Naga.
-fn apply_ubo_member_matrix_layouts(
-    body_lines: &str,
-    member_layouts: &HashMap<String, String>,
-    member_renames: &HashMap<String, String>,
-) -> String {
+fn apply_ubo_member_matrix_layouts<'a>(
+    body_lines: &'a str,
+    member_layouts: &FxHashMap<String, String>,
+    member_renames: &FxHashMap<String, String>,
+) -> Cow<'a, str> {
     if member_layouts.is_empty() {
-        return body_lines.to_string();
+        return Cow::Borrowed(body_lines);
     }
     let mut out = String::with_capacity(body_lines.len() + 64);
     for line in body_lines.split_inclusive('\n') {
@@ -6242,37 +6442,38 @@ fn apply_ubo_member_matrix_layouts(
                     .strip_prefix(SERVO_GLSL_NAME_PREFIX)
                     .unwrap_or(target_name.as_str());
                 if let Some(order) = member_layouts.get(orig_name) {
-                    out.push_str(&format!(
+                    let _ = write!(
+                        out,
                         "{indent}layout({order}) {ty_word} {ident}{arr_suffix};{newline}"
-                    ));
+                    );
                     continue;
                 }
             }
         }
         out.push_str(line);
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Wraps indexed accesses to default-block `uniform bool[]`/`bvecN[]` arrays:
 /// `_group_0_binding_1_fs[idx]` -> `int(_uu_flags[idx])`.
-fn wrap_indexed_bool_uniform_arrays(
-    source: &str,
-    bool_arrays: &HashMap<String, (&'static str, String)>,
-) -> String {
+fn wrap_indexed_bool_uniform_arrays<'a>(
+    source: &'a str,
+    bool_arrays: &FxHashMap<String, (&'static str, String)>,
+) -> Cow<'a, str> {
     if bool_arrays.is_empty() {
-        return source.to_string();
+        return Cow::Borrowed(source);
     }
     let tokens = tokenize(source);
     let mut out = String::with_capacity(source.len() + 64);
     wrap_indexed_bool_uniform_arrays_slice(&tokens, source, bool_arrays, &mut out);
-    out
+    Cow::Owned(out)
 }
 
 fn wrap_indexed_bool_uniform_arrays_slice(
     tokens: &[Token],
     source: &str,
-    bool_arrays: &HashMap<String, (&'static str, String)>,
+    bool_arrays: &FxHashMap<String, (&'static str, String)>,
     out: &mut String,
 ) {
     let mut idx = 0usize;
@@ -6284,14 +6485,14 @@ fn wrap_indexed_bool_uniform_arrays_slice(
                 if let Some(lb) = next_non_trivia(tokens, idx + 1) {
                     if tokens[lb].kind == TokenKind::Punct && tokens[lb].text(source) == "[" {
                         if let Some(rb) = find_matching_delim(tokens, source, lb, "[", "]") {
-                            let mut inner = String::new();
+                            let _ = write!(out, "{int_ty}({target_name}[");
                             wrap_indexed_bool_uniform_arrays_slice(
                                 &tokens[lb + 1..rb],
                                 source,
                                 bool_arrays,
-                                &mut inner,
+                                out,
                             );
-                            out.push_str(&format!("{int_ty}({target_name}[{inner}])"));
+                            out.push_str("])");
                             idx = rb + 1;
                             continue;
                         }
@@ -6304,7 +6505,7 @@ fn wrap_indexed_bool_uniform_arrays_slice(
     }
 }
 
-fn find_emitted_postfix_start(emitted: &[(TokenKind, String)]) -> Option<usize> {
+fn find_emitted_postfix_start(emitted: &[(TokenKind, Cow<'_, str>)]) -> Option<usize> {
     let mut pos = emitted.len();
     while pos > 0
         && matches!(
@@ -6426,7 +6627,7 @@ fn rewrite_int_array_ctor_to_bool(arg_str: &str, spec: BoolUniformSpec) -> Strin
             out.push_str(", ");
         }
         let elem_str: String = elem.iter().map(|t| t.text(after_ty)).collect();
-        out.push_str(&format!("{}({})", spec.bool_type, elem_str.trim()));
+        let _ = write!(out, "{}({})", spec.bool_type, elem_str.trim());
     }
     out.push(')');
     out
@@ -6437,13 +6638,13 @@ fn rewrite_int_array_ctor_to_bool(arg_str: &str, spec: BoolUniformSpec) -> Strin
 /// - Reads `<expr>.<sentinel>` (or `[idx]`) -> `int(<expr>._u<field>[idx])`
 /// - Writes `<expr>.<sentinel> = <rhs>` -> `<expr>._u<field> = bool(<rhs>)`
 /// - Struct constructors `S(0, ...)` -> `S(bool(0), ...)`
-fn rewrite_restored_bool_struct_uses(
-    source: &str,
-    restored_bool_members: &HashMap<String, RestoredBoolMember>,
-    restored_struct_ctors: &HashMap<String, Vec<Option<RestoredBoolMember>>>,
-) -> String {
+fn rewrite_restored_bool_struct_uses<'a>(
+    source: &'a str,
+    restored_bool_members: &FxHashMap<String, RestoredBoolMember>,
+    restored_struct_ctors: &FxHashMap<String, Vec<Option<RestoredBoolMember>>>,
+) -> Cow<'a, str> {
     if restored_bool_members.is_empty() && restored_struct_ctors.is_empty() {
-        return source.to_string();
+        return Cow::Borrowed(source);
     }
     let tokens = tokenize(source);
     let emitted = rewrite_restored_bool_struct_slice(
@@ -6454,18 +6655,18 @@ fn rewrite_restored_bool_struct_uses(
     );
     let mut out = String::with_capacity(source.len() + 64);
     for (_, text) in emitted {
-        out.push_str(&text);
+        out.push_str(text.as_ref());
     }
-    out
+    Cow::Owned(out)
 }
 
-fn rewrite_restored_bool_struct_slice(
+fn rewrite_restored_bool_struct_slice<'src>(
     tokens: &[Token],
-    source: &str,
-    restored_bool_members: &HashMap<String, RestoredBoolMember>,
-    restored_struct_ctors: &HashMap<String, Vec<Option<RestoredBoolMember>>>,
-) -> Vec<(TokenKind, String)> {
-    let mut emitted: Vec<(TokenKind, String)> = Vec::with_capacity(tokens.len());
+    source: &'src str,
+    restored_bool_members: &FxHashMap<String, RestoredBoolMember>,
+    restored_struct_ctors: &FxHashMap<String, Vec<Option<RestoredBoolMember>>>,
+) -> Vec<(TokenKind, Cow<'src, str>)> {
+    let mut emitted: Vec<(TokenKind, Cow<'src, str>)> = Vec::with_capacity(tokens.len());
     let mut idx = 0usize;
 
     while idx < tokens.len() {
@@ -6481,7 +6682,7 @@ fn rewrite_restored_bool_struct_slice(
                         if let Some(expr_start) = find_emitted_postfix_start(&emitted) {
                             let mut base_expr = String::new();
                             for (_, piece) in emitted.drain(expr_start..) {
-                                base_expr.push_str(&piece);
+                                base_expr.push_str(piece.as_ref());
                             }
                             let trimmed_base = base_expr.trim_end();
                             let mut full_expr = format!("{trimmed_base}.{}", info.target_name);
@@ -6503,7 +6704,7 @@ fn rewrite_restored_bool_struct_slice(
                                             );
                                             full_expr.push('[');
                                             for (_, p) in inner_emitted {
-                                                full_expr.push_str(&p);
+                                                full_expr.push_str(p.as_ref());
                                             }
                                             full_expr.push(']');
                                             next_i = rb + 1;
@@ -6523,21 +6724,21 @@ fn rewrite_restored_bool_struct_slice(
                                     );
                                     let mut rhs_str = String::new();
                                     for (_, p) in rhs_emitted {
-                                        rhs_str.push_str(&p);
+                                        rhs_str.push_str(p.as_ref());
                                     }
                                     let assign_str = format!(
                                         "{full_expr} = {}({})",
                                         info.spec.bool_type,
                                         rhs_str.trim()
                                     );
-                                    emitted.push((TokenKind::Ident, assign_str));
+                                    emitted.push((TokenKind::Ident, Cow::Owned(assign_str)));
                                     idx = rhs_end;
                                     continue;
                                 }
                             }
 
                             let wrapped = format!("{}({full_expr})", info.spec.int_type);
-                            emitted.push((TokenKind::Ident, wrapped));
+                            emitted.push((TokenKind::Ident, Cow::Owned(wrapped)));
                             idx = next_i;
                             continue;
                         }
@@ -6567,7 +6768,7 @@ fn rewrite_restored_bool_struct_slice(
                                     );
                                     let mut arg_str = String::new();
                                     for (_, p) in arg_emitted {
-                                        arg_str.push_str(&p);
+                                        arg_str.push_str(p.as_ref());
                                     }
                                     if let Some(info) = &field_specs[arg_i] {
                                         if info.is_array {
@@ -6575,18 +6776,19 @@ fn rewrite_restored_bool_struct_slice(
                                                 &arg_str, info.spec,
                                             ));
                                         } else {
-                                            ctor_str.push_str(&format!(
+                                            let _ = write!(
+                                                ctor_str,
                                                 "{}({})",
                                                 info.spec.bool_type,
                                                 arg_str.trim()
-                                            ));
+                                            );
                                         }
                                     } else {
                                         ctor_str.push_str(arg_str.trim());
                                     }
                                 }
                                 ctor_str.push(')');
-                                emitted.push((TokenKind::Ident, ctor_str));
+                                emitted.push((TokenKind::Ident, Cow::Owned(ctor_str)));
                                 idx = rp + 1;
                                 continue;
                             }
@@ -6596,7 +6798,7 @@ fn rewrite_restored_bool_struct_slice(
             }
         }
 
-        emitted.push((tok.kind, text.to_string()));
+        emitted.push((tok.kind, Cow::Borrowed(text)));
         idx += 1;
     }
 
@@ -6639,9 +6841,9 @@ fn leading_ident(expr: &str) -> Option<&str> {
 
 /// Strips whole-identifier `<naga_var>.` prefixes used when Naga accesses
 /// members of an anonymous WebGL 2 UBO block (`layout(std140) uniform Block { ... };`).
-fn strip_anonymous_ubo_prefixes(source: &str, prefixes: &HashSet<String>) -> String {
+fn strip_anonymous_ubo_prefixes<'a>(source: &'a str, prefixes: &FxHashSet<String>) -> Cow<'a, str> {
     if prefixes.is_empty() {
-        return source.to_string();
+        return Cow::Borrowed(source);
     }
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -6668,7 +6870,7 @@ fn strip_anonymous_ubo_prefixes(source: &str, prefixes: &HashSet<String>) -> Str
             i += ch_len;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Postprocesses Naga's emitted GLSL to restore Servo's WebGL runtime contract:
@@ -6694,14 +6896,14 @@ fn postprocess_naga_glsl(
         _ => "cs",
     };
 
-    let mut ident_map: HashMap<String, String> = struct_member_info.renames.clone();
-    let mut default_uniform_naga_names: HashSet<String> = HashSet::new();
-    let mut bool_default_uniforms: HashMap<String, (&DefaultUniformBinding, BoolUniformEntry)> =
-        HashMap::new();
-    let mut bool_array_uniforms: HashMap<String, (&'static str, String)> = HashMap::new();
-    let mut ubo_by_naga_var: HashMap<String, &UboBlockBinding> = HashMap::new();
-    let mut anonymous_ubo_naga_vars: HashSet<String> = HashSet::new();
-    let mut strip_location_for_naga_names: HashSet<String> = HashSet::new();
+    let mut ident_map: FxHashMap<String, String> = struct_member_info.renames.clone();
+    let mut default_uniform_naga_names: FxHashSet<String> = FxHashSet::default();
+    let mut bool_default_uniforms: FxHashMap<String, (&DefaultUniformBinding, BoolUniformEntry)> =
+        FxHashMap::default();
+    let mut bool_array_uniforms: FxHashMap<String, (&'static str, String)> = FxHashMap::default();
+    let mut ubo_by_naga_var: FxHashMap<String, &UboBlockBinding> = FxHashMap::default();
+    let mut anonymous_ubo_naga_vars: FxHashSet<String> = FxHashSet::default();
+    let mut strip_location_for_naga_names: FxHashSet<String> = FxHashSet::default();
 
     for uniform in &symbols.default_uniforms {
         let naga_name = format!(
@@ -6756,8 +6958,8 @@ fn postprocess_naga_glsl(
         naga_name
     });
 
-    let mut array_elem0_map: HashMap<String, ArrayIoCollapse> = HashMap::new();
-    let mut array_drop_elems: HashSet<String> = HashSet::new();
+    let mut array_elem0_map: FxHashMap<String, ArrayIoCollapse> = FxHashMap::default();
+    let mut array_drop_elems: FxHashSet<String> = FxHashSet::default();
 
     let in_prefix = match stage {
         naga::ShaderStage::Vertex => "_p2vs_location",
@@ -6840,8 +7042,8 @@ fn postprocess_naga_glsl(
         }
     }
 
-    let mut matrix_col0_map: HashMap<String, &MatrixLocationBinding> = HashMap::new();
-    let mut matrix_drop_cols: HashSet<String> = HashSet::new();
+    let mut matrix_col0_map: FxHashMap<String, &MatrixLocationBinding> = FxHashMap::default();
+    let mut matrix_drop_cols: FxHashSet<String> = FxHashSet::default();
     for mat_in in &symbols.matrix_inputs {
         for col in 0..mat_in.cols {
             let Some(loc) = mat_in.base_location.checked_add(col) else {
@@ -6879,10 +7081,10 @@ fn postprocess_naga_glsl(
 
     let lines: Vec<&str> = raw_glsl.split_inclusive('\n').collect();
     let struct_blocks = parse_naga_struct_blocks(&lines);
-    let struct_by_name: HashMap<&str, &NagaStructBlock> =
+    let struct_by_name: FxHashMap<&str, &NagaStructBlock> =
         struct_blocks.iter().map(|b| (b.name.as_str(), b)).collect();
-    let mut struct_start_to_idx: HashMap<usize, usize> = HashMap::new();
-    let mut inside_struct_line: HashSet<usize> = HashSet::new();
+    let mut struct_start_to_idx: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut inside_struct_line: FxHashSet<usize> = FxHashSet::default();
     for (block_idx, block) in struct_blocks.iter().enumerate() {
         struct_start_to_idx.insert(block.start_line, block_idx);
         for line_i in block.start_line..=block.end_line {
@@ -6892,9 +7094,9 @@ fn postprocess_naga_glsl(
 
     // Rewrite `struct` blocks that contain restored `bool`/`bvecN` fields back to
     // native `bool`/`bvecN` member declarations and record constructor field specs.
-    let mut restored_struct_bodies: HashMap<String, String> = HashMap::new();
-    let mut restored_struct_ctors: HashMap<String, Vec<Option<RestoredBoolMember>>> =
-        HashMap::new();
+    let mut restored_struct_bodies: FxHashMap<String, String> = FxHashMap::default();
+    let mut restored_struct_ctors: FxHashMap<String, Vec<Option<RestoredBoolMember>>> =
+        FxHashMap::default();
     if !struct_member_info.restored_bool_members.is_empty() {
         for block in &struct_blocks {
             let mut field_specs: Vec<Option<RestoredBoolMember>> = Vec::new();
@@ -6905,10 +7107,11 @@ fn postprocess_naga_glsl(
                     parse_naga_struct_member_line(mline)
                 {
                     if let Some(restored) = struct_member_info.restored_bool_members.get(ident) {
-                        rebuilt_body.push_str(&format!(
+                        let _ = write!(
+                            rebuilt_body,
                             "{indent}{} {}{arr_suffix};{newline}",
                             restored.spec.bool_type, restored.target_name
-                        ));
+                        );
                         field_specs.push(Some(restored.clone()));
                         any_restored = true;
                         continue;
@@ -6924,22 +7127,22 @@ fn postprocess_naga_glsl(
         }
     }
 
-    let mut force_drop_structs: HashSet<String> = HashSet::new();
-    let mut candidate_drop_structs: HashSet<String> = HashSet::new();
+    let mut force_drop_structs: FxHashSet<String> = FxHashSet::default();
+    let mut candidate_drop_structs: FxHashSet<String> = FxHashSet::default();
     if symbols.depth_range_binding.is_some() {
         force_drop_structs.insert(DEPTH_RANGE_STRUCT_NAME.to_string());
     }
 
-    let mut uniform_root_naga_names: HashSet<String> = default_uniform_naga_names.clone();
+    let mut uniform_root_naga_names: FxHashSet<String> = default_uniform_naga_names.clone();
     uniform_root_naga_names.extend(ubo_by_naga_var.keys().cloned());
     if let Some(ref dr) = depth_range_naga_name {
         uniform_root_naga_names.insert(dr.clone());
     }
 
     let first_instance_decl = format!("uniform uint {NAGA_FIRST_INSTANCE_UNIFORM};");
-    let mut rewritten_non_struct: Vec<Option<String>> = vec![None; lines.len()];
+    let mut rewritten_non_struct: Vec<Option<Cow<'_, str>>> = vec![None; lines.len()];
     let mut func_brace_depth = 0usize;
-    let mut inlined_loads: HashMap<String, String> = HashMap::new();
+    let mut inlined_loads: FxHashMap<String, String> = FxHashMap::default();
 
     for (line_idx, &line) in lines.iter().enumerate() {
         if inside_struct_line.contains(&line_idx) {
@@ -6955,17 +7158,20 @@ fn postprocess_naga_glsl(
         // `gl_DepthRange.<field>` is accessed directly, and struct uniform member
         // accesses stay direct (`_uu_extra_light._upos0`, `_usun._upos0`).
         if func_brace_depth > 0 {
-            if let Some((ty_name, var_name, rhs)) = parse_baked_struct_load_line(trimmed) {
-                if struct_by_name.contains_key(ty_name) {
-                    let resolved_rhs = replace_identifiers(rhs, &inlined_loads);
-                    if leading_ident(&resolved_rhs)
-                        .is_some_and(|root| uniform_root_naga_names.contains(root))
-                    {
-                        let is_immutable_path = !resolved_rhs.contains('[');
-                        let is_ubo_block_ty = candidate_drop_structs.contains(ty_name);
-                        if is_immutable_path || is_ubo_block_ty {
-                            inlined_loads.insert(var_name.to_string(), resolved_rhs);
-                            continue;
+            if !inlined_loads.is_empty() || !struct_by_name.is_empty() {
+                if let Some((ty_name, var_name, rhs)) = parse_baked_struct_load_line(trimmed) {
+                    if struct_by_name.contains_key(ty_name) {
+                        let resolved_rhs = replace_identifiers(rhs, &inlined_loads);
+                        if leading_ident(resolved_rhs.as_ref())
+                            .is_some_and(|root| uniform_root_naga_names.contains(root))
+                        {
+                            let is_immutable_path = !resolved_rhs.contains('[');
+                            let is_ubo_block_ty = candidate_drop_structs.contains(ty_name);
+                            if is_immutable_path || is_ubo_block_ty {
+                                inlined_loads
+                                    .insert(var_name.to_string(), resolved_rhs.into_owned());
+                                continue;
+                            }
                         }
                     }
                 }
@@ -7005,9 +7211,8 @@ fn postprocess_naga_glsl(
                     continue;
                 }
 
-                if let Some((_, ubo)) = ubo_by_naga_var
-                    .iter()
-                    .find(|(sym, _)| contains_identifier(inner, sym))
+                if let Some(ubo) =
+                    find_matching_ident(inner, |ident| ubo_by_naga_var.get(ident).copied())
                 {
                     let struct_type_name = inner.split_whitespace().next().unwrap_or("");
                     if let Some(block_def) = struct_by_name.get(struct_type_name) {
@@ -7028,31 +7233,34 @@ fn postprocess_naga_glsl(
                                 ubo.layout_prefix, ubo.block_name, ubo_body,
                             )
                         };
-                        rewritten_non_struct[line_idx] = Some(unwrapped);
+                        rewritten_non_struct[line_idx] = Some(Cow::Owned(unwrapped));
                         continue;
                     }
                 }
 
-                if let Some((naga_sym, (uniform, bool_entry))) = bool_default_uniforms
-                    .iter()
-                    .find(|(sym, _)| contains_identifier(inner, sym))
-                {
+                if let Some((naga_sym, uniform, bool_entry)) = find_matching_ident(inner, |ident| {
+                    bool_default_uniforms
+                        .get_key_value(ident)
+                        .map(|(k, &(u, b))| (k.as_str(), u, b))
+                }) {
                     let after_sym = inner
-                        .find(naga_sym.as_str())
+                        .find(naga_sym)
                         .map(|pos| &inner[pos + naga_sym.len()..])
                         .unwrap_or(";");
-                    rewritten_non_struct[line_idx] = Some(format!(
+                    rewritten_non_struct[line_idx] = Some(Cow::Owned(format!(
                         "uniform {} {SERVO_GLSL_NAME_PREFIX}{}{after_sym}{newline}",
                         bool_entry.spec.bool_type, uniform.orig_name
-                    ));
+                    )));
                     continue;
                 }
 
-                let inner_has_default_uniform = default_uniform_naga_names
-                    .iter()
-                    .any(|sym| contains_identifier(inner, sym));
+                let inner_has_default_uniform = find_matching_ident(inner, |ident| {
+                    default_uniform_naga_names.contains(ident).then_some(())
+                })
+                .is_some();
                 if inner_has_default_uniform {
-                    rewritten_non_struct[line_idx] = Some(format!("uniform {inner}{newline}"));
+                    rewritten_non_struct[line_idx] =
+                        Some(Cow::Owned(format!("uniform {inner}{newline}")));
                     continue;
                 }
             }
@@ -7061,8 +7269,9 @@ fn postprocess_naga_glsl(
         // Collapse lowered matrix vertex attributes / varyings back into `in/out matN _u<name>;`.
         match rewrite_matrix_io_decl_line(trimmed, &matrix_col0_map, &matrix_drop_cols) {
             MatrixDeclAction::Drop => continue,
-            MatrixDeclAction::Replace(rebuilt) => {
-                rewritten_non_struct[line_idx] = Some(format!("{rebuilt}{newline}"));
+            MatrixDeclAction::Replace(mut rebuilt) => {
+                rebuilt.push_str(newline);
+                rewritten_non_struct[line_idx] = Some(Cow::Owned(rebuilt));
                 continue;
             },
             MatrixDeclAction::Keep => {},
@@ -7072,8 +7281,9 @@ fn postprocess_naga_glsl(
         // (`out vec4 _ucolors[2];`, `out vec4 _uv_arr[2];`, `in vec4 _uv_arr[2];`).
         match rewrite_array_io_decl_line(trimmed, &array_elem0_map, &array_drop_elems) {
             MatrixDeclAction::Drop => continue,
-            MatrixDeclAction::Replace(rebuilt) => {
-                rewritten_non_struct[line_idx] = Some(format!("{rebuilt}{newline}"));
+            MatrixDeclAction::Replace(mut rebuilt) => {
+                rebuilt.push_str(newline);
+                rewritten_non_struct[line_idx] = Some(Cow::Owned(rebuilt));
                 continue;
             },
             MatrixDeclAction::Keep => {},
@@ -7083,11 +7293,13 @@ fn postprocess_naga_glsl(
         if let Some(rest) = trimmed.strip_prefix("layout(location = ") {
             if let Some(close_idx) = rest.find(") ") {
                 let after_layout = &rest[close_idx + 2..];
-                let should_strip = strip_location_for_naga_names
-                    .iter()
-                    .any(|sym| contains_identifier(after_layout, sym));
+                let should_strip = find_matching_ident(after_layout, |ident| {
+                    strip_location_for_naga_names.contains(ident).then_some(())
+                })
+                .is_some();
                 if should_strip {
-                    rewritten_non_struct[line_idx] = Some(format!("{after_layout}{newline}"));
+                    rewritten_non_struct[line_idx] =
+                        Some(Cow::Owned(format!("{after_layout}{newline}")));
                     continue;
                 }
             }
@@ -7100,24 +7312,30 @@ fn postprocess_naga_glsl(
                 func_brace_depth = func_brace_depth.saturating_sub(1);
             }
         }
-        rewritten_non_struct[line_idx] = Some(line.to_string());
+        rewritten_non_struct[line_idx] = Some(Cow::Borrowed(line));
     }
 
-    let mut non_struct_text = String::with_capacity(raw_glsl.len());
-    for entry in rewritten_non_struct.iter().flatten() {
-        non_struct_text.push_str(entry);
-    }
-
-    let mut dropped_structs: HashSet<String> = force_drop_structs;
-    for candidate in candidate_drop_structs {
-        let used_in_body = contains_identifier(&non_struct_text, &candidate);
-        let used_in_other_struct = struct_blocks.iter().any(|b| {
-            b.name != candidate
-                && !dropped_structs.contains(&b.name)
-                && contains_identifier(&b.body_lines, &candidate)
-        });
-        if !used_in_body && !used_in_other_struct {
-            dropped_structs.insert(candidate);
+    let mut dropped_structs: FxHashSet<String> = force_drop_structs;
+    if !candidate_drop_structs.is_empty() {
+        let mut remaining_candidates = candidate_drop_structs;
+        for entry in rewritten_non_struct.iter().flatten() {
+            if remaining_candidates.is_empty() {
+                break;
+            }
+            let _ = find_matching_ident(entry.as_ref(), |ident| {
+                remaining_candidates.remove(ident);
+                Option::<()>::None
+            });
+        }
+        for candidate in remaining_candidates {
+            let used_in_other_struct = struct_blocks.iter().any(|b| {
+                b.name != candidate
+                    && !dropped_structs.contains(&b.name)
+                    && contains_identifier(&b.body_lines, &candidate)
+            });
+            if !used_in_other_struct {
+                dropped_structs.insert(candidate);
+            }
         }
     }
 
@@ -7141,23 +7359,27 @@ fn postprocess_naga_glsl(
             continue;
         }
         if let Some(ref text) = rewritten_non_struct[line_idx] {
-            assembled.push_str(text);
+            assembled.push_str(text.as_ref());
         }
         line_idx += 1;
     }
 
     let stripped = strip_anonymous_ubo_prefixes(&assembled, &anonymous_ubo_naga_vars);
     let after_struct_bools = rewrite_restored_bool_struct_uses(
-        &stripped,
+        stripped.as_ref(),
         &struct_member_info.restored_bool_members,
         &restored_struct_ctors,
     );
     let after_bool_arrays =
-        wrap_indexed_bool_uniform_arrays(&after_struct_bools, &bool_array_uniforms);
-    replace_identifiers(&after_bool_arrays, &ident_map)
+        wrap_indexed_bool_uniform_arrays(after_struct_bools.as_ref(), &bool_array_uniforms);
+    replace_identifiers(after_bool_arrays.as_ref(), &ident_map).into_owned()
 }
 
-fn contains_identifier(haystack: &str, needle: &str) -> bool {
+#[inline]
+fn find_matching_ident<'a, R>(
+    haystack: &'a str,
+    mut f: impl FnMut(&'a str) -> Option<R>,
+) -> Option<R> {
     let bytes = haystack.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -7169,15 +7391,20 @@ fn contains_identifier(haystack: &str, needle: &str) -> bool {
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if &haystack[start..i] == needle {
-                return true;
+            if let Some(res) = f(&haystack[start..i]) {
+                return Some(res);
             }
         } else {
             let ch_len = haystack[i..].chars().next().map_or(1, char::len_utf8);
             i += ch_len;
         }
     }
-    false
+    None
+}
+
+#[inline(always)]
+fn contains_identifier(haystack: &str, needle: &str) -> bool {
+    find_matching_ident(haystack, |ident| (ident == needle).then_some(())).is_some()
 }
 
 #[cfg(test)]
