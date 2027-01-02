@@ -6,12 +6,22 @@
 //!
 //! The whole input is decoded into memory first; only a fully successful
 //! decode is reported through the callbacks. Anything Symphonia cannot
-//! handle (unknown container, unsupported codec such as Opus, no audio
-//! track) is handed to the GStreamer decoder with the original bytes and
-//! callbacks untouched, so flipping this piece loses no format support.
+//! handle (unknown container, unsupported codec such as Opus until an Opus
+//! decoder crate is plugged into [`build_codec_registry`] /
+//! [`try_make_external_opus_decoder`], no audio track) is handed to the
+//! GStreamer decoder with the original bytes and callbacks untouched, so
+//! flipping this piece loses no format support.
 //! Sample-rate conversion to the context rate (which GStreamer did with
 //! `audioresample`) uses the same Speex resampler the WebAudio graph
 //! already ships.
+//!
+//! Container support verified in `symphonia 0.6.1` (`all-formats`,
+//! `all-codecs`, `opt-simd`): ISOMP4, Matroska/WebM (`symphonia-format-mkv`),
+//! Ogg, WAV/AIFF, CAF, FLAC, ADTS, and MP1/2/3. Matroska/WebM audio tracks
+//! carrying Vorbis, FLAC, AAC, MP3, ALAC, or PCM decode purely in Rust;
+//! `A_OPUS` tracks are probed and parsed via [`OpusHead`] (RFC 7845) and
+//! routed through [`route_audio_codec`] so plugging in `symphonia-opus` or
+//! `mousiki` flips Opus off GStreamer in ~5 lines.
 //!
 //! AAC in an MP4/M4A container additionally gets its encoder priming
 //! (and trailing padding) cut before resampling: Symphonia 0.6's ISOMP4
@@ -22,7 +32,9 @@
 //! file itself (iTunSMPB tag, `Track` delay/padding, or the MP4 edit
 //! list); a file that declares none decodes exactly as before.
 
+use std::fmt;
 use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::sync::LazyLock;
 
 use servo_media_audio::decoder::{
     AudioDecoder, AudioDecoderCallbacks, AudioDecoderError, AudioDecoderOptions,
@@ -30,11 +42,16 @@ use servo_media_audio::decoder::{
 use symphonia::core::audio::conv::IntoSample;
 use symphonia::core::audio::sample::Sample;
 use symphonia::core::audio::{Audio, AudioBuffer, GenericAudioBufferRef};
-use symphonia::core::codecs::audio::AudioDecoderOptions as SymphoniaDecoderOptions;
-use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_AAC, CODEC_ID_OPUS};
+use symphonia::core::codecs::audio::{
+    AudioCodecParameters, AudioDecoder as SymphoniaCodecDecoder,
+    AudioDecoderOptions as SymphoniaDecoderOptions,
+};
+use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
+use symphonia::core::formats::well_known::{FORMAT_ID_ISOMP4, FORMAT_ID_MKV};
+use symphonia::core::formats::{FormatId, FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::{MetadataOptions, MetadataRevision, RawValue};
 
@@ -43,6 +60,495 @@ use crate::audio_decoder::GStreamerAudioDecoder;
 /// Speex resampler quality (0-10); 5 matches GStreamer's `audioresample`
 /// default closely enough for `decodeAudioData`.
 const RESAMPLER_QUALITY: usize = 5;
+
+/// Nominal output sample rate of all Opus bitstreams (RFC 7845 §5.1).
+pub const OPUS_SAMPLE_RATE: u32 = 48_000;
+
+/// RFC 7845 `OpusHead` identification header signature.
+const OPUS_HEAD_MAGIC: &[u8; 8] = b"OpusHead";
+
+/// Minimum byte length of an RFC 7845 `OpusHead` header (channel mapping
+/// family 0).
+const OPUS_HEAD_MIN_LEN: usize = 19;
+
+/// Minimum byte length of an ISO BMFF `dOps` box payload (without `OpusHead`
+/// magic).
+const OPUS_DOPS_MIN_LEN: usize = 11;
+
+/// Container format sniffed from the leading bytes of an input buffer to guide
+/// Symphonia's probe (including explicit Matroska/WebM detection).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioContainerKind {
+    Mp4,
+    Webm,
+    Matroska,
+    Ogg,
+    Wav,
+    Flac,
+    Aiff,
+    Caf,
+    Unknown,
+}
+
+/// Sniff the container format of `data` from magic bytes (zero allocations,
+/// panic-free).
+pub fn sniff_audio_container(data: &[u8]) -> AudioContainerKind {
+    if data.len() >= 4 && data[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return match ebml_doc_type(data) {
+            Some(b"webm") | None => AudioContainerKind::Webm,
+            Some(b"matroska") => AudioContainerKind::Matroska,
+            Some(_) => AudioContainerKind::Unknown,
+        };
+    }
+    if data.len() >= 4 && &data[..4] == b"OggS" {
+        return AudioContainerKind::Ogg;
+    }
+    if data.len() >= 4 && &data[..4] == b"fLaC" {
+        return AudioContainerKind::Flac;
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WAVE" {
+        return AudioContainerKind::Wav;
+    }
+    if data.len() >= 12 && &data[..4] == b"FORM" && matches!(&data[8..12], b"AIFF" | b"AIFC") {
+        return AudioContainerKind::Aiff;
+    }
+    if data.len() >= 4 && &data[..4] == b"caff" {
+        return AudioContainerKind::Caf;
+    }
+    if data.len() >= 8 && &data[4..8] == b"ftyp" {
+        return AudioContainerKind::Mp4;
+    }
+    AudioContainerKind::Unknown
+}
+
+/// Extract the EBML `DocType` element (`0x42 0x82`) from the leading header
+/// prefix of an EBML container, if present.
+fn ebml_doc_type(data: &[u8]) -> Option<&[u8]> {
+    let header_end = if data.len() >= 5 && (data[4] & 0x80) != 0 {
+        let header_len = usize::from(data[4] & 0x7F);
+        5usize.saturating_add(header_len)
+    } else {
+        128
+    };
+    let prefix = &data[..data.len().min(header_end).min(128)];
+    let mut i = 4;
+    while i + 3 <= prefix.len() {
+        if prefix[i] == 0x42 && prefix[i + 1] == 0x82 {
+            let size_byte = prefix[i + 2];
+            if (size_byte & 0x80) != 0 {
+                let len = usize::from(size_byte & 0x7F);
+                let start = i + 3;
+                let end = start.checked_add(len)?;
+                if end <= prefix.len() {
+                    let mut slice = &prefix[start..end];
+                    while slice.last() == Some(&0) {
+                        slice = &slice[..slice.len() - 1];
+                    }
+                    return Some(slice);
+                }
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Build a Symphonia probe [`Hint`] populated from [`sniff_audio_container`].
+fn build_probe_hint(data: &[u8]) -> Hint {
+    let mut hint = Hint::new();
+    match sniff_audio_container(data) {
+        AudioContainerKind::Webm => {
+            hint.with_extension("webm").mime_type("audio/webm");
+        },
+        AudioContainerKind::Matroska => {
+            hint.with_extension("mkv").mime_type("audio/x-matroska");
+        },
+        AudioContainerKind::Ogg => {
+            hint.with_extension("ogg").mime_type("audio/ogg");
+        },
+        AudioContainerKind::Mp4 => {
+            hint.with_extension("mp4").mime_type("audio/mp4");
+        },
+        AudioContainerKind::Wav => {
+            hint.with_extension("wav").mime_type("audio/wav");
+        },
+        AudioContainerKind::Flac => {
+            hint.with_extension("flac").mime_type("audio/flac");
+        },
+        AudioContainerKind::Aiff => {
+            hint.with_extension("aiff").mime_type("audio/aiff");
+        },
+        AudioContainerKind::Caf => {
+            hint.with_extension("caf").mime_type("audio/x-caf");
+        },
+        AudioContainerKind::Unknown => {},
+    }
+    hint
+}
+
+/// Errors encountered while parsing an RFC 7845 `OpusHead` or ISO BMFF `dOps`
+/// configuration header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpusHeadError {
+    TooShort,
+    InvalidMagic,
+    UnsupportedVersion(u8),
+    InvalidChannelCount,
+    UnsupportedMappingFamily(u8),
+    InvalidMappingTable,
+}
+
+impl fmt::Display for OpusHeadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpusHeadError::TooShort => write!(f, "OpusHead header truncated"),
+            OpusHeadError::InvalidMagic => write!(f, "missing OpusHead magic signature"),
+            OpusHeadError::UnsupportedVersion(v) => {
+                write!(f, "unsupported OpusHead version {v}")
+            },
+            OpusHeadError::InvalidChannelCount => write!(f, "invalid OpusHead channel count"),
+            OpusHeadError::UnsupportedMappingFamily(fam) => {
+                write!(f, "unsupported Opus channel mapping family {fam}")
+            },
+            OpusHeadError::InvalidMappingTable => write!(f, "invalid Opus channel mapping table"),
+        }
+    }
+}
+
+impl std::error::Error for OpusHeadError {}
+
+/// Multi-stream channel mapping table present when `mapping_family != 0`
+/// (RFC 7845 §5.1.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpusChannelMapping {
+    pub stream_count: u8,
+    pub coupled_count: u8,
+    pub mapping: Vec<u8>,
+}
+
+/// Parsed RFC 7845 §5.1 `OpusHead` identification header (also constructible
+/// from an ISO BMFF `dOps` box payload via [`OpusHead::parse_dops`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpusHead {
+    pub version: u8,
+    pub channel_count: u8,
+    /// Leading samples at 48 kHz to discard from the start of decoded output.
+    pub pre_skip: u16,
+    /// Informational original input sample rate in Hz (Opus always decodes at
+    /// [`OPUS_SAMPLE_RATE`]).
+    pub input_sample_rate: u32,
+    /// Signed Q7.8 dB output gain (`gain_db = output_gain / 256.0`).
+    pub output_gain: i16,
+    pub mapping_family: u8,
+    pub channel_mapping: Option<OpusChannelMapping>,
+}
+
+impl OpusHead {
+    /// Parse an RFC 7845 §5.1 little-endian `OpusHead` identification packet
+    /// (as carried by Ogg Opus and WebM/Matroska `CodecPrivate`).
+    pub fn parse(data: &[u8]) -> Result<Self, OpusHeadError> {
+        if data.len() < OPUS_HEAD_MIN_LEN {
+            return Err(OpusHeadError::TooShort);
+        }
+        if &data[..8] != OPUS_HEAD_MAGIC {
+            return Err(OpusHeadError::InvalidMagic);
+        }
+        let version = data[8];
+        // RFC 7845 §5.1: version 1 for current spec; decoders accept minor
+        // versions with upper 4 bits == 0 (`1..=15`) and reject 0 or >= 16.
+        if version == 0 || (version & 0xF0) != 0 {
+            return Err(OpusHeadError::UnsupportedVersion(version));
+        }
+        let channel_count = data[9];
+        let pre_skip = u16::from_le_bytes([data[10], data[11]]);
+        let input_sample_rate = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+        let output_gain = i16::from_le_bytes([data[16], data[17]]);
+        let mapping_family = data[18];
+
+        Self::finish_parse(
+            version,
+            channel_count,
+            pre_skip,
+            input_sample_rate,
+            output_gain,
+            mapping_family,
+            &data[OPUS_HEAD_MIN_LEN..],
+        )
+    }
+
+    /// Parse an ISO BMFF `dOps` (`OpusSpecificBox`) payload where `version == 0`
+    /// and multi-byte fields are big-endian.
+    pub fn parse_dops(data: &[u8]) -> Result<Self, OpusHeadError> {
+        if data.len() < OPUS_DOPS_MIN_LEN {
+            return Err(OpusHeadError::TooShort);
+        }
+        let version = data[0];
+        if version != 0 {
+            return Err(OpusHeadError::UnsupportedVersion(version));
+        }
+        let channel_count = data[1];
+        let pre_skip = u16::from_be_bytes([data[2], data[3]]);
+        let input_sample_rate = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+        let output_gain = i16::from_be_bytes([data[8], data[9]]);
+        let mapping_family = data[10];
+
+        Self::finish_parse(
+            version,
+            channel_count,
+            pre_skip,
+            input_sample_rate,
+            output_gain,
+            mapping_family,
+            &data[OPUS_DOPS_MIN_LEN..],
+        )
+    }
+
+    /// Parse Opus codec extra data from any container demuxer:
+    /// - Ogg / WebM / Matroska (`OpusHead` with RFC 7845 version `1..=15`)
+    /// - Symphonia 0.6.1 `isomp4` (which prepends `b"OpusHead"` onto the raw
+    ///   big-endian `dOps` payload starting with version `0`)
+    /// - Raw ISO BMFF `dOps` box payload (starting with version `0`)
+    pub fn parse_extra_data(data: &[u8]) -> Result<Self, OpusHeadError> {
+        if data.len() >= OPUS_HEAD_MIN_LEN && &data[..8] == OPUS_HEAD_MAGIC {
+            if data[8] == 0 {
+                return Self::parse_dops(&data[8..]);
+            }
+            return Self::parse(data);
+        }
+        Self::parse_dops(data)
+    }
+
+    fn finish_parse(
+        version: u8,
+        channel_count: u8,
+        pre_skip: u16,
+        input_sample_rate: u32,
+        output_gain: i16,
+        mapping_family: u8,
+        tail: &[u8],
+    ) -> Result<Self, OpusHeadError> {
+        if channel_count == 0 {
+            return Err(OpusHeadError::InvalidChannelCount);
+        }
+
+        let channel_mapping = match mapping_family {
+            // Family 0 (RTP): mono or stereo, no mapping table.
+            0 => {
+                if channel_count > 2 {
+                    return Err(OpusHeadError::InvalidChannelCount);
+                }
+                None
+            },
+            // Family 1 (Vorbis 1..=8 channels), 2/3 (Ambisonics), 255 (discrete).
+            1 | 2 | 3 | 255 => {
+                if mapping_family == 1 && channel_count > 8 {
+                    return Err(OpusHeadError::InvalidChannelCount);
+                }
+                let expected_len = 2usize
+                    .checked_add(usize::from(channel_count))
+                    .ok_or(OpusHeadError::InvalidMappingTable)?;
+                if tail.len() < expected_len {
+                    return Err(OpusHeadError::TooShort);
+                }
+                let stream_count = tail[0];
+                let coupled_count = tail[1];
+                if stream_count == 0
+                    || coupled_count > stream_count
+                    || stream_count.checked_add(coupled_count).is_none()
+                {
+                    return Err(OpusHeadError::InvalidMappingTable);
+                }
+                let max_index = stream_count + coupled_count;
+                let mapping = tail[2..expected_len].to_vec();
+                if mapping.iter().any(|&idx| idx != 255 && idx >= max_index) {
+                    return Err(OpusHeadError::InvalidMappingTable);
+                }
+                Some(OpusChannelMapping {
+                    stream_count,
+                    coupled_count,
+                    mapping,
+                })
+            },
+            other => return Err(OpusHeadError::UnsupportedMappingFamily(other)),
+        };
+
+        Ok(Self {
+            version,
+            channel_count,
+            pre_skip,
+            input_sample_rate,
+            output_gain,
+            mapping_family,
+            channel_mapping,
+        })
+    }
+
+    /// Number of leading 48 kHz samples to drop before presentation.
+    #[inline]
+    pub fn pre_skip_samples(&self) -> usize {
+        usize::from(self.pre_skip)
+    }
+
+    /// Output gain in dB (RFC 7845 §5.1 Q7.8 fixed-point).
+    #[inline]
+    pub fn output_gain_db(&self) -> f64 {
+        f64::from(self.output_gain) / 256.0
+    }
+
+    /// Linear amplitude scale factor corresponding to [`Self::output_gain_db`].
+    #[inline]
+    pub fn output_gain_linear(&self) -> f32 {
+        if self.output_gain == 0 {
+            return 1.0;
+        }
+        10.0_f64.powf(self.output_gain_db() / 20.0) as f32
+    }
+
+    /// Trim `pre_skip` leading 48 kHz samples from every channel plane,
+    /// clamping safely so short buffers never panic.
+    pub fn trim_pre_skip(&self, channels: &mut [Vec<f32>]) {
+        let skip = self.pre_skip_samples();
+        if skip == 0 {
+            return;
+        }
+        for channel in channels.iter_mut() {
+            let cut = skip.min(channel.len());
+            channel.drain(..cut);
+        }
+    }
+
+    /// Apply RFC 7845 `output_gain` scaling to decoded planar f32 samples.
+    pub fn apply_output_gain(&self, channels: &mut [Vec<f32>]) {
+        if self.output_gain == 0 {
+            return;
+        }
+        let gain = self.output_gain_linear();
+        for channel in channels.iter_mut() {
+            for sample in channel.iter_mut() {
+                *sample *= gain;
+            }
+        }
+    }
+}
+
+/// Pure-Rust codec routing decision for a probed Symphonia audio track.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AudioCodecRoute {
+    /// Decoded by the built-in or registered [`CodecRegistry`] decoder
+    /// (AAC, Vorbis, FLAC, MP1/2/3, PCM, ALAC, ADPCM, or a registered
+    /// `symphonia-opus` decoder).
+    SymphoniaRegistry,
+    /// Opus bitstream with a parsed RFC 7845 [`OpusHead`] ready for an
+    /// external pure-Rust Opus decoder hook (`mousiki` / `symphonia-opus`);
+    /// falls back to GStreamer until an Opus decoder crate is wired in.
+    OpusHook(OpusHead),
+    /// No pure-Rust codec registered; fall back to [`GStreamerAudioDecoder`].
+    FallbackGStreamer,
+}
+
+/// Snapshot of a probed container + default audio track returned by
+/// [`probe_audio_stream`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbedAudioTrack {
+    pub container_kind: AudioContainerKind,
+    pub format_id: FormatId,
+    pub track_id: u32,
+    pub route: AudioCodecRoute,
+}
+
+static CODEC_REGISTRY: LazyLock<CodecRegistry> = LazyLock::new(build_codec_registry);
+
+/// Build the pure-Rust Symphonia [`CodecRegistry`].
+///
+/// To flip Opus decoding off GStreamer with a Symphonia-compatible crate such
+/// as `symphonia-opus`, register it right after `register_enabled_codecs`:
+/// ```ignore
+/// registry.register_audio_decoder::<symphonia_opus::OpusDecoder>();
+/// ```
+fn build_codec_registry() -> CodecRegistry {
+    let mut registry = CodecRegistry::new();
+    symphonia::default::register_enabled_codecs(&mut registry);
+    // Drop-in hook (1 line): register `symphonia-opus` here when added to Cargo.toml.
+    registry
+}
+
+/// Access the shared pure-Rust codec registry.
+pub fn codec_registry() -> &'static CodecRegistry {
+    &CODEC_REGISTRY
+}
+
+/// Decide how `codec_params` should be routed between the Symphonia registry,
+/// the pure-Rust Opus hook, and the GStreamer fallback.
+pub fn route_audio_codec(codec_params: &AudioCodecParameters) -> AudioCodecRoute {
+    if codec_registry()
+        .get_audio_decoder(codec_params.codec)
+        .is_some()
+    {
+        return AudioCodecRoute::SymphoniaRegistry;
+    }
+    if codec_params.codec == CODEC_ID_OPUS {
+        if let Some(extra) = codec_params.extra_data.as_deref() {
+            if let Ok(head) = OpusHead::parse_extra_data(extra) {
+                return AudioCodecRoute::OpusHook(head);
+            }
+        }
+    }
+    AudioCodecRoute::FallbackGStreamer
+}
+
+/// External pure-Rust Opus decoder hook for crates that do not implement
+/// Symphonia's `RegisterableAudioDecoder` directly (e.g. `mousiki`).
+///
+/// Wiring `mousiki` flips Opus off GStreamer in ~5 lines: construct a
+/// `SymphoniaCodecDecoder` wrapper around `mousiki::Decoder::new(48000, ...)`
+/// using `head.channel_count` / `head.channel_mapping`, return `Some(Box::new(...))`,
+/// and `decode_with_symphonia` automatically trims `head.pre_skip` (for
+/// WebM/MKV & ISOMP4 where Symphonia 0.6.1 leaves `Track::delay == None`),
+/// applies `head.output_gain`, and resamples from 48 kHz to `target_rate`.
+fn try_make_external_opus_decoder(
+    head: &OpusHead,
+    codec_params: &AudioCodecParameters,
+) -> Option<Box<dyn SymphoniaCodecDecoder>> {
+    let _ = (head, codec_params);
+    None
+}
+
+/// Probe `data` through Symphonia's registered container readers (including
+/// `MkvReader` for Matroska/WebM) and return the container format, default
+/// audio track ID, and pure-Rust codec routing decision.
+pub fn probe_audio_stream(data: &[u8]) -> Result<ProbedAudioTrack, AudioDecoderError> {
+    let container_kind = sniff_audio_container(data);
+    let hint = build_probe_hint(data);
+    let mss = MediaSourceStream::new(
+        Box::new(CursorSource(Cursor::new(data.to_vec()))),
+        Default::default(),
+    );
+    let format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|_| AudioDecoderError::InvalidMediaFormat)?;
+    let format_id = format.format_info().format;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or(AudioDecoderError::InvalidMediaFormat)?;
+    let codec_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|params| params.audio())
+        .ok_or(AudioDecoderError::InvalidMediaFormat)?;
+    let route = route_audio_codec(codec_params);
+    Ok(ProbedAudioTrack {
+        container_kind,
+        format_id,
+        track_id: track.id,
+        route,
+    })
+}
 
 #[derive(Default)]
 pub struct SymphoniaAudioDecoder {}
@@ -295,8 +801,8 @@ fn mp4_trak_priming(data: &[u8], trak: (usize, usize), source_rate: u32) -> Opti
         }
         let samples = (media_time as u64)
             .checked_mul(source_rate as u64)?
-            .checked_add(timescale / 2)? /
-            timescale;
+            .checked_add(timescale / 2)?
+            / timescale;
         return u32::try_from(samples).ok();
     }
     None
@@ -402,11 +908,11 @@ fn apply_gapless_trim(channels: &mut [Vec<f32>], trim: GaplessTrim, source_rate:
         let declared = trim.total_samples + priming as u64 + padding as u64;
         declared > len as u64 || len as u64 - declared >= 2048
     };
-    if max_sane == 0 ||
-        priming > max_sane ||
-        padding > max_sane ||
-        stale_total ||
-        channels
+    if max_sane == 0
+        || priming > max_sane
+        || padding > max_sane
+        || stale_total
+        || channels
             .iter()
             .any(|channel| priming + padding >= channel.len())
     {
@@ -431,18 +937,20 @@ fn decode_with_symphonia(
     data: &[u8],
     target_rate: u32,
 ) -> Result<Vec<Vec<f32>>, AudioDecoderError> {
+    let hint = build_probe_hint(data);
     let mss = MediaSourceStream::new(
         Box::new(CursorSource(Cursor::new(data.to_vec()))),
         Default::default(),
     );
     let mut format = symphonia::default::get_probe()
         .probe(
-            &Hint::new(),
+            &hint,
             mss,
             FormatOptions::default(),
             MetadataOptions::default(),
         )
         .map_err(|_| AudioDecoderError::InvalidMediaFormat)?;
+    let format_id = format.format_info().format;
 
     let track = format
         .default_track(TrackType::Audio)
@@ -452,9 +960,30 @@ fn decode_with_symphonia(
         .as_ref()
         .and_then(|params| params.audio())
         .ok_or(AudioDecoderError::InvalidMediaFormat)?;
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(codec_params, &SymphoniaDecoderOptions::default())
-        .map_err(|_| AudioDecoderError::InvalidMediaFormat)?;
+
+    let opus_head = if codec_params.codec == CODEC_ID_OPUS {
+        codec_params
+            .extra_data
+            .as_deref()
+            .and_then(|extra| OpusHead::parse_extra_data(extra).ok())
+    } else {
+        None
+    };
+
+    let mut used_external_opus_hook = false;
+    let mut decoder = match route_audio_codec(codec_params) {
+        AudioCodecRoute::SymphoniaRegistry => codec_registry()
+            .make_audio_decoder(codec_params, &SymphoniaDecoderOptions::default())
+            .map_err(|_| AudioDecoderError::InvalidMediaFormat)?,
+        AudioCodecRoute::OpusHook(ref head) => {
+            used_external_opus_hook = true;
+            try_make_external_opus_decoder(head, codec_params)
+                .ok_or(AudioDecoderError::InvalidMediaFormat)?
+        },
+        AudioCodecRoute::FallbackGStreamer => {
+            return Err(AudioDecoderError::InvalidMediaFormat);
+        },
+    };
     let track_id = track.id;
     // Copied out before the packet loop: the gapless trim below needs
     // them after `track`'s borrow of `format` has ended. The trim is
@@ -462,6 +991,7 @@ fn decode_with_symphonia(
     // already trimmed inside their Symphonia decoders via packet
     // trim, so cutting again would remove real samples twice.
     let is_aac = codec_params.codec == CODEC_ID_AAC;
+    let is_opus = codec_params.codec == CODEC_ID_OPUS;
     let track_delay = track.delay;
     let track_padding = track.padding;
 
@@ -538,6 +1068,22 @@ fn decode_with_symphonia(
             source_rate,
         ) {
             apply_gapless_trim(&mut channels, trim, source_rate);
+        }
+    }
+
+    // Symphonia 0.6.1's `MkvReader` and `IsoMp4Reader` do not populate
+    // `Track::delay` from Opus `CodecDelay`/`pre_skip` (only `OggReader` does).
+    // When an Opus decoder plugin is active, cut RFC 7845 `pre_skip` at 48 kHz;
+    // apply `output_gain` only on the external hook path so a `CodecRegistry`
+    // Opus decoder that already scales output gain cannot double-apply it.
+    if is_opus && !skipped_packet {
+        if let Some(ref head) = opus_head {
+            if track_delay.is_none() && matches!(format_id, FORMAT_ID_MKV | FORMAT_ID_ISOMP4) {
+                head.trim_pre_skip(&mut channels);
+            }
+            if used_external_opus_hook {
+                head.apply_output_gain(&mut channels);
+            }
         }
     }
 
@@ -844,5 +1390,201 @@ mod tests {
         assert_eq!(mp4_elst_priming(&data, 48000, 2), Some(200));
         assert_eq!(mp4_elst_priming(&data, 48000, 1), Some(100));
         assert_eq!(mp4_elst_priming(&data, 48000, 9), None);
+    }
+
+    fn ebml_vint_size(len: usize) -> Vec<u8> {
+        if len < 0x7F {
+            vec![0x80 | (len as u8)]
+        } else {
+            assert!(len < 0x3FFF);
+            vec![0x40 | ((len >> 8) as u8), (len & 0xFF) as u8]
+        }
+    }
+
+    fn ebml_elem(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(id.len() + 2 + body.len());
+        out.extend_from_slice(id);
+        out.extend_from_slice(&ebml_vint_size(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn opus_head_stereo_bytes(pre_skip: u16, input_rate: u32, gain: i16) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(19);
+        buf.extend_from_slice(b"OpusHead");
+        buf.push(1); // RFC 7845 version
+        buf.push(2); // stereo
+        buf.extend_from_slice(&pre_skip.to_le_bytes());
+        buf.extend_from_slice(&input_rate.to_le_bytes());
+        buf.extend_from_slice(&gain.to_le_bytes());
+        buf.push(0); // RTP channel mapping family
+        buf
+    }
+
+    /// Minimal valid WebM container carrying one `A_OPUS` track with `OpusHead`
+    /// `CodecPrivate`, matching `symphonia-format-mkv 0.6.1`'s required schema
+    /// elements (`DocType`, `MuxingApp`, `WritingApp`, `TrackNumber`,
+    /// `TrackUID`, `CodecID`, `Audio`, and `Cluster`).
+    fn minimal_webm_opus(opus_head: &[u8]) -> Vec<u8> {
+        let ebml_body = ebml_elem(&[0x42, 0x82], b"webm");
+        let ebml = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &ebml_body);
+
+        let mut info_body = Vec::new();
+        info_body.extend_from_slice(&ebml_elem(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()));
+        info_body.extend_from_slice(&ebml_elem(&[0x4D, 0x80], b"servo-test"));
+        info_body.extend_from_slice(&ebml_elem(&[0x57, 0x41], b"servo-test"));
+        let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info_body);
+
+        let mut audio_body = Vec::new();
+        audio_body.extend_from_slice(&ebml_elem(&[0xB5], &48000.0f32.to_be_bytes()));
+        audio_body.extend_from_slice(&ebml_elem(&[0x9F], &[2]));
+        let audio = ebml_elem(&[0xE1], &audio_body);
+
+        let mut track_entry_body = Vec::new();
+        track_entry_body.extend_from_slice(&ebml_elem(&[0xD7], &[1]));
+        track_entry_body.extend_from_slice(&ebml_elem(&[0x73, 0xC5], &[1]));
+        track_entry_body.extend_from_slice(&ebml_elem(&[0x86], b"A_OPUS"));
+        track_entry_body.extend_from_slice(&ebml_elem(&[0x63, 0xA2], opus_head));
+        track_entry_body.extend_from_slice(&audio);
+        let track_entry = ebml_elem(&[0xAE], &track_entry_body);
+        let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &track_entry);
+
+        let cluster = ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &ebml_elem(&[0xE7], &[0]));
+
+        let mut segment_body = Vec::new();
+        segment_body.extend_from_slice(&info);
+        segment_body.extend_from_slice(&tracks);
+        segment_body.extend_from_slice(&cluster);
+        let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &segment_body);
+
+        let mut out = ebml;
+        out.extend_from_slice(&segment);
+        out
+    }
+
+    #[test]
+    fn opus_head_parses_stereo_and_multichannel_and_rejects_malformed() {
+        // Standard stereo OpusHead (pre_skip = 312, 48 kHz input, +2.0 dB = 512 Q7.8).
+        let raw = opus_head_stereo_bytes(312, 48_000, 512);
+        let head = OpusHead::parse(&raw).unwrap();
+        assert_eq!(head.version, 1);
+        assert_eq!(head.channel_count, 2);
+        assert_eq!(head.pre_skip, 312);
+        assert_eq!(head.input_sample_rate, 48_000);
+        assert_eq!(head.output_gain, 512);
+        assert_eq!(head.mapping_family, 0);
+        assert_eq!(head.channel_mapping, None);
+        assert!((head.output_gain_db() - 2.0).abs() < 1e-9);
+        assert!((head.output_gain_linear() - 10.0_f32.powf(0.1)).abs() < 1e-5);
+
+        // 5.1 Vorbis channel mapping (family 1, 6 channels, 4 streams, 2 coupled).
+        let mut surround = Vec::new();
+        surround.extend_from_slice(b"OpusHead");
+        surround.push(1);
+        surround.push(6);
+        surround.extend_from_slice(&3840u16.to_le_bytes());
+        surround.extend_from_slice(&48_000u32.to_le_bytes());
+        surround.extend_from_slice(&0i16.to_le_bytes());
+        surround.push(1);
+        surround.push(4);
+        surround.push(2);
+        surround.extend_from_slice(&[0, 4, 1, 2, 3, 5]);
+        let head51 = OpusHead::parse(&surround).unwrap();
+        assert_eq!(head51.channel_count, 6);
+        assert_eq!(
+            head51.channel_mapping,
+            Some(OpusChannelMapping {
+                stream_count: 4,
+                coupled_count: 2,
+                mapping: vec![0, 4, 1, 2, 3, 5],
+            })
+        );
+
+        // ISO BMFF `dOps` (version 0, big-endian) + Symphonia's `OpusHead`+`dOps` wrapper.
+        let mut dops = Vec::new();
+        dops.push(0); // version 0
+        dops.push(2); // stereo
+        dops.extend_from_slice(&312u16.to_be_bytes());
+        dops.extend_from_slice(&48_000u32.to_be_bytes());
+        dops.extend_from_slice(&(-256i16).to_be_bytes());
+        dops.push(0);
+        let parsed_dops = OpusHead::parse_dops(&dops).unwrap();
+        assert_eq!(parsed_dops.pre_skip, 312);
+        assert_eq!(parsed_dops.output_gain, -256);
+
+        let mut symphonia_mp4_extra = b"OpusHead".to_vec();
+        symphonia_mp4_extra.extend_from_slice(&dops);
+        assert_eq!(
+            OpusHead::parse_extra_data(&symphonia_mp4_extra).unwrap(),
+            parsed_dops
+        );
+
+        // Malformed cases never panic.
+        assert_eq!(OpusHead::parse(b"OpusHead"), Err(OpusHeadError::TooShort));
+        assert_eq!(
+            OpusHead::parse(&[0u8; 19]),
+            Err(OpusHeadError::InvalidMagic)
+        );
+        let mut bad_ver = raw.clone();
+        bad_ver[8] = 0x10;
+        assert_eq!(
+            OpusHead::parse(&bad_ver),
+            Err(OpusHeadError::UnsupportedVersion(0x10))
+        );
+        let mut zero_ch = raw.clone();
+        zero_ch[9] = 0;
+        assert_eq!(
+            OpusHead::parse(&zero_ch),
+            Err(OpusHeadError::InvalidChannelCount)
+        );
+        let mut bad_fam = raw;
+        bad_fam[18] = 42;
+        assert_eq!(
+            OpusHead::parse(&bad_fam),
+            Err(OpusHeadError::UnsupportedMappingFamily(42))
+        );
+    }
+
+    #[test]
+    fn opus_pre_skip_and_output_gain_apply_cleanly() {
+        let head = OpusHead::parse(&opus_head_stereo_bytes(2, 48_000, 0)).unwrap();
+        let mut channels = vec![vec![0.1, 0.2, 0.3, 0.4], vec![1.1, 1.2, 1.3, 1.4]];
+        head.trim_pre_skip(&mut channels);
+        assert_eq!(channels[0], vec![0.3, 0.4]);
+        assert_eq!(channels[1], vec![1.3, 1.4]);
+
+        // Clamping when pre_skip exceeds decoded length must not panic.
+        let huge = OpusHead::parse(&opus_head_stereo_bytes(999, 48_000, 0)).unwrap();
+        huge.trim_pre_skip(&mut channels);
+        assert!(channels[0].is_empty() && channels[1].is_empty());
+
+        // -6.0206 dB (~0.5x amplitude): -1541 Q7.8 (~ -6.0195 dB).
+        let atten = OpusHead::parse(&opus_head_stereo_bytes(0, 48_000, -1541)).unwrap();
+        let mut samples = vec![vec![1.0, -1.0]];
+        atten.apply_output_gain(&mut samples);
+        assert!((samples[0][0] - 0.5).abs() < 0.002);
+        assert!((samples[0][1] + 0.5).abs() < 0.002);
+    }
+
+    #[test]
+    fn webm_opus_container_sniffs_and_routes_to_opus_hook() {
+        let opus_head = opus_head_stereo_bytes(312, 48_000, 0);
+        let webm = minimal_webm_opus(&opus_head);
+
+        assert_eq!(sniff_audio_container(&webm), AudioContainerKind::Webm);
+
+        let probed = probe_audio_stream(&webm).unwrap();
+        assert_eq!(probed.container_kind, AudioContainerKind::Webm);
+        assert_eq!(probed.format_id, FORMAT_ID_MKV);
+        assert_eq!(probed.track_id, 1);
+        assert_eq!(
+            probed.route,
+            AudioCodecRoute::OpusHook(OpusHead::parse(&opus_head).unwrap())
+        );
+
+        // Until `symphonia-opus` / `mousiki` is plugged in, `decode_with_symphonia`
+        // returns `Err(InvalidMediaFormat)` so `SymphoniaAudioDecoder::decode`
+        // falls back cleanly to GStreamer.
+        assert!(decode_with_symphonia(&webm, 48_000).is_err());
     }
 }
