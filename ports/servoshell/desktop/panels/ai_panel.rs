@@ -273,6 +273,7 @@ pub struct AiSidebarState {
     pub custom_ws_url: String,
     pub token_input: String,
     pub has_saved_token: bool,
+    pub has_session_token: bool,
     pub include_active_tab: bool,
     pub allow_remote_tools: bool,
     pub enable_web_search: bool,
@@ -290,6 +291,7 @@ impl Default for AiSidebarState {
             custom_ws_url: String::new(),
             token_input: String::new(),
             has_saved_token: false,
+            has_session_token: false,
             include_active_tab: true,
             allow_remote_tools: false,
             enable_web_search: false,
@@ -316,6 +318,7 @@ impl fmt::Debug for AiSidebarState {
                 },
             )
             .field("has_saved_token", &self.has_saved_token)
+            .field("has_session_token", &self.has_session_token)
             .field("include_active_tab", &self.include_active_tab)
             .field("allow_remote_tools", &self.allow_remote_tools)
             .field("enable_web_search", &self.enable_web_search)
@@ -608,7 +611,7 @@ impl AiSidebarPanel {
     #[inline]
     pub fn should_show_connection_drawer(&self) -> bool {
         self.state.show_connection_settings
-            || !self.state.has_saved_token
+            || !(self.state.has_saved_token || self.state.has_session_token)
             || self.state.connection_status.needs_auth()
     }
 
@@ -843,6 +846,8 @@ impl AiSidebarPanel {
                     .desired_width(ui.available_width())
                     .hint_text(if self.state.has_saved_token {
                         "Substituir token salvo (opcional)"
+                    } else if self.state.has_session_token {
+                        "Substituir token da sessão (opcional)"
                     } else {
                         "Cole seu JWT ou chave az_..."
                     }),
@@ -869,12 +874,18 @@ impl AiSidebarPanel {
                     });
                 }
 
-                if self.state.has_saved_token
+                if (self.state.has_saved_token || self.state.has_session_token)
                     && !self.state.connection_status.is_connected()
                     && ui
                         .add_enabled(custom_ok, Button::new("Reconectar"))
                         .clicked()
                 {
+                    if self.state.environment == AiEnvironmentChoice::Custom {
+                        actions.push(AiPanelAction::SetEnvironment {
+                            env: self.state.environment,
+                            custom_url: self.state.custom_ws_url.trim().to_owned(),
+                        });
+                    }
                     actions.push(AiPanelAction::ReconnectNow);
                 }
 
@@ -1619,5 +1630,23 @@ mod tests {
             approve,
             PanelAction::Ai(AiPanelAction::ApproveRemoteTool("call_42".to_owned()))
         );
+    }
+
+    #[test]
+    fn connection_drawer_respects_persisted_and_session_tokens() {
+        let mut panel = AiSidebarPanel::new();
+        assert!(panel.should_show_connection_drawer());
+
+        panel.state.has_session_token = true;
+        panel.state.connection_status = AiConnectionStatus::Connected {
+            device_id: "mac-1".to_owned(),
+            registered_tools: 14,
+            remote_browsers_count: 0,
+        };
+        assert!(!panel.should_show_connection_drawer());
+
+        panel.state.has_session_token = false;
+        panel.state.has_saved_token = true;
+        assert!(!panel.should_show_connection_drawer());
     }
 }

@@ -41,7 +41,7 @@ use async_tungstenite::tungstenite::client::IntoClientRequest;
 use async_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue, ORIGIN};
 use async_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use async_tungstenite::tungstenite::{Error as WsError, Message};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 use futures_util::stream::StreamExt as _;
 use http_body_util::{BodyExt as _, Empty, Limited};
 use hyper::body::Bytes;
@@ -130,10 +130,18 @@ const PRESENCE_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PRESENCE_RESPONSE_BYTES: usize = 256 * 1024;
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
+const COMMAND_CHANNEL_CAPACITY: usize = 256;
+const EVENT_CHANNEL_CAPACITY: usize = 512;
 const TRUNCATION_SUFFIX: &str = "\n...[truncated]";
+
+struct ShutdownThread {
+    handle: std::thread::JoinHandle<()>,
+    done_rx: std::sync::mpsc::Receiver<()>,
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_CLIENTS: Mutex<Vec<Weak<TimpimWsClientInner>>> = Mutex::new(Vec::new());
+static SHUTDOWN_THREADS: Mutex<Vec<ShutdownThread>> = Mutex::new(Vec::new());
 
 /// WebSocket client handshake request type produced by [`build_ws_handshake_request`].
 pub type WsClientRequest = async_tungstenite::tungstenite::handshake::client::Request;
@@ -1178,6 +1186,11 @@ pub enum TimpimWsCommand {
     SetToken(Option<String>),
     /// Switch target environment and reconnect immediately.
     SetEnvironment(TimpimAiEnvironment),
+    /// Atomically update target environment and auth token, reconnecting once if valid.
+    SetEnvironmentAndToken {
+        environment: TimpimAiEnvironment,
+        token: Option<String>,
+    },
     /// Replace advertised `browser__*` tools and re-register if connected.
     UpdateTools(Vec<ToolSchema>),
     /// Cancel backoff/auth-pause and reconnect immediately (e.g. OS wake / network change).
@@ -1226,6 +1239,11 @@ impl fmt::Debug for TimpimWsCommand {
                 .field(&tok.as_ref().map(|_| "<redacted>"))
                 .finish(),
             Self::SetEnvironment(env) => f.debug_tuple("SetEnvironment").field(env).finish(),
+            Self::SetEnvironmentAndToken { environment, token } => f
+                .debug_struct("SetEnvironmentAndToken")
+                .field("environment", environment)
+                .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .finish(),
             Self::UpdateTools(tools) => f
                 .debug_struct("UpdateTools")
                 .field("count", &tools.len())
@@ -1283,17 +1301,39 @@ pub enum TimpimWsEvent {
 struct TimpimWsClientInner {
     device_id: String,
     state: Arc<RwLock<ConnectionState>>,
-    cmd_tx: mpsc::UnboundedSender<TimpimWsCommand>,
+    cmd_tx: mpsc::Sender<TimpimWsCommand>,
     event_rx: Receiver<TimpimWsEvent>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
+fn join_pending_shutdown_threads() {
+    let pending: Vec<ShutdownThread> = {
+        let mut guard = SHUTDOWN_THREADS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    for thread in pending {
+        match thread
+            .done_rx
+            .recv_timeout(SHUTDOWN_WAIT_TIMEOUT + Duration::from_millis(250))
+        {
+            Ok(()) => {
+                let _ = thread.handle.join();
+            },
+            Err(err) => {
+                warn!("Timed out waiting for Timpim AI runtime shutdown helper thread: {err}");
+            },
+        }
+    }
+}
+
 impl TimpimWsClientInner {
     fn shutdown_internal(&self) {
         self.shutdown_flag.store(true, Ordering::Release);
-        let _ = self.cmd_tx.send(TimpimWsCommand::Shutdown);
+        let _ = self.cmd_tx.try_send(TimpimWsCommand::Shutdown);
         self.shutdown_notify.notify_waiters();
 
         // Guard against deadlocking if somehow invoked from our own Tokio worker thread.
@@ -1312,13 +1352,33 @@ impl TimpimWsClientInner {
         };
         if tokio::runtime::Handle::try_current().is_ok() {
             // Dropping a Tokio runtime inside another Tokio runtime panics; hand off to
-            // a short-lived OS thread.
-            if let Err(err) = std::thread::Builder::new()
+            // a short-lived OS thread tracked so `shutdown()` joins it cleanly with bounded wait.
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            match std::thread::Builder::new()
                 .name("timpim-ai-ws-drop".to_owned())
-                .spawn(move || runtime.shutdown_timeout(SHUTDOWN_WAIT_TIMEOUT))
-            {
-                warn!("Failed to spawn WebSocket runtime shutdown helper: {err}");
-                runtime.shutdown_background();
+                .spawn(move || {
+                    runtime.shutdown_timeout(SHUTDOWN_WAIT_TIMEOUT);
+                    let _ = done_tx.send(());
+                }) {
+                Ok(handle) => {
+                    let mut threads = SHUTDOWN_THREADS
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    // Reap any already-finished helper threads before pushing a new one.
+                    let existing = std::mem::take(&mut *threads);
+                    for entry in existing {
+                        if entry.done_rx.try_recv().is_ok() {
+                            let _ = entry.handle.join();
+                        } else {
+                            threads.push(entry);
+                        }
+                    }
+                    threads.push(ShutdownThread { handle, done_rx });
+                },
+                Err(err) => {
+                    warn!("Failed to spawn WebSocket runtime shutdown helper: {err}");
+                    runtime.shutdown_background();
+                },
             }
         } else {
             runtime.shutdown_timeout(SHUTDOWN_WAIT_TIMEOUT);
@@ -1370,8 +1430,8 @@ impl TimpimWsClient {
             .build()
             .map_err(|err| format!("failed to start Timpim AI WebSocket runtime: {err}"))?;
 
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = crossbeam_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        let (event_tx, event_rx) = crossbeam_channel::bounded(EVENT_CHANNEL_CAPACITY);
         let state = Arc::new(RwLock::new(ConnectionState::Disconnected));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(Notify::new());
@@ -1379,6 +1439,7 @@ impl TimpimWsClient {
         let supervisor_ctx = SupervisorContext {
             state: Arc::clone(&state),
             event_tx,
+            event_rx: event_rx.clone(),
             ui_wake: config.ui_wake.clone(),
             shutdown_flag: Arc::clone(&shutdown_flag),
             shutdown_notify: Arc::clone(&shutdown_notify),
@@ -1435,15 +1496,23 @@ impl TimpimWsClient {
         self.inner.event_rx.try_recv().ok()
     }
 
-    /// Enqueue a [`TimpimWsCommand`] to the background supervisor.
+    /// Enqueue a [`TimpimWsCommand`] to the background supervisor without blocking the UI thread.
     pub fn send_command(&self, cmd: TimpimWsCommand) -> Result<(), String> {
         if self.inner.shutdown_flag.load(Ordering::Acquire) {
             return Err("TimpimWsClient is shut down".to_owned());
         }
-        self.inner
-            .cmd_tx
-            .send(cmd)
-            .map_err(|_| "TimpimWsClient supervisor is no longer running".to_owned())
+        match self.inner.cmd_tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(dropped_cmd)) => {
+                warn!(
+                    "TimpimWsClient command channel full ({COMMAND_CHANNEL_CAPACITY}); dropping {dropped_cmd:?}"
+                );
+                Err("TimpimWsClient command queue is full".to_owned())
+            },
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err("TimpimWsClient supervisor is no longer running".to_owned())
+            },
+        }
     }
 
     /// Send a streaming chat turn (`deltaFrames: true`).
@@ -1513,6 +1582,15 @@ impl TimpimWsClient {
         self.send_command(TimpimWsCommand::SetEnvironment(environment))
     }
 
+    /// Atomically update the target Timpim AI environment and auth token, reconnecting once if valid.
+    pub fn set_environment_and_token(
+        &self,
+        environment: TimpimAiEnvironment,
+        token: Option<String>,
+    ) -> Result<(), String> {
+        self.send_command(TimpimWsCommand::SetEnvironmentAndToken { environment, token })
+    }
+
     /// Replace advertised `browser__*` tools and re-register if connected.
     pub fn update_tools(&self, tools: Vec<ToolSchema>) -> Result<(), String> {
         self.send_command(TimpimWsCommand::UpdateTools(tools))
@@ -1522,6 +1600,7 @@ impl TimpimWsClient {
     /// to exit (required on macOS where `deinit` checks `thread_count == 1`).
     pub fn shutdown(&self) {
         self.inner.shutdown_internal();
+        join_pending_shutdown_threads();
     }
 }
 
@@ -1546,6 +1625,7 @@ pub fn shutdown() {
     for client in clients {
         client.shutdown_internal();
     }
+    join_pending_shutdown_threads();
 }
 
 // ---------------------------------------------------------------------------
@@ -1555,6 +1635,7 @@ pub fn shutdown() {
 struct SupervisorContext {
     state: Arc<RwLock<ConnectionState>>,
     event_tx: Sender<TimpimWsEvent>,
+    event_rx: Receiver<TimpimWsEvent>,
     ui_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
@@ -1562,7 +1643,20 @@ struct SupervisorContext {
 
 impl SupervisorContext {
     fn emit(&self, event: TimpimWsEvent) {
-        let _ = self.event_tx.send(event);
+        let mut pending = event;
+        for _ in 0..2 {
+            match self.event_tx.try_send(pending) {
+                Ok(()) => break,
+                Err(TrySendError::Full(ev)) => {
+                    warn!(
+                        "Timpim AI event queue full ({EVENT_CHANNEL_CAPACITY}); dropping oldest event"
+                    );
+                    let _ = self.event_rx.try_recv();
+                    pending = ev;
+                },
+                Err(TrySendError::Disconnected(_)) => return,
+            }
+        }
         if let Some(wake) = &self.ui_wake {
             wake();
         }
@@ -1700,7 +1794,7 @@ where
 async fn run_supervisor(
     ctx: SupervisorContext,
     mut state: SupervisorState,
-    mut cmd_rx: mpsc::UnboundedReceiver<TimpimWsCommand>,
+    mut cmd_rx: mpsc::Receiver<TimpimWsCommand>,
 ) {
     loop {
         if ctx.is_shutting_down() {
@@ -1772,7 +1866,7 @@ async fn run_supervisor(
 async fn park_while_paused(
     ctx: &SupervisorContext,
     state: &mut SupervisorState,
-    cmd_rx: &mut mpsc::UnboundedReceiver<TimpimWsCommand>,
+    cmd_rx: &mut mpsc::Receiver<TimpimWsCommand>,
 ) -> IdleOutcome {
     loop {
         let Some(maybe_cmd) = race_shutdown(ctx, cmd_rx.recv()).await else {
@@ -1792,7 +1886,7 @@ async fn park_while_paused(
 async fn wait_backoff_or_command(
     ctx: &SupervisorContext,
     state: &mut SupervisorState,
-    cmd_rx: &mut mpsc::UnboundedReceiver<TimpimWsCommand>,
+    cmd_rx: &mut mpsc::Receiver<TimpimWsCommand>,
     delay: Duration,
 ) -> IdleOutcome {
     let mut sleep = pin!(tokio::time::sleep(delay));
@@ -1874,6 +1968,19 @@ fn handle_offline_command(
                 OfflineCmdAction::Continue
             }
         },
+        TimpimWsCommand::SetEnvironmentAndToken { environment, token } => {
+            state.environment = environment;
+            state.auth_token = token.as_deref().and_then(normalize_bearer_token);
+            if state.auth_token.is_some() {
+                state.auth_paused = false;
+                state.reconnect_attempt = 0;
+                OfflineCmdAction::WakeReconnect
+            } else {
+                state.auth_paused = true;
+                ctx.emit_auth_required("authentication token cleared");
+                OfflineCmdAction::Continue
+            }
+        },
         TimpimWsCommand::ReconnectNow => {
             if state.auth_token.is_some() {
                 state.auth_paused = false;
@@ -1916,7 +2023,7 @@ fn handle_offline_command(
 async fn attempt_connect(
     ctx: &SupervisorContext,
     state: &mut SupervisorState,
-    cmd_rx: &mut mpsc::UnboundedReceiver<TimpimWsCommand>,
+    cmd_rx: &mut mpsc::Receiver<TimpimWsCommand>,
 ) -> ConnectOutcome {
     let Some(token) = state.auth_token.clone() else {
         return ConnectOutcome::AuthPaused("missing authentication token".to_owned());
@@ -1999,7 +2106,7 @@ async fn attempt_connect(
 async fn run_connected_session(
     ctx: &SupervisorContext,
     state: &mut SupervisorState,
-    cmd_rx: &mut mpsc::UnboundedReceiver<TimpimWsCommand>,
+    cmd_rx: &mut mpsc::Receiver<TimpimWsCommand>,
     mut ws: WebSocketStream<ConnectStream>,
 ) -> SessionExit {
     if let Err(err) = send_json_frame(&mut ws, &state.build_hello()).await {
@@ -2246,13 +2353,30 @@ async fn run_connected_session(
                 } => {
                     state.active_tab = sanitize_active_tab_context(active_tab);
                     state.allow_remote_tools = allow_remote_tools;
+                    let cleared_active_tab =
+                        state.last_sent_active_tab.is_some() && state.active_tab.is_none();
+                    let disabled_remote_tools =
+                        state.last_sent_allow_remote_tools && !state.allow_remote_tools;
                     let differs = state.active_tab != state.last_sent_active_tab
                         || state.allow_remote_tools != state.last_sent_allow_remote_tools;
-                    if differs {
-                        pending_state_update = true;
-                        debounce_sleep
-                            .as_mut()
-                            .reset(Instant::now() + Duration::from_millis(STATE_DEBOUNCE_MS));
+                    if cleared_active_tab || disabled_remote_tools {
+                        pending_state_update = false;
+                        let payload = state.build_state();
+                        if let Err(err) = send_json_frame(&mut ws, &payload).await {
+                            ctx.emit(TimpimWsEvent::Disconnected {
+                                reason: format!("failed to send browser_state: {err}"),
+                            });
+                            return SessionExit::Reconnect;
+                        }
+                        state.last_sent_active_tab = state.active_tab.clone();
+                        state.last_sent_allow_remote_tools = state.allow_remote_tools;
+                    } else if differs {
+                        if !pending_state_update {
+                            pending_state_update = true;
+                            debounce_sleep
+                                .as_mut()
+                                .reset(Instant::now() + Duration::from_millis(STATE_DEBOUNCE_MS));
+                        }
                     } else {
                         pending_state_update = false;
                     }
@@ -2288,6 +2412,17 @@ async fn run_connected_session(
                 TimpimWsCommand::SetEnvironment(env) => {
                     state.environment = env;
                     let _ = tokio::time::timeout(GRACEFUL_CLOSE_TIMEOUT, ws.close(None)).await;
+                    return SessionExit::Reconnect;
+                },
+                TimpimWsCommand::SetEnvironmentAndToken { environment, token } => {
+                    state.environment = environment;
+                    state.auth_token = token.as_deref().and_then(normalize_bearer_token);
+                    let _ = tokio::time::timeout(GRACEFUL_CLOSE_TIMEOUT, ws.close(None)).await;
+                    if state.auth_token.is_none() {
+                        return SessionExit::AuthPaused("authentication token cleared".to_owned());
+                    }
+                    state.auth_paused = false;
+                    state.reconnect_attempt = 0;
                     return SessionExit::Reconnect;
                 },
                 TimpimWsCommand::ReconnectNow => {
@@ -2793,6 +2928,15 @@ mod tests {
         let cmd_dbg = format!("{cmd:?}");
         assert!(!cmd_dbg.contains("jwt.secret.payload"));
         assert!(cmd_dbg.contains("<redacted>"));
+
+        let env_cmd = TimpimWsCommand::SetEnvironmentAndToken {
+            environment: TimpimAiEnvironment::LocalDev,
+            token: Some("az_atomic_secret".to_owned()),
+        };
+        let env_cmd_dbg = format!("{env_cmd:?}");
+        assert!(!env_cmd_dbg.contains("az_atomic_secret"));
+        assert!(env_cmd_dbg.contains("<redacted>"));
+        assert!(env_cmd_dbg.contains("LocalDev"));
     }
 
     #[test]
@@ -3394,6 +3538,223 @@ mod tests {
                 .map(|t| t.origin.as_str()),
             Some("https://example.com")
         );
+        server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn set_environment_and_token_switches_atomically_without_leaking_stale_token() {
+        let (old_addr_tx, old_addr_rx) = std::sync::mpsc::channel();
+        let (new_addr_tx, new_addr_rx) = std::sync::mpsc::channel();
+        let stale_seen_on_new = Arc::new(AtomicBool::new(false));
+        let stale_seen_srv = Arc::clone(&stale_seen_on_new);
+
+        let old_server = std::thread::spawn(move || {
+            block_on_test(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                old_addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = accept_hdr_async(
+                    stream,
+                    |_req: &ServerRequest,
+                     _resp: ServerResponse|
+                     -> Result<ServerResponse, ErrorResponse> {
+                        Err(async_tungstenite::tungstenite::http::Response::builder()
+                            .status(401)
+                            .body(Some("unauthorized".to_owned()))
+                            .unwrap())
+                    },
+                )
+                .await;
+            });
+        });
+
+        let new_server = std::thread::spawn(move || {
+            block_on_test(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                new_addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_hdr_async(
+                    stream,
+                    |req: &ServerRequest,
+                     resp: ServerResponse|
+                     -> Result<ServerResponse, ErrorResponse> {
+                        let auth = req
+                            .headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        if auth == "Bearer az_stale_old_token" {
+                            stale_seen_srv.store(true, Ordering::SeqCst);
+                        }
+                        assert_eq!(auth, "Bearer az_fresh_new_token");
+                        Ok(resp)
+                    },
+                )
+                .await
+                .unwrap();
+                let _hello = ws.next().await.unwrap().unwrap();
+                ws.send(Message::text(
+                    json!({
+                        "event": "browser_welcome",
+                        "protocol_version": 1,
+                        "official_browser": true,
+                        "device_id": "mac-atomic-env",
+                        "registered_tools": 0,
+                        "allow_remote_tools": false,
+                        "heartbeat_interval_secs": 30,
+                        "idle_timeout_secs": 200,
+                        "server_time_ms": 1798895000000_i64
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+            });
+        });
+
+        let old_addr = old_addr_rx.recv().unwrap();
+        let new_addr = new_addr_rx.recv().unwrap();
+
+        let cfg = TimpimAiConfig {
+            environment: TimpimAiEnvironment::Custom(format!("ws://{old_addr}/ws/chat")),
+            device_id: "mac-atomic-env".to_owned(),
+            auth_token: Some("az_stale_old_token".to_owned()),
+            ..TimpimAiConfig::default()
+        };
+        let client = TimpimWsClient::start(cfg).unwrap();
+
+        wait_for_event(client.events(), Duration::from_secs(3), |ev| {
+            matches!(ev, TimpimWsEvent::AuthRequired { .. })
+        });
+
+        client
+            .set_environment_and_token(
+                TimpimAiEnvironment::Custom(format!("ws://{new_addr}/ws/chat")),
+                Some("az_fresh_new_token".to_owned()),
+            )
+            .unwrap();
+
+        wait_for_event(client.events(), Duration::from_secs(3), |ev| {
+            matches!(ev, TimpimWsEvent::Welcome(_))
+        });
+        assert!(!stale_seen_on_new.load(Ordering::SeqCst));
+        assert!(client.is_connected());
+
+        client.shutdown();
+        old_server.join().unwrap();
+        new_server.join().unwrap();
+    }
+
+    #[test]
+    fn browser_state_flushes_immediately_on_privacy_and_never_starves_bursts() {
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (state_tx, state_rx) =
+            std::sync::mpsc::channel::<(std::time::Instant, serde_json::Value)>();
+
+        let server_thread = std::thread::spawn(move || {
+            block_on_test(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws =
+                    accept_hdr_async(stream, |_req: &ServerRequest, resp: ServerResponse| {
+                        Ok(resp)
+                    })
+                    .await
+                    .unwrap();
+                let _hello = ws.next().await.unwrap().unwrap();
+                ws.send(Message::text(
+                    json!({
+                        "event": "browser_welcome",
+                        "protocol_version": 1,
+                        "official_browser": true,
+                        "device_id": "mac-debounce",
+                        "registered_tools": 0,
+                        "allow_remote_tools": true,
+                        "heartbeat_interval_secs": 30,
+                        "idle_timeout_secs": 200,
+                        "server_time_ms": 1798895000000_i64
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let Ok(txt) = msg.to_text() {
+                        if txt == "ping" {
+                            let _ = ws.send(Message::text("pong")).await;
+                            continue;
+                        }
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(txt)
+                            && val.get("event").and_then(|e| e.as_str()) == Some("browser_state")
+                        {
+                            let _ = state_tx.send((std::time::Instant::now(), val));
+                        }
+                    }
+                }
+            });
+        });
+
+        let addr = addr_rx.recv().unwrap();
+        let cfg = TimpimAiConfig {
+            environment: TimpimAiEnvironment::Custom(format!("ws://{addr}/ws/chat")),
+            device_id: "mac-debounce".to_owned(),
+            auth_token: Some("az_debounce_token".to_owned()),
+            allow_remote_tools: true,
+            initial_active_tab: sanitize_active_tab("tab-1", "One", "https://one.example", false),
+            ..TimpimAiConfig::default()
+        };
+        let client = TimpimWsClient::start(cfg).unwrap();
+        wait_for_event(client.events(), Duration::from_secs(3), |ev| {
+            matches!(ev, TimpimWsEvent::Welcome(_))
+        });
+
+        // 1. Rapid public tab updates must still flush within max-wait STATE_DEBOUNCE_MS without starvation.
+        let burst_start = std::time::Instant::now();
+        for idx in 2..=10 {
+            let tab = sanitize_active_tab(
+                &format!("tab-{idx}"),
+                &format!("Page {idx}"),
+                &format!("https://page{idx}.example"),
+                false,
+            );
+            client.update_state(tab, true).unwrap();
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let (flushed_at, burst_val) = state_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("rapid UpdateState burst must flush without starvation");
+        assert!(
+            flushed_at.duration_since(burst_start) < Duration::from_millis(800),
+            "burst flush should not be starved indefinitely"
+        );
+        assert!(burst_val["active_tab"].is_object());
+
+        // Drain any trailing debounced update after the burst loop finished.
+        std::thread::sleep(Duration::from_millis(600));
+        while state_rx.try_recv().is_ok() {}
+
+        // 2. Switching to private tab (`active_tab: None`) flushes immediately (< 200ms, zero 500ms wait).
+        let priv_start = std::time::Instant::now();
+        client.update_state(None, true).unwrap();
+        let (priv_at, priv_val) = state_rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("private tab clear must flush immediately without 500ms debounce");
+        assert!(priv_at.duration_since(priv_start) < Duration::from_millis(250));
+        assert!(priv_val["active_tab"].is_null());
+
+        // 3. Disabling `allow_remote_tools` (`true` -> `false`) also flushes immediately.
+        let disable_start = std::time::Instant::now();
+        client.update_state(None, false).unwrap();
+        let (disable_at, disable_val) = state_rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("disabling allow_remote_tools must flush immediately");
+        assert!(disable_at.duration_since(disable_start) < Duration::from_millis(250));
+        assert_eq!(disable_val["allow_remote_tools"], false);
+
+        client.shutdown();
         server_thread.join().unwrap();
     }
 }

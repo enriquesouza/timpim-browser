@@ -1174,6 +1174,93 @@ pub fn finalize_dom_tool_result<E: std::fmt::Debug>(
     truncate_tool_result(payload.to_string())
 }
 
+/// Shared DOM sensitive-field detector used across `browser__read_page`,
+/// `browser__find_in_page`, `browser__click`, and `browser__type` (§6.3).
+///
+/// Uses word-boundary `/(?:^|[\s_-])cc(?:[\s_-]|$)/` so harmless names like
+/// `acc-name` are not false-positived while password, credit-card, CVV, OTP,
+/// token, and secret fields (including via `aria-label`, `placeholder`,
+/// `aria-labelledby`, and associated `<label>`) are blocked/redacted.
+const SENSITIVE_FIELD_MATCHER_JS: &str = r#"
+    const SENSITIVE_FIELD_RE = /password|passwd|passcode|pwd|(?:^|[\s_-])cc(?:[\s_-]|$)|cvv|cvc|csc|card|secret|token|apikey|api_key|otp|totp/i;
+    const isFormOrEditableControl = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      const tag = (el.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (el.isContentEditable) return true;
+      const ce = el.getAttribute && el.getAttribute("contenteditable");
+      return ce === "" || ce === "true" || ce === "plaintext-only";
+    };
+    const hasSensitiveFieldMetadata = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      const typeAttr = String(el.type || (el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
+      if (typeAttr === "password") return true;
+      const acRaw = String((el.getAttribute && el.getAttribute("autocomplete")) || el.autocomplete || "").toLowerCase();
+      if (acRaw) {
+        const tokens = acRaw.split(/\s+/);
+        for (let i = 0; i < tokens.length; i++) {
+          const tok = tokens[i];
+          if (
+            tok === "cc" ||
+            tok.startsWith("cc-") ||
+            tok === "current-password" ||
+            tok === "new-password" ||
+            tok === "one-time-code"
+          ) {
+            return true;
+          }
+        }
+      }
+      const nameAttr = String((el.getAttribute && el.getAttribute("name")) || el.name || "");
+      const idAttr = String((el.getAttribute && el.getAttribute("id")) || el.id || "");
+      const ariaLabel = String((el.getAttribute && el.getAttribute("aria-label")) || "");
+      const placeholderAttr = String((el.getAttribute && el.getAttribute("placeholder")) || el.placeholder || "");
+      if (
+        SENSITIVE_FIELD_RE.test(typeAttr) ||
+        SENSITIVE_FIELD_RE.test(nameAttr) ||
+        SENSITIVE_FIELD_RE.test(idAttr) ||
+        SENSITIVE_FIELD_RE.test(acRaw) ||
+        SENSITIVE_FIELD_RE.test(ariaLabel) ||
+        SENSITIVE_FIELD_RE.test(placeholderAttr)
+      ) {
+        return true;
+      }
+      const labelledBy = String((el.getAttribute && el.getAttribute("aria-labelledby")) || "").trim();
+      if (labelledBy && typeof document !== "undefined" && document.getElementById) {
+        const ids = labelledBy.split(/\s+/);
+        for (let i = 0; i < ids.length; i++) {
+          const ref = ids[i] ? document.getElementById(ids[i]) : null;
+          const refText = ref ? String(ref.innerText || ref.textContent || "") : "";
+          if (refText && SENSITIVE_FIELD_RE.test(refText)) return true;
+        }
+      }
+      if (el.labels && el.labels.length > 0) {
+        for (let i = 0; i < el.labels.length; i++) {
+          const lblText = String((el.labels[i] && (el.labels[i].innerText || el.labels[i].textContent)) || "");
+          if (lblText && SENSITIVE_FIELD_RE.test(lblText)) return true;
+        }
+      }
+      if (typeof el.closest === "function") {
+        const parentLabel = el.closest("label");
+        if (parentLabel) {
+          const lblText = String(parentLabel.innerText || parentLabel.textContent || "");
+          if (lblText && SENSITIVE_FIELD_RE.test(lblText)) return true;
+        }
+      }
+      if (idAttr && typeof document !== "undefined" && document.querySelectorAll) {
+        const labels = document.querySelectorAll("label[for]");
+        for (let i = 0; i < labels.length; i++) {
+          const lbl = labels[i];
+          if (lbl.getAttribute && lbl.getAttribute("for") === idAttr) {
+            const lblText = String(lbl.innerText || lbl.textContent || "");
+            if (lblText && SENSITIVE_FIELD_RE.test(lblText)) return true;
+          }
+        }
+      }
+      return false;
+    };
+"#;
+
 /// Build a self-contained, zero-global-pollution JavaScript expression for
 /// `browser__read_page` (`WebView::evaluate_javascript`) (§5, §6.3).
 ///
@@ -1199,23 +1286,12 @@ pub fn build_read_page_js(max_chars: usize, include_links: bool) -> String {
       "NAV", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "TR", "DT", "DD",
       "BLOCKQUOTE", "PRE", "FIGCAPTION", "DETAILS", "SUMMARY", "BR", "HR"
     ]);
-    const SENSITIVE_FIELD_RE = /password|passwd|passcode|pwd|cc-number|cc-csc|cc-exp|cc-name|cc-type|cc-|cc_|cvv|cvc|csc|card|secret|token|apikey|api_key|otp|totp/i;
-
+{SENSITIVE_FIELD_MATCHER_JS}
     const isSensitiveControl = (el) => {{
-      if (!el || el.nodeType !== 1) return false;
-      const tag = (el.tagName || "").toUpperCase();
-      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") return false;
+      if (!isFormOrEditableControl(el)) return false;
       const typeAttr = String(el.type || (el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
-      if (typeAttr === "password" || typeAttr === "hidden") return true;
-      const nameAttr = String((el.getAttribute && el.getAttribute("name")) || el.name || "");
-      const idAttr = String((el.getAttribute && el.getAttribute("id")) || el.id || "");
-      const acAttr = String((el.getAttribute && el.getAttribute("autocomplete")) || el.autocomplete || "");
-      return (
-        SENSITIVE_FIELD_RE.test(typeAttr) ||
-        SENSITIVE_FIELD_RE.test(nameAttr) ||
-        SENSITIVE_FIELD_RE.test(idAttr) ||
-        SENSITIVE_FIELD_RE.test(acAttr)
-      );
+      if (typeAttr === "hidden") return true;
+      return hasSensitiveFieldMetadata(el);
     }};
 
     const isHiddenElement = (el) => {{
@@ -1380,23 +1456,12 @@ pub fn build_find_in_page_js(query: &str, max_matches: usize) -> String {
       "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "META", "LINK",
       "SVG", "CANVAS", "IFRAME", "OBJECT", "EMBED"
     ]);
-    const SENSITIVE_FIELD_RE = /password|passwd|passcode|pwd|cc-number|cc-csc|cc-exp|cc-name|cc-type|cc-|cc_|cvv|cvc|csc|card|secret|token|apikey|api_key|otp|totp/i;
-
+{SENSITIVE_FIELD_MATCHER_JS}
     const isSensitiveControl = (el) => {{
-      if (!el || el.nodeType !== 1) return false;
-      const tag = (el.tagName || "").toUpperCase();
-      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") return false;
+      if (!isFormOrEditableControl(el)) return false;
       const typeAttr = String(el.type || (el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
-      if (typeAttr === "password" || typeAttr === "hidden") return true;
-      const nameAttr = String((el.getAttribute && el.getAttribute("name")) || el.name || "");
-      const idAttr = String((el.getAttribute && el.getAttribute("id")) || el.id || "");
-      const acAttr = String((el.getAttribute && el.getAttribute("autocomplete")) || el.autocomplete || "");
-      return (
-        SENSITIVE_FIELD_RE.test(typeAttr) ||
-        SENSITIVE_FIELD_RE.test(nameAttr) ||
-        SENSITIVE_FIELD_RE.test(idAttr) ||
-        SENSITIVE_FIELD_RE.test(acAttr)
-      );
+      if (typeAttr === "hidden") return true;
+      return hasSensitiveFieldMetadata(el);
     }};
 
     const isHiddenElement = (el) => {{
@@ -1497,23 +1562,9 @@ pub fn build_click_js(selector: Option<&str>, text: Option<&str>) -> String {
       return JSON.stringify({{ clicked: false, error: "missing_target" }});
     }}
 
-    const SENSITIVE_FIELD_RE = /password|passwd|passcode|pwd|cc-number|cc-csc|cc-exp|cc-name|cc-type|cc-|cc_|cvv|cvc|csc|card|secret|token|apikey|api_key|otp|totp/i;
-    const isBlockedPasswordOrSecret = (el) => {{
-      if (!el || el.nodeType !== 1) return false;
-      const tag = (el.tagName || "").toUpperCase();
-      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") return false;
-      const typeAttr = String(el.type || (el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
-      if (typeAttr === "password") return true;
-      const nameAttr = String((el.getAttribute && el.getAttribute("name")) || el.name || "");
-      const idAttr = String((el.getAttribute && el.getAttribute("id")) || el.id || "");
-      const acAttr = String((el.getAttribute && el.getAttribute("autocomplete")) || el.autocomplete || "");
-      return (
-        SENSITIVE_FIELD_RE.test(typeAttr) ||
-        SENSITIVE_FIELD_RE.test(nameAttr) ||
-        SENSITIVE_FIELD_RE.test(idAttr) ||
-        SENSITIVE_FIELD_RE.test(acAttr)
-      );
-    }};
+{SENSITIVE_FIELD_MATCHER_JS}
+    const isBlockedPasswordOrSecret = (el) =>
+      isFormOrEditableControl(el) && hasSensitiveFieldMetadata(el);
 
     const isVisible = (el) => {{
       if (!el || el.nodeType !== 1) return false;
@@ -1687,39 +1738,12 @@ pub fn build_type_js(selector: Option<&str>, text: &str, clear: bool, submit: bo
     const SHOULD_CLEAR = {clear_lit};
     const SHOULD_SUBMIT = {submit_lit};
 
-    const SENSITIVE_FIELD_RE = /password|passwd|passcode|pwd|cc-number|cc-csc|cc-exp|cc-name|cc-type|cc-|cc_|cvv|cvc|csc|card|secret|token|apikey|api_key|otp|totp/i;
+{SENSITIVE_FIELD_MATCHER_JS}
     const NON_TEXT_INPUT_TYPES = new Set([
       "button", "submit", "reset", "checkbox", "radio", "file", "image", "range", "color", "hidden"
     ]);
 
-    const isPasswordOrCardField = (el) => {{
-      if (!el || el.nodeType !== 1) return false;
-      const typeAttr = String(el.type || (el.getAttribute && el.getAttribute("type")) || "").toLowerCase();
-      if (typeAttr === "password") return true;
-      const acRaw = String((el.getAttribute && el.getAttribute("autocomplete")) || el.autocomplete || "").toLowerCase();
-      if (acRaw) {{
-        const tokens = acRaw.split(/\s+/);
-        for (let i = 0; i < tokens.length; i++) {{
-          const tok = tokens[i];
-          if (
-            tok.startsWith("cc-") ||
-            tok === "current-password" ||
-            tok === "new-password" ||
-            tok === "one-time-code"
-          ) {{
-            return true;
-          }}
-        }}
-      }}
-      const nameAttr = String((el.getAttribute && el.getAttribute("name")) || el.name || "");
-      const idAttr = String((el.getAttribute && el.getAttribute("id")) || el.id || "");
-      return (
-        SENSITIVE_FIELD_RE.test(typeAttr) ||
-        SENSITIVE_FIELD_RE.test(nameAttr) ||
-        SENSITIVE_FIELD_RE.test(idAttr) ||
-        SENSITIVE_FIELD_RE.test(acRaw)
-      );
-    }};
+    const isPasswordOrCardField = (el) => hasSensitiveFieldMetadata(el);
 
     const isVisible = (el) => {{
       if (!el || el.nodeType !== 1) return false;
@@ -2819,6 +2843,17 @@ mod tests {
         assert!(type_js.contains("password_field_blocked"));
         assert!(type_js.contains("tok.startsWith(\"cc-\")"));
         assert!(type_js.contains("Object.getOwnPropertyDescriptor(proto, \"value\")"));
+
+        // Hardened sensitive-field checks across type_js & read_js: aria-label, placeholder,
+        // <label>, and word-boundary `cc` regex (never unanchored `cc-`).
+        for script in [&type_js, &read_js, &find_js, &click_js] {
+            assert!(script.contains("aria-label"));
+            assert!(script.contains("placeholder"));
+            assert!(script.contains("el.labels"));
+            assert!(script.contains("closest(\"label\")"));
+            assert!(script.contains(r"(?:^|[\s_-])cc(?:[\s_-]|$)"));
+            assert!(!script.contains("cc-|cc_"));
+        }
     }
 
     #[test]

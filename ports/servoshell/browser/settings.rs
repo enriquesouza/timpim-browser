@@ -176,7 +176,7 @@ fn default_timpim_ai_custom_ws_url() -> String {
 }
 
 const fn default_timpim_ai_allow_remote_tools() -> bool {
-    true
+    false
 }
 
 /// Persistent browser settings stored atomically in `<config_dir>/settings.json`.
@@ -659,7 +659,7 @@ mod tests {
         assert_eq!(settings.default_zoom_percent, 100);
         assert_eq!(settings.timpim_ai_environment, "hlg");
         assert_eq!(settings.timpim_ai_custom_ws_url, "");
-        assert!(settings.timpim_ai_allow_remote_tools);
+        assert!(!settings.timpim_ai_allow_remote_tools);
     }
 
     #[test]
@@ -822,7 +822,7 @@ mod tests {
             default_zoom_percent: 999,
             timpim_ai_environment: "prod".to_owned(),
             timpim_ai_custom_ws_url: "wss://custom.timpim.ai/ws/chat".to_owned(),
-            timpim_ai_allow_remote_tools: false,
+            timpim_ai_allow_remote_tools: true,
         };
 
         settings.save(Some(dir.path())).expect("save settings.json");
@@ -851,7 +851,7 @@ mod tests {
             reloaded.timpim_ai_custom_ws_url,
             "wss://custom.timpim.ai/ws/chat"
         );
-        assert!(!reloaded.timpim_ai_allow_remote_tools);
+        assert!(reloaded.timpim_ai_allow_remote_tools);
 
         // Verify lower clamp from tampered JSON on disk too.
         fs::write(
@@ -867,7 +867,7 @@ mod tests {
         assert!(clamped.adblock_enabled);
         assert_eq!(clamped.timpim_ai_environment, "hlg");
         assert_eq!(clamped.timpim_ai_custom_ws_url, "");
-        assert!(clamped.timpim_ai_allow_remote_tools);
+        assert!(!clamped.timpim_ai_allow_remote_tools);
     }
 
     #[test]
@@ -882,7 +882,7 @@ mod tests {
         let loaded = BrowserSettings::load(Some(dir.path()));
         assert_eq!(loaded.timpim_ai_environment, "hlg");
         assert_eq!(loaded.timpim_ai_custom_ws_url, "");
-        assert!(loaded.timpim_ai_allow_remote_tools);
+        assert!(!loaded.timpim_ai_allow_remote_tools);
 
         // Unknown environment names sanitize to "hlg", control chars in URL are stripped.
         fs::write(

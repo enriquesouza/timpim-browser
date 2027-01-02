@@ -438,16 +438,18 @@ impl Gui {
         self.context.egui_ctx.egui_wants_keyboard_input()
     }
 
-    /// Return true iff `position` lies inside the open Timpim AI right sidebar.
+    /// Return true iff `position` lies inside the open Timpim AI right sidebar
+    /// (including a small left-edge margin for the `Panel::right` resize handle).
     pub(crate) fn is_over_right_sidebar(
         &self,
         position: Point2D<f32, DeviceIndependentPixel>,
     ) -> bool {
+        const SIDEBAR_RESIZE_HANDLE_MARGIN: f32 = 6.0;
         self.ai_sidebar_open
             && self.ai_sidebar_width.get() > 0.0
-            && self
-                .ai_sidebar_left_x
-                .is_some_and(|left_x| position.x >= left_x)
+            && self.ai_sidebar_left_x.is_some_and(|left_x| {
+                position.x >= (left_x - SIDEBAR_RESIZE_HANDLE_MARGIN).max(0.0)
+            })
     }
 
     /// Return true iff the given position is over the egui toolbar (including the bookmarks
@@ -590,8 +592,10 @@ impl Gui {
             self.last_synced_ai_settings = Some(settings_key);
         }
 
-        let (ws_state, remote_count, has_token) = state.timpim_ai_ui_snapshot();
-        self.ai_panel.state.has_saved_token = has_token;
+        let (ws_state, remote_count, has_session_token, has_persisted_token) =
+            state.timpim_ai_ui_snapshot();
+        self.ai_panel.state.has_session_token = has_session_token;
+        self.ai_panel.state.has_saved_token = has_persisted_token;
         self.ai_panel.state.connection_status = map_ws_connection_status(&ws_state, remote_count);
 
         for event in state.drain_timpim_ai_ui_events(&mut self.last_seen_ai_event_seq) {
@@ -1573,14 +1577,13 @@ impl Gui {
 
             // Render official Timpim AI right sidebar when open, shrinking the WebView
             // content rect width by `ai_sidebar_width` on the right.
-            if *ai_sidebar_open {
+            let webview_rect = if *ai_sidebar_open {
                 let active_tab_badge: Option<AiActiveTabBadge> =
                     active_webview_for_chrome.as_ref().map(|webview| {
-                        let raw_url = webview.url().map(|u| u.to_string()).unwrap_or_default();
                         let sanitized = webview.url().as_ref().and_then(sanitize_ai_origin);
                         AiActiveTabBadge {
                             title: webview.page_title().unwrap_or_default(),
-                            origin: sanitized.unwrap_or(raw_url),
+                            origin: sanitized.unwrap_or_default(),
                             is_private: is_private || webview.is_private(),
                         }
                     });
@@ -1588,25 +1591,26 @@ impl Gui {
                 let mut open_flag = *ai_sidebar_open;
                 let ai_actions = ai_panel.show(ctx, &mut open_flag, active_tab_badge.as_ref());
                 let after_sidebar = ctx.available_rect_before_wrap();
+                pending_panel_actions.extend(ai_actions.into_iter().map(PanelAction::from));
                 if open_flag {
                     let width = (before_sidebar.max.x - after_sidebar.max.x).max(0.0);
                     *ai_sidebar_width = Length::new(width);
                     *ai_sidebar_left_x = (width > 0.0).then_some(after_sidebar.max.x);
+                    after_sidebar
                 } else {
                     *ai_sidebar_open = false;
                     *ai_sidebar_width = Length::default();
                     *ai_sidebar_left_x = None;
                     window.set_ai_sidebar_open(false);
+                    window.set_needs_update();
+                    ctx.request_repaint();
+                    before_sidebar
                 }
-                pending_panel_actions.extend(ai_actions.into_iter().map(PanelAction::from));
             } else {
                 *ai_sidebar_width = Length::default();
                 *ai_sidebar_left_x = None;
-            }
-
-            // If the top parts or right AI sidebar changed size, then update the size of the
-            // WebView and also the size of its RenderingContext.
-            let webview_rect = ctx.available_rect_before_wrap();
+                ctx.available_rect_before_wrap()
+            };
 
             // Render Omnibox dropdown floating beneath the location TextEdit.
             if omnibox.open && let Some(anchor_rect) = location_rect {
@@ -1712,6 +1716,8 @@ impl Gui {
                 find_bar,
                 ai_panel,
                 ai_sidebar_open,
+                ai_sidebar_width,
+                ai_sidebar_left_x,
                 current_ai_turn_msg_id,
                 last_synced_ai_settings,
             );
@@ -2537,6 +2543,8 @@ fn dispatch_panel_actions(
     find_bar: &FindBar,
     ai_panel: &mut AiSidebarPanel,
     ai_sidebar_open: &mut bool,
+    ai_sidebar_width: &mut Length<f32, DeviceIndependentPixel>,
+    ai_sidebar_left_x: &mut Option<f32>,
     current_ai_turn_msg_id: &mut Option<String>,
     last_synced_ai_settings: &mut Option<(String, String, bool)>,
 ) {
@@ -2544,6 +2552,9 @@ fn dispatch_panel_actions(
         return;
     }
 
+    let has_reconnect_action = actions
+        .iter()
+        .any(|action| matches!(action, PanelAction::Ai(AiPanelAction::ReconnectNow)));
     let mut updated_settings: Option<BrowserSettings> = None;
 
     for action in actions {
@@ -2576,14 +2587,14 @@ fn dispatch_panel_actions(
                     custom_url,
                 } => {
                     let env_key = choice_to_settings_env(env);
-                    state.connect_timpim_ai_with_token(token, env_key, custom_url.clone());
-                    ai_panel.state.has_saved_token = true;
-                    ai_panel.state.show_connection_settings = false;
-                    *last_synced_ai_settings = Some((
-                        env_key.to_owned(),
-                        custom_url,
-                        ai_panel.state.allow_remote_tools,
-                    ));
+                    if state.connect_timpim_ai_with_token(token, env_key, custom_url.clone()) {
+                        ai_panel.state.show_connection_settings = false;
+                        *last_synced_ai_settings = Some((
+                            env_key.to_owned(),
+                            custom_url,
+                            ai_panel.state.allow_remote_tools,
+                        ));
+                    }
                 },
                 AiPanelAction::ReconnectNow => {
                     state.reconnect_timpim_ai();
@@ -2596,10 +2607,15 @@ fn dispatch_panel_actions(
                     *current_ai_turn_msg_id = None;
                     state.clear_timpim_ai_token();
                     ai_panel.state.has_saved_token = false;
+                    ai_panel.state.has_session_token = false;
                 },
                 AiPanelAction::SetEnvironment { env, custom_url } => {
                     let env_key = choice_to_settings_env(env);
-                    state.set_timpim_ai_environment(env_key, custom_url.clone());
+                    if has_reconnect_action {
+                        state.update_timpim_ai_environment_settings(env_key, custom_url.clone());
+                    } else {
+                        state.set_timpim_ai_environment(env_key, custom_url.clone());
+                    }
                     *last_synced_ai_settings = Some((
                         env_key.to_owned(),
                         custom_url,
@@ -2624,7 +2640,10 @@ fn dispatch_panel_actions(
                 },
                 AiPanelAction::Close => {
                     *ai_sidebar_open = false;
+                    *ai_sidebar_width = Length::default();
+                    *ai_sidebar_left_x = None;
                     window.set_ai_sidebar_open(false);
+                    window.set_needs_update();
                 },
             },
             PanelAction::Bookmark(bookmark_action) => match bookmark_action {
