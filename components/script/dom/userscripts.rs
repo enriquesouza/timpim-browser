@@ -5,7 +5,6 @@
 use std::borrow::Cow;
 
 use script_bindings::root::DomRoot;
-use smallvec::SmallVec;
 
 use crate::dom::html::htmlheadelement::HTMLHeadElement;
 use crate::dom::node::NodeTraits;
@@ -21,14 +20,10 @@ pub(crate) fn load_script(head: &HTMLHeadElement) {
     }
 
     let doc_url = doc.url();
-    let mut matching_indices: SmallVec<[usize; 8]> = userscripts
+    if !userscripts
         .iter()
-        .enumerate()
-        .filter_map(|(index, user_script)| {
-            user_script.matches_url(doc_url.as_url()).then_some(index)
-        })
-        .collect();
-    if matching_indices.is_empty() {
+        .any(|user_script| user_script.matches_url(doc_url.as_url()))
+    {
         return;
     }
 
@@ -36,31 +31,27 @@ pub(crate) fn load_script(head: &HTMLHeadElement) {
     doc.add_delayed_task(task!(UserScriptExecute: |cx, win: DomRoot<Window>| {
         let current_url = win.get_url();
         let userscripts = win.userscripts();
-        if current_url != doc_url {
-            matching_indices.retain(|index| {
-                let index = *index;
-                userscripts
-                    .get(index)
-                    .is_some_and(|user_script| user_script.matches_url(current_url.as_url()))
-            });
-            if matching_indices.is_empty() {
-                return;
-            }
+        if !userscripts
+            .iter()
+            .any(|user_script| user_script.matches_url(current_url.as_url()))
+        {
+            return;
         }
 
         let global_scope = win.as_global_scope();
         let mut realm = enter_auto_realm(cx, global_scope);
         let cx = &mut realm.current_realm();
 
-        for index in matching_indices {
-            let Some(user_script) = userscripts.get(index) else {
+        for user_script in userscripts.iter() {
+            if !user_script.matches_url(current_url.as_url()) {
                 continue;
-            };
-            let source_file = user_script.source_file().map(|path| path.to_string_lossy());
+            }
+            let source_file = user_script.source_file();
+            let source_file_str = source_file.as_ref().map(|path| path.to_string_lossy());
             _ = global_scope.evaluate_js_on_global(
                 cx,
                 Cow::Borrowed(user_script.script()),
-                source_file.as_deref().unwrap_or(""),
+                source_file_str.as_deref().unwrap_or(""),
                 None,
                 None,
             );

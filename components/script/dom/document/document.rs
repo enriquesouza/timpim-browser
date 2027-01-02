@@ -4213,10 +4213,7 @@ impl Document {
                 match value {
                     // Step 3.1: If value is a TrustedHTML object, then append value's associated data to string.
                     TrustedHTMLOrString::TrustedHTML(trusted_html) => {
-                        let _ = std::fmt::Write::write_fmt(
-                            &mut joined,
-                            format_args!("{trusted_html}"),
-                        );
+                        joined.push_str(&trusted_html.data().str());
                     },
                     TrustedHTMLOrString::String(str_) => {
                         // Step 2: Let isTrusted be false if text contains a string; otherwise true.
