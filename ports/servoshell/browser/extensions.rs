@@ -8,13 +8,14 @@
 //! - Parse WebExtensions Manifest V3 (`manifest.json`) and Tampermonkey/Greasemonkey
 //!   `==UserScript==` metadata blocks without regex or extra crate dependencies.
 //! - Compile and evaluate MDN WebExtensions Match Patterns (`<all_urls>`, scheme/host/path
-//!   wildcards, subdomain matching, exclusions) in both Rust and generated JS guards.
+//!   wildcards, IDN punycode normalization, subdomain matching, exclusions) in Rust, gating
+//!   script execution in Servo before JS is parsed or evaluated.
 //! - Manage unpacked extensions and single `.user.js` files under `<config_dir>/extensions/`
 //!   with strict path-traversal and symlink-escape protection and atomic state persistence
 //!   in `<config_dir>/extensions-state.json`.
-//! - Generate isolated IIFE [`UserScript`]s with lightweight `chrome.runtime`,
-//!   `chrome.storage.local`, `browser`, and `GM_*` shims, plus stylesheets ready for Servo's
-//!   [`UserContentManager`].
+//! - Generate Rust-match-gated [`UserScript`]s that inject rule CSS as `<style>` elements
+//!   only on matched origins and run each JS asset in its own isolated IIFE with hardened
+//!   `chrome.runtime`, `chrome.storage.local`, `browser`, and `GM_*` shims.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -28,7 +29,7 @@ use log::warn;
 use serde_json::{Map, Value};
 use servo::user_contents::UserStyleSheet;
 use servo::{UserContentManager, UserScript};
-use url::Url;
+use url::{Host, Url};
 
 const EXTENSIONS_DIR_NAME: &str = "extensions";
 const EXTENSIONS_STATE_FILE: &str = "extensions-state.json";
@@ -234,7 +235,7 @@ impl MatchPattern {
 
                 let url_host = url.host_str().unwrap_or("");
                 let host_ok = match host_matcher {
-                    HostMatcher::Any => true,
+                    HostMatcher::Any => !url_host.is_empty(),
                     HostMatcher::Empty => url_host.is_empty(),
                     HostMatcher::Exact(expected) => url_host.eq_ignore_ascii_case(expected),
                     HostMatcher::Subdomain(domain) => host_matches_subdomain(url_host, domain),
@@ -257,44 +258,6 @@ impl MatchPattern {
             },
         }
     }
-
-    /// Serializes the compiled pattern to a structured JSON object for the JS guard.
-    fn to_js_value(&self) -> Value {
-        let mut obj = Map::new();
-        match &self.compiled {
-            CompiledMatchPattern::AllUrls => {
-                obj.insert("all".to_owned(), Value::Bool(true));
-                obj.insert(
-                    "schemes".to_owned(),
-                    Value::Array(
-                        ALL_URLS_SCHEMES
-                            .iter()
-                            .map(|scheme| Value::String((*scheme).to_owned()))
-                            .collect(),
-                    ),
-                );
-            },
-            CompiledMatchPattern::Explicit { scheme, host, path } => {
-                obj.insert("all".to_owned(), Value::Bool(false));
-                let scheme_val = match scheme {
-                    SchemeMatcher::HttpOrHttps => "*".to_owned(),
-                    SchemeMatcher::Exact(s) => s.clone(),
-                };
-                obj.insert("scheme".to_owned(), Value::String(scheme_val));
-
-                let (host_kind, host_val) = match host {
-                    HostMatcher::Any => ("any", String::new()),
-                    HostMatcher::Empty => ("empty", String::new()),
-                    HostMatcher::Exact(h) => ("exact", h.clone()),
-                    HostMatcher::Subdomain(d) => ("subdomain", d.clone()),
-                };
-                obj.insert("hostKind".to_owned(), Value::String(host_kind.to_owned()));
-                obj.insert("host".to_owned(), Value::String(host_val));
-                obj.insert("path".to_owned(), Value::String(path.clone()));
-            },
-        }
-        Value::Object(obj)
-    }
 }
 
 impl fmt::Display for MatchPattern {
@@ -314,7 +277,29 @@ fn parse_host_matcher(pattern: &str, host: &str) -> Result<HostMatcher, MatchPat
 
     if let Some(domain) = host.strip_prefix("*.") {
         validate_domain_literal(pattern, domain)?;
-        return Ok(HostMatcher::Subdomain(domain.to_ascii_lowercase()));
+        let normalized = match Host::parse(domain) {
+            Ok(Host::Domain(normalized))
+                if !normalized.is_empty()
+                    && !normalized.starts_with('.')
+                    && !normalized.ends_with('.')
+                    && !normalized.contains("..") =>
+            {
+                normalized
+            },
+            Ok(Host::Ipv4(_) | Host::Ipv6(_)) => {
+                return Err(MatchPatternError::new(
+                    pattern,
+                    "subdomain wildcard '*.' cannot be used with an IP address host",
+                ));
+            },
+            Ok(Host::Domain(_)) | Err(_) => {
+                return Err(MatchPatternError::new(
+                    pattern,
+                    "invalid domain or IDN host literal",
+                ));
+            },
+        };
+        return Ok(HostMatcher::Subdomain(normalized));
     }
 
     if host.contains('*') {
@@ -325,20 +310,32 @@ fn parse_host_matcher(pattern: &str, host: &str) -> Result<HostMatcher, MatchPat
     }
 
     // Allow bracketed IPv6 literals such as `[::1]`.
-    if host.starts_with('[') && host.ends_with(']') {
-        let inner = &host[1..host.len() - 1];
-        if inner.is_empty()
-            || inner.contains('[')
-            || inner.contains(']')
-            || inner.bytes().any(|b| b.is_ascii_whitespace() || b == b'/')
+    if host.starts_with('[') || host.ends_with(']') {
+        if !host.starts_with('[')
+            || !host.ends_with(']')
+            || host.bytes().any(|b| b.is_ascii_whitespace() || b == b'/')
         {
             return Err(MatchPatternError::new(pattern, "invalid IPv6 host literal"));
         }
-        return Ok(HostMatcher::Exact(host.to_ascii_lowercase()));
+        return match Host::parse(host) {
+            Ok(parsed @ Host::Ipv6(_)) => Ok(HostMatcher::Exact(parsed.to_string())),
+            _ => Err(MatchPatternError::new(pattern, "invalid IPv6 host literal")),
+        };
     }
 
     validate_domain_literal(pattern, host)?;
-    Ok(HostMatcher::Exact(host.to_ascii_lowercase()))
+    match Host::parse(host) {
+        Ok(Host::Domain(normalized))
+            if !normalized.is_empty()
+                && !normalized.starts_with('.')
+                && !normalized.ends_with('.')
+                && !normalized.contains("..") =>
+        {
+            Ok(HostMatcher::Exact(normalized))
+        },
+        Ok(parsed @ Host::Ipv4(_)) => Ok(HostMatcher::Exact(parsed.to_string())),
+        _ => Err(MatchPatternError::new(pattern, "invalid host literal")),
+    }
 }
 
 fn validate_domain_literal(pattern: &str, domain: &str) -> Result<(), MatchPatternError> {
@@ -364,7 +361,9 @@ fn validate_domain_literal(pattern: &str, domain: &str) -> Result<(), MatchPatte
         ));
     }
     if domain.bytes().any(|b| {
-        b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'/' | b'?' | b'#' | b'@')
+        b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'/' | b'?' | b'#' | b'@' | b'[' | b']' | b'%')
     }) {
         return Err(MatchPatternError::new(
             pattern,
@@ -651,13 +650,20 @@ impl UserScriptMetadata {
                 },
                 "match" => meta.matches.push(value.to_owned()),
                 "include" => {
-                    if value == "*" {
-                        meta.matches.push("<all_urls>".to_owned());
-                    } else if MatchPattern::parse(value).is_ok() {
-                        meta.matches.push(value.to_owned());
+                    if let Some(converted) = convert_userscript_glob_to_match_pattern(value) {
+                        meta.matches.push(converted);
+                    } else {
+                        warn!("Skipping unsupported @include pattern {value:?}");
                     }
                 },
-                "exclude" | "exclude-match" => meta.excludes.push(value.to_owned()),
+                "exclude-match" => meta.excludes.push(value.to_owned()),
+                "exclude" => {
+                    if let Some(converted) = convert_userscript_glob_to_match_pattern(value) {
+                        meta.excludes.push(converted);
+                    } else {
+                        warn!("Skipping unsupported @exclude glob/regex {value:?}");
+                    }
+                },
                 "run-at" if meta.run_at.is_none() => meta.run_at = Some(value.to_owned()),
                 "grant" => {
                     if !value.eq_ignore_ascii_case("none")
@@ -686,6 +692,67 @@ fn split_metadata_directive(input: &str) -> (&str, &str) {
         Some(idx) => (&input[..idx], input[idx..].trim()),
         None => (input, ""),
     }
+}
+
+/// Convert a classic Tampermonkey/Greasemonkey `@include`/`@exclude` glob into a valid
+/// WebExtensions MatchPattern when representable, returning `None` for regexes or
+/// unsupported wildcards (such as TLD globs) so callers can skip them gracefully.
+fn convert_userscript_glob_to_match_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Regex literals such as `/^https:\/\/example\.com/` are not MatchPatterns.
+    if trimmed.len() >= 2 && trimmed.starts_with('/') && trimmed.ends_with('/') {
+        return None;
+    }
+
+    if trimmed == "*" || trimmed == "*://*" {
+        return Some("<all_urls>".to_owned());
+    }
+
+    if MatchPattern::parse(trimmed).is_ok() {
+        return Some(trimmed.to_owned());
+    }
+
+    // Normalize classic `http*://...` scheme globs and scheme-less `*.domain/path` globs.
+    let candidate = if trimmed.as_bytes().len() >= 8
+        && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"http*://")
+    {
+        // Safe: the leading 8 bytes matched ASCII `http*://`, so byte index 8 is a UTF-8 boundary.
+        format!("*://{}", &trimmed[8..])
+    } else if !trimmed.contains("://") && trimmed.starts_with("*.") && trimmed.contains('/') {
+        format!("*://{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+
+    if MatchPattern::parse(&candidate).is_ok() {
+        return Some(candidate);
+    }
+
+    // Normalize `<scheme>://<host>` or `<scheme>://<host>*` missing a `/` path component.
+    if let Some(scheme_sep) = candidate.find("://") {
+        let scheme = &candidate[..scheme_sep];
+        let rest = &candidate[scheme_sep + 3..];
+        if !rest.contains('/') && !rest.is_empty() {
+            let with_path = if let Some(host_only) = rest.strip_suffix('*') {
+                if host_only.is_empty() {
+                    format!("{scheme}://*/*")
+                } else {
+                    format!("{scheme}://{host_only}/*")
+                }
+            } else {
+                format!("{scheme}://{rest}/")
+            };
+            if MatchPattern::parse(&with_path).is_ok() {
+                return Some(with_path);
+            }
+        }
+    }
+
+    None
 }
 
 /// Kind of installed extension.
@@ -1079,11 +1146,39 @@ impl ExtensionManager {
         Ok(true)
     }
 
-    /// Build Servo [`UserScript`]s for every enabled extension's JS content scripts.
+    fn rule_has_injectable_content(rule: &LoadedContentScript) -> bool {
+        !rule.js.is_empty() || rule.css.iter().any(|asset| !asset.source.trim().is_empty())
+    }
+
+    fn build_rule_userscript(ext: &InstalledExtension, rule: &LoadedContentScript) -> UserScript {
+        let wrapped = wrap_content_script_js(ext, rule);
+        let source_file = rule
+            .js
+            .first()
+            .or_else(|| rule.css.first())
+            .map(|asset| asset.path.clone());
+        let include_patterns = rule
+            .matches
+            .iter()
+            .map(|pattern| pattern.as_str().to_owned())
+            .collect();
+        let exclude_patterns = rule
+            .exclude_matches
+            .iter()
+            .map(|pattern| pattern.as_str().to_owned())
+            .collect();
+        UserScript::new(wrapped, source_file)
+            .with_match_patterns(include_patterns, exclude_patterns)
+    }
+
+    /// Build Servo [`UserScript`]s for every enabled extension's content-script rules (JS and CSS).
     ///
-    /// Each content-script rule is wrapped in an isolated IIFE gated by a pure-JS URL match
-    /// check (`matches` minus `exclude_matches`) with `run_at` scheduling and a lightweight
-    /// `chrome.runtime`, `chrome.storage.local`, `browser`, and `GM_*` compatibility shim.
+    /// Each returned [`UserScript`] carries Rust-enforced `include_patterns` and `exclude_patterns`
+    /// so Servo never parses or evaluates extension JS/CSS on non-matching, excluded, or internal
+    /// (`about:*`, `javascript:`, `data:`, `blob:`, `servo:`, `view-source:`) pages. Rule CSS is
+    /// injected as `<style>` elements inside the match-gated script, and each JS asset runs in its
+    /// own isolated IIFE with hardened `chrome.runtime`, `chrome.storage.local`, `browser`, and
+    /// `GM_*` shims.
     pub fn build_userscripts(&self) -> Vec<UserScript> {
         let mut scripts = Vec::new();
         for ext in &self.extensions {
@@ -1091,12 +1186,10 @@ impl ExtensionManager {
                 continue;
             }
             for rule in &ext.content_scripts {
-                if rule.js.is_empty() || rule.matches.is_empty() {
+                if !Self::rule_has_injectable_content(rule) || rule.matches.is_empty() {
                     continue;
                 }
-                let wrapped = wrap_content_script_js(ext, rule);
-                let source_file = rule.js.first().map(|asset| asset.path.clone());
-                scripts.push(UserScript::new(wrapped, source_file));
+                scripts.push(Self::build_rule_userscript(ext, rule));
             }
         }
         scripts
@@ -1110,12 +1203,10 @@ impl ExtensionManager {
                 continue;
             }
             for rule in &ext.content_scripts {
-                if rule.js.is_empty() || !rule.matches_url(url) {
+                if !Self::rule_has_injectable_content(rule) || !rule.matches_url(url) {
                     continue;
                 }
-                let wrapped = wrap_content_script_js(ext, rule);
-                let source_file = rule.js.first().map(|asset| asset.path.clone());
-                scripts.push(UserScript::new(wrapped, source_file));
+                scripts.push(Self::build_rule_userscript(ext, rule));
             }
         }
         scripts
@@ -1160,27 +1251,15 @@ impl ExtensionManager {
         stylesheets
     }
 
-    /// Build Servo [`UserStyleSheet`] objects for all enabled extensions' CSS files.
+    /// Build global Servo [`UserStyleSheet`] objects.
+    ///
+    /// Extension content-script CSS is intentionally NOT registered as unfiltered global
+    /// `UserStyleSheet`s because Servo applies `UserStyleSheet`s to every document including
+    /// excluded origins and `about:passwords`/`about:settings`. Instead, each rule's CSS is
+    /// injected as `<style>` tags inside the Rust-match-gated [`UserScript`]s built by
+    /// [`Self::build_userscripts`].
     pub fn build_user_stylesheets(&self) -> Vec<UserStyleSheet> {
-        let mut stylesheets = Vec::new();
-        for ext in &self.extensions {
-            if !ext.enabled {
-                continue;
-            }
-            for rule in &ext.content_scripts {
-                for asset in &rule.css {
-                    if asset.source.trim().is_empty() {
-                        continue;
-                    }
-                    let url = Url::from_file_path(&asset.path)
-                        .ok()
-                        .or_else(|| Url::parse("about:blank").ok())
-                        .expect("about:blank is always a valid URL");
-                    stylesheets.push(UserStyleSheet::new(asset.source.clone(), url));
-                }
-            }
-        }
-        stylesheets
+        Vec::new()
     }
 
     fn insert_sorted(&mut self, extension: InstalledExtension) {
@@ -1379,6 +1458,12 @@ fn parse_userscript_content(
     for raw in &meta.matches {
         matches.push(MatchPattern::parse(raw)?);
     }
+    if matches.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "userscript must specify at least one valid @match or @include pattern",
+        ));
+    }
     let mut exclude_matches = Vec::with_capacity(meta.excludes.len());
     for raw in &meta.excludes {
         exclude_matches.push(MatchPattern::parse(raw)?);
@@ -1404,10 +1489,56 @@ fn parse_userscript_content(
     })
 }
 
-/// Generate the isolated IIFE + URL match gate + `chrome`/`browser`/`GM_*` shim wrapping
-/// all JS assets of a [`LoadedContentScript`].
+/// Generate the isolated wrapper with match-gated CSS `<style>` injection, per-asset isolated
+/// IIFEs (preventing multi-file `const`/`let` collisions), and hardened `chrome`/`browser`/`GM_*`
+/// shims for a [`LoadedContentScript`].
+///
+/// URL `matches`/`exclude_matches` enforcement happens in Rust inside Servo's `userscripts` loader
+/// before this JS is ever parsed or evaluated.
 fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) -> String {
     let ext_id_js = js_json_literal(&Value::String(ext.id.clone()));
+
+    let css_sources: Vec<Value> = rule
+        .css
+        .iter()
+        .filter(|asset| !asset.source.trim().is_empty())
+        .map(|asset| Value::String(asset.source.clone()))
+        .collect();
+
+    let css_block = if css_sources.is_empty() {
+        String::new()
+    } else {
+        let css_array_js = js_json_literal(&Value::Array(css_sources));
+        format!(
+            r#"  var __ruleCss = {css_array_js};
+  function __injectRuleCss(sheets) {{
+    if (!sheets || !sheets.length) return;
+    var apply = function() {{
+      var target = document && (document.head || document.documentElement);
+      if (!target) return false;
+      for (var i = 0; i < sheets.length; i++) {{
+        var style = document.createElement("style");
+        style.setAttribute("data-timpim-ext", __extId);
+        style.textContent = sheets[i];
+        target.appendChild(style);
+      }}
+      return true;
+    }};
+    if (!apply() && typeof document !== "undefined" && document.addEventListener) {{
+      document.addEventListener("DOMContentLoaded", apply, {{ once: true }});
+    }}
+  }}
+  __injectRuleCss(__ruleCss);
+"#
+        )
+    };
+
+    if rule.js.is_empty() {
+        return format!(
+            "(function(document) {{\n  var __extId = {ext_id_js};\n{css_block}}})(document);\n"
+        );
+    }
+
     let manifest_val = {
         let mut obj = Map::new();
         obj.insert(
@@ -1433,30 +1564,28 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
     };
     let manifest_js = js_json_literal(&manifest_val);
 
-    let matches_js = js_json_literal(&Value::Array(
-        rule.matches.iter().map(MatchPattern::to_js_value).collect(),
-    ));
-    let excludes_js = js_json_literal(&Value::Array(
-        rule.exclude_matches
-            .iter()
-            .map(MatchPattern::to_js_value)
-            .collect(),
-    ));
-
-    let mut body = String::new();
-    for (idx, asset) in rule.js.iter().enumerate() {
-        if idx > 0 {
-            body.push_str("\n;\n");
-        }
-        body.push_str(
-            asset
-                .source
-                .strip_prefix('\u{feff}')
-                .unwrap_or(&asset.source),
+    let mut asset_invocations = String::new();
+    for asset in &rule.js {
+        let cleaned = asset
+            .source
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&asset.source);
+        asset_invocations.push_str(
+            "    try {\n\
+             \x20     (function(chrome, browser, unsafeWindow, GM, GM_info, GM_getValue, GM_setValue, GM_deleteValue, GM_listValues, GM_addStyle) {\n",
         );
-        if !body.ends_with('\n') {
-            body.push('\n');
+        asset_invocations.push_str(cleaned);
+        if !cleaned.ends_with('\n') {
+            asset_invocations.push('\n');
         }
+        asset_invocations.push_str(
+            "      })(__chrome, __chrome, __unsafeWindow, __GM, __GM_info, __GM_getValue, __GM_setValue, __GM_deleteValue, __GM_listValues, __GM_addStyle);\n\
+             \x20   } catch (__err) {\n\
+             \x20     if (typeof console !== \"undefined\" && console.error) {\n\
+             \x20       console.error(\"[timpim extension \" + __extId + \"]\", __err);\n\
+             \x20     }\n\
+             \x20   }\n",
+        );
     }
 
     let scheduler = match rule.run_at {
@@ -1484,69 +1613,22 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
         r#"(function(window, document, location) {{
   var __extId = {ext_id_js};
   var __manifest = {manifest_js};
-  var __matches = {matches_js};
-  var __excludes = {excludes_js};
+{css_block}  var __hasOwn = Object.prototype.hasOwnProperty;
+  var __defineProp = Object.defineProperty;
+  var __createObj = Object.create;
+  var __keysOf = Object.keys;
 
-  function __wildcardMatch(pattern, text) {{
-    var pi = 0, ti = 0, starPi = -1, starTi = 0;
-    while (ti < text.length) {{
-      if (pi < pattern.length && pattern.charCodeAt(pi) === 42) {{
-        starPi = pi++;
-        starTi = ti;
-      }} else if (pi < pattern.length && pattern.charCodeAt(pi) === text.charCodeAt(ti)) {{
-        pi++;
-        ti++;
-      }} else if (starPi !== -1) {{
-        pi = starPi + 1;
-        ti = ++starTi;
-      }} else {{
-        return false;
-      }}
-    }}
-    while (pi < pattern.length && pattern.charCodeAt(pi) === 42) pi++;
-    return pi === pattern.length;
+  function __setOwn(obj, key, value) {{
+    __defineProp(obj, key, {{
+      value: value,
+      writable: true,
+      enumerable: true,
+      configurable: true
+    }});
   }}
-
-  function __parseUrl(href) {{
-    if (typeof href !== "string" || !href) return null;
-    try {{
-      var u = new URL(href);
-      var scheme = u.protocol.replace(/:$/, "").toLowerCase();
-      var host = (u.hostname || "").toLowerCase();
-      var pathAndQuery = (u.pathname || "/") + (u.search || "");
-      return {{ scheme: scheme, host: host, pathAndQuery: pathAndQuery }};
-    }} catch (_) {{
-      return null;
-    }}
-  }}
-
-  function __matchPattern(pat, parsed) {{
-    if (!parsed) return false;
-    if (pat.all) {{
-      return pat.schemes.indexOf(parsed.scheme) !== -1;
-    }}
-    if (pat.scheme === "*") {{
-      if (parsed.scheme !== "http" && parsed.scheme !== "https") return false;
-    }} else if (parsed.scheme !== pat.scheme) {{
-      return false;
-    }}
-    if (pat.hostKind === "empty") {{
-      if (parsed.host !== "") return false;
-    }} else if (pat.hostKind === "exact") {{
-      if (parsed.host !== pat.host) return false;
-    }} else if (pat.hostKind === "subdomain") {{
-      if (parsed.host !== pat.host && !parsed.host.endsWith("." + pat.host)) return false;
-    }}
-    return __wildcardMatch(pat.path, parsed.pathAndQuery);
-  }}
-
-  var __parsed = __parseUrl(location && location.href);
-  if (!__parsed) return;
-  if (!__matches.some(function(p) {{ return __matchPattern(p, __parsed); }})) return;
-  if (__excludes.some(function(p) {{ return __matchPattern(p, __parsed); }})) return;
 
   var __storagePrefix = "__timpim_ext_storage__:" + __extId + ":";
-  var __memStorage = Object.create(null);
+  var __memStorage = __createObj(null);
 
   function __hasLocalStorage() {{
     try {{
@@ -1564,14 +1646,14 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
         return undefined;
       }} catch (_) {{}}
     }}
-    return Object.prototype.hasOwnProperty.call(__memStorage, key)
+    return __hasOwn.call(__memStorage, key)
       ? JSON.parse(__memStorage[key])
       : undefined;
   }}
 
   function __writeRaw(key, value) {{
     var encoded = JSON.stringify(value === undefined ? null : value);
-    __memStorage[key] = encoded;
+    __setOwn(__memStorage, key, encoded);
     if (__hasLocalStorage()) {{
       try {{
         window.localStorage.setItem(__storagePrefix + key, encoded);
@@ -1580,7 +1662,9 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
   }}
 
   function __removeRaw(key) {{
-    delete __memStorage[key];
+    if (__hasOwn.call(__memStorage, key)) {{
+      delete __memStorage[key];
+    }}
     if (__hasLocalStorage()) {{
       try {{
         window.localStorage.removeItem(__storagePrefix + key);
@@ -1589,7 +1673,7 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
   }}
 
   function __listRawKeys() {{
-    var seen = Object.create(null);
+    var seen = __createObj(null);
     var keys = [];
     if (__hasLocalStorage()) {{
       try {{
@@ -1597,18 +1681,18 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
           var k = window.localStorage.key(i);
           if (k && k.indexOf(__storagePrefix) === 0) {{
             var shortKey = k.slice(__storagePrefix.length);
-            if (!seen[shortKey]) {{
-              seen[shortKey] = true;
+            if (!__hasOwn.call(seen, shortKey)) {{
+              __setOwn(seen, shortKey, true);
               keys.push(shortKey);
             }}
           }}
         }}
       }} catch (_) {{}}
     }}
-    var memKeys = Object.keys(__memStorage);
+    var memKeys = __keysOf(__memStorage);
     for (var j = 0; j < memKeys.length; j++) {{
-      if (!seen[memKeys[j]]) {{
-        seen[memKeys[j]] = true;
+      if (!__hasOwn.call(seen, memKeys[j])) {{
+        __setOwn(seen, memKeys[j], true);
         keys.push(memKeys[j]);
       }}
     }}
@@ -1647,57 +1731,67 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
         callback = keys;
         keys = null;
       }}
-      var result = {{}};
+      var result = __createObj(null);
       if (keys === null || keys === undefined) {{
         var allKeys = __listRawKeys();
         for (var i = 0; i < allKeys.length; i++) {{
-          result[allKeys[i]] = __readRaw(allKeys[i]);
+          __setOwn(result, allKeys[i], __readRaw(allKeys[i]));
         }}
       }} else if (typeof keys === "string") {{
         var single = __readRaw(keys);
-        if (single !== undefined) result[keys] = single;
+        if (single !== undefined) __setOwn(result, keys, single);
       }} else if (Array.isArray(keys)) {{
         for (var j = 0; j < keys.length; j++) {{
-          var val = __readRaw(String(keys[j]));
-          if (val !== undefined) result[String(keys[j])] = val;
+          var arrayKey = String(keys[j]);
+          var val = __readRaw(arrayKey);
+          if (val !== undefined) __setOwn(result, arrayKey, val);
         }}
       }} else if (typeof keys === "object") {{
-        var entries = Object.keys(keys);
+        var entries = __keysOf(keys);
         for (var k = 0; k < entries.length; k++) {{
           var prop = entries[k];
+          if (!__hasOwn.call(keys, prop)) continue;
           var stored = __readRaw(prop);
-          result[prop] = stored !== undefined ? stored : keys[prop];
+          __setOwn(result, prop, stored !== undefined ? stored : keys[prop]);
         }}
       }}
       if (typeof callback === "function") callback(result);
       return Promise.resolve(result);
     }},
     set: function(items, callback) {{
-      var changes = {{}};
+      var changes = __createObj(null);
       if (items && typeof items === "object") {{
-        var keys = Object.keys(items);
+        var keys = __keysOf(items);
+        var changedAny = false;
         for (var i = 0; i < keys.length; i++) {{
           var key = keys[i];
+          if (!__hasOwn.call(items, key)) continue;
           var oldValue = __readRaw(key);
           var newValue = items[key];
           __writeRaw(key, newValue);
-          changes[key] = {{ oldValue: oldValue, newValue: newValue }};
+          var change = __createObj(null);
+          __setOwn(change, "oldValue", oldValue);
+          __setOwn(change, "newValue", newValue);
+          __setOwn(changes, key, change);
+          changedAny = true;
         }}
-        if (keys.length > 0) __onChanged.__dispatch(changes, "local");
+        if (changedAny) __onChanged.__dispatch(changes, "local");
       }}
       if (typeof callback === "function") callback();
       return Promise.resolve();
     }},
     remove: function(keys, callback) {{
       var list = Array.isArray(keys) ? keys : [keys];
-      var changes = {{}};
+      var changes = __createObj(null);
       var removedAny = false;
       for (var i = 0; i < list.length; i++) {{
         var key = String(list[i]);
         var oldValue = __readRaw(key);
         if (oldValue !== undefined) {{
           __removeRaw(key);
-          changes[key] = {{ oldValue: oldValue }};
+          var change = __createObj(null);
+          __setOwn(change, "oldValue", oldValue);
+          __setOwn(changes, key, change);
           removedAny = true;
         }}
       }}
@@ -1707,10 +1801,12 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
     }},
     clear: function(callback) {{
       var allKeys = __listRawKeys();
-      var changes = {{}};
+      var changes = __createObj(null);
       for (var i = 0; i < allKeys.length; i++) {{
         var key = allKeys[i];
-        changes[key] = {{ oldValue: __readRaw(key) }};
+        var change = __createObj(null);
+        __setOwn(change, "oldValue", __readRaw(key));
+        __setOwn(changes, key, change);
         __removeRaw(key);
       }}
       if (allKeys.length > 0) __onChanged.__dispatch(changes, "local");
@@ -1719,7 +1815,7 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
     }}
   }};
 
-  var chrome = {{
+  var __chrome = {{
     runtime: {{
       id: __extId,
       lastError: null,
@@ -1742,10 +1838,9 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
       onChanged: __onChanged
     }}
   }};
-  var browser = chrome;
 
-  var unsafeWindow = window;
-  var GM_info = {{
+  var __unsafeWindow = window;
+  var __GM_info = {{
     script: {{
       name: __manifest.name,
       version: __manifest.version,
@@ -1755,44 +1850,38 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
     scriptHandler: "timpim",
     version: "0.2.0"
   }};
-  function GM_getValue(key, defaultValue) {{
+  function __GM_getValue(key, defaultValue) {{
     var val = __readRaw(String(key));
     return val !== undefined ? val : defaultValue;
   }}
-  function GM_setValue(key, value) {{
+  function __GM_setValue(key, value) {{
     __writeRaw(String(key), value);
   }}
-  function GM_deleteValue(key) {{
+  function __GM_deleteValue(key) {{
     __removeRaw(String(key));
   }}
-  function GM_listValues() {{
+  function __GM_listValues() {{
     return __listRawKeys();
   }}
-  function GM_addStyle(css) {{
+  function __GM_addStyle(css) {{
     var style = document.createElement("style");
+    style.setAttribute("data-timpim-ext", __extId);
     style.textContent = String(css || "");
-    var target = document.head || document.documentElement;
+    var target = document && (document.head || document.documentElement);
     if (target) target.appendChild(style);
     return style;
   }}
-  var GM = {{
-    info: GM_info,
-    getValue: function(key, defaultValue) {{ return Promise.resolve(GM_getValue(key, defaultValue)); }},
-    setValue: function(key, value) {{ GM_setValue(key, value); return Promise.resolve(); }},
-    deleteValue: function(key) {{ GM_deleteValue(key); return Promise.resolve(); }},
-    listValues: function() {{ return Promise.resolve(GM_listValues()); }},
-    addStyle: GM_addStyle
+  var __GM = {{
+    info: __GM_info,
+    getValue: function(key, defaultValue) {{ return Promise.resolve(__GM_getValue(key, defaultValue)); }},
+    setValue: function(key, value) {{ __GM_setValue(key, value); return Promise.resolve(); }},
+    deleteValue: function(key) {{ __GM_deleteValue(key); return Promise.resolve(); }},
+    listValues: function() {{ return Promise.resolve(__GM_listValues()); }},
+    addStyle: __GM_addStyle
   }};
 
   function __invoke() {{
-    try {{
-{body}
-    }} catch (__err) {{
-      if (typeof console !== "undefined" && console.error) {{
-        console.error("[timpim extension " + __extId + "]", __err);
-      }}
-    }}
-  }}
+{asset_invocations}  }}
 
   {scheduler}
 }})(window, document, window.location);
@@ -2670,5 +2759,184 @@ mod tests {
         assert!(has_userscript_suffix("título.user.js"));
         assert_eq!(strip_userscript_suffix("título.user.js"), "título");
         assert_eq!(strip_userscript_suffix("éééé.user"), "éééé.user");
+    }
+
+    #[test]
+    fn test_rust_side_match_gating_css_isolation_and_storage_hardening() {
+        let tmp = TestDir::new("security-hardening");
+        let config_dir = tmp.path().join("config");
+
+        let mv3_src = tmp.path().join("multi-file-ext");
+        fs::create_dir_all(mv3_src.join("js")).unwrap();
+        fs::create_dir_all(mv3_src.join("css")).unwrap();
+        fs::write(
+            mv3_src.join("manifest.json"),
+            r#"{
+                "manifest_version": 3,
+                "name": "Multi File & CSS Only",
+                "version": "1.0.0",
+                "content_scripts": [
+                    {
+                        "matches": ["https://docs.example.com/*"],
+                        "exclude_matches": ["https://docs.example.com/secret/*"],
+                        "js": ["js/one.js", "js/two.js"],
+                        "css": ["css/docs.css"],
+                        "run_at": "document_start"
+                    },
+                    {
+                        "matches": ["https://theme.example.com/*"],
+                        "css": ["css/only.css"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        // Both JS files declare `const sharedName` and the first tries a lexical breakout.
+        fs::write(
+            mv3_src.join("js/one.js"),
+            "const sharedName = 1; chrome.storage.local.set({ '__proto__': { polluted: true } });",
+        )
+        .unwrap();
+        fs::write(mv3_src.join("js/two.js"), "const sharedName = 2;").unwrap();
+        fs::write(
+            mv3_src.join("css/docs.css"),
+            "body { color: #222; } /* </style><script>alert(1)</script> */",
+        )
+        .unwrap();
+        fs::write(mv3_src.join("css/only.css"), "body { background: #000; }").unwrap();
+
+        let mut manager = ExtensionManager::open(&config_dir);
+        manager
+            .install_from_path(&mv3_src)
+            .expect("install multi-file extension");
+
+        // No unfiltered global UserStyleSheets may ever be emitted.
+        assert!(manager.build_user_stylesheets().is_empty());
+
+        let scripts = manager.build_userscripts();
+        assert_eq!(scripts.len(), 2, "both JS+CSS and CSS-only rules must emit");
+
+        let docs_script = scripts
+            .iter()
+            .find(|s| s.include_patterns == vec!["https://docs.example.com/*"])
+            .expect("docs rule script present");
+        assert_eq!(
+            docs_script.exclude_patterns,
+            vec!["https://docs.example.com/secret/*"]
+        );
+        // Rust-side match gate enforced on UserScript itself.
+        assert!(docs_script.matches_url(&Url::parse("https://docs.example.com/page").unwrap()));
+        assert!(
+            !docs_script.matches_url(&Url::parse("https://docs.example.com/secret/a").unwrap())
+        );
+        assert!(!docs_script.matches_url(&Url::parse("about:passwords").unwrap()));
+        assert!(!docs_script.matches_url(&Url::parse("about:settings").unwrap()));
+        assert!(!docs_script.matches_url(&Url::parse("javascript:alert(1)").unwrap()));
+        assert!(!docs_script.matches_url(&Url::parse("data:text/html,hi").unwrap()));
+        assert!(!docs_script.matches_url(&Url::parse("blob:https://docs.example.com/1").unwrap()));
+        assert!(!docs_script.matches_url(&Url::parse("servo:blank").unwrap()));
+        assert!(
+            !docs_script
+                .matches_url(&Url::parse("view-source:https://docs.example.com/page").unwrap())
+        );
+
+        // No spoofable JS `new URL` match gate, CSS injected via `<style>` textContent,
+        // each JS asset wrapped in its own IIFE, and prototype-safe storage helpers.
+        let src = docs_script.script();
+        assert!(!src.contains("new URL("));
+        assert!(src.contains("__injectRuleCss"));
+        assert!(src.contains("createElement(\"style\")"));
+        assert!(src.contains("<\\/style><script>"));
+        assert_eq!(
+            src.matches("(function(chrome, browser,").count(),
+            2,
+            "each JS asset must be wrapped in its own isolated IIFE"
+        );
+        assert!(src.contains("Object.create"));
+        assert!(src.contains("Object.defineProperty"));
+        assert!(src.contains("Object.prototype.hasOwnProperty"));
+
+        // CSS-only rule emits a match-gated script injecting its `<style>`.
+        let css_only_script = scripts
+            .iter()
+            .find(|s| s.include_patterns == vec!["https://theme.example.com/*"])
+            .expect("CSS-only rule script present");
+        assert!(css_only_script.matches_url(&Url::parse("https://theme.example.com/").unwrap()));
+        assert!(!css_only_script.matches_url(&Url::parse("about:passwords").unwrap()));
+        assert!(!css_only_script.matches_url(&Url::parse("https://other.example.com/").unwrap()));
+        assert!(css_only_script.script().contains("background: #000;"));
+        assert!(css_only_script.script().contains("__injectRuleCss"));
+    }
+
+    #[test]
+    fn test_idn_hosts_and_userscript_glob_and_empty_match_handling() {
+        // IDN punycode normalization for exact and subdomain patterns.
+        let idn_exact = MatchPattern::parse("https://münchen.de/*").expect("parse IDN host");
+        assert!(idn_exact.matches("https://münchen.de/rathaus"));
+        assert!(idn_exact.matches("https://xn--mnchen-3ya.de/rathaus"));
+        assert!(idn_exact.matches("https://MÜNCHEN.DE/rathaus"));
+        assert!(!idn_exact.matches("https://sub.münchen.de/rathaus"));
+
+        let idn_sub = MatchPattern::parse("https://*.münchen.de/*").expect("parse IDN subdomain");
+        assert!(idn_sub.matches("https://münchen.de/"));
+        assert!(idn_sub.matches("https://sub.münchen.de/info"));
+        assert!(idn_sub.matches("https://bäcker.münchen.de/shop"));
+        assert!(!idn_sub.matches("https://evilmünchen.de/"));
+
+        // Subdomain wildcard on IP address and malformed IPv6 must be rejected.
+        assert!(MatchPattern::parse("http://*.127.0.0.1/*").is_err());
+        assert!(MatchPattern::parse("http://[not-ipv6]/*").is_err());
+
+        // Userscript with zero valid @match/@include rules must be rejected on install.
+        let tmp = TestDir::new("userscript-edge-cases");
+        let config_dir = tmp.path().join("config");
+        let mut manager = ExtensionManager::open(&config_dir);
+
+        let empty_match_path = tmp.path().join("empty.user.js");
+        fs::write(
+            &empty_match_path,
+            "// ==UserScript==\n\
+             // @name Dead Script\n\
+             // @include /unsupported-regex/\n\
+             // ==/UserScript==\n\
+             console.log('never');\n",
+        )
+        .unwrap();
+        assert!(
+            manager.install_from_path(&empty_match_path).is_err(),
+            "userscript with zero valid matches must be rejected"
+        );
+        assert!(manager.list().is_empty());
+
+        // Non-ASCII globs must never panic on UTF-8 boundaries.
+        assert!(convert_userscript_glob_to_match_pattern("a😀😀/test").is_none());
+        assert_eq!(
+            convert_userscript_glob_to_match_pattern("HTTP*://münchen.de/*").as_deref(),
+            Some("*://münchen.de/*")
+        );
+
+        // Classic Tampermonkey @include/@exclude globs and regexes must not hard-fail install.
+        let glob_path = tmp.path().join("tampermonkey.user.js");
+        fs::write(
+            &glob_path,
+            "// ==UserScript==\n\
+             // @name Tampermonkey Globs\n\
+             // @include http*://example.com*\n\
+             // @exclude http*://example.com/admin/*\n\
+             // @exclude /\\/regex-only\\//\n\
+             // @exclude *arbitrary-glob*\n\
+             // ==/UserScript==\n\
+             console.log('ok');\n",
+        )
+        .unwrap();
+        let installed = manager
+            .install_from_path(&glob_path)
+            .expect("Tampermonkey globs should install cleanly");
+        assert_eq!(installed.content_scripts.len(), 1);
+        let rule = &installed.content_scripts[0];
+        assert!(rule.matches_url("https://example.com/docs"));
+        assert!(rule.matches_url("http://example.com/docs"));
+        assert!(!rule.matches_url("https://example.com/admin/panel"));
+        assert!(!rule.matches_url("http://example.com/admin/panel"));
     }
 }
