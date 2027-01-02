@@ -14,6 +14,7 @@ pub mod history;
 pub mod print;
 pub mod session;
 pub mod settings;
+pub mod timpim_ai_bridge;
 pub mod timpim_tools;
 pub mod timpim_ws;
 pub mod updater;

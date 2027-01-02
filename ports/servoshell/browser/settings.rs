@@ -166,6 +166,19 @@ pub enum StartupBehavior {
     BlankPage,
 }
 
+/// Default environment identifier for Timpim AI (`"hlg"`).
+fn default_timpim_ai_environment() -> String {
+    "hlg".to_owned()
+}
+
+fn default_timpim_ai_custom_ws_url() -> String {
+    String::new()
+}
+
+const fn default_timpim_ai_allow_remote_tools() -> bool {
+    true
+}
+
 /// Persistent browser settings stored atomically in `<config_dir>/settings.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -181,6 +194,12 @@ pub struct BrowserSettings {
     pub auto_check_updates: bool,
     pub downloads_dir: Option<PathBuf>,
     pub default_zoom_percent: u16,
+    #[serde(default = "default_timpim_ai_environment")]
+    pub timpim_ai_environment: String,
+    #[serde(default = "default_timpim_ai_custom_ws_url")]
+    pub timpim_ai_custom_ws_url: String,
+    #[serde(default = "default_timpim_ai_allow_remote_tools")]
+    pub timpim_ai_allow_remote_tools: bool,
 }
 
 impl Default for BrowserSettings {
@@ -197,6 +216,9 @@ impl Default for BrowserSettings {
             auto_check_updates: true,
             downloads_dir: default_downloads_dir(),
             default_zoom_percent: DEFAULT_ZOOM_PERCENT,
+            timpim_ai_environment: default_timpim_ai_environment(),
+            timpim_ai_custom_ws_url: default_timpim_ai_custom_ws_url(),
+            timpim_ai_allow_remote_tools: default_timpim_ai_allow_remote_tools(),
         }
     }
 }
@@ -279,10 +301,43 @@ impl BrowserSettings {
         prefs.media_rust_player_enabled = self.rust_media_player;
     }
 
+    /// Resolve the configured [`crate::browser::timpim_ws::TimpimAiEnvironment`].
+    pub fn timpim_ai_ws_environment(&self) -> crate::browser::timpim_ws::TimpimAiEnvironment {
+        match self.timpim_ai_environment.as_str() {
+            "prod" => crate::browser::timpim_ws::TimpimAiEnvironment::Production,
+            "local" => crate::browser::timpim_ws::TimpimAiEnvironment::LocalDev,
+            "custom" => crate::browser::timpim_ws::TimpimAiEnvironment::Custom(
+                self.timpim_ai_custom_ws_url.clone(),
+            ),
+            _ => crate::browser::timpim_ws::TimpimAiEnvironment::Homologacao,
+        }
+    }
+
     fn sanitize(&mut self) {
         self.default_zoom_percent = clamp_zoom_percent(self.default_zoom_percent);
         self.home_page = sanitize_home_page(&self.home_page);
+        self.timpim_ai_environment = sanitize_timpim_ai_environment(&self.timpim_ai_environment);
+        self.timpim_ai_custom_ws_url =
+            sanitize_timpim_ai_custom_ws_url(&self.timpim_ai_custom_ws_url);
     }
+}
+
+fn sanitize_timpim_ai_environment(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hlg" => "hlg".to_owned(),
+        "prod" => "prod".to_owned(),
+        "local" => "local".to_owned(),
+        "custom" => "custom".to_owned(),
+        _ => default_timpim_ai_environment(),
+    }
+}
+
+fn sanitize_timpim_ai_custom_ws_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) {
+        return String::new();
+    }
+    trimmed.to_owned()
 }
 
 fn sanitize_home_page(raw: &str) -> String {
@@ -602,6 +657,9 @@ mod tests {
         assert!(settings.auto_check_updates);
         assert_eq!(settings.downloads_dir, default_downloads_dir());
         assert_eq!(settings.default_zoom_percent, 100);
+        assert_eq!(settings.timpim_ai_environment, "hlg");
+        assert_eq!(settings.timpim_ai_custom_ws_url, "");
+        assert!(settings.timpim_ai_allow_remote_tools);
     }
 
     #[test]
@@ -762,6 +820,9 @@ mod tests {
             auto_check_updates: false,
             downloads_dir: Some(custom_downloads.clone()),
             default_zoom_percent: 999,
+            timpim_ai_environment: "prod".to_owned(),
+            timpim_ai_custom_ws_url: "wss://custom.timpim.ai/ws/chat".to_owned(),
+            timpim_ai_allow_remote_tools: false,
         };
 
         settings.save(Some(dir.path())).expect("save settings.json");
@@ -785,6 +846,12 @@ mod tests {
         assert!(!reloaded.auto_check_updates);
         assert_eq!(reloaded.effective_downloads_dir(), Some(custom_downloads));
         assert_eq!(reloaded.default_zoom_percent, MAX_ZOOM_PERCENT);
+        assert_eq!(reloaded.timpim_ai_environment, "prod");
+        assert_eq!(
+            reloaded.timpim_ai_custom_ws_url,
+            "wss://custom.timpim.ai/ws/chat"
+        );
+        assert!(!reloaded.timpim_ai_allow_remote_tools);
 
         // Verify lower clamp from tampered JSON on disk too.
         fs::write(
@@ -798,6 +865,35 @@ mod tests {
         // Omitted fields keep their defaults.
         assert!(clamped.show_bookmarks_bar);
         assert!(clamped.adblock_enabled);
+        assert_eq!(clamped.timpim_ai_environment, "hlg");
+        assert_eq!(clamped.timpim_ai_custom_ws_url, "");
+        assert!(clamped.timpim_ai_allow_remote_tools);
+    }
+
+    #[test]
+    fn timpim_ai_settings_backward_compat_and_sanitization() {
+        let dir = TestDir::new("timpim-ai-settings");
+        // Legacy settings.json without Timpim AI keys must deserialize cleanly with defaults.
+        fs::write(
+            dir.path().join(SETTINGS_FILENAME),
+            r#"{"home_page":"https://alugue.io/","show_bookmarks_bar":false}"#,
+        )
+        .expect("write legacy settings");
+        let loaded = BrowserSettings::load(Some(dir.path()));
+        assert_eq!(loaded.timpim_ai_environment, "hlg");
+        assert_eq!(loaded.timpim_ai_custom_ws_url, "");
+        assert!(loaded.timpim_ai_allow_remote_tools);
+
+        // Unknown environment names sanitize to "hlg", control chars in URL are stripped.
+        fs::write(
+            dir.path().join(SETTINGS_FILENAME),
+            r#"{"timpim_ai_environment":"staging","timpim_ai_custom_ws_url":"wss://bad\nurl","timpim_ai_allow_remote_tools":false}"#,
+        )
+        .expect("write invalid ai settings");
+        let sanitized = BrowserSettings::load(Some(dir.path()));
+        assert_eq!(sanitized.timpim_ai_environment, "hlg");
+        assert_eq!(sanitized.timpim_ai_custom_ws_url, "");
+        assert!(!sanitized.timpim_ai_allow_remote_tools);
     }
 
     #[test]

@@ -682,6 +682,9 @@ impl HeadedWindow {
                     true,
                 ));
             })
+            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'I', || {
+                window.queue_user_interface_command(UserInterfaceCommand::ToggleAiSidebar);
+            })
             .optional_shortcut(
                 window.is_find_bar_open(),
                 CMD_OR_CONTROL | Modifiers::SHIFT,
@@ -931,7 +934,8 @@ impl HeadedWindow {
                 consumed = true;
             },
             WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
-                if self.gui.borrow().webview_widget_focused() =>
+                if self.gui.borrow().webview_widget_focused()
+                    && !self.gui.borrow().egui_wants_keyboard_input() =>
             {
                 // Keyboard events should go to the WebView unless some other GUI
                 // component has keyboard focus.
@@ -986,10 +990,19 @@ impl HeadedWindow {
                     // Fork (alugue-main): egui 0.38's `is_pointer_over_egui` falls back
                     // to true when `root_ui_available_rect` is not yet recorded, so it
                     // can claim every click and the webview never receives it. Conversely,
-                    // over active chrome (toolbar, bookmarks bar, dialogs, floating panels,
-                    // FindBar, Omnibox, popup menus) we must always consume mouse/wheel
-                    // events so clicks and scrolling never leak through to the webview.
+                    // over active chrome (toolbar, bookmarks bar, right AI sidebar, dialogs,
+                    // floating panels, FindBar, Omnibox, popup menus) we must always consume
+                    // mouse/wheel events so clicks and scrolling never leak through to the
+                    // webview.
                     consumed = should_forward_mouse_event_to_egui();
+                } else if matches!(
+                    event,
+                    WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+                ) && self.gui.borrow().egui_wants_keyboard_input()
+                {
+                    // Never forward keystrokes or IME input to the webpage while an egui
+                    // input widget (AI composer, token input, address bar, find bar) owns focus.
+                    consumed = true;
                 } else {
                     consumed = response.consumed;
                 }

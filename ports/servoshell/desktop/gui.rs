@@ -62,16 +62,21 @@ use crate::browser::downloads::{DownloadItem, DownloadState};
 use crate::browser::extensions::{ExtensionKind, InstalledExtension};
 use crate::browser::history::HistoryEntry;
 use crate::browser::settings::{BrowserSettings, SearchEngine, StartupBehavior};
+use crate::browser::timpim_ai_bridge::AiUiEvent;
+use crate::browser::timpim_tools::sanitize_origin as sanitize_ai_origin;
+use crate::browser::timpim_ws::{ChatHistoryMessage, ConnectionState};
 use crate::browser::updater::UpdateStatus;
 use crate::desktop::event_loop::AppEvent;
 use crate::desktop::headed_window::{self, TOOLTIP_DELAY};
 use crate::desktop::panels::{
-    self, BookmarkAction, BookmarkItem, BookmarksBar, BookmarksManagerWindow, DownloadAction,
-    DownloadEntry, DownloadStatus, DownloadsPanel, ExtensionAction, ExtensionItem,
-    ExtensionKindView, ExtensionsPanel, FindAction, FindBar, HistoryAction, HistoryItem,
-    HistoryPanel, OmniboxAction, OmniboxDropdown, OmniboxSuggestionItem, PanelAction,
-    SearchEngineChoice, SettingsAction, SettingsPanel, SettingsTab, SettingsViewModel,
-    StartupBehaviorChoice, SuggestionKind, UpdateStateView, truncate_with_ellipsis,
+    self, AiActiveTabBadge, AiChatRole, AiConnectionStatus, AiEnvironmentChoice, AiPanelAction,
+    AiPendingRemoteApproval, AiSidebarPanel, BookmarkAction, BookmarkItem, BookmarksBar,
+    BookmarksManagerWindow, DownloadAction, DownloadEntry, DownloadStatus, DownloadsPanel,
+    ExtensionAction, ExtensionItem, ExtensionKindView, ExtensionsPanel, FindAction, FindBar,
+    HistoryAction, HistoryItem, HistoryPanel, OmniboxAction, OmniboxDropdown,
+    OmniboxSuggestionItem, PanelAction, SearchEngineChoice, SettingsAction, SettingsPanel,
+    SettingsTab, SettingsViewModel, StartupBehaviorChoice, SuggestionKind, UpdateStateView,
+    truncate_with_ellipsis,
 };
 use crate::desktop::webview_widget::WebViewWidget;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
@@ -140,6 +145,13 @@ pub struct Gui {
     settings_panel: SettingsPanel,
     extensions_panel: ExtensionsPanel,
     omnibox: OmniboxDropdown,
+    ai_panel: AiSidebarPanel,
+    ai_sidebar_open: bool,
+    ai_sidebar_width: Length<f32, DeviceIndependentPixel>,
+    ai_sidebar_left_x: Option<f32>,
+    last_seen_ai_event_seq: u64,
+    current_ai_turn_msg_id: Option<String>,
+    last_synced_ai_settings: Option<(String, String, bool)>,
 
     /// Generation-keyed UI view-model caches so 60–120 FPS redraws never open `redb` read
     /// transactions or clone extension descriptors unless underlying state actually mutated.
@@ -344,6 +356,13 @@ impl Gui {
             settings_panel: SettingsPanel::new(),
             extensions_panel: ExtensionsPanel::new(),
             omnibox: OmniboxDropdown::new(),
+            ai_panel: AiSidebarPanel::new(),
+            ai_sidebar_open: false,
+            ai_sidebar_width: Length::default(),
+            ai_sidebar_left_x: None,
+            last_seen_ai_event_seq: 0,
+            current_ai_turn_msg_id: None,
+            last_synced_ai_settings: None,
             cached_bookmarks: (0, Vec::new()),
             cached_is_bookmarked: (0, String::new(), false),
             cached_omnibox: (0, 0, String::new(), SearchEngine::default(), Vec::new()),
@@ -413,13 +432,34 @@ impl Gui {
         })
     }
 
+    /// Return true iff any `egui` widget currently wants keyboard input (e.g. AI composer,
+    /// address bar, token drawer, or find bar).
+    pub(crate) fn egui_wants_keyboard_input(&self) -> bool {
+        self.context.egui_ctx.egui_wants_keyboard_input()
+    }
+
+    /// Return true iff `position` lies inside the open Timpim AI right sidebar.
+    pub(crate) fn is_over_right_sidebar(
+        &self,
+        position: Point2D<f32, DeviceIndependentPixel>,
+    ) -> bool {
+        self.ai_sidebar_open
+            && self.ai_sidebar_width.get() > 0.0
+            && self
+                .ai_sidebar_left_x
+                .is_some_and(|left_x| position.x >= left_x)
+    }
+
     /// Return true iff the given position is over the egui toolbar (including the bookmarks
-    /// bar and tab strip) or any active floating panel, dropdown, popup, or modal window.
+    /// bar and tab strip), the right Timpim AI sidebar, or any active floating panel,
+    /// dropdown, popup, or modal window.
     pub(crate) fn is_in_egui_toolbar_rect(
         &self,
         position: Point2D<f32, DeviceIndependentPixel>,
     ) -> bool {
-        position.y < self.toolbar_height.get() || self.is_over_egui_overlay(position)
+        position.y < self.toolbar_height.get()
+            || self.is_over_right_sidebar(position)
+            || self.is_over_egui_overlay(position)
     }
 
     /// Create a frameless button with square sizing, as used in the toolbar.
@@ -525,6 +565,147 @@ impl Gui {
         tab_frame.end(ui);
     }
 
+    fn sync_timpim_ai_from_state(&mut self, state: &RunningAppState, window: &ServoShellWindow) {
+        let window_ai_open = window.is_ai_sidebar_open();
+        if window_ai_open != self.ai_sidebar_open {
+            self.ai_sidebar_open = window_ai_open;
+            if window_ai_open {
+                self.ai_panel.request_composer_focus();
+                self.webview_widget_focused = false;
+            }
+        }
+
+        let settings_ref = state.browser_settings_ref();
+        let settings_key = (
+            settings_ref.timpim_ai_environment.clone(),
+            settings_ref.timpim_ai_custom_ws_url.clone(),
+            settings_ref.timpim_ai_allow_remote_tools,
+        );
+        drop(settings_ref);
+
+        if self.last_synced_ai_settings.as_ref() != Some(&settings_key) {
+            self.ai_panel.state.environment = settings_env_to_choice(&settings_key.0);
+            self.ai_panel.state.custom_ws_url = settings_key.1.clone();
+            self.ai_panel.state.allow_remote_tools = settings_key.2;
+            self.last_synced_ai_settings = Some(settings_key);
+        }
+
+        let (ws_state, remote_count, has_token) = state.timpim_ai_ui_snapshot();
+        self.ai_panel.state.has_saved_token = has_token;
+        self.ai_panel.state.connection_status = map_ws_connection_status(&ws_state, remote_count);
+
+        for event in state.drain_timpim_ai_ui_events(&mut self.last_seen_ai_event_seq) {
+            match event {
+                AiUiEvent::UserMessage { id, content } => {
+                    self.ai_panel.push_user_message(id, content);
+                },
+                AiUiEvent::ChatStatus {
+                    message_id,
+                    content,
+                } => {
+                    let resolved_id = message_id
+                        .as_deref()
+                        .or(self.current_ai_turn_msg_id.as_deref())
+                        .unwrap_or("assistant-turn");
+                    let status = (!content.trim().is_empty()).then_some(content);
+                    self.ai_panel.set_status(resolved_id, status);
+                },
+                AiUiEvent::ChatDelta {
+                    message_id,
+                    delta,
+                    model,
+                    is_cumulative,
+                } => {
+                    let resolved_id = message_id
+                        .as_deref()
+                        .or(self.current_ai_turn_msg_id.as_deref())
+                        .unwrap_or("assistant-turn");
+                    if !is_cumulative {
+                        self.ai_panel
+                            .append_delta(resolved_id, &delta, model.as_deref());
+                    } else if let Some(existing) = self
+                        .ai_panel
+                        .state
+                        .messages
+                        .iter_mut()
+                        .rev()
+                        .find(|m| m.id == resolved_id)
+                    {
+                        if let Some(suffix) = delta.strip_prefix(&existing.content) {
+                            let suffix_owned = suffix.to_owned();
+                            self.ai_panel.append_delta(
+                                resolved_id,
+                                &suffix_owned,
+                                model.as_deref(),
+                            );
+                        } else {
+                            existing.content = delta;
+                            existing.streaming = true;
+                            if let Some(model_name) = model.filter(|m| !m.is_empty()) {
+                                existing.model = Some(model_name);
+                            }
+                        }
+                    } else {
+                        self.ai_panel
+                            .append_delta(resolved_id, &delta, model.as_deref());
+                    }
+                },
+                AiUiEvent::ChatEnd { message_id } => {
+                    if let Some(id) = message_id.as_deref() {
+                        self.ai_panel.finish_message(id);
+                        if self.current_ai_turn_msg_id.as_deref() == Some(id) {
+                            self.current_ai_turn_msg_id = None;
+                        }
+                    } else {
+                        if let Some(id) = self.current_ai_turn_msg_id.take() {
+                            self.ai_panel.finish_message(&id);
+                        }
+                        self.ai_panel.stop_streaming();
+                    }
+                },
+                AiUiEvent::SearchProgress { message_id, phase } => {
+                    let resolved_id = message_id
+                        .as_deref()
+                        .or(self.current_ai_turn_msg_id.as_deref())
+                        .unwrap_or("assistant-turn");
+                    let status = (!phase.trim().is_empty()).then(|| format!("Pesquisa: {phase}"));
+                    self.ai_panel.set_status(resolved_id, status);
+                },
+                AiUiEvent::ToolActivity {
+                    id,
+                    tool_name,
+                    summary,
+                } => {
+                    self.ai_panel.push_tool_activity(id, tool_name, summary);
+                },
+                AiUiEvent::ServerError { message, .. } => {
+                    self.current_ai_turn_msg_id = None;
+                    if !message.trim().is_empty() {
+                        self.ai_panel.push_error(message);
+                    } else {
+                        self.ai_panel.stop_streaming();
+                    }
+                },
+                AiUiEvent::RemoteApprovalRequested(req) => {
+                    self.ai_panel
+                        .enqueue_remote_approval(AiPendingRemoteApproval {
+                            call_id: req.call_id,
+                            tool_name: req.tool_name,
+                            summary: req.summary,
+                            origin: req.origin,
+                        });
+                },
+                AiUiEvent::RemoteApprovalResolved { call_id } => {
+                    self.ai_panel.resolve_remote_approval(&call_id);
+                },
+                AiUiEvent::ClearChat => {
+                    self.current_ai_turn_msg_id = None;
+                    self.ai_panel.state.messages.clear();
+                },
+            }
+        }
+    }
+
     /// Update the user interface, but do not paint the updated state.
     pub(crate) fn update(
         &mut self,
@@ -535,6 +716,7 @@ impl Gui {
         self.rendering_context
             .make_current()
             .expect("Could not make RenderingContext current");
+        self.sync_timpim_ai_from_state(state, window);
         let Self {
             rendering_context,
             context,
@@ -550,6 +732,12 @@ impl Gui {
             settings_panel,
             extensions_panel,
             omnibox,
+            ai_panel,
+            ai_sidebar_open,
+            ai_sidebar_width,
+            ai_sidebar_left_x,
+            current_ai_turn_msg_id,
+            last_synced_ai_settings,
             cached_bookmarks,
             cached_is_bookmarked,
             cached_omnibox,
@@ -725,6 +913,7 @@ impl Gui {
             let mut pending_panel_actions: Vec<PanelAction> = Vec::new();
             let mut location_rect: Option<egui::Rect> = None;
             let mut location_has_focus = false;
+            let mut clear_webview_focus = false;
 
             // TODO: While in fullscreen add some way to mitigate the increased phishing risk
             // when not displaying the URL bar: https://github.com/servo/servo/issues/32443
@@ -855,6 +1044,56 @@ impl Gui {
                                         info
                                     });
                                     menu_response.on_hover_text("Menu principal");
+
+                                    // Timpim AI sidebar toggle button with live status dot
+                                    let ai_dot_color = ai_status_dot_color(
+                                        ui.visuals(),
+                                        &ai_panel.state.connection_status,
+                                    );
+                                    let ai_selected = *ai_sidebar_open;
+                                    let ai_btn_label = if ai_selected {
+                                        RichText::new("   Timpim AI").small().strong()
+                                    } else {
+                                        RichText::new("   Timpim AI").small()
+                                    };
+                                    let ai_btn = ui
+                                        .add(
+                                            Button::selectable(ai_selected, ai_btn_label)
+                                                .corner_radius(CornerRadius::same(10))
+                                                .min_size(Vec2::new(88.0, 22.0)),
+                                        )
+                                        .on_hover_ui(|ui| {
+                                            let shortcut = if cfg!(target_os = "macos") {
+                                                "⌘⇧I"
+                                            } else {
+                                                "Ctrl+Shift+I"
+                                            };
+                                            ui.label(format!(
+                                                "Timpim AI ({}) — {shortcut}",
+                                                ai_panel.state.connection_status.label()
+                                            ));
+                                        });
+                                    let dot_center =
+                                        Pos2::new(ai_btn.rect.left() + 10.0, ai_btn.rect.center().y);
+                                    ui.painter().circle_filled(dot_center, 3.5, ai_dot_color);
+                                    ai_btn.widget_info(|| {
+                                        let mut info = WidgetInfo::new(Role::Button);
+                                        info.label = Some(format!(
+                                            "Timpim AI ({})",
+                                            ai_panel.state.connection_status.label()
+                                        ));
+                                        info.selected = Some(ai_selected);
+                                        info
+                                    });
+                                    if ai_btn.clicked() {
+                                        let next = !*ai_sidebar_open;
+                                        *ai_sidebar_open = next;
+                                        window.set_ai_sidebar_open(next);
+                                        if next {
+                                            ai_panel.request_composer_focus();
+                                            clear_webview_focus = true;
+                                        }
+                                    }
 
                                     let mut experimental_preferences_enabled =
                                         state.experimental_preferences_enabled();
@@ -1332,8 +1571,41 @@ impl Gui {
                 omnibox.dismiss();
             }
 
-            // If the top parts of the GUI changed size, then update the size of the WebView and also
-            // the size of its RenderingContext.
+            // Render official Timpim AI right sidebar when open, shrinking the WebView
+            // content rect width by `ai_sidebar_width` on the right.
+            if *ai_sidebar_open {
+                let active_tab_badge: Option<AiActiveTabBadge> =
+                    active_webview_for_chrome.as_ref().map(|webview| {
+                        let raw_url = webview.url().map(|u| u.to_string()).unwrap_or_default();
+                        let sanitized = webview.url().as_ref().and_then(sanitize_ai_origin);
+                        AiActiveTabBadge {
+                            title: webview.page_title().unwrap_or_default(),
+                            origin: sanitized.unwrap_or(raw_url),
+                            is_private: is_private || webview.is_private(),
+                        }
+                    });
+                let before_sidebar = ctx.available_rect_before_wrap();
+                let mut open_flag = *ai_sidebar_open;
+                let ai_actions = ai_panel.show(ctx, &mut open_flag, active_tab_badge.as_ref());
+                let after_sidebar = ctx.available_rect_before_wrap();
+                if open_flag {
+                    let width = (before_sidebar.max.x - after_sidebar.max.x).max(0.0);
+                    *ai_sidebar_width = Length::new(width);
+                    *ai_sidebar_left_x = (width > 0.0).then_some(after_sidebar.max.x);
+                } else {
+                    *ai_sidebar_open = false;
+                    *ai_sidebar_width = Length::default();
+                    *ai_sidebar_left_x = None;
+                    window.set_ai_sidebar_open(false);
+                }
+                pending_panel_actions.extend(ai_actions.into_iter().map(PanelAction::from));
+            } else {
+                *ai_sidebar_width = Length::default();
+                *ai_sidebar_left_x = None;
+            }
+
+            // If the top parts or right AI sidebar changed size, then update the size of the
+            // WebView and also the size of its RenderingContext.
             let webview_rect = ctx.available_rect_before_wrap();
 
             // Render Omnibox dropdown floating beneath the location TextEdit.
@@ -1438,6 +1710,10 @@ impl Gui {
                 location,
                 location_dirty,
                 find_bar,
+                ai_panel,
+                ai_sidebar_open,
+                current_ai_turn_msg_id,
+                last_synced_ai_settings,
             );
 
             let mut dialog_commands = Vec::new();
@@ -1450,6 +1726,9 @@ impl Gui {
 
             // Some other widget may have claimed focus on this tick, so detect if the currently
             // focused egui widget is still a WebView.
+            if clear_webview_focus {
+                self.webview_widget_focused = false;
+            }
             let focused_widget = ctx.memory(|memory| memory.focused());
             if focused_widget.is_some_and(|focused_widget| {
                 !window
@@ -1900,6 +2179,8 @@ fn handle_egui_chrome_shortcuts(
         window.queue_user_interface_command(UserInterfaceCommand::PrintPage);
     } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
         window.queue_user_interface_command(UserInterfaceCommand::SetSettingsPanelOpen(true));
+    } else if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::I)) {
+        window.queue_user_interface_command(UserInterfaceCommand::ToggleAiSidebar);
     }
 }
 
@@ -2032,6 +2313,19 @@ fn render_toolbar_menu(
     }
 
     ui.separator();
+
+    let ai_menu_label = if window.is_ai_sidebar_open() {
+        "✓ Timpim AI"
+    } else {
+        "Timpim AI"
+    };
+    if ui
+        .add(Button::new(ai_menu_label).shortcut_text(sc("⌘⇧I", "Ctrl+Shift+I")))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::ToggleAiSidebar);
+        ui.close();
+    }
 
     if ui
         .add(Button::new("Configurações").shortcut_text(sc("⌘,", "Ctrl+,")))
@@ -2233,6 +2527,7 @@ fn build_settings_view_model(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_panel_actions(
     actions: Vec<PanelAction>,
     state: &RunningAppState,
@@ -2240,6 +2535,10 @@ fn dispatch_panel_actions(
     location: &mut String,
     location_dirty: &mut bool,
     find_bar: &FindBar,
+    ai_panel: &mut AiSidebarPanel,
+    ai_sidebar_open: &mut bool,
+    current_ai_turn_msg_id: &mut Option<String>,
+    last_synced_ai_settings: &mut Option<(String, String, bool)>,
 ) {
     if actions.is_empty() {
         return;
@@ -2249,6 +2548,85 @@ fn dispatch_panel_actions(
 
     for action in actions {
         match action {
+            PanelAction::Ai(ai_action) => match ai_action {
+                AiPanelAction::SendMessage {
+                    question,
+                    include_active_tab,
+                    enable_web_search,
+                } => {
+                    let last_messages = build_recent_chat_history(ai_panel);
+                    *current_ai_turn_msg_id = state.send_timpim_ai_chat(
+                        question,
+                        include_active_tab,
+                        enable_web_search,
+                        last_messages,
+                    );
+                },
+                AiPanelAction::StopGeneration => {
+                    *current_ai_turn_msg_id = None;
+                    state.stop_timpim_ai_generation();
+                },
+                AiPanelAction::ClearChat => {
+                    *current_ai_turn_msg_id = None;
+                    state.clear_timpim_ai_chat();
+                },
+                AiPanelAction::ConnectWithToken {
+                    token,
+                    env,
+                    custom_url,
+                } => {
+                    let env_key = choice_to_settings_env(env);
+                    state.connect_timpim_ai_with_token(token, env_key, custom_url.clone());
+                    ai_panel.state.has_saved_token = true;
+                    ai_panel.state.show_connection_settings = false;
+                    *last_synced_ai_settings = Some((
+                        env_key.to_owned(),
+                        custom_url,
+                        ai_panel.state.allow_remote_tools,
+                    ));
+                },
+                AiPanelAction::ReconnectNow => {
+                    state.reconnect_timpim_ai();
+                },
+                AiPanelAction::Disconnect => {
+                    *current_ai_turn_msg_id = None;
+                    state.disconnect_timpim_ai();
+                },
+                AiPanelAction::ClearSavedToken => {
+                    *current_ai_turn_msg_id = None;
+                    state.clear_timpim_ai_token();
+                    ai_panel.state.has_saved_token = false;
+                },
+                AiPanelAction::SetEnvironment { env, custom_url } => {
+                    let env_key = choice_to_settings_env(env);
+                    state.set_timpim_ai_environment(env_key, custom_url.clone());
+                    *last_synced_ai_settings = Some((
+                        env_key.to_owned(),
+                        custom_url,
+                        ai_panel.state.allow_remote_tools,
+                    ));
+                },
+                AiPanelAction::SetAllowRemoteTools(allow) => {
+                    state.set_timpim_ai_allow_remote_tools(allow);
+                    let env_key = choice_to_settings_env(ai_panel.state.environment).to_owned();
+                    *last_synced_ai_settings =
+                        Some((env_key, ai_panel.state.custom_ws_url.clone(), allow));
+                },
+                AiPanelAction::ApproveRemoteTool(call_id) => {
+                    window.queue_user_interface_command(UserInterfaceCommand::AiApproveRemoteTool(
+                        call_id,
+                    ));
+                },
+                AiPanelAction::DenyRemoteTool(call_id) => {
+                    window.queue_user_interface_command(UserInterfaceCommand::AiDenyRemoteTool(
+                        call_id,
+                    ));
+                },
+                AiPanelAction::Close => {
+                    *ai_sidebar_open = false;
+                    window.set_ai_sidebar_open(false);
+                },
+            },
             PanelAction::Bookmark(bookmark_action) => match bookmark_action {
                 BookmarkAction::Open { url, in_new_tab } => {
                     if in_new_tab {
@@ -2562,5 +2940,117 @@ fn dispatch_panel_actions(
 
     if let Some(updated_settings) = updated_settings {
         window.queue_user_interface_command(UserInterfaceCommand::ApplySettings(updated_settings));
+    }
+}
+
+fn settings_env_to_choice(raw: &str) -> AiEnvironmentChoice {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "prod" => AiEnvironmentChoice::Production,
+        "local" => AiEnvironmentChoice::LocalDev,
+        "custom" => AiEnvironmentChoice::Custom,
+        _ => AiEnvironmentChoice::Homologacao,
+    }
+}
+
+fn choice_to_settings_env(choice: AiEnvironmentChoice) -> &'static str {
+    match choice {
+        AiEnvironmentChoice::Homologacao => "hlg",
+        AiEnvironmentChoice::Production => "prod",
+        AiEnvironmentChoice::LocalDev => "local",
+        AiEnvironmentChoice::Custom => "custom",
+    }
+}
+
+fn map_ws_connection_status(
+    state: &ConnectionState,
+    remote_browsers_count: usize,
+) -> AiConnectionStatus {
+    match state {
+        ConnectionState::Disconnected | ConnectionState::Stopped => {
+            AiConnectionStatus::Disconnected
+        },
+        ConnectionState::Connecting => AiConnectionStatus::Connecting,
+        ConnectionState::Connected {
+            device_id,
+            registered_tools,
+            ..
+        } => AiConnectionStatus::Connected {
+            device_id: device_id.clone(),
+            registered_tools: *registered_tools,
+            remote_browsers_count,
+        },
+        ConnectionState::Reconnecting {
+            attempt,
+            backoff_ms,
+        } => AiConnectionStatus::Reconnecting {
+            attempt: *attempt,
+            next_retry_secs: backoff_ms.div_ceil(1000).max(1),
+        },
+        ConnectionState::AuthRequired { reason } => {
+            AiConnectionStatus::AuthRequired(reason.clone())
+        },
+    }
+}
+
+fn ai_status_dot_color(visuals: &egui::Visuals, status: &AiConnectionStatus) -> Color32 {
+    match status {
+        AiConnectionStatus::Connected { .. } => {
+            if visuals.dark_mode {
+                Color32::from_rgb(74, 222, 128)
+            } else {
+                Color32::from_rgb(21, 128, 61)
+            }
+        },
+        AiConnectionStatus::Connecting | AiConnectionStatus::Reconnecting { .. } => {
+            if visuals.dark_mode {
+                Color32::from_rgb(251, 191, 36)
+            } else {
+                Color32::from_rgb(180, 83, 9)
+            }
+        },
+        AiConnectionStatus::AuthRequired(_) | AiConnectionStatus::Error(_) => {
+            if visuals.dark_mode {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                Color32::from_rgb(185, 28, 28)
+            }
+        },
+        AiConnectionStatus::Disconnected => {
+            if visuals.dark_mode {
+                Color32::from_gray(148)
+            } else {
+                Color32::from_gray(110)
+            }
+        },
+    }
+}
+
+fn build_recent_chat_history(ai_panel: &AiSidebarPanel) -> Vec<ChatHistoryMessage> {
+    const MAX_HISTORY_MESSAGES: usize = 20;
+    let eligible: Vec<ChatHistoryMessage> = ai_panel
+        .state
+        .messages
+        .iter()
+        .filter_map(|msg| {
+            let role = match msg.role {
+                AiChatRole::User => "user",
+                AiChatRole::Assistant if msg.status_line.as_deref() != Some("Erro") => "assistant",
+                AiChatRole::Assistant | AiChatRole::Tool => return None,
+            };
+            if msg.content.trim().is_empty() {
+                return None;
+            }
+            Some(ChatHistoryMessage {
+                role: role.to_owned(),
+                content: msg.content.clone(),
+                message_id: Some(msg.id.clone()),
+                tool_call_id: None,
+            })
+        })
+        .collect();
+    if eligible.len() > MAX_HISTORY_MESSAGES {
+        eligible[eligible.len() - MAX_HISTORY_MESSAGES..].to_vec()
+    } else {
+        eligible
     }
 }

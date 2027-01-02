@@ -57,6 +57,23 @@ use crate::browser::extensions::{AppliedExtensionContent, ExtensionManager, Inst
 use crate::browser::history::{HistoryEntry, HistoryStore, OmniboxSuggestion};
 use crate::browser::session::{ClosedTab, SavedTab, SavedWindow, SessionStore, is_persistable_url};
 use crate::browser::settings::BrowserSettings;
+use crate::browser::timpim_ai_bridge::{
+    AiUiEvent, PendingRemoteApprovalView, PendingRemoteToolCall, PendingToolReply,
+    REMOTE_APPROVAL_TIMEOUT, TimpimAiBridge, encode_bounded_screenshot_jpeg, format_tab_id,
+    is_timpim_ai_disabled, load_runtime_env_token, split_tool_error, timpim_tool_schemas,
+};
+use crate::browser::timpim_tools::{
+    self, ParsedBrowserTool, SanitizedTabInfo, build_click_js, build_find_in_page_js,
+    build_read_page_js, build_sanitized_tab_info, build_scroll_js, build_type_js,
+    describe_tool_for_confirmation, execute_search_bookmarks, execute_search_history,
+    finalize_dom_tool_result, format_tool_error, is_tool_allowed_url, parse_tool_call,
+    requires_remote_confirmation, sanitize_origin as sanitize_tool_origin, serialize_active_tab,
+    serialize_list_tabs, truncate_tool_result, validate_tab_access,
+};
+use crate::browser::timpim_ws::{
+    self, ActiveTabContext, ChatHistoryMessage, ConnectionState, TimpimAiConfig,
+    TimpimAiEnvironment, TimpimWsClient, TimpimWsEvent,
+};
 use crate::browser::updater::{self, UpdateStatus};
 #[cfg(all(
     feature = "gamepad",
@@ -421,6 +438,10 @@ pub(crate) enum UserInterfaceCommand {
     ZoomOut,
     ZoomReset,
     SelectPasswordCredential(Option<String>),
+    SetAiSidebarOpen(bool),
+    ToggleAiSidebar,
+    AiApproveRemoteTool(String),
+    AiDenyRemoteTool(String),
 }
 
 /// A mediated `navigator.credentials.get({password: true})` request awaiting
@@ -611,6 +632,15 @@ pub(crate) struct RunningAppState {
     /// The currently focused [`ServoShellWindow`], if one is focused.
     focused_window: RefCell<Option<Rc<ServoShellWindow>>>,
 
+    /// Most recently focused window (used as fallback when the app loses OS focus).
+    last_active_window: RefCell<Option<Weak<ServoShellWindow>>>,
+
+    /// Always-on Timpim AI WebSocket bridge, UI event stream, and §6.4 remote approvals.
+    timpim_ai: RefCell<TimpimAiBridge>,
+
+    /// Set by the Timpim AI background runtime whenever new events arrive.
+    ai_events_dirty: Arc<AtomicBool>,
+
     /// Whether accessibility is active in servoshell.
     ///
     /// Set by the platform via AccessKit, and forwarded to existing and new WebViews via
@@ -699,9 +729,60 @@ impl RunningAppState {
         #[cfg(not(target_os = "macos"))]
         let default_browser_cached = false;
 
+        let env_token = load_runtime_env_token();
+        let mut initial_vault: Option<PasswordVault> = None;
+        let mut initial_vault_tried = false;
+        let mut initial_token = env_token.clone();
+        if initial_token.is_none() && Self::password_vault_exists() {
+            initial_vault_tried = true;
+            initial_vault = Self::open_password_vault();
+            if let Some(vault) = initial_vault.as_ref() {
+                match timpim_ws::load_token_from_vault(vault) {
+                    Ok(token) => initial_token = token,
+                    Err(error) => warn!("Could not load Timpim AI token from vault: {error}"),
+                }
+            }
+        }
+        let has_initial_token = initial_token.is_some();
+
+        let ai_events_dirty = Arc::new(AtomicBool::new(false));
+        let ai_client = if !is_timpim_ai_disabled() {
+            let wake_dirty = ai_events_dirty.clone();
+            let wake_waker = event_loop_waker.clone_box();
+            let ai_config = TimpimAiConfig {
+                environment: browser_settings.timpim_ai_ws_environment(),
+                device_id: timpim_ws::load_or_create_device_id(config_dir),
+                auth_token: initial_token,
+                allow_remote_tools: browser_settings.timpim_ai_allow_remote_tools,
+                capabilities: timpim_tools::CAPABILITIES
+                    .iter()
+                    .map(|cap| (*cap).to_owned())
+                    .collect(),
+                tools: timpim_tool_schemas(),
+                initial_active_tab: None,
+                ui_wake: Some(Arc::new(move || {
+                    wake_dirty.store(true, Ordering::Release);
+                    wake_waker.wake();
+                })),
+            };
+            match TimpimWsClient::start(ai_config) {
+                Ok(client) => Some(client),
+                Err(error) => {
+                    warn!("Could not start Timpim AI WebSocket client: {error}");
+                    None
+                },
+            }
+        } else {
+            None
+        };
+        let timpim_ai = RefCell::new(TimpimAiBridge::new(ai_client, has_initial_token, env_token));
+
         Self {
             windows: Default::default(),
             focused_window: Default::default(),
+            last_active_window: Default::default(),
+            timpim_ai,
+            ai_events_dirty,
             #[cfg(all(
                 feature = "gamepad",
                 not(any(target_os = "android", target_env = "ohos"))
@@ -717,8 +798,8 @@ impl RunningAppState {
             exit_scheduled: Default::default(),
             purge_after_discard: Default::default(),
             purge_attempts_left: Default::default(),
-            password_vault: Default::default(),
-            password_vault_tried: Default::default(),
+            password_vault: RefCell::new(initial_vault),
+            password_vault_tried: Cell::new(initial_vault_tried),
             pending_password_save: Default::default(),
             silent_credential_access_prevented: Default::default(),
             private_silent_credential_access_prevented: Default::default(),
@@ -798,6 +879,8 @@ impl RunningAppState {
         if !is_private {
             self.persist_session_if_non_empty();
         }
+        *self.last_active_window.borrow_mut() = Some(Rc::downgrade(&window));
+        self.notify_active_tab_changed();
 
         window
     }
@@ -832,8 +915,11 @@ impl RunningAppState {
         {
             *focused_window = None;
         } else if has_focus {
+            *self.last_active_window.borrow_mut() = Some(Rc::downgrade(&window));
             *focused_window = Some(window);
         }
+        drop(focused_window);
+        self.notify_active_tab_changed();
     }
 
     pub(crate) fn window(&self, id: ServoShellWindowId) -> Option<Rc<ServoShellWindow>> {
@@ -868,6 +954,7 @@ impl RunningAppState {
 
     pub(crate) fn schedule_exit(&self) {
         updater::shutdown();
+        self.shutdown_timpim_ai();
         self.persist_session_if_non_empty();
         crate::flush_perfetto_trace();
         // When explicitly required to shutdown, unset webdriver port
@@ -1370,6 +1457,7 @@ impl RunningAppState {
 
         if any_window_closed {
             self.schedule_allocator_purge();
+            self.notify_active_tab_changed();
         }
 
         // If the platform doesn't manage focus, then focus the most recently opened
@@ -1449,6 +1537,9 @@ impl RunningAppState {
                 }
             }
         }
+        if let Some(ai_deadline) = self.timpim_ai.borrow().next_approval_deadline() {
+            next_deadline = Some(next_deadline.map_or(ai_deadline, |d| d.min(ai_deadline)));
+        }
         next_deadline
     }
 
@@ -1481,6 +1572,7 @@ impl RunningAppState {
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
     pub(crate) fn teardown_for_exit(&self, store_http_cache: bool) {
         updater::shutdown();
+        self.shutdown_timpim_ai();
         self.persist_session_if_non_empty();
         self.servoshell_preferences.webdriver_port.set(None);
         self.exit_scheduled.set(true);
@@ -1557,6 +1649,9 @@ impl RunningAppState {
         }
 
         if !pref!(webview_discard_on_hide) {
+            if let Some(ai_deadline) = self.timpim_ai.borrow().next_approval_deadline() {
+                next_deadline = Some(next_deadline.map_or(ai_deadline, |d| d.min(ai_deadline)));
+            }
             return next_deadline;
         }
 
@@ -1582,6 +1677,9 @@ impl RunningAppState {
                 self.purge_attempts_left.set(3);
                 next_deadline = Some(next_deadline.map_or(purge_due, |d| d.min(purge_due)));
             }
+        }
+        if let Some(ai_deadline) = self.timpim_ai.borrow().next_approval_deadline() {
+            next_deadline = Some(next_deadline.map_or(ai_deadline, |d| d.min(ai_deadline)));
         }
         next_deadline
     }
@@ -2207,6 +2305,7 @@ impl RunningAppState {
         }
 
         *self.browser_settings.borrow_mut() = settings;
+        self.notify_active_tab_changed();
         self.mark_all_windows_needs_update();
     }
 
@@ -2705,6 +2804,9 @@ impl RunningAppState {
             self.mark_all_windows_needs_update();
         }
 
+        self.ai_events_dirty.store(false, Ordering::Release);
+        self.pump_timpim_ai_events(create_platform_window);
+
         for window in self.windows.borrow().iter() {
             window.update_and_request_repaint_if_necessary(self);
         }
@@ -2727,6 +2829,7 @@ impl RunningAppState {
         }
 
         self.close_empty_windows();
+        self.notify_active_tab_changed();
 
         // Run a second update/repaint pass after interface commands so newly queued chrome
         // updates (panel toggles, Find-in-Page, downloads, password prompts, tab switches)
@@ -2979,6 +3082,1051 @@ impl RunningAppState {
     pub(crate) fn accessibility_active(&self) -> bool {
         self.accessibility_active.get()
     }
+
+    // -----------------------------------------------------------------------
+    // Timpim AI WebSocket bridge & 14 browser__* tool executors
+    // -----------------------------------------------------------------------
+
+    /// Shut down the active `TimpimWsClient` and global Timpim AI WS registry cleanly.
+    pub(crate) fn shutdown_timpim_ai(&self) {
+        let (client, pending_calls) = {
+            let mut bridge = self.timpim_ai.borrow_mut();
+            let pending: Vec<String> = bridge
+                .pending_remote_calls
+                .drain()
+                .map(|(id, _)| id)
+                .collect();
+            bridge.local_sidebar_turn_active = false;
+            bridge.active_local_message_id = None;
+            (bridge.client.take(), pending)
+        };
+        if let Some(ws) = client {
+            for call_id in pending_calls {
+                let _ = ws.send_tool_result(
+                    call_id,
+                    format_tool_error("browser_shutting_down", "Browser is shutting down"),
+                );
+            }
+            ws.shutdown();
+        }
+        timpim_ws::shutdown();
+    }
+
+    /// Return the currently active browser window (preferring OS-focused window, then
+    /// the most recently focused open window, then the newest open window).
+    fn active_browser_window(&self) -> Option<Rc<ServoShellWindow>> {
+        if let Some(focused) = self.focused_window() {
+            return Some(focused);
+        }
+        let open_windows = self.windows.borrow();
+        if let Some(last_active) = self
+            .last_active_window
+            .borrow()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            && open_windows.iter().any(|w| Rc::ptr_eq(w, &last_active))
+        {
+            return Some(last_active);
+        }
+        open_windows.last().cloned()
+    }
+
+    /// Build the strictly sanitized `ActiveTabContext` for `browser_state` (`None` if
+    /// active tab is private, blank, or non-`http(s)`).
+    pub(crate) fn active_non_private_tab_context(&self) -> Option<ActiveTabContext> {
+        let window = self.active_browser_window()?;
+        if window.is_private() {
+            return None;
+        }
+        let webview = window.active_webview()?;
+        if webview.is_private() {
+            return None;
+        }
+        let url = webview.url()?;
+        let tab_id = format_tab_id(webview.id());
+        let title = webview.page_title().unwrap_or_default();
+        timpim_ws::sanitize_active_tab(&tab_id, &title, url.as_str(), false)
+    }
+
+    /// Notify `TimpimWsClient` whenever the active tab's presence/title/URL/privacy
+    /// or `timpim_ai_allow_remote_tools` changes (no-op if unchanged).
+    pub(crate) fn notify_active_tab_changed(&self) {
+        let active_tab = self.active_non_private_tab_context();
+        let allow_remote = self.browser_settings.borrow().timpim_ai_allow_remote_tools;
+        self.timpim_ai
+            .borrow_mut()
+            .sync_state_if_changed(active_tab, allow_remote);
+    }
+
+    fn resolve_target_tab(
+        &self,
+        tab_id: Option<&str>,
+    ) -> Result<(Rc<ServoShellWindow>, WebView), (String, String)> {
+        if let Some(requested_id) = tab_id {
+            let trimmed = requested_id.trim();
+            for window in self.windows.borrow().iter() {
+                for (id, webview) in window.webviews() {
+                    if format_tab_id(id) == trimmed {
+                        return Ok((window.clone(), webview));
+                    }
+                }
+            }
+            return Err((
+                "tab_not_found".to_owned(),
+                format!("Nenhuma aba aberta encontrada com id '{trimmed}'."),
+            ));
+        }
+
+        let Some(window) = self.active_browser_window() else {
+            return Err((
+                "no_active_tab".to_owned(),
+                "Nenhuma janela do navegador está aberta.".to_owned(),
+            ));
+        };
+        let Some(webview) = window.active_webview() else {
+            return Err((
+                "no_active_tab".to_owned(),
+                "Nenhuma aba ativa encontrada na janela atual.".to_owned(),
+            ));
+        };
+        Ok((window, webview))
+    }
+
+    fn find_non_private_window(&self) -> Option<Rc<ServoShellWindow>> {
+        self.active_browser_window()
+            .filter(|window| !window.is_private())
+            .or_else(|| {
+                self.windows
+                    .borrow()
+                    .iter()
+                    .find(|window| !window.is_private())
+                    .cloned()
+            })
+    }
+
+    /// Snapshot `(connection_state, remote_browsers_count, has_token)` for UI sync.
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn timpim_ai_ui_snapshot(&self) -> (ConnectionState, usize, bool) {
+        let bridge = self.timpim_ai.borrow();
+        (
+            bridge.connection_state.clone(),
+            bridge.remote_browsers_count,
+            bridge.has_token,
+        )
+    }
+
+    /// Drain Timpim AI UI events newer than `*since_seq` without removing them for other windows.
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn drain_timpim_ai_ui_events(&self, since_seq: &mut u64) -> Vec<AiUiEvent> {
+        self.timpim_ai.borrow().drain_ui_events_since(since_seq)
+    }
+
+    /// Send a chat turn from the browser AI sidebar (`MessageDTO` with `deltaFrames: true`).
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn send_timpim_ai_chat(
+        &self,
+        question: String,
+        include_active_tab: bool,
+        enable_web_search: bool,
+        last_messages: Vec<ChatHistoryMessage>,
+    ) -> Option<String> {
+        let trimmed = question.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let user_question = trimmed.to_owned();
+        let active_ctx = if include_active_tab {
+            self.active_non_private_tab_context()
+        } else {
+            None
+        };
+        let wire_question = match &active_ctx {
+            Some(ctx) => format!(
+                "[Contexto da aba ativa: titulo=\"{}\", origin=\"{}\", tab_id=\"{}\"]\n\n{}",
+                ctx.title, ctx.origin, ctx.tab_id, user_question
+            ),
+            None => user_question.clone(),
+        };
+
+        let mut bridge = self.timpim_ai.borrow_mut();
+        let user_msg_id = bridge.next_message_id("user");
+        let turn_msg_id = bridge.next_message_id("msg");
+        bridge.push_ui_event(AiUiEvent::UserMessage {
+            id: user_msg_id,
+            content: user_question,
+        });
+
+        let Some(client) = bridge.client.clone() else {
+            bridge.local_sidebar_turn_active = false;
+            bridge.active_local_message_id = None;
+            bridge.push_ui_event(AiUiEvent::ServerError {
+                message: "Cliente Timpim AI não está inicializado.".to_owned(),
+                turn_stopped: true,
+            });
+            self.mark_all_windows_needs_update();
+            return None;
+        };
+
+        bridge.local_sidebar_turn_active = true;
+        bridge.active_local_message_id = Some(turn_msg_id.clone());
+        drop(bridge);
+
+        if let Err(err) = client.send_chat(
+            wire_question,
+            Some("timpim-sidebar-1".to_owned()),
+            Some(turn_msg_id.clone()),
+            last_messages,
+            Some("auto:best".to_owned()),
+            enable_web_search,
+            timpim_tool_schemas(),
+        ) {
+            let mut bridge = self.timpim_ai.borrow_mut();
+            bridge.local_sidebar_turn_active = false;
+            bridge.active_local_message_id = None;
+            bridge.push_ui_event(AiUiEvent::ServerError {
+                message: format!("Falha ao enviar mensagem: {err}"),
+                turn_stopped: true,
+            });
+            self.mark_all_windows_needs_update();
+            return None;
+        }
+
+        self.mark_all_windows_needs_update();
+        Some(turn_msg_id)
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn stop_timpim_ai_generation(&self) {
+        let mut bridge = self.timpim_ai.borrow_mut();
+        bridge.local_sidebar_turn_active = false;
+        bridge.active_local_message_id = None;
+        if let Some(client) = &bridge.client {
+            let _ = client.stop_message();
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn clear_timpim_ai_chat(&self) {
+        self.timpim_ai
+            .borrow_mut()
+            .push_ui_event(AiUiEvent::ClearChat);
+        self.mark_all_windows_needs_update();
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn connect_timpim_ai_with_token(
+        &self,
+        token: String,
+        env_key: &str,
+        custom_url: String,
+    ) {
+        let Some(normalized) = timpim_ws::normalize_bearer_token(&token) else {
+            let mut bridge = self.timpim_ai.borrow_mut();
+            bridge.push_ui_event(AiUiEvent::ServerError {
+                message: "Token inválido ou vazio.".to_owned(),
+                turn_stopped: false,
+            });
+            self.mark_all_windows_needs_update();
+            return;
+        };
+
+        let mut updated = self.browser_settings();
+        updated.timpim_ai_environment = env_key.to_owned();
+        updated.timpim_ai_custom_ws_url = custom_url;
+        let ws_env = updated.timpim_ai_ws_environment();
+        self.apply_settings(updated);
+
+        match self.with_password_vault(|vault| timpim_ws::save_token_to_vault(vault, &normalized)) {
+            Some(Ok(())) => {},
+            Some(Err(err)) => {
+                warn!("Could not persist Timpim AI token in password vault: {err}");
+            },
+            None => {
+                warn!(
+                    "Password vault unavailable; Timpim AI token will stay in memory for this session"
+                );
+            },
+        }
+
+        let mut bridge = self.timpim_ai.borrow_mut();
+        bridge.has_token = true;
+        bridge.env_token = Some(normalized.clone());
+        bridge.invalidate_last_pushed_state();
+        if let Some(client) = &bridge.client {
+            let _ = client.set_environment(ws_env);
+            let _ = client.set_token(Some(normalized));
+            let _ = client.reconnect_now();
+        }
+        drop(bridge);
+        self.notify_active_tab_changed();
+        self.mark_all_windows_needs_update();
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn reconnect_timpim_ai(&self) {
+        let mut restored_token = self.timpim_ai.borrow().env_token.clone();
+        if restored_token.is_none() && Self::password_vault_exists() {
+            restored_token = self
+                .with_password_vault(|vault| timpim_ws::load_token_from_vault(vault).ok().flatten())
+                .flatten();
+        }
+        let mut bridge = self.timpim_ai.borrow_mut();
+        bridge.has_token = restored_token.is_some();
+        if let Some(client) = &bridge.client {
+            if let Some(token) = restored_token {
+                let _ = client.set_token(Some(token));
+            }
+            let _ = client.reconnect_now();
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn disconnect_timpim_ai(&self) {
+        let mut bridge = self.timpim_ai.borrow_mut();
+        bridge.local_sidebar_turn_active = false;
+        bridge.active_local_message_id = None;
+        if let Some(client) = &bridge.client {
+            let _ = client.set_token(None);
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn clear_timpim_ai_token(&self) {
+        if Self::password_vault_exists() {
+            match self.with_password_vault(timpim_ws::clear_token_from_vault) {
+                Some(Ok(_)) => {},
+                Some(Err(err)) => {
+                    warn!("Could not clear Timpim AI token from password vault: {err}");
+                },
+                None => {},
+            }
+        }
+        let mut bridge = self.timpim_ai.borrow_mut();
+        bridge.has_token = false;
+        bridge.env_token = None;
+        bridge.local_sidebar_turn_active = false;
+        bridge.active_local_message_id = None;
+        if let Some(client) = &bridge.client {
+            let _ = client.set_token(None);
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn set_timpim_ai_environment(&self, env_key: &str, custom_url: String) {
+        let mut updated = self.browser_settings();
+        updated.timpim_ai_environment = env_key.to_owned();
+        updated.timpim_ai_custom_ws_url = custom_url;
+        let ws_env = updated.timpim_ai_ws_environment();
+        let should_push_env = match &ws_env {
+            TimpimAiEnvironment::Custom(raw) => !raw.trim().is_empty(),
+            _ => true,
+        };
+        self.apply_settings(updated);
+
+        if should_push_env && let Some(client) = &self.timpim_ai.borrow().client {
+            let _ = client.set_environment(ws_env);
+        }
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn set_timpim_ai_allow_remote_tools(&self, allow: bool) {
+        let mut updated = self.browser_settings();
+        updated.timpim_ai_allow_remote_tools = allow;
+        self.apply_settings(updated);
+    }
+
+    pub(crate) fn resolve_remote_tool_approval(
+        self: &Rc<Self>,
+        call_id: &str,
+        approved: bool,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) {
+        let (pending, client) = {
+            let mut bridge = self.timpim_ai.borrow_mut();
+            let removed = bridge.pending_remote_calls.remove(call_id);
+            if removed.is_some() {
+                bridge.push_ui_event(AiUiEvent::RemoteApprovalResolved {
+                    call_id: call_id.to_owned(),
+                });
+            }
+            (removed, bridge.client.clone())
+        };
+
+        let Some(pending) = pending else {
+            return;
+        };
+        let Some(ai_ws) = client else {
+            return;
+        };
+
+        if approved {
+            let activity_id = {
+                let mut bridge = self.timpim_ai.borrow_mut();
+                let id = bridge.next_message_id("tool");
+                bridge.push_ui_event(AiUiEvent::ToolActivity {
+                    id: id.clone(),
+                    tool_name: pending.tool.tool_name().to_owned(),
+                    summary: describe_tool_for_confirmation(&pending.tool),
+                });
+                id
+            };
+            let _ = activity_id;
+            self.execute_parsed_browser_tool(
+                &ai_ws,
+                call_id.to_owned(),
+                pending.tool,
+                create_platform_window,
+            );
+        } else {
+            let _ = ai_ws.send_tool_result(
+                call_id,
+                format_tool_error("user_denied", "Ação remota recusada pelo usuário."),
+            );
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    fn pump_timpim_ai_events(
+        self: &Rc<Self>,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) {
+        let client = self.timpim_ai.borrow().client.clone();
+        let mut ui_changed = false;
+        let mut tool_requests = Vec::new();
+
+        if let Some(ai_ws) = client.as_ref() {
+            while let Some(event) = ai_ws.try_recv_event() {
+                match event {
+                    TimpimWsEvent::StateChanged(next_state) => {
+                        let mut bridge = self.timpim_ai.borrow_mut();
+                        bridge.connection_state = next_state.clone();
+                        if matches!(
+                            next_state,
+                            ConnectionState::AuthRequired { .. }
+                                | ConnectionState::Disconnected
+                                | ConnectionState::Stopped
+                        ) {
+                            bridge.local_sidebar_turn_active = false;
+                            bridge.active_local_message_id = None;
+                        }
+                        if next_state.is_connected() {
+                            bridge.invalidate_last_pushed_state();
+                        }
+                        ui_changed = true;
+                    },
+                    TimpimWsEvent::AuthRequired { .. } => {
+                        let mut bridge = self.timpim_ai.borrow_mut();
+                        bridge.local_sidebar_turn_active = false;
+                        bridge.active_local_message_id = None;
+                        ui_changed = true;
+                    },
+                    TimpimWsEvent::Welcome(_) => {
+                        let mut bridge = self.timpim_ai.borrow_mut();
+                        bridge.invalidate_last_pushed_state();
+                        ui_changed = true;
+                    },
+                    TimpimWsEvent::Presence(presence) => {
+                        let count = presence.count.max(presence.browsers.len());
+                        self.timpim_ai.borrow_mut().remote_browsers_count = count;
+                        ui_changed = true;
+                    },
+                    TimpimWsEvent::ChatStatus {
+                        message_id,
+                        content,
+                        ..
+                    } => {
+                        self.timpim_ai
+                            .borrow_mut()
+                            .push_ui_event(AiUiEvent::ChatStatus {
+                                message_id,
+                                content,
+                            });
+                        ui_changed = true;
+                    },
+                    TimpimWsEvent::ChatDelta {
+                        message_id,
+                        delta,
+                        model,
+                        is_cumulative,
+                        ..
+                    } => {
+                        self.timpim_ai
+                            .borrow_mut()
+                            .push_ui_event(AiUiEvent::ChatDelta {
+                                message_id,
+                                delta,
+                                model,
+                                is_cumulative,
+                            });
+                        ui_changed = true;
+                    },
+                    TimpimWsEvent::ChatEnd { message_id, .. } => {
+                        let mut bridge = self.timpim_ai.borrow_mut();
+                        bridge.local_sidebar_turn_active = false;
+                        bridge.active_local_message_id = None;
+                        bridge.push_ui_event(AiUiEvent::ChatEnd { message_id });
+                        ui_changed = true;
+                    },
+                    TimpimWsEvent::SearchProgress {
+                        message_id, phase, ..
+                    } => {
+                        self.timpim_ai
+                            .borrow_mut()
+                            .push_ui_event(AiUiEvent::SearchProgress { message_id, phase });
+                        ui_changed = true;
+                    },
+                    TimpimWsEvent::ServerError {
+                        message,
+                        content,
+                        turn_stopped,
+                        ..
+                    } => {
+                        let display_msg = if !message.trim().is_empty() {
+                            message
+                        } else {
+                            content
+                        };
+                        let mut bridge = self.timpim_ai.borrow_mut();
+                        bridge.local_sidebar_turn_active = false;
+                        bridge.active_local_message_id = None;
+                        bridge.push_ui_event(AiUiEvent::ServerError {
+                            message: display_msg,
+                            turn_stopped,
+                        });
+                        ui_changed = true;
+                    },
+                    TimpimWsEvent::Disconnected { reason } => {
+                        let mut bridge = self.timpim_ai.borrow_mut();
+                        let was_turn_active = bridge.local_sidebar_turn_active;
+                        bridge.local_sidebar_turn_active = false;
+                        bridge.active_local_message_id = None;
+                        if was_turn_active {
+                            bridge.push_ui_event(AiUiEvent::ServerError {
+                                message: format!("Conexão interrompida: {reason}"),
+                                turn_stopped: true,
+                            });
+                        }
+                        ui_changed = true;
+                    },
+                    TimpimWsEvent::ToolCallRequest(req) => {
+                        tool_requests.push(req);
+                    },
+                }
+            }
+
+            for req in tool_requests {
+                self.dispatch_timpim_tool_request(ai_ws, req, create_platform_window);
+                ui_changed = true;
+            }
+        }
+
+        // Expire pending §6.4 remote tool confirmations after 30 seconds so the server never hangs.
+        let expired_ids = self
+            .timpim_ai
+            .borrow_mut()
+            .take_expired_remote_calls(Instant::now());
+        if !expired_ids.is_empty() {
+            ui_changed = true;
+            let mut bridge = self.timpim_ai.borrow_mut();
+            let ws_ref = bridge.client.clone();
+            for call_id in expired_ids {
+                if let Some(ws) = ws_ref.as_ref() {
+                    let _ = ws.send_tool_result(
+                        &call_id,
+                        format_tool_error(
+                            "user_denied",
+                            "Confirmação remota expirada após 30 segundos (denied).",
+                        ),
+                    );
+                }
+                bridge.push_ui_event(AiUiEvent::RemoteApprovalResolved { call_id });
+            }
+        }
+
+        if ui_changed {
+            self.mark_all_windows_needs_update();
+        }
+    }
+
+    fn dispatch_timpim_tool_request(
+        self: &Rc<Self>,
+        ai_ws: &TimpimWsClient,
+        req: timpim_ws::ToolCallRequest,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) {
+        let args_str = match req.arguments_json() {
+            Ok(val) => val.to_string(),
+            Err(err) => {
+                let _ = ai_ws.send_tool_result(
+                    &req.call_id,
+                    format_tool_error("invalid_arguments", &err.to_string()),
+                );
+                return;
+            },
+        };
+        let parsed = match parse_tool_call(&req.name, &args_str) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let _ = ai_ws
+                    .send_tool_result(&req.call_id, format_tool_error("invalid_arguments", &err));
+                return;
+            },
+        };
+
+        let is_local_turn = {
+            let bridge = self.timpim_ai.borrow();
+            bridge.local_sidebar_turn_active
+                && req
+                    .message_id
+                    .as_deref()
+                    .is_none_or(|mid| bridge.active_local_message_id.as_deref() == Some(mid))
+        };
+
+        if !is_local_turn {
+            let allow_remote = self.browser_settings.borrow().timpim_ai_allow_remote_tools;
+            if !allow_remote {
+                let _ = ai_ws.send_tool_result(
+                    &req.call_id,
+                    format_tool_error(
+                        "remote_tools_disabled",
+                        "O usuário desativou ferramentas remotas do Timpim AI neste navegador.",
+                    ),
+                );
+                return;
+            }
+
+            let active_origin = self.active_non_private_tab_context().map(|ctx| ctx.origin);
+            if requires_remote_confirmation(&parsed, active_origin.as_deref()) {
+                let summary = describe_tool_for_confirmation(&parsed);
+                let origin = parsed.target_origin().or(active_origin);
+                let tool_name = parsed.tool_name().to_owned();
+                {
+                    let mut bridge = self.timpim_ai.borrow_mut();
+                    bridge.pending_remote_calls.insert(
+                        req.call_id.clone(),
+                        PendingRemoteToolCall {
+                            tool: parsed,
+                            expires_at: Instant::now() + REMOTE_APPROVAL_TIMEOUT,
+                        },
+                    );
+                    bridge.push_ui_event(AiUiEvent::RemoteApprovalRequested(
+                        PendingRemoteApprovalView {
+                            call_id: req.call_id,
+                            tool_name,
+                            summary,
+                            origin,
+                        },
+                    ));
+                }
+                if let Some(window) = self.active_browser_window() {
+                    window.set_ai_sidebar_open(true);
+                } else {
+                    for window in self.windows.borrow().iter() {
+                        window.set_ai_sidebar_open(true);
+                    }
+                }
+                return;
+            }
+        } else {
+            let mut bridge = self.timpim_ai.borrow_mut();
+            let id = bridge.next_message_id("tool");
+            bridge.push_ui_event(AiUiEvent::ToolActivity {
+                id,
+                tool_name: parsed.tool_name().to_owned(),
+                summary: describe_tool_for_confirmation(&parsed),
+            });
+        }
+
+        self.execute_parsed_browser_tool(ai_ws, req.call_id, parsed, create_platform_window);
+    }
+
+    fn execute_parsed_browser_tool(
+        self: &Rc<Self>,
+        ai_ws: &TimpimWsClient,
+        call_id: String,
+        tool: ParsedBrowserTool,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) {
+        match tool {
+            ParsedBrowserTool::ListTabs => {
+                let active_window = self.active_browser_window();
+                let mut tabs: Vec<SanitizedTabInfo> = Vec::new();
+                for window in self.windows.borrow().iter() {
+                    if window.is_private() {
+                        continue;
+                    }
+                    let window_is_active = active_window
+                        .as_ref()
+                        .is_some_and(|active| Rc::ptr_eq(active, window));
+                    let active_id = window.webview_collection().active_id();
+                    for (webview_id, webview) in window.webviews() {
+                        let is_active = window_is_active && active_id == Some(webview_id);
+                        let title = webview.page_title().unwrap_or_default();
+                        let url = webview.url();
+                        if let Some(info) = build_sanitized_tab_info(
+                            &format_tab_id(webview_id),
+                            &title,
+                            webview.is_private(),
+                            url.as_ref(),
+                            is_active,
+                        ) {
+                            tabs.push(info);
+                        }
+                    }
+                }
+                let _ = ai_ws.send_tool_result(call_id, serialize_list_tabs(&tabs));
+            },
+            ParsedBrowserTool::GetActiveTab => {
+                let info = self.active_browser_window().and_then(|window| {
+                    if window.is_private() {
+                        return None;
+                    }
+                    let webview = window.active_webview()?;
+                    let title = webview.page_title().unwrap_or_default();
+                    let url = webview.url();
+                    build_sanitized_tab_info(
+                        &format_tab_id(webview.id()),
+                        &title,
+                        webview.is_private(),
+                        url.as_ref(),
+                        true,
+                    )
+                });
+                let _ = ai_ws.send_tool_result(call_id, serialize_active_tab(info.as_ref()));
+            },
+            ParsedBrowserTool::SearchBookmarks { query, limit } => {
+                let payload = execute_search_bookmarks(&self.bookmark_store, &query, limit);
+                let _ = ai_ws.send_tool_result(call_id, payload);
+            },
+            ParsedBrowserTool::SearchHistory { query, limit } => {
+                let payload = execute_search_history(&self.history_store, &query, limit);
+                let _ = ai_ws.send_tool_result(call_id, payload);
+            },
+            ParsedBrowserTool::OpenTab { url } => {
+                if !is_tool_allowed_url(&url) {
+                    let _ = ai_ws.send_tool_result(
+                        call_id,
+                        format_tool_error(
+                            "disallowed_url",
+                            "Apenas URLs http(s):// públicas são permitidas.",
+                        ),
+                    );
+                    return;
+                }
+                let webview = if let Some(window) = self.find_non_private_window() {
+                    window.create_and_activate_toplevel_webview(
+                        self.clone(),
+                        TopLevelWebViewCreationRequest::WithUrl(url.clone()),
+                    )
+                } else if let Some(create_platform_window) = create_platform_window {
+                    let platform_window = create_platform_window(url.clone());
+                    let new_win = self.open_window_with_privacy(
+                        platform_window,
+                        TopLevelWebViewCreationRequest::WithUrl(url.clone()),
+                        false,
+                    );
+                    let Some(wv) = new_win.active_webview() else {
+                        let _ = ai_ws.send_tool_result(
+                            call_id,
+                            format_tool_error("open_tab_failed", "Falha ao criar aba."),
+                        );
+                        return;
+                    };
+                    wv
+                } else {
+                    let _ = ai_ws.send_tool_result(
+                        call_id,
+                        format_tool_error(
+                            "no_public_window",
+                            "Nenhuma janela não privada disponível para abrir a aba.",
+                        ),
+                    );
+                    return;
+                };
+                self.persist_session_if_non_empty();
+                self.notify_active_tab_changed();
+                let payload = truncate_tool_result(
+                    serde_json::json!({
+                        "ok": true,
+                        "tab_id": format_tab_id(webview.id()),
+                        "origin": sanitize_tool_origin(&url).unwrap_or_default(),
+                    })
+                    .to_string(),
+                );
+                let _ = ai_ws.send_tool_result(call_id, payload);
+            },
+            ParsedBrowserTool::SwitchTab { tab_id } => {
+                let (window, webview) = match self.resolve_target_tab(Some(&tab_id)) {
+                    Ok(pair) => pair,
+                    Err((code, msg)) => {
+                        let _ = ai_ws.send_tool_result(call_id, format_tool_error(&code, &msg));
+                        return;
+                    },
+                };
+                let is_private = window.is_private() || webview.is_private();
+                if is_private {
+                    let _ = ai_ws.send_tool_result(
+                        call_id,
+                        format_tool_error(
+                            "private_tab_blocked",
+                            "browser__* tools cannot access private/incognito tabs",
+                        ),
+                    );
+                    return;
+                }
+                let origin = match validate_tab_access(false, webview.url().as_ref()) {
+                    Ok(orig) => orig,
+                    Err(err) => {
+                        let (code, msg) = split_tool_error(&err, "access_denied");
+                        let _ = ai_ws.send_tool_result(call_id, format_tool_error(&code, &msg));
+                        return;
+                    },
+                };
+                window.activate_webview(webview.id());
+                if !window.platform_window().platform_manages_focus() {
+                    self.set_window_has_focus(window.clone(), true);
+                }
+                self.notify_active_tab_changed();
+                let payload = truncate_tool_result(
+                    serde_json::json!({
+                        "ok": true,
+                        "tab_id": format_tab_id(webview.id()),
+                        "title": webview.page_title().unwrap_or_default(),
+                        "origin": origin,
+                    })
+                    .to_string(),
+                );
+                let _ = ai_ws.send_tool_result(call_id, payload);
+            },
+            ParsedBrowserTool::CloseTab { tab_id } => {
+                let (window, webview) = match self.resolve_target_tab(Some(&tab_id)) {
+                    Ok(pair) => pair,
+                    Err((code, msg)) => {
+                        let _ = ai_ws.send_tool_result(call_id, format_tool_error(&code, &msg));
+                        return;
+                    },
+                };
+                if window.is_private() || webview.is_private() {
+                    let _ = ai_ws.send_tool_result(
+                        call_id,
+                        format_tool_error(
+                            "private_tab_blocked",
+                            "browser__* tools cannot close private/incognito tabs",
+                        ),
+                    );
+                    return;
+                }
+                let webview_id = webview.id();
+                self.record_closed_tab_from_webview(false, &webview);
+                window.close_webview(webview_id);
+                self.cleanup_closed_webview(webview_id);
+                self.persist_session_if_non_empty();
+                self.notify_active_tab_changed();
+                let payload = truncate_tool_result(
+                    serde_json::json!({
+                        "ok": true,
+                        "tab_id": format_tab_id(webview_id),
+                        "closed": true,
+                    })
+                    .to_string(),
+                );
+                let _ = ai_ws.send_tool_result(call_id, payload);
+            },
+            ParsedBrowserTool::Navigate { url, tab_id } => {
+                if !is_tool_allowed_url(&url) {
+                    let _ = ai_ws.send_tool_result(
+                        call_id,
+                        format_tool_error(
+                            "disallowed_url",
+                            "Apenas URLs http(s):// públicas são permitidas.",
+                        ),
+                    );
+                    return;
+                }
+                let (window, webview) = match self.resolve_target_tab(tab_id.as_deref()) {
+                    Ok(pair) => pair,
+                    Err((code, msg)) => {
+                        let _ = ai_ws.send_tool_result(call_id, format_tool_error(&code, &msg));
+                        return;
+                    },
+                };
+                if window.is_private() || webview.is_private() {
+                    let _ = ai_ws.send_tool_result(
+                        call_id,
+                        format_tool_error(
+                            "private_tab_blocked",
+                            "browser__* tools cannot navigate private/incognito tabs",
+                        ),
+                    );
+                    return;
+                }
+                if let Some(current_url) = webview.url() {
+                    let is_allowed_source = is_tool_allowed_url(&current_url)
+                        || matches!(
+                            current_url.as_str(),
+                            "about:blank" | "servo:newtab" | "about:newtab"
+                        );
+                    if !is_allowed_source {
+                        let _ = ai_ws.send_tool_result(
+                            call_id,
+                            format_tool_error(
+                                "disallowed_tab_scheme",
+                                &format!(
+                                    "browser__* tools cannot navigate away from '{}' internal pages",
+                                    current_url.scheme()
+                                ),
+                            ),
+                        );
+                        return;
+                    }
+                }
+                webview.load(url.clone());
+                self.notify_active_tab_changed();
+                let payload = truncate_tool_result(
+                    serde_json::json!({
+                        "ok": true,
+                        "tab_id": format_tab_id(webview.id()),
+                        "origin": sanitize_tool_origin(&url).unwrap_or_default(),
+                    })
+                    .to_string(),
+                );
+                let _ = ai_ws.send_tool_result(call_id, payload);
+            },
+            ParsedBrowserTool::ReadPage {
+                tab_id,
+                max_chars,
+                include_links,
+            } => {
+                self.execute_dom_js_tool(
+                    ai_ws,
+                    call_id,
+                    tab_id.as_deref(),
+                    build_read_page_js(max_chars, include_links),
+                );
+            },
+            ParsedBrowserTool::FindInPage {
+                query,
+                tab_id,
+                max_matches,
+            } => {
+                self.execute_dom_js_tool(
+                    ai_ws,
+                    call_id,
+                    tab_id.as_deref(),
+                    build_find_in_page_js(&query, max_matches),
+                );
+            },
+            ParsedBrowserTool::Click {
+                selector,
+                text,
+                tab_id,
+            } => {
+                self.execute_dom_js_tool(
+                    ai_ws,
+                    call_id,
+                    tab_id.as_deref(),
+                    build_click_js(selector.as_deref(), text.as_deref()),
+                );
+            },
+            ParsedBrowserTool::Type {
+                selector,
+                text,
+                clear,
+                submit,
+                tab_id,
+            } => {
+                self.execute_dom_js_tool(
+                    ai_ws,
+                    call_id,
+                    tab_id.as_deref(),
+                    build_type_js(selector.as_deref(), &text, clear, submit),
+                );
+            },
+            ParsedBrowserTool::Scroll {
+                delta_x,
+                delta_y,
+                position,
+                tab_id,
+            } => {
+                self.execute_dom_js_tool(
+                    ai_ws,
+                    call_id,
+                    tab_id.as_deref(),
+                    build_scroll_js(delta_x, delta_y, position.map(|pos| pos.as_str())),
+                );
+            },
+            ParsedBrowserTool::Screenshot { tab_id, max_width } => {
+                let (window, webview) = match self.resolve_target_tab(tab_id.as_deref()) {
+                    Ok(pair) => pair,
+                    Err((code, msg)) => {
+                        let _ = ai_ws.send_tool_result(call_id, format_tool_error(&code, &msg));
+                        return;
+                    },
+                };
+                let is_private = window.is_private() || webview.is_private();
+                let origin = match validate_tab_access(is_private, webview.url().as_ref()) {
+                    Ok(orig) => orig,
+                    Err(err) => {
+                        let (code, msg) = split_tool_error(&err, "access_denied");
+                        let _ = ai_ws.send_tool_result(call_id, format_tool_error(&code, &msg));
+                        return;
+                    },
+                };
+                let tab_id_str = format_tab_id(webview.id());
+                let reply = PendingToolReply::new(ai_ws.clone(), call_id);
+                webview.take_screenshot(None, move |result| {
+                    let payload = match result {
+                        Ok(rgba) => match encode_bounded_screenshot_jpeg(
+                            &rgba,
+                            max_width,
+                            &tab_id_str,
+                            &origin,
+                        ) {
+                            Ok(json_str) => json_str,
+                            Err(err) => format_tool_error("screenshot_failed", &err),
+                        },
+                        Err(err) => format_tool_error("screenshot_failed", &format!("{err:?}")),
+                    };
+                    reply.send(payload);
+                });
+            },
+        }
+    }
+
+    fn execute_dom_js_tool(
+        &self,
+        ai_ws: &TimpimWsClient,
+        call_id: String,
+        tab_id: Option<&str>,
+        script: String,
+    ) {
+        let (window, webview) = match self.resolve_target_tab(tab_id) {
+            Ok(pair) => pair,
+            Err((code, msg)) => {
+                let _ = ai_ws.send_tool_result(call_id, format_tool_error(&code, &msg));
+                return;
+            },
+        };
+        let is_private = window.is_private() || webview.is_private();
+        let origin = match validate_tab_access(is_private, webview.url().as_ref()) {
+            Ok(orig) => orig,
+            Err(err) => {
+                let (code, msg) = split_tool_error(&err, "access_denied");
+                let _ = ai_ws.send_tool_result(call_id, format_tool_error(&code, &msg));
+                return;
+            },
+        };
+        let tab_id_str = format_tab_id(webview.id());
+        let reply = PendingToolReply::new(ai_ws.clone(), call_id);
+        webview.evaluate_javascript(script, move |result| {
+            let content = finalize_dom_tool_result(result, Some(&tab_id_str), Some(&origin));
+            reply.send(content);
+        });
+    }
 }
 
 struct WeakRunningAppStateDelegate(Weak<RunningAppState>);
@@ -3193,6 +4341,7 @@ impl WebViewDelegate for RunningAppState {
             window.on_webview_navigated(webview.id());
             window.set_needs_update();
         }
+        self.notify_active_tab_changed();
     }
 
     fn notify_history_changed(&self, webview: WebView, _entries: Vec<Url>, _current: usize) {
@@ -3213,6 +4362,7 @@ impl WebViewDelegate for RunningAppState {
             window.set_needs_update();
             window.set_needs_repaint();
         }
+        self.notify_active_tab_changed();
     }
 
     fn request_download(&self, webview: WebView, request: DownloadRequest) {
@@ -3305,6 +4455,7 @@ impl WebViewDelegate for RunningAppState {
         if !is_private {
             self.persist_session_if_non_empty();
         }
+        self.notify_active_tab_changed();
     }
 
     fn notify_closed(&self, webview: WebView) {
@@ -3317,6 +4468,7 @@ impl WebViewDelegate for RunningAppState {
         }
         self.cleanup_closed_webview(webview_id);
         self.persist_session_if_non_empty();
+        self.notify_active_tab_changed();
     }
 
     fn notify_input_event_handled(
@@ -3364,6 +4516,7 @@ impl WebViewDelegate for RunningAppState {
             self.purge_attempts_left.set(3);
             self.maybe_request_screenshot(webview);
         }
+        self.notify_active_tab_changed();
     }
 
     fn notify_login_form_submitted(&self, webview: WebView, submission: LoginFormSubmission) {

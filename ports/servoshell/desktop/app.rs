@@ -460,10 +460,21 @@ impl ApplicationHandler<AppEvent> for App {
                 state.teardown_for_exit(self.preferences.network_http_disk_cache_enabled);
             },
             AppState::Initializing | AppState::ShuttingDown => {
+                crate::browser::timpim_ws::shutdown();
                 crate::browser::updater::shutdown();
                 crate::browser::downloads::shutdown();
                 crate::flush_perfetto_trace();
             },
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let AppState::Running(state) | AppState::Teardown(state) = &self.state {
+            state.shutdown_timpim_ai();
+        } else if !matches!(self.state, AppState::ShuttingDown) {
+            crate::browser::timpim_ws::shutdown();
         }
     }
 }

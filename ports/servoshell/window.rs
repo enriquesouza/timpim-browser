@@ -83,6 +83,8 @@ pub(crate) struct ServoShellWindow {
     is_private: Cell<bool>,
     /// Whether this window's Downloads panel is open (isolated per window).
     downloads_panel_open: Cell<bool>,
+    /// Whether this window's Timpim AI sidebar is open (isolated per window).
+    ai_sidebar_open: Cell<bool>,
     /// Whether this window's Find-in-Page bar is open (isolated per window).
     find_bar_open: Cell<bool>,
     /// Live Find-in-Page `(active_1based, total)` counter for this window.
@@ -121,6 +123,7 @@ impl ServoShellWindow {
             pending_commands: Default::default(),
             is_private: Cell::new(is_private),
             downloads_panel_open: Cell::new(false),
+            ai_sidebar_open: Cell::new(false),
             find_bar_open: Cell::new(false),
             find_match_counts: Rc::new(Cell::new((0, 0))),
             find_last_query: RefCell::new((String::new(), false)),
@@ -142,6 +145,18 @@ impl ServoShellWindow {
         self.downloads_panel_open.set(open);
         self.set_needs_update();
         self.set_needs_repaint();
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_ai_sidebar_open(&self) -> bool {
+        self.ai_sidebar_open.get()
+    }
+
+    pub(crate) fn set_ai_sidebar_open(&self, open: bool) {
+        if self.ai_sidebar_open.replace(open) != open {
+            self.set_needs_update();
+            self.set_needs_repaint();
+        }
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
@@ -906,6 +921,18 @@ impl ServoShellWindow {
                 UserInterfaceCommand::SelectPasswordCredential(selected_username) => {
                     state.select_password_credential(self.id(), selected_username);
                 },
+                UserInterfaceCommand::SetAiSidebarOpen(open) => {
+                    self.set_ai_sidebar_open(open);
+                },
+                UserInterfaceCommand::ToggleAiSidebar => {
+                    self.set_ai_sidebar_open(!self.is_ai_sidebar_open());
+                },
+                UserInterfaceCommand::AiApproveRemoteTool(call_id) => {
+                    state.resolve_remote_tool_approval(&call_id, true, create_platform_window);
+                },
+                UserInterfaceCommand::AiDenyRemoteTool(call_id) => {
+                    state.resolve_remote_tool_approval(&call_id, false, create_platform_window);
+                },
             }
         }
     }
@@ -950,6 +977,10 @@ fn try_handle_internal_about_url(
         },
         "about:extensions" | "about:addons" => {
             state.set_extensions_panel_open(true);
+            true
+        },
+        "about:ai" | "about:timpim" => {
+            window.set_ai_sidebar_open(true);
             true
         },
         _ => false,
