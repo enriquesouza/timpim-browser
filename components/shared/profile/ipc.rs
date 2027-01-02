@@ -23,6 +23,10 @@ where
     T: for<'de> Deserialize<'de> + Serialize,
 {
     pub fn recv(&self) -> Result<T, IpcError> {
+        #[cfg(not(feature = "tracing"))]
+        if self.time_profile_chan.0.is_none() {
+            return self.ipc_receiver.recv();
+        }
         time_profile!(
             ProfilerCategory::IpcReceiver,
             None,

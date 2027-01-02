@@ -12,3 +12,5 @@ pub mod mem;
 pub mod system_reporter;
 pub mod time;
 pub mod trace_dump;
+
+pub use servo_allocator::purge_freed_pages;

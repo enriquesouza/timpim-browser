@@ -340,6 +340,11 @@ struct ServoInner {
     /// Geolocation watches that have been handed to a GeolocationDelegate grouped by the pipeline
     /// that asked for them.
     geolocation_watches: RefCell<FxHashMap<PipelineId, Vec<GeolocationWatchId>>>,
+    /// Fast-path flag indicating whether any [`WebView`] noted an accessibility viewport change
+    /// since the last event-loop spin.
+    any_accessibility_viewport_changed: Cell<bool>,
+    /// Reusable scratch buffer for draining incoming [`PaintMessage`]s during `spin_event_loop`.
+    paint_messages_scratch: RefCell<Vec<PaintMessage>>,
     /// This thread needs to be joined when exiting to prevent us initializing the RNG
     /// during shutdown, which caused aborts.
     tls_prewarm_thread: Option<JoinHandle<()>>,
@@ -389,16 +394,21 @@ impl ServoInner {
 
         {
             let paint = self.paint.borrow();
-            let mut messages = Vec::new();
+            let mut scratch = self.paint_messages_scratch.borrow_mut();
+            scratch.clear();
             while let Ok(message) = paint.receiver().try_recv() {
                 match message {
-                    Ok(message) => messages.push(message),
+                    Ok(message) => scratch.push(message),
                     Err(error) => {
                         warn!("Router deserialization error: {error}. Ignoring this PaintMessage.")
                     },
                 }
             }
-            paint.handle_messages(messages);
+            if !scratch.is_empty() {
+                let messages = std::mem::take(&mut *scratch);
+                drop(scratch);
+                paint.handle_messages(messages);
+            }
         }
 
         let mut selector = EmbedderMessageSelector::new(
@@ -474,18 +484,21 @@ impl ServoInner {
     /// embedder-facing methods calling into the [`WebViewDelegate`] avoid re-entrant
     /// borrows within the embedder!
     fn resend_accessibility_root_nodes_for_viewport_changes(&self) {
-        // Collect handles first so the `webviews` borrow is released before we call into the
-        // WebViewDelegate, which the embedder may re-enter.
+        if !self.any_accessibility_viewport_changed.replace(false) {
+            return;
+        }
+
+        // Collect only handles whose viewport changed so the `webviews` borrow is released
+        // before we call into the WebViewDelegate, which the embedder may re-enter.
         let webviews: Vec<WebView> = self
             .webviews
             .borrow()
             .values()
             .filter_map(WebView::from_weak_handle)
+            .filter(|webview| webview.take_accessibility_viewport_changed())
             .collect();
         for webview in webviews {
-            if webview.take_accessibility_viewport_changed() {
-                webview.send_accessibility_root_node();
-            }
+            webview.send_accessibility_root_node();
         }
     }
 
@@ -507,13 +520,24 @@ impl ServoInner {
     }
 
     fn clean_up_destroyed_webview_handles(&self) {
-        // Remove any webview handles that have been destroyed and would not be upgradable.
-        // Note that `retain` is O(capacity) because it visits empty buckets, so it may be worth
-        // calling `shrink_to_fit` at some point to deal with cases where a long-running Servo
-        // instance goes from many open webviews to only a few.
-        self.webviews
+        let mut webviews = self.webviews.borrow_mut();
+        if webviews.is_empty() {
+            return;
+        }
+        webviews.retain(|_webview_id, webview| webview.strong_count() > 0);
+        if webviews.capacity() > 32 && webviews.len() * 4 < webviews.capacity() {
+            webviews.shrink_to_fit();
+        }
+    }
+
+    fn cancel_javascript_evaluations_for_webview(&self, webview_id: WebViewId) {
+        let cancelled = self
+            .javascript_evaluator
             .borrow_mut()
-            .retain(|_webview_id, webview| webview.strong_count() > 0);
+            .take_evaluations_for_webview(webview_id);
+        for callback in cancelled {
+            callback(Err(JavaScriptEvaluationError::DocumentNotFound));
+        }
     }
 
     fn finish_shutting_down(&self) {
@@ -1009,12 +1033,19 @@ impl ServoInner {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.delegate().notify_closed(webview.clone());
                     webview.close_from_constellation();
+                } else {
+                    self.cancel_javascript_evaluations_for_webview(webview_id);
                 }
+                profile::purge_freed_pages();
             },
             ConstellationToEmbedderMsg::FinishJavaScriptEvaluation(evaluation_id, result) => {
-                self.javascript_evaluator
+                let callback = self
+                    .javascript_evaluator
                     .borrow_mut()
-                    .finish_evaluation(evaluation_id, result);
+                    .take_evaluation(evaluation_id);
+                if let Some(callback) = callback {
+                    callback(result);
+                }
             },
             ConstellationToEmbedderMsg::InputEventsHandled(webview_id, event_outcomes) => {
                 let webview = self.get_webview_handle(webview_id);
@@ -1054,6 +1085,7 @@ impl ServoInner {
                 }
             },
             ConstellationToEmbedderMsg::Panic(webview_id, reason, backtrace) => {
+                self.cancel_javascript_evaluations_for_webview(webview_id);
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview
                         .delegate()
@@ -1291,6 +1323,8 @@ impl Servo {
             pending_handled_input_events: Default::default(),
             event_loop_waker,
             geolocation_watches: Default::default(),
+            any_accessibility_viewport_changed: Cell::new(false),
+            paint_messages_scratch: Default::default(),
             tls_prewarm_thread,
         }))
     }
@@ -1346,6 +1380,23 @@ impl Servo {
             .send(EmbedderToConstellationMessage::CreateMemoryReport(snd));
     }
 
+    /// Notify Servo that the host system is under memory pressure.
+    ///
+    /// Clears in-memory HTTP caches, prunes destroyed [`WebView`] handles and
+    /// shrinks internal scratch buffers, and returns freed allocator pages
+    /// (jemalloc arenas/tcache and Apple system malloc zones) to the OS.
+    pub fn notify_memory_pressure(&self) {
+        self.0.network_manager.borrow().clear_cache();
+        self.0.clean_up_destroyed_webview_handles();
+        if let Ok(mut scratch) = self.0.paint_messages_scratch.try_borrow_mut() {
+            scratch.shrink_to_fit();
+        }
+        if let Ok(mut pending) = self.0.pending_handled_input_events.try_borrow_mut() {
+            pending.shrink_to_fit();
+        }
+        profile::purge_freed_pages();
+    }
+
     pub fn execute_webdriver_command(&self, command: WebDriverCommandMsg) {
         self.0
             .constellation_proxy
@@ -1399,6 +1450,23 @@ impl Servo {
         &'a self,
     ) -> RefMut<'a, FxHashMap<WebViewId, Weak<RefCell<WebViewInner>>>> {
         self.0.webviews.borrow_mut()
+    }
+
+    pub(crate) fn remove_webview(&self, webview_id: WebViewId) {
+        if let Ok(mut webviews) = self.0.webviews.try_borrow_mut() {
+            webviews.remove(&webview_id);
+            if webviews.capacity() > 32 && webviews.len() * 4 < webviews.capacity() {
+                webviews.shrink_to_fit();
+            }
+        }
+    }
+
+    pub(crate) fn note_accessibility_viewport_changed(&self) {
+        self.0.any_accessibility_viewport_changed.set(true);
+    }
+
+    pub(crate) fn cancel_javascript_evaluations_for_webview(&self, webview_id: WebViewId) {
+        self.0.cancel_javascript_evaluations_for_webview(webview_id);
     }
 
     pub(crate) fn constellation_proxy(&self) -> &ConstellationProxy {

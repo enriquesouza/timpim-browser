@@ -20,16 +20,26 @@ pub mod time;
 #[macro_export]
 macro_rules! time_profile {
     ($category:expr, $meta:expr, $profiler_chan:expr, $($callback:tt)+) => {{
-        let meta: Option<$crate::time::TimerMetadata> = $meta;
+        let profiler_chan: $crate::time::ProfilerChan = $profiler_chan;
         #[cfg(feature = "tracing")]
-        let span = $crate::servo_tracing::info_span!(
-            $category.variant_name(),
-            servo_profiling = true,
-            url = meta.as_ref().map(|m| m.url.clone()),
-        );
+        {
+            let meta: Option<$crate::time::TimerMetadata> = $meta;
+            let span = $crate::servo_tracing::info_span!(
+                $category.variant_name(),
+                servo_profiling = true,
+                url = meta.as_ref().map(|m| m.url.clone()),
+            );
+            $crate::time::profile($category, meta, profiler_chan, span, $($callback)+)
+        }
         #[cfg(not(feature = "tracing"))]
-        let span = ();
-        $crate::time::profile($category, meta, $profiler_chan, span, $($callback)+)
+        {
+            let meta: Option<$crate::time::TimerMetadata> = if profiler_chan.0.is_none() {
+                None
+            } else {
+                $meta
+            };
+            $crate::time::profile($category, meta, profiler_chan, (), $($callback)+)
+        }
     }};
 }
 

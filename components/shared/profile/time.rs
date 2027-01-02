@@ -195,6 +195,7 @@ pub type Span = tracing::Span;
 #[cfg(not(feature = "tracing"))]
 pub type Span = ();
 
+#[inline]
 pub fn profile<T, F>(
     category: ProfilerCategory,
     meta: Option<TimerMetadata>,
@@ -206,6 +207,12 @@ pub fn profile<T, F>(
 where
     F: FnOnce() -> T,
 {
+    if profiler_chan.0.is_none() {
+        #[cfg(feature = "tracing")]
+        let _enter = span.enter();
+        return callback();
+    }
+
     let start_time = CrossProcessInstant::now();
     let val = {
         #[cfg(feature = "tracing")]
@@ -218,6 +225,7 @@ where
     val
 }
 
+#[inline(never)]
 pub fn send_profile_data(
     category: ProfilerCategory,
     meta: Option<TimerMetadata>,

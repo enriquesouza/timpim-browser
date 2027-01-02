@@ -33,8 +33,27 @@ pub fn collect_reports(request: ReporterRequest) {
         };
 
         // Virtual and physical memory usage, as reported by the OS.
-        report(path!["vsize"], vsize());
-        report(path!["resident"], resident());
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(vm_info) = task_vm_info() {
+                report(path!["vsize"], Some(vm_info.virtual_size as usize));
+                report(path!["resident"], Some(vm_info.resident_size as usize));
+                report(
+                    path!["phys-footprint"],
+                    Some(vm_info.phys_footprint as usize),
+                );
+                report(path!["compressed"], Some(vm_info.compressed as usize));
+                report(path!["reusable"], Some(vm_info.reusable as usize));
+            } else {
+                report(path!["vsize"], vsize());
+                report(path!["resident"], resident());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            report(path!["vsize"], vsize());
+            report(path!["resident"], resident());
+        }
         report(path!["pss"], proportional_set_size());
 
         // Memory segments, as reported by the OS.
@@ -192,6 +211,35 @@ fn proportional_set_size() -> Option<usize> {
 #[cfg(not(target_os = "linux"))]
 fn proportional_set_size() -> Option<usize> {
     None
+}
+
+#[cfg(target_os = "macos")]
+fn task_vm_info() -> Option<mach2::task_info::task_vm_info> {
+    use mach2::kern_return::KERN_SUCCESS;
+    use mach2::message::mach_msg_type_number_t;
+    use mach2::task::task_info;
+    use mach2::task_info::{TASK_VM_INFO, task_vm_info};
+    use mach2::traps::mach_task_self;
+    use mach2::vm_types::natural_t;
+
+    const TASK_VM_INFO_COUNT: mach_msg_type_number_t = (std::mem::size_of::<task_vm_info>()
+        / std::mem::size_of::<natural_t>())
+        as mach_msg_type_number_t;
+
+    let mut info = task_vm_info::default();
+    let mut count = TASK_VM_INFO_COUNT;
+    if unsafe {
+        task_info(
+            mach_task_self(),
+            TASK_VM_INFO,
+            std::ptr::from_mut(&mut info).cast(),
+            std::ptr::from_mut(&mut count),
+        )
+    } != KERN_SUCCESS
+    {
+        return None;
+    }
+    Some(info)
 }
 
 #[cfg(target_os = "macos")]

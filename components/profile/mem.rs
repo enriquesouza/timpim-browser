@@ -8,17 +8,19 @@ use std::borrow::ToOwned;
 use std::collections::HashMap;
 use std::fs::File;
 use std::thread;
+use std::time::{Duration, Instant};
 
-use log::debug;
+use log::{debug, warn};
 use profile_traits::mem::{
     MemoryReport, MemoryReportResult, ProfilerChan, ProfilerMsg, Report, Reporter, ReporterRequest,
     ReportsChan,
 };
-use servo_base::generic_channel::{self, GenericCallback, GenericReceiver};
+use servo_base::generic_channel::{self, GenericCallback, GenericReceiver, TryReceiveError};
 
 use crate::system_reporter;
 
 const LOG_FILE_VAR: &str = "UNTRACKED_LOG_FILE";
+const REPORT_COLLECTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub struct Profiler {
     /// The port through which messages are received.
@@ -133,20 +135,52 @@ impl Profiler {
         }
     }
 
-    /// Returns a map of pid -> reports
+    /// Returns a map of pid -> reports.
+    ///
+    /// Fans out report requests to all registered reporters in parallel over a
+    /// shared reply channel and collects responses up to a bounded deadline so
+    /// a hung or crashed reporter cannot permanently deadlock the profiler thread.
     fn collect_reports(&self) -> HashMap<u32, Vec<Report>> {
         let mut result = HashMap::new();
+        if self.reporters.is_empty() {
+            return result;
+        }
 
-        for reporter in self.reporters.values() {
-            let (chan, port) = generic_channel::channel().unwrap();
-            reporter.collect_reports(ReportsChan(chan));
-            if let Ok(mut reports) = port.recv() {
-                result
-                    .entry(reports.pid)
-                    .or_insert(vec![])
-                    .append(&mut reports.reports);
+        let (shared_tx, shared_rx) = generic_channel::channel().unwrap();
+        let mut expected = 0usize;
+        for (name, reporter) in &self.reporters {
+            if reporter.try_collect_reports(ReportsChan(shared_tx.clone())) {
+                expected += 1;
+            } else {
+                warn!("Memory reporter '{}' failed to accept report request", name);
             }
         }
+        drop(shared_tx);
+
+        let deadline = Instant::now() + REPORT_COLLECTION_TIMEOUT;
+        let mut received = 0usize;
+        while received < expected {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match shared_rx.try_recv_timeout(remaining) {
+                Ok(mut reports) => {
+                    received += 1;
+                    result
+                        .entry(reports.pid)
+                        .or_default()
+                        .append(&mut reports.reports);
+                },
+                Err(TryReceiveError::Empty) | Err(TryReceiveError::ReceiveError(_)) => break,
+            }
+        }
+        if received < expected {
+            warn!(
+                "Memory profiler collected {} of {} reports before timeout/disconnect",
+                received, expected
+            );
+        }
+
         result
     }
 }

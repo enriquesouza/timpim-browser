@@ -215,11 +215,12 @@ impl ProcessReports {
 pub struct ReportsChan(pub GenericSender<ProcessReports>);
 
 impl ReportsChan {
-    /// Send `report` on this `IpcSender`.
-    ///
-    /// Panics if the send fails.
+    /// Send `reports` on this channel, logging a warning if the profiler
+    /// already timed out or disconnected.
     pub fn send(&self, reports: ProcessReports) {
-        self.0.send(reports).unwrap();
+        if let Err(e) = self.0.send(reports) {
+            warn!("Error sending memory reports to profiler: {}", e);
+        }
     }
 }
 
@@ -241,9 +242,21 @@ pub struct ReporterRequest {
 pub struct Reporter(pub GenericCallback<ReporterRequest>);
 
 impl Reporter {
-    /// Collect one or more memory reports. Returns true on success, and false on failure.
+    /// Request one or more memory reports, logging if the reporter channel has disconnected.
     pub fn collect_reports(&self, reports_channel: ReportsChan) {
-        self.0.send(ReporterRequest { reports_channel }).unwrap()
+        let _ = self.try_collect_reports(reports_channel);
+    }
+
+    /// Request one or more memory reports. Returns `true` if the request was sent
+    /// and `false` if the reporter is no longer reachable.
+    pub fn try_collect_reports(&self, reports_channel: ReportsChan) -> bool {
+        match self.0.send(ReporterRequest { reports_channel }) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!("Error sending memory report request to reporter: {}", e);
+                false
+            },
+        }
     }
 }
 

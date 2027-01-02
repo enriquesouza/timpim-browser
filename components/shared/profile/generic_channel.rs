@@ -31,6 +31,10 @@ where
     }
 
     pub fn recv(&self) -> Result<T, generic_channel::ReceiveError> {
+        #[cfg(not(feature = "tracing"))]
+        if self.time_profile_chan.0.is_none() {
+            return self.receiver.recv();
+        }
         time_profile!(
             ProfilerCategory::IpcReceiver,
             None,

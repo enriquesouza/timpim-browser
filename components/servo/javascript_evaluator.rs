@@ -9,8 +9,11 @@ use servo_constellation_traits::EmbedderToConstellationMessage;
 
 use crate::proxies::ConstellationProxy;
 
+type JavaScriptEvaluationCallback = Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>;
+
 struct PendingEvaluation {
-    callback: Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>,
+    webview_id: WebViewId,
+    callback: JavaScriptEvaluationCallback,
 }
 
 pub(crate) struct JavaScriptEvaluator {
@@ -37,7 +40,7 @@ impl JavaScriptEvaluator {
         &mut self,
         webview_id: WebViewId,
         script: String,
-        callback: Box<dyn FnOnce(Result<JSValue, JavaScriptEvaluationError>)>,
+        callback: JavaScriptEvaluationCallback,
     ) {
         let evaluation_id = self.generate_id();
         self.constellation_proxy
@@ -46,19 +49,41 @@ impl JavaScriptEvaluator {
                 evaluation_id,
                 script,
             ));
-        self.pending_evaluations
-            .insert(evaluation_id, PendingEvaluation { callback });
+        self.pending_evaluations.insert(
+            evaluation_id,
+            PendingEvaluation {
+                webview_id,
+                callback,
+            },
+        );
     }
 
-    pub(crate) fn finish_evaluation(
+    pub(crate) fn take_evaluation(
         &mut self,
         evaluation_id: JavaScriptEvaluationId,
-        result: Result<JSValue, JavaScriptEvaluationError>,
-    ) {
-        (self
-            .pending_evaluations
+    ) -> Option<JavaScriptEvaluationCallback> {
+        self.pending_evaluations
             .remove(&evaluation_id)
-            .expect("Received request to finish unknown JavaScript evaluation.")
-            .callback)(result)
+            .map(|pending| pending.callback)
+    }
+
+    pub(crate) fn take_evaluations_for_webview(
+        &mut self,
+        webview_id: WebViewId,
+    ) -> Vec<JavaScriptEvaluationCallback> {
+        if self.pending_evaluations.is_empty() {
+            return Vec::new();
+        }
+        let cancelled: Vec<_> = self
+            .pending_evaluations
+            .extract_if(|_, pending| pending.webview_id == webview_id)
+            .map(|(_, pending)| pending.callback)
+            .collect();
+        if self.pending_evaluations.capacity() > 32
+            && self.pending_evaluations.len() * 4 < self.pending_evaluations.capacity()
+        {
+            self.pending_evaluations.shrink_to_fit();
+        }
+        cancelled
     }
 }

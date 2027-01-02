@@ -7,7 +7,7 @@
 use std::borrow::ToOwned;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::thread;
 
@@ -69,14 +69,26 @@ impl Formattable for Option<TimerMetadata> {
     }
 }
 
-type ProfilerBuckets = BTreeMap<(ProfilerCategory, Option<TimerMetadata>), Vec<Duration>>;
+/// Maximum number of raw duration samples retained per profiler key using
+/// reservoir sampling, preventing unbounded growth on long profiling runs.
+const MAX_SAMPLES_PER_BUCKET: usize = 65_536;
+const BUCKETS_OUTPUT_BUFFER_CAPACITY: usize = 64 * 1024;
+
+#[derive(Default)]
+struct BucketSamples {
+    samples: Vec<Duration>,
+    total_seen: u64,
+}
+
+type ProfilerBuckets = BTreeMap<(ProfilerCategory, Option<TimerMetadata>), BucketSamples>;
 
 // back end of the profiler that handles data aggregation and performance metrics
 pub struct Profiler {
     pub port: GenericReceiver<ProfilerMsg>,
     buckets: ProfilerBuckets,
     output: Option<OutputOptions>,
-    pub last_msg: Option<ProfilerMsg>,
+    has_unprinted_time_samples: bool,
+    rng_state: u64,
     trace: Option<TraceDump>,
     blocked_layout_queries: HashMap<String, u32>,
 }
@@ -149,7 +161,8 @@ impl Profiler {
             port,
             buckets: BTreeMap::new(),
             output,
-            last_msg: None,
+            has_unprinted_time_samples: false,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
             trace,
             blocked_layout_queries: HashMap::new(),
         }
@@ -163,29 +176,50 @@ impl Profiler {
         }
     }
 
+    fn next_random_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
     fn find_or_insert(&mut self, k: (ProfilerCategory, Option<TimerMetadata>), duration: Duration) {
-        self.buckets.entry(k).or_default().push(duration);
+        let rng = self.next_random_u64();
+        let bucket = self.buckets.entry(k).or_default();
+        bucket.total_seen += 1;
+        if bucket.samples.len() < MAX_SAMPLES_PER_BUCKET {
+            bucket.samples.push(duration);
+        } else {
+            let index = (rng % bucket.total_seen) as usize;
+            if index < MAX_SAMPLES_PER_BUCKET {
+                bucket.samples[index] = duration;
+            }
+        }
     }
 
     fn handle_msg(&mut self, msg: ProfilerMsg) -> bool {
-        match msg.clone() {
+        match msg {
             ProfilerMsg::Time(category_and_metadata, (start_time, end_time)) => {
                 if let Some(ref mut trace) = self.trace {
                     trace.write_one(&category_and_metadata, start_time, end_time);
                 }
                 self.find_or_insert(category_and_metadata, end_time - start_time);
+                self.has_unprinted_time_samples = true;
             },
             ProfilerMsg::Print => {
-                if let Some(ProfilerMsg::Time(..)) = self.last_msg {
+                if self.has_unprinted_time_samples {
                     // only print if more data has arrived since the last printout
                     self.print_buckets();
+                    self.has_unprinted_time_samples = false;
                 }
             },
             ProfilerMsg::Get(k, sender) => {
-                let vec_option = self.buckets.get(&k);
-                match vec_option {
-                    Some(vec_entry) => sender
-                        .send(ProfilerData::Record(vec_entry.to_vec()))
+                let bucket_option = self.buckets.get(&k);
+                match bucket_option {
+                    Some(bucket) => sender
+                        .send(ProfilerData::Record(bucket.samples.clone()))
                         .unwrap(),
                     None => sender.send(ProfilerData::NoRecords).unwrap(),
                 };
@@ -199,7 +233,6 @@ impl Profiler {
                 return false;
             },
         };
-        self.last_msg = Some(msg);
         true
     }
 
@@ -225,20 +258,21 @@ impl Profiler {
         match self.output {
             Some(OutputOptions::FileName(ref filename)) => {
                 let path = Path::new(&filename);
-                let mut file = match File::create(path) {
+                let file = match File::create(path) {
                     Err(e) => panic!("Couldn't create {}: {}", path.display(), e),
                     Ok(file) => file,
                 };
+                let mut file = BufWriter::with_capacity(BUCKETS_OUTPUT_BUFFER_CAPACITY, file);
                 writeln!(
                     file,
                     "_category_\t_incremental?_\t_iframe?_\t_url_\t_mean (ms)_\t\
                      _median (ms)_\t_min (ms)_\t_max (ms)_\t_events_"
                 )
                 .unwrap();
-                for ((category, meta), ref mut data) in &mut self.buckets {
+                for ((category, meta), bucket) in &mut self.buckets {
+                    let data = &mut bucket.samples;
                     data.sort_by(|a, b| a.partial_cmp(b).expect("No NaN values in profiles"));
-                    let data_len = data.len();
-                    if data_len > 0 {
+                    if !data.is_empty() {
                         let (mean, median, min, max) = Self::get_statistics(data);
                         writeln!(
                             file,
@@ -249,7 +283,7 @@ impl Profiler {
                             median.as_seconds_f64() * 1000.,
                             min.as_seconds_f64() * 1000.,
                             max.as_seconds_f64() * 1000.,
-                            data_len
+                            bucket.total_seen
                         )
                         .unwrap();
                     }
@@ -259,6 +293,7 @@ impl Profiler {
                 for (url, count) in &self.blocked_layout_queries {
                     writeln!(file, "{}\t{}", url, count).unwrap();
                 }
+                file.flush().unwrap();
             },
             Some(OutputOptions::Stdout(_)) => {
                 let stdout = io::stdout();
@@ -278,10 +313,10 @@ impl Profiler {
                     "      _events_"
                 )
                 .unwrap();
-                for ((category, meta), ref mut data) in &mut self.buckets {
+                for ((category, meta), bucket) in &mut self.buckets {
+                    let data = &mut bucket.samples;
                     data.sort_by(|a, b| a.partial_cmp(b).expect("No NaN values in profiles"));
-                    let data_len = data.len();
-                    if data_len > 0 {
+                    if !data.is_empty() {
                         let (mean, median, min, max) = Self::get_statistics(data);
                         writeln!(
                             &mut lock,
@@ -292,7 +327,7 @@ impl Profiler {
                             median.as_seconds_f64() * 1000.,
                             min.as_seconds_f64() * 1000.,
                             max.as_seconds_f64() * 1000.,
-                            data_len
+                            bucket.total_seen
                         )
                         .unwrap();
                     }

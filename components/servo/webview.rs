@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::HashMap;
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::hash::Hash;
 use std::rc::{Rc, Weak};
@@ -25,6 +24,7 @@ use image::RgbaImage;
 use log::{debug, warn};
 use paint_api::WebViewTrait;
 use paint_api::rendering_context::RenderingContext;
+use rustc_hash::FxHashMap;
 use servo_base::Epoch;
 use servo_base::generic_channel::GenericSender;
 use servo_base::id::{CursorId, WebViewId};
@@ -141,7 +141,7 @@ pub(crate) struct WebViewInner {
     cursor: Cursor,
     /// Registry of custom cursors mapped via their [`CursorId`]. Image data is stored in a `Rc` and
     /// can then be shared with all custom cursors that use the same image.
-    cursor_registry: HashMap<CursorId, Cursor>,
+    cursor_registry: FxHashMap<CursorId, Cursor>,
     /// The back / forward list of this WebView.
     back_forward_list: Vec<Url>,
     /// The current index in the back / forward list.
@@ -157,6 +157,9 @@ pub(crate) struct WebViewInner {
 
 impl Drop for WebViewInner {
     fn drop(&mut self) {
+        self.servo.remove_webview(self.id);
+        self.servo
+            .cancel_javascript_evaluations_for_webview(self.id);
         if self.closed_by_constellation.replace(true) {
             return;
         }
@@ -165,6 +168,7 @@ impl Drop for WebViewInner {
             .send(EmbedderToConstellationMessage::CloseWebView(self.id));
         self.servo.paint_mut().remove_webview(self.id);
         self.servo.run_pending_paint_callbacks();
+        profile::purge_freed_pages();
     }
 }
 
@@ -323,14 +327,21 @@ impl WebView {
     /// The embedder may still hold a handle, so this also marks the handle as closed
     /// to make the eventual `Drop` a no-op instead of closing it a second time.
     pub(crate) fn close_from_constellation(&self) {
-        let already_closed = self.inner().closed_by_constellation.replace(true);
-        if already_closed {
-            return;
-        }
+        let (servo, id) = {
+            let mut inner = self.inner_mut();
+            if inner.closed_by_constellation.replace(true) {
+                return;
+            }
+            inner.favicon = None;
+            inner.cursor = Cursor::default();
+            inner.cursor_registry.clear();
+            inner.cursor_registry.shrink_to_fit();
+            (inner.servo.clone(), inner.id)
+        };
 
-        let servo = self.servo();
-        servo.webviews_mut().remove(&self.id());
-        servo.paint_mut().remove_webview(self.id());
+        servo.remove_webview(id);
+        servo.cancel_javascript_evaluations_for_webview(id);
+        servo.paint_mut().remove_webview(id);
         servo.run_pending_paint_callbacks();
     }
 
@@ -1047,7 +1058,9 @@ impl WebView {
     /// never calls into the [`WebViewDelegate`] while the paint `RefCell` (or the embedder-facing
     /// method that triggered the change) is on the stack.
     pub(crate) fn note_accessibility_viewport_changed(&self) {
-        self.inner().accessibility_viewport_changed.set(true);
+        let inner = self.inner();
+        inner.accessibility_viewport_changed.set(true);
+        inner.servo.note_accessibility_viewport_changed();
     }
 
     /// Take (and reset) the flag set by [`Self::note_accessibility_viewport_changed()`].
@@ -1189,9 +1202,17 @@ impl WebView {
     /// loads its current session history entry afresh, which frees the memory an inactive
     /// tab would otherwise keep holding.
     pub fn discard(&self) {
-        self.servo()
+        let (servo, id) = {
+            let mut inner = self.inner_mut();
+            inner.cursor = Cursor::default();
+            inner.cursor_registry.clear();
+            inner.cursor_registry.shrink_to_fit();
+            (inner.servo.clone(), inner.id)
+        };
+        servo.cancel_javascript_evaluations_for_webview(id);
+        servo
             .constellation_proxy()
-            .send(EmbedderToConstellationMessage::DiscardWebView(self.id()));
+            .send(EmbedderToConstellationMessage::DiscardWebView(id));
     }
 }
 

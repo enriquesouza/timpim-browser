@@ -8,21 +8,20 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::collections::hash_map::Entry;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 
-use rustc_hash::FxHashMap;
-
-/// The maximum number of allocations that we'll keep track of. Once the limit
-/// is reached, we'll evict the first allocation that is smaller than the new addition.
-const MAX_TRACKED_ALLOCATIONS: usize = usize::MAX;
+/// The default maximum number of allocations that we'll keep track of (can be
+/// overridden via `SERVO_MAX_TRACKED_ALLOCATIONS`). Once the limit is reached,
+/// we'll evict the first allocation that is smaller than the new addition.
+const DEFAULT_MAX_TRACKED_ALLOCATIONS: usize = 1_000_000;
 /// Cap the number of stack frames that we'll store per allocation.
 const MAX_FRAMES: usize = 50;
 /// A certain number of frames at the top of the allocation stack are just
-/// just internal liballoc implementation details or AccountingAlloc functions.
+/// internal liballoc implementation details or AccountingAlloc functions.
 /// We can skip them without losing any meaningful information.
 const SKIPPED_FRAMES: usize = 5;
 /// The minimum size of allocation that we'll track. Can be used to reduce overhead
@@ -31,6 +30,30 @@ const MIN_SIZE: usize = 0;
 
 thread_local! {
     static IN_ALLOCATION: Cell<bool> = const { Cell::new(false) };
+}
+
+struct InAllocationGuard(bool);
+
+impl InAllocationGuard {
+    /// Marks this thread as inside allocation bookkeeping, returning `None` if
+    /// already nested inside an allocation.
+    fn enter_if_not_nested() -> Option<Self> {
+        let old = IN_ALLOCATION.with(|status| status.replace(true));
+        if old { None } else { Some(Self(old)) }
+    }
+
+    /// Marks this thread as inside allocation bookkeeping and restores the
+    /// previous state on drop (including across early returns and panics).
+    fn enter() -> Self {
+        let old = IN_ALLOCATION.with(|status| status.replace(true));
+        Self(old)
+    }
+}
+
+impl Drop for InAllocationGuard {
+    fn drop(&mut self) {
+        IN_ALLOCATION.with(|status| status.set(self.0));
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -48,16 +71,25 @@ struct AllocSite {
 }
 
 impl AllocSite {
-    fn contains(&self, ptr: *mut u8) -> bool {
-        ptr >= self.ptr && ptr < self.ptr.wrapping_add(self.size)
+    fn contains(&self, addr: usize) -> bool {
+        addr.checked_sub(self.ptr as usize)
+            .is_some_and(|offset| offset < self.size)
     }
 }
 
 unsafe impl Send for AllocSite {}
 
-/// A map of pointers to allocation callsite metadata.
-static ALLOCATION_SITES: LazyLock<Mutex<FxHashMap<usize, AllocSite>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+/// A sorted map of base pointers to allocation callsite metadata, enabling
+/// `O(log N)` interior-pointer lookups via `BTreeMap::range(..=addr).next_back()`.
+static ALLOCATION_SITES: LazyLock<Mutex<BTreeMap<usize, AllocSite>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+static MAX_TRACKED_ALLOCATIONS: LazyLock<usize> = LazyLock::new(|| {
+    std::env::var("SERVO_MAX_TRACKED_ALLOCATIONS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_TRACKED_ALLOCATIONS)
+});
 
 #[derive(Default)]
 pub struct AccountingAlloc<A = System> {
@@ -86,15 +118,11 @@ impl<A> AccountingAlloc<A> {
         if size < MIN_SIZE {
             return;
         }
-        let old = IN_ALLOCATION.with(|status| status.replace(true));
-        if old {
+        let Some(_guard) = InAllocationGuard::enter_if_not_nested() else {
             return;
-        }
+        };
         let mut sites = ALLOCATION_SITES.lock().unwrap();
-        if let Entry::Occupied(e) = sites.entry(ptr as usize) {
-            e.remove();
-        }
-        IN_ALLOCATION.with(|status| status.set(old));
+        sites.remove(&(ptr as usize));
     }
 
     #[expect(clippy::absurd_extreme_comparisons)]
@@ -102,10 +130,9 @@ impl<A> AccountingAlloc<A> {
         if size < MIN_SIZE {
             return;
         }
-        let old = IN_ALLOCATION.with(|status| status.replace(true));
-        if old {
+        let Some(_guard) = InAllocationGuard::enter_if_not_nested() else {
             return;
-        }
+        };
         let mut num_skipped = 0;
         let mut num_frames = 0;
         let mut frames = [std::ptr::null_mut(); MAX_FRAMES];
@@ -124,9 +151,10 @@ impl<A> AccountingAlloc<A> {
             ptr,
             noted: false,
         };
+        let max_tracked = *MAX_TRACKED_ALLOCATIONS;
         let mut sites = ALLOCATION_SITES.lock().unwrap();
 
-        if sites.len() < MAX_TRACKED_ALLOCATIONS {
+        if sites.len() < max_tracked {
             sites.insert(ptr as usize, site);
         } else if let Some(key) = sites
             .iter()
@@ -136,16 +164,16 @@ impl<A> AccountingAlloc<A> {
             sites.remove(&key);
             sites.insert(ptr as usize, site);
         }
-
-        IN_ALLOCATION.with(|status| status.set(old));
     }
 
     pub(crate) fn enclosing_size(&self, ptr: *const c_void) -> (*const c_void, usize) {
+        let addr = ptr as usize;
         ALLOCATION_SITES
             .lock()
             .unwrap()
-            .iter()
-            .find(|(_, site)| site.contains(ptr.cast_mut().cast()))
+            .range(..=addr)
+            .next_back()
+            .filter(|(_, site)| site.contains(addr))
             .map_or((std::ptr::null_mut(), 0), |(_, site)| {
                 (site.ptr.cast(), site.size)
             })
@@ -157,55 +185,51 @@ impl<A> AccountingAlloc<A> {
         if size < MIN_SIZE {
             return;
         }
-        IN_ALLOCATION.with(|status| status.set(true));
+        let _guard = InAllocationGuard::enter();
         if let Some(site) = ALLOCATION_SITES.lock().unwrap().get_mut(&(ptr as usize)) {
             site.noted = true;
         }
-        IN_ALLOCATION.with(|status| status.set(false));
     }
 
     pub(crate) fn dump_unmeasured_allocations(&self, mut writer: impl Write) {
         // Ensure that we ignore all allocations triggered while processing
-        // the existing allocation data.
-        IN_ALLOCATION.with(|status| status.set(true));
+        // the existing allocation data, and always restore the previous guard state.
+        let _guard = InAllocationGuard::enter();
+        let sites = ALLOCATION_SITES.lock().unwrap();
+        let default = "???";
+        for site in sites
+            .values()
+            .filter(|site| site.size > MIN_SIZE && !site.noted)
         {
-            let sites = ALLOCATION_SITES.lock().unwrap();
-            let default = "???";
-            for site in sites
-                .values()
-                .filter(|site| site.size > MIN_SIZE && !site.noted)
-            {
-                let mut resolved = vec![];
-                for ip in site.frames.iter().filter(|ip| !ip.is_null()) {
-                    backtrace::resolve(*ip, |symbol| {
-                        resolved.push((
-                            symbol.filename().map(|f| f.to_owned()),
-                            symbol.lineno(),
-                            symbol.name().map(|n| format!("{}", n)),
-                        ));
-                    });
-                }
+            let mut resolved = vec![];
+            for ip in site.frames.iter().filter(|ip| !ip.is_null()) {
+                backtrace::resolve(*ip, |symbol| {
+                    resolved.push((
+                        symbol.filename().map(|f| f.to_owned()),
+                        symbol.lineno(),
+                        symbol.name().map(|n| format!("{}", n)),
+                    ));
+                });
+            }
 
-                if let Err(error) = writeln!(&mut writer, "---\n{}\n", site.size) {
+            if let Err(error) = writeln!(&mut writer, "---\n{}\n", site.size) {
+                log::error!("Error writing to log file: {error:?}");
+                return;
+            }
+            for (filename, line, symbol) in &resolved {
+                let fname = filename.as_ref().map(|f| f.display().to_string());
+                if let Err(error) = writeln!(
+                    &mut writer,
+                    "{}:{} ({})",
+                    fname.as_deref().unwrap_or(default),
+                    line.unwrap_or_default(),
+                    symbol.as_deref().unwrap_or(default),
+                ) {
                     log::error!("Error writing to log file: {error:?}");
                     return;
                 }
-                for (filename, line, symbol) in &resolved {
-                    let fname = filename.as_ref().map(|f| f.display().to_string());
-                    if let Err(error) = writeln!(
-                        &mut writer,
-                        "{}:{} ({})",
-                        fname.as_deref().unwrap_or(default),
-                        line.unwrap_or_default(),
-                        symbol.as_deref().unwrap_or(default),
-                    ) {
-                        log::error!("Error writing to log file: {error:?}");
-                        return;
-                    }
-                }
             }
         }
-        IN_ALLOCATION.with(|status| status.set(false));
     }
 }
 
