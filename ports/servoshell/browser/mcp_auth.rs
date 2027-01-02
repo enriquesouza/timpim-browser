@@ -21,7 +21,9 @@ use std::fmt;
 use std::sync::atomic::{Ordering, compiler_fence};
 
 use serde_json::{Map, Value, json};
-use url::Url;
+use url::{Host, Url};
+
+use crate::browser::timpim_tools::{is_internal_domain, is_tool_allowed_url};
 
 /// Attribute placed on live interactive elements by [`build_snapshot_js`].
 pub const REF_ATTR: &str = "data-timpim-ref";
@@ -303,13 +305,15 @@ pub fn known_login_url_for_site(site: &str) -> Option<String> {
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
         .unwrap_or(&lower);
-    let host_only = without_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('.');
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_no_port = if authority.starts_with('[') {
+        authority
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let host_only = host_no_port.trim_end_matches('.');
 
-    if host_only.is_empty() || host_only.contains('@') {
+    if host_only.is_empty() || authority.contains('@') || is_internal_domain(host_only) {
         return None;
     }
 
@@ -385,10 +389,12 @@ pub fn known_login_url_for_site(site: &str) -> Option<String> {
     };
 
     let parsed = Url::parse(&candidate_url).ok()?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+    if parsed.scheme() != "https" || !is_tool_allowed_url(&parsed) {
         return None;
     }
-    let host = parsed.host_str()?;
+    let Some(Host::Domain(host)) = parsed.host() else {
+        return None;
+    };
     if !is_valid_public_domain_host(host) {
         return None;
     }
@@ -402,9 +408,9 @@ pub fn known_login_url_for_site(site: &str) -> Option<String> {
 /// Shared sensitive-field, OTP, and CAPTCHA helpers embedded inside auth JS IIFEs.
 const SHARED_DOM_CORE_JS: &str = r##"
     const REF_ATTR = "data-timpim-ref";
-    const SENSITIVE_FIELD_RE = /password|passwd|passcode|pwd|senha|(?:^|[\s_-])cc(?:[\s_-]|$)|cvv|cvc|csc|card|cartao|cartão|secret|token|apikey|api_key|otp|totp/i;
+    const SENSITIVE_FIELD_RE = /password|passwd|passcode|pwd|senha|(?:^|[\s_-])cc(?:[\s_-]|$)|cvv|cvc|csc|card|cartao|cartão|codigo.?seguranca|código.?segurança|(?:^|[\s_-])pin(?:[\s_-]|$)|pincode|secret|token|apikey|api_key|otp|totp/i;
     const PASSWORD_ATTR_RE = /password|passwd|passcode|pwd|senha/i;
-    const CARD_ATTR_RE = /(?:^|[\s_-])cc(?:[\s_-]|$)|cvv|cvc|csc|card|cartao|cartão/i;
+    const CARD_ATTR_RE = /(?:^|[\s_-])cc(?:[\s_-]|$)|cvv|cvc|csc|card|cartao|cartão|codigo.?seguranca|código.?segurança/i;
     const OTP_ATTR_RE = /(?:^|[\s_-])(?:otp|totp|2fa|mfa)(?:[\s_-]|$)|one[-_\s]?time[-_\s]?code|verification[-_\s]?code|auth[-_\s]?code|security[-_\s]?code|codigo[-_\s]?(?:de[-_\s]?)?(?:verificacao|seguranca|acesso)|código[-_\s]?(?:de[-_\s]?)?(?:verificação|segurança|acesso)|2[-_\s]?step|two[-_\s]?factor/i;
     const OTP_EXCLUDE_RE = /(?:^|[\s_-])(?:zip|cep|postal|phone|telefone|celular|tel|cpf|cnpj|card|cartao|cartão|cc|cvv|cvc|year|ano|day|dia|month|mes|mês|amount|valor|price|preco|preço|search|busca)(?:[\s_-]|$)/i;
     const USERNAME_ATTR_RE = /email|e-mail|user|username|usuario|usuário|login|phone|telefone|celular|identifier|identificador|cpf|account|conta|handle/i;
@@ -545,8 +551,11 @@ const SHARED_DOM_CORE_JS: &str = r##"
       const tag = String(el.tagName || "").toUpperCase();
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
       if (el.isContentEditable) return true;
-      const ce = getAttr(el, "contenteditable");
-      return ce === "" || ce === "true" || ce === "plaintext-only";
+      if (typeof el.hasAttribute === "function" && el.hasAttribute("contenteditable")) {
+        const ce = getAttr(el, "contenteditable").trim().toLowerCase();
+        if (ce === "" || ce === "true" || ce === "plaintext-only") return true;
+      }
+      return getAttr(el, "role").trim().toLowerCase() === "textbox";
     };
 
     const getControlMetadataText = (el) => {
@@ -1147,6 +1156,29 @@ const SHARED_DOM_CORE_JS: &str = r##"
       return false;
     };
 
+    const isDowngradedFormSubmit = (formEl, submitEl) => {
+      if (typeof location === "undefined" || location.protocol !== "https:") return false;
+      const isExplicitHttp = (raw) => {
+        const trimmed = String(raw || "").trim();
+        if (!trimmed) return false;
+        try {
+          const base = (document && document.baseURI) || location.href;
+          return new URL(trimmed, base).protocol === "http:";
+        } catch (_) {
+          return /^http:/i.test(trimmed);
+        }
+      };
+      if (submitEl && typeof submitEl.getAttribute === "function") {
+        const fa = submitEl.getAttribute("formaction");
+        if (fa && isExplicitHttp(fa)) return true;
+      }
+      if (formEl && typeof formEl.getAttribute === "function") {
+        const act = formEl.getAttribute("action");
+        if (act && isExplicitHttp(act)) return true;
+      }
+      return false;
+    };
+
     const ensureUniqueRef = (el, state) => {
       const existing = getAttr(el, REF_ATTR);
       if (existing && /^e\d+$/.test(existing) && !state.used.has(existing)) {
@@ -1187,14 +1219,22 @@ pub fn build_snapshot_js(max_elements: usize) -> String {
       "button", "link", "textbox", "checkbox", "radio", "switch", "tab", "menuitem"
     ]);
 
+    const isContentEditableEl = (el) => {{
+      if (!el || el.nodeType !== 1) return false;
+      if (typeof el.hasAttribute === "function" && el.hasAttribute("contenteditable")) {{
+        const ce = getAttr(el, "contenteditable").trim().toLowerCase();
+        if (ce === "" || ce === "true" || ce === "plaintext-only") return true;
+      }}
+      return Boolean(el.isContentEditable);
+    }};
+
     const isSnapshotTarget = (el) => {{
       if (!el || el.nodeType !== 1) return false;
       const tag = String(el.tagName || "").toUpperCase();
       if (INTERACTIVE_TAGS.has(tag) || HEADING_TAGS.has(tag)) return true;
       const role = getAttr(el, "role").trim().toLowerCase();
       if (role && INTERACTIVE_ROLES.has(role)) return true;
-      const ce = getAttr(el, "contenteditable").trim().toLowerCase();
-      return ce === "true";
+      return isContentEditableEl(el);
     }};
 
     const inferRole = (el) => {{
@@ -1213,7 +1253,7 @@ pub fn build_snapshot_js(max_elements: usize) -> String {
         if (t === "submit" || t === "button" || t === "reset") return "button";
         return "textbox";
       }}
-      if (getAttr(el, "contenteditable").trim().toLowerCase() === "true") return "textbox";
+      if (isContentEditableEl(el)) return "textbox";
       return tag.toLowerCase();
     }};
 
@@ -1254,7 +1294,7 @@ pub fn build_snapshot_js(max_elements: usize) -> String {
     if (startNode) visitNode(startNode);
     if (candidates.length === 0) {{
       const fallback = queryAllDeep(
-        "a,button,input,textarea,select,h1,h2,h3,[role='button'],[role='link'],[role='textbox'],[role='checkbox'],[role='radio'],[role='switch'],[role='tab'],[role='menuitem'],[contenteditable='true']",
+        "a,button,input,textarea,select,h1,h2,h3,[role='button'],[role='link'],[role='textbox'],[role='checkbox'],[role='radio'],[role='switch'],[role='tab'],[role='menuitem'],[contenteditable=''],[contenteditable='true'],[contenteditable='plaintext-only']",
         document
       );
       for (let i = 0; i < fallback.length && candidates.length < MAX_ELEMENTS; i++) {{
@@ -1272,10 +1312,14 @@ pub fn build_snapshot_js(max_elements: usize) -> String {
       const inputType = upperTag === "INPUT"
         ? String(el.type || getAttr(el, "type") || "text").toLowerCase()
         : "";
-      const sensitive = isPasswordInput(el) || isOtpInput(el) || isCardInput(el) || (isFormOrEditableControl(el) && hasSensitiveFieldMetadata(el));
+      const role = inferRole(el);
+      const isSensitiveField = (node) =>
+        isPasswordInput(node) || isOtpInput(node) || isCardInput(node) || (isFormOrEditableControl(node) && hasSensitiveFieldMetadata(node));
+      const sensitive = isSensitiveField(el);
       if (isPasswordInput(el)) hasPasswordInput = true;
       if (isOtpInput(el)) hasOtpInput = true;
 
+      const rawText = String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
       let valueRedacted = "";
       if (upperTag === "INPUT" || upperTag === "TEXTAREA" || upperTag === "SELECT") {{
         const rawVal = el.value == null ? "" : String(el.value);
@@ -1284,9 +1328,14 @@ pub fn build_snapshot_js(max_elements: usize) -> String {
         }} else {{
           valueRedacted = rawVal.slice(0, 200);
         }}
+      }} else if (isContentEditableEl(el) || role === "textbox") {{
+        if (sensitive) {{
+          valueRedacted = rawText.length > 0 ? "[REDACTED]" : "";
+        }} else {{
+          valueRedacted = rawText.slice(0, 200);
+        }}
       }}
 
-      const role = inferRole(el);
       const isCheckable =
         inputType === "checkbox" ||
         inputType === "radio" ||
@@ -1307,7 +1356,9 @@ pub fn build_snapshot_js(max_elements: usize) -> String {
       const text =
         upperTag === "INPUT" || upperTag === "TEXTAREA" || upperTag === "SELECT"
           ? ""
-          : String(el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 160);
+          : sensitive
+            ? (rawText.length > 0 ? "[REDACTED]" : "")
+            : rawText.slice(0, 160);
       const href = upperTag === "A" ? sanitizeHttpUrl(el.href || getAttr(el, "href")) : "";
 
       elements.push({{
@@ -1887,14 +1938,18 @@ pub fn build_login_fill_js(
         .map(str::trim)
         .filter(|code| !code.is_empty())
         .map(|code| RedactedSecret::from_str_slice(truncate_str_chars(code, MAX_TOTP_CHARS)));
-    let script = build_login_fill_js_inner(username, &pw_secret, totp_secret.as_ref(), submit);
+    let script =
+        build_login_fill_js_inner(username, &pw_secret, totp_secret.as_ref(), None, submit);
     script.into_unprotected_string()
 }
 
 /// Build an ephemeral login-fill JavaScript script wrapped in [`RedactedSecret`]
-/// so the script buffer itself is zeroized on drop.
+/// so the script buffer itself is zeroized on drop, atomically verifying
+/// `window.location.origin === expected_origin` and non-downgrading form actions
+/// before writing any credential byte.
 pub fn build_login_fill_js_from_credentials(
     credentials: &LoginCredentials,
+    expected_origin: &str,
     submit: bool,
 ) -> RedactedSecret {
     let pw_slice = truncate_str_chars(credentials.password.expose(), MAX_CREDENTIAL_CHARS);
@@ -1909,6 +1964,7 @@ pub fn build_login_fill_js_from_credentials(
         &credentials.username,
         &pw_clamped,
         totp_clamped.as_ref(),
+        Some(expected_origin),
         submit,
     )
 }
@@ -1917,11 +1973,16 @@ fn build_login_fill_js_inner(
     username: &str,
     password: &RedactedSecret,
     totp_code: Option<&RedactedSecret>,
+    expected_origin: Option<&str>,
     submit: bool,
 ) -> RedactedSecret {
     let user_lit = js_string_literal(truncate_str_chars(username, MAX_CREDENTIAL_CHARS));
     let pw_lit = js_secret_string_literal(password);
     let totp_lit = totp_code.map(js_secret_string_literal);
+    let origin_lit = match expected_origin {
+        Some(origin) => js_string_literal(origin.trim()),
+        None => "null".to_owned(),
+    };
     let submit_lit = if submit { "true" } else { "false" };
 
     // Assemble into a pre-sized buffer to minimize heap reallocations while
@@ -1932,10 +1993,23 @@ fn build_login_fill_js_inner(
     const LOGIN_USER = "#;
     let mid1 = ";\n    const LOGIN_PASS = ";
     let mid2 = ";\n    const LOGIN_TOTP = ";
-    let mid3 = ";\n    const SHOULD_SUBMIT = ";
+    let mid3 = ";\n    const EXPECTED_ORIGIN = ";
+    let mid4 = ";\n    const SHOULD_SUBMIT = ";
     let mut body = format!(
         r#";
 {SHARED_DOM_CORE_JS}
+    if (EXPECTED_ORIGIN !== null) {{
+      const currentOrigin = typeof location !== "undefined" ? String(location.origin || "") : "";
+      if (!EXPECTED_ORIGIN || currentOrigin !== EXPECTED_ORIGIN) {{
+        return JSON.stringify({{
+          ok: false,
+          error: "origin_mismatch",
+          origin: currentOrigin,
+          message: "Page origin does not match expected credential origin"
+        }});
+      }}
+    }}
+
     if (detectCaptcha()) {{
       return JSON.stringify({{
         ok: false,
@@ -1992,16 +2066,25 @@ fn build_login_fill_js_inner(
           message: "OTP/2FA challenge detected — TOTP code required"
         }});
       }}
-      const digitsFilled = fillOtpTargets(fields.otpTargets, LOGIN_TOTP);
       const otpAnchor = fields.otpTargets.single || fields.otpTargets.boxes[fields.otpTargets.boxes.length - 1];
       const otpScope = (otpAnchor && otpAnchor.form) || document;
+      const otpBtn = SHOULD_SUBMIT ? findSubmitButton(otpScope, "otp") : null;
+      const otpForm = (otpBtn && otpBtn.form) || (otpAnchor && otpAnchor.form) || (otpScope && String(otpScope.tagName || "").toUpperCase() === "FORM" ? otpScope : null);
+      if (SHOULD_SUBMIT && isDowngradedFormSubmit(otpForm, otpBtn)) {{
+        return JSON.stringify({{
+          ok: false,
+          error: "origin_mismatch",
+          origin: sanitizeCurrentUrl().origin,
+          message: "Refusing to submit credentials over downgraded HTTP form action"
+        }});
+      }}
+      const digitsFilled = fillOtpTargets(fields.otpTargets, LOGIN_TOTP);
       let submitted = false;
       let submitLabel = "";
       if (SHOULD_SUBMIT && digitsFilled > 0) {{
-        const btn = findSubmitButton(otpScope, "otp");
-        if (btn) {{
-          submitLabel = elementLabel(btn).slice(0, 80);
-          dispatchRealisticClick(btn);
+        if (otpBtn) {{
+          submitLabel = elementLabel(otpBtn).slice(0, 80);
+          dispatchRealisticClick(otpBtn);
           submitted = true;
         }} else {{
           submitted = submitFormOrEnter(otpAnchor);
@@ -2009,6 +2092,7 @@ fn build_login_fill_js_inner(
       }}
       return JSON.stringify({{
         ok: digitsFilled > 0,
+        origin: sanitizeCurrentUrl().origin,
         step: submitted ? "totp_submitted" : "totp_filled",
         filled_username: false,
         filled_password: false,
@@ -2032,45 +2116,45 @@ fn build_login_fill_js_inner(
       }});
     }}
 
-    let filledUsername = false;
-    let filledPassword = false;
-    let filledTotp = false;
-    let step = "credentials_filled";
-    let submitMode = "login";
     let scope = document;
-    let lastEl = null;
-
+    let submitMode = "login";
+    let step = "credentials_filled";
     if (hasUser && hasPass) {{
       scope = fields.passwordInput.form || fields.usernameInput.form || document;
-      if (LOGIN_USER) {{
-        fillControl(fields.usernameInput, LOGIN_USER);
-        filledUsername = true;
-        lastEl = fields.usernameInput;
-      }}
-      if (LOGIN_PASS) {{
-        fillControl(fields.passwordInput, LOGIN_PASS);
-        filledPassword = true;
-        lastEl = fields.passwordInput;
-      }}
-      if (LOGIN_TOTP && hasOtp) {{
-        filledTotp = fillOtpTargets(fields.otpTargets, LOGIN_TOTP) > 0;
-        if (filledTotp) {{
-          lastEl = fields.otpTargets.single || fields.otpTargets.boxes[fields.otpTargets.boxes.length - 1];
-        }}
-      }}
       step = SHOULD_SUBMIT ? "credentials_submitted" : "credentials_filled";
       submitMode = "login";
     }} else if (hasUser && !hasPass) {{
       scope = fields.usernameInput.form || document;
+      step = SHOULD_SUBMIT ? "username_submitted_awaiting_password" : "username_filled";
+      submitMode = "next";
+    }} else {{
+      scope = fields.passwordInput.form || document;
+      step = SHOULD_SUBMIT ? "password_submitted" : "password_filled";
+      submitMode = "login";
+    }}
+
+    const plannedBtn = SHOULD_SUBMIT ? findSubmitButton(scope, submitMode) : null;
+    const plannedForm = (plannedBtn && plannedBtn.form) || (scope && String(scope.tagName || "").toUpperCase() === "FORM" ? scope : null);
+    if (SHOULD_SUBMIT && isDowngradedFormSubmit(plannedForm, plannedBtn)) {{
+      return JSON.stringify({{
+        ok: false,
+        error: "origin_mismatch",
+        origin: sanitizeCurrentUrl().origin,
+        message: "Refusing to submit credentials over downgraded HTTP form action"
+      }});
+    }}
+
+    let filledUsername = false;
+    let filledPassword = false;
+    let filledTotp = false;
+    let lastEl = null;
+
+    if (hasUser && hasPass) {{
       if (LOGIN_USER) {{
         fillControl(fields.usernameInput, LOGIN_USER);
         filledUsername = true;
         lastEl = fields.usernameInput;
       }}
-      step = SHOULD_SUBMIT ? "username_submitted_awaiting_password" : "username_filled";
-      submitMode = "next";
-    }} else {{
-      scope = fields.passwordInput.form || document;
       if (LOGIN_PASS) {{
         fillControl(fields.passwordInput, LOGIN_PASS);
         filledPassword = true;
@@ -2082,17 +2166,32 @@ fn build_login_fill_js_inner(
           lastEl = fields.otpTargets.single || fields.otpTargets.boxes[fields.otpTargets.boxes.length - 1];
         }}
       }}
-      step = SHOULD_SUBMIT ? "password_submitted" : "password_filled";
-      submitMode = "login";
+    }} else if (hasUser && !hasPass) {{
+      if (LOGIN_USER) {{
+        fillControl(fields.usernameInput, LOGIN_USER);
+        filledUsername = true;
+        lastEl = fields.usernameInput;
+      }}
+    }} else {{
+      if (LOGIN_PASS) {{
+        fillControl(fields.passwordInput, LOGIN_PASS);
+        filledPassword = true;
+        lastEl = fields.passwordInput;
+      }}
+      if (LOGIN_TOTP && hasOtp) {{
+        filledTotp = fillOtpTargets(fields.otpTargets, LOGIN_TOTP) > 0;
+        if (filledTotp) {{
+          lastEl = fields.otpTargets.single || fields.otpTargets.boxes[fields.otpTargets.boxes.length - 1];
+        }}
+      }}
     }}
 
     let submitted = false;
     let submitLabel = "";
     if (SHOULD_SUBMIT && (filledUsername || filledPassword || filledTotp)) {{
-      const btn = findSubmitButton(scope, submitMode);
-      if (btn) {{
-        submitLabel = elementLabel(btn).slice(0, 80);
-        dispatchRealisticClick(btn);
+      if (plannedBtn) {{
+        submitLabel = elementLabel(plannedBtn).slice(0, 80);
+        dispatchRealisticClick(plannedBtn);
         submitted = true;
       }} else {{
         submitted = submitFormOrEnter(lastEl);
@@ -2101,6 +2200,7 @@ fn build_login_fill_js_inner(
 
     return JSON.stringify({{
       ok: filledUsername || filledPassword || filledTotp,
+      origin: sanitizeCurrentUrl().origin,
       step,
       filled_username: filledUsername,
       filled_password: filledPassword,
@@ -2126,6 +2226,8 @@ fn build_login_fill_js_inner(
         + mid2.len()
         + totp_bytes
         + mid3.len()
+        + origin_lit.len()
+        + mid4.len()
         + submit_lit.len()
         + body.len();
     let mut out = String::with_capacity(total_cap);
@@ -2139,6 +2241,8 @@ fn build_login_fill_js_inner(
         None => out.push_str("null"),
     }
     out.push_str(mid3);
+    out.push_str(&origin_lit);
+    out.push_str(mid4);
     out.push_str(submit_lit);
     out.push_str(&body);
     zeroize_string(&mut body);
@@ -2153,24 +2257,55 @@ fn build_login_fill_js_inner(
 /// `totp_code` in the returned JSON payload.
 pub fn build_totp_fill_js(totp_code: &str, submit: bool) -> String {
     let secret = RedactedSecret::from_str_slice(truncate_str_chars(totp_code, MAX_TOTP_CHARS));
-    build_totp_fill_js_redacted(&secret, submit).into_unprotected_string()
+    build_totp_fill_js_inner(&secret, None, submit).into_unprotected_string()
 }
 
-/// Drop-zeroized variant of [`build_totp_fill_js`] returning a [`RedactedSecret`].
-pub fn build_totp_fill_js_redacted(totp_code: &RedactedSecret, submit: bool) -> RedactedSecret {
+/// Drop-zeroized variant of [`build_totp_fill_js`] returning a [`RedactedSecret`],
+/// atomically verifying `window.location.origin === expected_origin` and
+/// non-downgrading form actions before writing any TOTP digit.
+pub fn build_totp_fill_js_redacted(
+    totp_code: &RedactedSecret,
+    expected_origin: &str,
+    submit: bool,
+) -> RedactedSecret {
+    build_totp_fill_js_inner(totp_code, Some(expected_origin), submit)
+}
+
+fn build_totp_fill_js_inner(
+    totp_code: &RedactedSecret,
+    expected_origin: Option<&str>,
+    submit: bool,
+) -> RedactedSecret {
     let clean_slice = truncate_str_chars(totp_code.expose().trim(), MAX_TOTP_CHARS);
     let clamped = RedactedSecret::from_str_slice(clean_slice);
     let totp_lit = js_secret_string_literal(&clamped);
+    let origin_lit = match expected_origin {
+        Some(origin) => js_string_literal(origin.trim()),
+        None => "null".to_owned(),
+    };
     let submit_lit = if submit { "true" } else { "false" };
 
     let prefix = r#"(() => {
   "use strict";
   try {
     const TOTP_CODE = "#;
-    let mid = ";\n    const SHOULD_SUBMIT = ";
+    let mid1 = ";\n    const EXPECTED_ORIGIN = ";
+    let mid2 = ";\n    const SHOULD_SUBMIT = ";
     let mut body = format!(
         r#";
 {SHARED_DOM_CORE_JS}
+    if (EXPECTED_ORIGIN !== null) {{
+      const currentOrigin = typeof location !== "undefined" ? String(location.origin || "") : "";
+      if (!EXPECTED_ORIGIN || currentOrigin !== EXPECTED_ORIGIN) {{
+        return JSON.stringify({{
+          ok: false,
+          error: "origin_mismatch",
+          origin: currentOrigin,
+          message: "Page origin does not match expected credential origin"
+        }});
+      }}
+    }}
+
     if (detectCaptcha()) {{
       return JSON.stringify({{
         ok: false,
@@ -2209,6 +2344,21 @@ pub fn build_totp_fill_js_redacted(totp_code: &RedactedSecret, submit: bool) -> 
       }});
     }}
 
+    const firstAnchor = targets.mode === "split"
+      ? targets.boxes[targets.boxes.length - 1]
+      : targets.single;
+    const scope = (firstAnchor && firstAnchor.form) || document;
+    const plannedBtn = SHOULD_SUBMIT ? findSubmitButton(scope, "otp") : null;
+    const plannedForm = (plannedBtn && plannedBtn.form) || (firstAnchor && firstAnchor.form) || (scope && String(scope.tagName || "").toUpperCase() === "FORM" ? scope : null);
+    if (SHOULD_SUBMIT && isDowngradedFormSubmit(plannedForm, plannedBtn)) {{
+      return JSON.stringify({{
+        ok: false,
+        error: "origin_mismatch",
+        origin: sanitizeCurrentUrl().origin,
+        message: "Refusing to submit TOTP over downgraded HTTP form action"
+      }});
+    }}
+
     let digitsFilled = 0;
     let anchor = null;
     if (targets.mode === "split") {{
@@ -2229,11 +2379,9 @@ pub fn build_totp_fill_js_redacted(totp_code: &RedactedSecret, submit: bool) -> 
     let submitted = false;
     let submitLabel = "";
     if (SHOULD_SUBMIT && digitsFilled > 0) {{
-      const scope = (anchor && anchor.form) || document;
-      const btn = findSubmitButton(scope, "otp");
-      if (btn) {{
-        submitLabel = elementLabel(btn).slice(0, 80);
-        dispatchRealisticClick(btn);
+      if (plannedBtn) {{
+        submitLabel = elementLabel(plannedBtn).slice(0, 80);
+        dispatchRealisticClick(plannedBtn);
         submitted = true;
       }} else {{
         submitted = submitFormOrEnter(anchor);
@@ -2242,6 +2390,7 @@ pub fn build_totp_fill_js_redacted(totp_code: &RedactedSecret, submit: bool) -> 
 
     return JSON.stringify({{
       ok: digitsFilled > 0,
+      origin: sanitizeCurrentUrl().origin,
       mode: targets.mode,
       digits_filled: digitsFilled,
       filled_totp: digitsFilled > 0,
@@ -2258,11 +2407,19 @@ pub fn build_totp_fill_js_redacted(totp_code: &RedactedSecret, submit: bool) -> 
 }})()"#
     );
 
-    let total_cap = prefix.len() + totp_lit.len() + mid.len() + submit_lit.len() + body.len();
+    let total_cap = prefix.len()
+        + totp_lit.len()
+        + mid1.len()
+        + origin_lit.len()
+        + mid2.len()
+        + submit_lit.len()
+        + body.len();
     let mut out = String::with_capacity(total_cap);
     out.push_str(prefix);
     out.push_str(totp_lit.expose());
-    out.push_str(mid);
+    out.push_str(mid1);
+    out.push_str(&origin_lit);
+    out.push_str(mid2);
     out.push_str(submit_lit);
     out.push_str(&body);
     zeroize_string(&mut body);
@@ -2487,15 +2644,19 @@ fn has_disallowed_scheme(lower: &str) -> bool {
 }
 
 fn is_valid_public_domain_host(host: &str) -> bool {
-    if !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+    let clean = host.trim_end_matches('.');
+    if !clean.contains('.') || clean.starts_with('.') || is_internal_domain(clean) {
         return false;
     }
-    let labels: Vec<&str> = host.split('.').collect();
+    let labels: Vec<&str> = clean.split('.').collect();
     if labels.len() < 2 {
         return false;
     }
     let tld = labels[labels.len() - 1];
-    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if tld.len() < 2
+        || !tld.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !tld.bytes().any(|b| b.is_ascii_alphabetic())
+    {
         return false;
     }
     labels.iter().all(|label| {
@@ -2665,7 +2826,7 @@ mod tests {
             "TopSecretPass!99",
             Some(RedactedSecret::new("654321")),
         );
-        let script = build_login_fill_js_from_credentials(&creds, true);
+        let script = build_login_fill_js_from_credentials(&creds, "https://example.com", true);
         assert_eq!(format!("{script:?}"), "[REDACTED]");
         assert!(!format!("{script:?}").contains("TopSecretPass"));
         assert!(script.expose().contains("LOGIN_USER = \"bob@example.com\""));
@@ -2675,6 +2836,36 @@ mod tests {
                 .contains("LOGIN_PASS = \"TopSecretPass!99\"")
         );
         assert!(script.expose().contains("LOGIN_TOTP = \"654321\""));
+        assert!(
+            script
+                .expose()
+                .contains("EXPECTED_ORIGIN = \"https://example.com\"")
+        );
+        assert!(script.expose().contains("origin_mismatch"));
+        assert!(script.expose().contains("isDowngradedFormSubmit"));
+
+        let totp_secret = RedactedSecret::new("654321");
+        let totp_script = build_totp_fill_js_redacted(&totp_secret, "https://example.com", true);
+        assert!(
+            totp_script
+                .expose()
+                .contains("EXPECTED_ORIGIN = \"https://example.com\"")
+        );
+        assert!(totp_script.expose().contains("origin_mismatch"));
+        assert!(totp_script.expose().contains("isDowngradedFormSubmit"));
+    }
+
+    #[test]
+    fn snapshot_redacts_contenteditable_and_unifies_ptbr_sensitive_regex() {
+        let snap = build_snapshot_js(100);
+        assert!(snap.contains("plaintext-only"));
+        assert!(snap.contains("isContentEditableEl"));
+        assert!(
+            snap.contains("sensitive\n            ? (rawText.length > 0 ? \"[REDACTED]\" : \"\")")
+        );
+        assert!(snap.contains("senha"));
+        assert!(snap.contains("cartao|cartão"));
+        assert!(snap.contains("codigo.?seguranca"));
     }
 
     #[test]
@@ -2760,6 +2951,14 @@ mod tests {
             "not a domain",
             "localhost",
             "-bad.example.com",
+            "timpim-ai.internal",
+            "timpim-ai.internal.",
+            "timpim-ai.internal:443",
+            "https://timpim-ai.internal/login",
+            "internal",
+            "169.254.169.254",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://0.0.0.0:8080/",
         ] {
             assert_eq!(
                 known_login_url_for_site(rejected),

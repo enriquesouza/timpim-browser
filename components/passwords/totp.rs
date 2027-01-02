@@ -122,8 +122,9 @@ impl TotpConfig {
 }
 
 /// Decode an RFC 4648 Base32 string (case-insensitive, ignoring ASCII
-/// whitespace, hyphens `-`, and optional trailing `=` padding).
-pub fn decode_base32(input: &str) -> Result<Vec<u8>, TotpError> {
+/// whitespace, hyphens `-`, and optional trailing `=` padding) into a
+/// zeroize-on-drop buffer.
+pub fn decode_base32(input: &str) -> Result<Zeroizing<Vec<u8>>, TotpError> {
     let mut cleaned = Zeroizing::new(Vec::with_capacity(input.len()));
     let mut saw_padding = false;
 
@@ -157,7 +158,7 @@ pub fn decode_base32(input: &str) -> Result<Vec<u8>, TotpError> {
         return Err(TotpError::InvalidBase32);
     }
 
-    let mut out = Vec::with_capacity(cleaned.len() * 5 / 8);
+    let mut out = Zeroizing::new(Vec::with_capacity(cleaned.len() * 5 / 8));
     let mut buffer: u32 = 0;
     let mut bits: u8 = 0;
 
@@ -203,7 +204,7 @@ pub fn parse_totp_uri(input: &str) -> Result<TotpConfig, TotpError> {
     }
 
     if !trimmed.contains("://") {
-        let secret = Zeroizing::new(decode_base32(trimmed)?);
+        let secret = decode_base32(trimmed)?;
         return Ok(TotpConfig {
             secret,
             algorithm: TotpAlgorithm::Sha1,
@@ -257,7 +258,7 @@ pub fn parse_totp_uri(input: &str) -> Result<TotpConfig, TotpError> {
     }
 
     let raw_secret = raw_secret.ok_or(TotpError::MissingSecret)?;
-    let secret = Zeroizing::new(decode_base32(raw_secret.as_str())?);
+    let secret = decode_base32(raw_secret.as_str())?;
     Ok(TotpConfig {
         secret,
         algorithm,
@@ -351,17 +352,20 @@ mod tests {
 
     #[test]
     fn rfc4648_base32_decode_handles_case_spaces_hyphens_and_padding() {
-        assert_eq!(decode_base32("MY======").unwrap(), b"f");
-        assert_eq!(decode_base32("MZXQ====").unwrap(), b"fo");
-        assert_eq!(decode_base32("MZXW6===").unwrap(), b"foo");
-        assert_eq!(decode_base32("MZXW6YQ=").unwrap(), b"foob");
-        assert_eq!(decode_base32("MZXW6YTB").unwrap(), b"fooba");
-        assert_eq!(decode_base32("MZXW6YTBOI======").unwrap(), b"foobar");
+        assert_eq!(decode_base32("MY======").unwrap().as_slice(), b"f");
+        assert_eq!(decode_base32("MZXQ====").unwrap().as_slice(), b"fo");
+        assert_eq!(decode_base32("MZXW6===").unwrap().as_slice(), b"foo");
+        assert_eq!(decode_base32("MZXW6YQ=").unwrap().as_slice(), b"foob");
+        assert_eq!(decode_base32("MZXW6YTB").unwrap().as_slice(), b"fooba");
+        assert_eq!(
+            decode_base32("MZXW6YTBOI======").unwrap().as_slice(),
+            b"foobar"
+        );
 
         // Case-insensitive, spaces/hyphens ignored, padding optional.
-        assert_eq!(decode_base32("mzxw-6ytb oi").unwrap(), b"foobar",);
+        assert_eq!(decode_base32("mzxw-6ytb oi").unwrap().as_slice(), b"foobar",);
         assert_eq!(
-            decode_base32("JBSW Y3DP-EHPK-3PXP").unwrap(),
+            decode_base32("JBSW Y3DP-EHPK-3PXP").unwrap().as_slice(),
             b"Hello!\xde\xad\xbe\xef"
         );
 

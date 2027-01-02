@@ -39,6 +39,8 @@ pub mod platform {
     pub fn deinit(_clean_shutdown: bool) {
         crate::browser::updater::shutdown();
         crate::browser::downloads::shutdown();
+        crate::browser::timpim_ws::shutdown();
+        crate::browser::mcp_server::shutdown();
         crate::flush_perfetto_trace();
     }
 }

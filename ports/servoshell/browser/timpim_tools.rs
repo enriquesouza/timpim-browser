@@ -6,10 +6,12 @@
 //! bookmarks/history executors, and safe DOM JavaScript builders for the
 //! Timpim AI ↔ Timpim Browser WebSocket protocol (`timpim-browser-ws/v1`).
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use url::Url;
+use url::{Host, Url};
 
 use crate::browser::bookmarks::BookmarkStore;
 use crate::browser::history::HistoryStore;
@@ -602,17 +604,65 @@ pub fn tool_catalog_json() -> Vec<Value> {
     ]
 }
 
+/// Return `true` when `host` is the `"internal"` pseudo-TLD or any `*.internal`
+/// subdomain (ignoring trailing dots and ASCII case).
+pub(crate) fn is_internal_domain(host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty() {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    lower == "internal" || lower.ends_with(".internal")
+}
+
+#[inline]
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_link_local() || ip.is_unspecified()
+}
+
+#[inline]
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    // Link-local: fe80::/10 (manual bit test since `is_unicast_link_local` is unstable).
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+        || ip.is_unspecified()
+        || ip.to_ipv4_mapped().is_some_and(is_blocked_ipv4)
+}
+
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
 /// Return `true` iff `url` uses `http://` or `https://`, has a non-empty host,
-/// and carries **no** userinfo (`username` or `password`) (§6.2).
+/// carries **no** userinfo (`username` or `password`), and is NOT `internal` /
+/// `*.internal`, link-local/metadata (`169.254.0.0/16`, `fe80::/10`), or
+/// unspecified (`0.0.0.0`, `::`) (§6.2).
 ///
 /// Strictly rejects `about:*`, `file:*`, `javascript:*`, `data:*`, `chrome:*`,
-/// `timpim:*`, `blob:*`, `view-source:*`, and credentialed `http(s)` URLs.
+/// `timpim:*`, `blob:*`, `view-source:*`, `*.internal`, metadata IPs, and
+/// credentialed `http(s)` URLs while keeping `http://127.0.0.1` / `localhost`
+/// working for local dev testing.
 #[inline]
 pub fn is_tool_allowed_url(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().is_some_and(|host| !host.is_empty())
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let clean = domain.trim_end_matches('.');
+            !clean.is_empty()
+                && !is_internal_domain(clean)
+                && !clean.parse::<IpAddr>().is_ok_and(is_blocked_ip)
+        },
+        Some(Host::Ipv4(ip)) => !is_blocked_ipv4(ip),
+        Some(Host::Ipv6(ip)) => !is_blocked_ipv6(ip),
+        None => false,
+    }
 }
 
 /// Extract `Some("scheme://host[:port]")` for allowed `http(s)` URLs, stripping
@@ -1182,7 +1232,7 @@ pub fn finalize_dom_tool_result<E: std::fmt::Debug>(
 /// token, and secret fields (including via `aria-label`, `placeholder`,
 /// `aria-labelledby`, and associated `<label>`) are blocked/redacted.
 const SENSITIVE_FIELD_MATCHER_JS: &str = r#"
-    const SENSITIVE_FIELD_RE = /password|passwd|passcode|pwd|(?:^|[\s_-])cc(?:[\s_-]|$)|cvv|cvc|csc|card|secret|token|apikey|api_key|otp|totp/i;
+    const SENSITIVE_FIELD_RE = /password|passwd|passcode|pwd|senha|(?:^|[\s_-])cc(?:[\s_-]|$)|cvv|cvc|csc|card|cartao|cartão|codigo.?seguranca|código.?segurança|(?:^|[\s_-])pin(?:[\s_-]|$)|pincode|secret|token|apikey|api_key|otp|totp/i;
     const isFormOrEditableControl = (el) => {
       if (!el || el.nodeType !== 1) return false;
       const tag = (el.tagName || "").toUpperCase();
@@ -2526,6 +2576,14 @@ mod tests {
             "https://user:pass@example.com/dashboard",
             "https://user@example.com/dashboard",
             "http://:secret@example.com/",
+            "https://timpim-ai.internal/vault",
+            "https://timpim-ai.internal./vault",
+            "http://internal/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://0.0.0.0:8080/",
+            "http://[::]/",
         ];
         for raw in rejected {
             let parsed = Url::parse(raw).unwrap();
@@ -2536,6 +2594,17 @@ mod tests {
                 "must not emit origin: {raw}"
             );
         }
+
+        assert!(is_internal_domain("internal"));
+        assert!(is_internal_domain("timpim-ai.internal"));
+        assert!(is_internal_domain("TIMPIM-AI.INTERNAL."));
+        assert!(!is_internal_domain("internal.example.com"));
+
+        // Verify unified PT-BR sensitive field detection in JS builders.
+        let type_js = build_type_js(Some("#cpf"), "abc", false, false);
+        assert!(type_js.contains("senha"));
+        assert!(type_js.contains("cartao|cartão"));
+        assert!(type_js.contains("codigo.?seguranca"));
     }
 
     #[test]

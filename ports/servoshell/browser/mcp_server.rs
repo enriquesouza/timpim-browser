@@ -29,7 +29,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(unix)]
@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use log::{debug, warn};
@@ -220,10 +220,15 @@ If `browser_login` reports a CAPTCHA or MFA human gate, stop immediately and ask
 complete it in the browser window. Private/incognito tabs are strictly excluded.";
 
 const INVOCATION_CHANNEL_CAPACITY: usize = 128;
+/// Maximum number of JSON-RPC requests permitted in a single batch array.
+pub const MAX_JSONRPC_BATCH_LEN: usize = 32;
 #[cfg(unix)]
 const MAX_CONCURRENT_SOCKET_CLIENTS: usize = 32;
 #[cfg(unix)]
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum idle read duration before disconnecting an inactive Unix socket client (15 min).
+#[cfg(unix)]
+const SOCKET_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADER_COUNT: usize = 16;
 #[cfg(unix)]
@@ -240,7 +245,7 @@ static NEXT_CONN_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Return the default local Unix domain socket path for Timpim Browser's MCP bridge.
 ///
 /// Honors `TIMPIM_MCP_SOCKET` if set and non-empty; otherwise returns
-/// `<temp_dir>/timpim-mcp-<euid>.sock` on Unix/macOS (fallback `timpim-mcp.sock`).
+/// `<temp_dir>/timpim-mcp-<euid>/mcp.sock` on Unix/macOS (fallback `timpim-mcp.sock`).
 pub fn default_mcp_socket_path() -> PathBuf {
     if let Some(override_os) = std::env::var_os(ENV_TIMPIM_MCP_SOCKET) {
         let is_non_empty = match override_os.to_str() {
@@ -258,7 +263,9 @@ pub fn default_mcp_socket_path() -> PathBuf {
     #[cfg(unix)]
     {
         let uid = current_euid();
-        std::env::temp_dir().join(format!("timpim-mcp-{uid}.sock"))
+        std::env::temp_dir()
+            .join(format!("timpim-mcp-{uid}"))
+            .join("mcp.sock")
     }
 
     #[cfg(not(unix))]
@@ -1632,10 +1639,7 @@ fn check_allowed_keys(
 }
 
 fn is_allowed_public_url(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https")
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.host_str().is_some_and(|host| !host.is_empty())
+    crate::browser::timpim_tools::is_tool_allowed_url(url)
 }
 
 fn sanitize_url_origin(url: &Url) -> String {
@@ -1683,8 +1687,10 @@ fn parse_required_allowed_url(map: &Map<String, Value>, field: &str) -> Result<U
             "disallowed_url_credentials: '{field}' must not embed username or password credentials"
         ));
     }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(format!("invalid_url: '{field}' is missing a valid host"));
+    if !crate::browser::timpim_tools::is_tool_allowed_url(&parsed) {
+        return Err(format!(
+            "disallowed_host: '{field}' host is missing, internal, or blocked"
+        ));
     }
     Ok(parsed)
 }
@@ -1882,6 +1888,11 @@ fn validate_site_target(trimmed: &str, field: &str) -> Result<String, String> {
             "invalid_field: '{field}' must not contain control characters"
         ));
     }
+    if trimmed.contains('@') {
+        return Err(format!(
+            "disallowed_url_credentials: '{field}' must not embed credentials"
+        ));
+    }
     if trimmed.contains("://") {
         let parsed = Url::parse(trimmed)
             .map_err(|_| format!("invalid_url: '{field}' is not a valid URL"))?;
@@ -1895,25 +1906,48 @@ fn validate_site_target(trimmed: &str, field: &str) -> Result<String, String> {
                 "disallowed_url_credentials: '{field}' must not embed credentials"
             ));
         }
-        if parsed
-            .host_str()
-            .is_none_or(|h| h.is_empty() || h.ends_with(".internal"))
-        {
+        if !crate::browser::timpim_tools::is_tool_allowed_url(&parsed) {
             return Err(format!(
-                "disallowed_host: '{field}' host is missing or internal"
+                "disallowed_host: '{field}' host is missing, internal, or blocked"
             ));
         }
-    } else if trimmed.contains('@')
-        || trimmed
-            .split('/')
-            .next()
-            .is_some_and(|host| host.to_ascii_lowercase().ends_with(".internal"))
-    {
-        return Err(format!(
-            "invalid_site: '{field}' must be a site name, domain, or public http(s) URL without credentials"
-        ));
+        return Ok(trimmed.to_owned());
     }
-    Ok(trimmed.to_owned())
+
+    // Reject non-http(s) schemes without `://` (e.g. `javascript:alert(1)`, `about:passwords`)
+    // while allowing `host:port` (e.g. `timpim-ai.internal:443`, `127.0.0.1:8080`).
+    let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    let authority = &trimmed[..authority_end];
+    if !authority.starts_with('[')
+        && let Some((before_colon, after_colon)) = authority.split_once(':')
+    {
+        let is_port = !before_colon.is_empty()
+            && !after_colon.is_empty()
+            && after_colon.len() <= 5
+            && after_colon.bytes().all(|b| b.is_ascii_digit());
+        if !is_port {
+            return Err(format!(
+                "disallowed_url_scheme: '{field}' must not use a non-http(s) scheme"
+            ));
+        }
+    }
+
+    if let Ok(parsed) = Url::parse(&format!("https://{trimmed}")) {
+        if !crate::browser::timpim_tools::is_tool_allowed_url(&parsed) {
+            return Err(format!(
+                "disallowed_host: '{field}' host is missing, internal, or blocked"
+            ));
+        }
+        return Ok(trimmed.to_owned());
+    }
+
+    if crate::browser::mcp_auth::known_login_url_for_site(trimmed).is_some() {
+        return Ok(trimmed.to_owned());
+    }
+
+    Err(format!(
+        "invalid_site: '{field}' must be a site name, domain, or public http(s) URL without credentials"
+    ))
 }
 
 fn parse_required_site_target(map: &Map<String, Value>, field: &str) -> Result<String, String> {
@@ -2577,6 +2611,15 @@ impl DispatcherContext {
                         "Invalid Request: JSON-RPC batch array must not be empty",
                     ));
                 }
+                if batch.len() > MAX_JSONRPC_BATCH_LEN {
+                    return Some(jsonrpc_error_response(
+                        Value::Null,
+                        JSONRPC_INVALID_REQUEST,
+                        format!(
+                            "Invalid Request: JSON-RPC batch exceeds maximum of {MAX_JSONRPC_BATCH_LEN} requests"
+                        ),
+                    ));
+                }
                 let mut responses = Vec::with_capacity(batch.len());
                 for item in batch {
                     if self.is_shutting_down() {
@@ -2938,6 +2981,7 @@ fn run_mcp_stream_loop<R: Read, W: Write>(reader: R, writer: W, dispatcher: &Dis
 #[cfg(unix)]
 enum PollWakeOutcome {
     Ready,
+    TimedOut,
     Shutdown,
     IoError(io::Error),
 }
@@ -2947,11 +2991,24 @@ fn wait_fd_readable_or_shutdown(
     target_fd: RawFd,
     wake_fd: RawFd,
     shutdown_flag: &AtomicBool,
+    idle_timeout: Option<Duration>,
 ) -> PollWakeOutcome {
+    let deadline = idle_timeout.map(|dur| Instant::now() + dur);
     loop {
         if shutdown_flag.load(Ordering::Acquire) {
             return PollWakeOutcome::Shutdown;
         }
+        let timeout_ms: libc::c_int = match deadline {
+            None => -1,
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    return PollWakeOutcome::TimedOut;
+                }
+                let rem_ms = dl.saturating_duration_since(now).as_millis();
+                i32::try_from(rem_ms.max(1)).unwrap_or(i32::MAX)
+            },
+        };
         let mut fds = [
             libc::pollfd {
                 fd: target_fd,
@@ -2965,13 +3022,16 @@ fn wait_fd_readable_or_shutdown(
             },
         ];
         // SAFETY: `fds` is a valid stack array of 2 `libc::pollfd` entries.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return PollWakeOutcome::IoError(err);
+        }
+        if rc == 0 {
+            return PollWakeOutcome::TimedOut;
         }
         if shutdown_flag.load(Ordering::Acquire)
             || (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
@@ -2991,13 +3051,23 @@ struct InterruptibleReader<R> {
     target_fd: RawFd,
     wake_fd: RawFd,
     shutdown_flag: Arc<AtomicBool>,
+    idle_timeout: Option<Duration>,
 }
 
 #[cfg(unix)]
 impl<R: Read> Read for InterruptibleReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match wait_fd_readable_or_shutdown(self.target_fd, self.wake_fd, &self.shutdown_flag) {
+        match wait_fd_readable_or_shutdown(
+            self.target_fd,
+            self.wake_fd,
+            &self.shutdown_flag,
+            self.idle_timeout,
+        ) {
             PollWakeOutcome::Shutdown => Ok(0),
+            PollWakeOutcome::TimedOut => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "MCP socket client idle timeout",
+            )),
             PollWakeOutcome::IoError(err) => Err(err),
             PollWakeOutcome::Ready => self.inner.read(buf),
         }
@@ -3193,12 +3263,7 @@ impl McpServerHandle {
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|err| {
-                format!(
-                    "failed to create parent directory for MCP socket {}: {err}",
-                    socket_path.display()
-                )
-            })?;
+            ensure_secure_socket_parent(parent, &socket_path)?;
         }
 
         prepare_unix_socket_path(&socket_path)?;
@@ -3351,6 +3416,7 @@ impl McpServerHandle {
                         target_fd: libc::STDIN_FILENO,
                         wake_fd,
                         shutdown_flag: Arc::clone(&thread_shutdown),
+                        idle_timeout: None,
                     };
                     run_mcp_stream_loop(reader, io::stdout(), &dispatcher);
                     drop(wake_rx);
@@ -3431,6 +3497,105 @@ impl McpServerHandle {
 }
 
 #[cfg(unix)]
+fn is_shared_temp_root(dir: &Path) -> bool {
+    dir == Path::new("/tmp")
+        || dir == Path::new("/private/tmp")
+        || dir == Path::new("/var/tmp")
+        || dir == std::env::temp_dir()
+}
+
+#[cfg(unix)]
+fn ensure_secure_socket_parent(parent: &Path, socket_path: &Path) -> Result<(), String> {
+    if is_shared_temp_root(parent) {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create parent directory for MCP socket {}: {err}",
+                socket_path.display()
+            )
+        })?;
+        return Ok(());
+    }
+
+    match fs::symlink_metadata(parent) {
+        Ok(_) => {},
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let Some(grandparent) = parent.parent()
+                && !grandparent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(grandparent).map_err(|e| {
+                    format!(
+                        "failed to create ancestor directory for MCP socket {}: {e}",
+                        socket_path.display()
+                    )
+                })?;
+            }
+            match fs::DirBuilder::new().mode(0o700).create(parent) {
+                Ok(()) => {},
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {},
+                Err(create_err) => {
+                    return Err(format!(
+                        "failed to create secure 0700 directory for MCP socket {}: {create_err}",
+                        socket_path.display()
+                    ));
+                },
+            }
+        },
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect MCP socket directory {}: {err}",
+                parent.display()
+            ));
+        },
+    }
+
+    let meta = fs::symlink_metadata(parent).map_err(|err| {
+        format!(
+            "failed to stat MCP socket directory {}: {err}",
+            parent.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing to bind MCP socket in non-directory or symlink parent {}",
+            parent.display()
+        ));
+    }
+    let euid = current_euid();
+    if meta.uid() != euid {
+        return Err(format!(
+            "refusing to bind MCP socket in directory {} owned by uid {} (expected uid {euid})",
+            parent.display(),
+            meta.uid()
+        ));
+    }
+    if (meta.permissions().mode() & 0o777) != 0o700 {
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            format!(
+                "failed to set 0700 permissions on MCP socket directory {}: {err}",
+                parent.display()
+            )
+        })?;
+        let verified = fs::symlink_metadata(parent).map_err(|err| {
+            format!(
+                "failed to re-stat MCP socket directory {}: {err}",
+                parent.display()
+            )
+        })?;
+        if verified.file_type().is_symlink()
+            || !verified.file_type().is_dir()
+            || verified.uid() != euid
+            || (verified.permissions().mode() & 0o777) != 0o700
+        {
+            return Err(format!(
+                "MCP socket directory {} failed 0700 security verification",
+                parent.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn prepare_unix_socket_path(socket_path: &Path) -> Result<(), String> {
     let meta = match fs::symlink_metadata(socket_path) {
         Ok(m) => m,
@@ -3446,6 +3611,12 @@ fn prepare_unix_socket_path(socket_path: &Path) -> Result<(), String> {
     if meta.file_type().is_symlink() {
         return Err(format!(
             "refusing to bind MCP socket over symlink at {}",
+            socket_path.display()
+        ));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(format!(
+            "refusing to replace non-socket path at {}",
             socket_path.display()
         ));
     }
@@ -3501,8 +3672,8 @@ fn run_unix_accept_loop(
     let wake_fd = wake_rx.as_raw_fd();
 
     loop {
-        match wait_fd_readable_or_shutdown(listener_fd, wake_fd, &shutdown_flag) {
-            PollWakeOutcome::Shutdown => break,
+        match wait_fd_readable_or_shutdown(listener_fd, wake_fd, &shutdown_flag, None) {
+            PollWakeOutcome::Shutdown | PollWakeOutcome::TimedOut => break,
             PollWakeOutcome::IoError(err) => {
                 if !shutdown_flag.load(Ordering::Acquire) {
                     warn!("MCP Unix socket poll error: {err}");
@@ -3565,6 +3736,7 @@ fn run_unix_accept_loop(
                                 target_fd,
                                 wake_fd: client_wake_fd,
                                 shutdown_flag: conn_shutdown,
+                                idle_timeout: Some(SOCKET_CLIENT_IDLE_TIMEOUT),
                             };
                             run_mcp_stream_loop(reader, writer_stream, &conn_dispatcher);
                             drop(client_wake);
@@ -3631,6 +3803,37 @@ pub fn shutdown() {
 ///   [`McpServerHandle::start_stdio`].
 #[cfg(unix)]
 pub fn try_run_stdio_proxy(socket_path: &Path) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(socket_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(format!(
+                "failed to inspect Timpim MCP socket {}: {err}",
+                socket_path.display()
+            ));
+        },
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to connect to symlink MCP socket path {}",
+            socket_path.display()
+        ));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(format!(
+            "refusing to connect to non-socket MCP path {}",
+            socket_path.display()
+        ));
+    }
+    let euid = current_euid();
+    if meta.uid() != euid {
+        return Err(format!(
+            "refusing to connect to MCP socket {} owned by uid {} (expected uid {euid})",
+            socket_path.display(),
+            meta.uid()
+        ));
+    }
+
     let stream = match UnixStream::connect(socket_path) {
         Ok(s) => s,
         Err(err)
@@ -3683,8 +3886,9 @@ impl Read for InterruptibleStdin {
             libc::STDIN_FILENO,
             self.wake_rx.as_raw_fd(),
             &self.shutdown_flag,
+            None,
         ) {
-            PollWakeOutcome::Shutdown => Ok(0),
+            PollWakeOutcome::Shutdown | PollWakeOutcome::TimedOut => Ok(0),
             PollWakeOutcome::IoError(err) => Err(err),
             PollWakeOutcome::Ready => self.inner.read(buf),
         }
@@ -4064,11 +4268,39 @@ mod tests {
         assert!(bad_pw_err.contains("forbidden_secret_field"));
         assert!(!bad_pw_err.contains("MyPlaintextPassword123!"));
 
-        // Internal vault origin must never be targetable via `browser_login`.
+        // Internal vault origin and metadata/link-local hosts must never be targetable.
+        for bad_site in [
+            "https://timpim-ai.internal",
+            "timpim-ai.internal.",
+            "timpim-ai.internal:443",
+            "timpim-ai.internal?x=1",
+            "timpim-ai.internal#frag",
+            "internal",
+            "169.254.169.254",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[fe80::1]/",
+            "http://0.0.0.0:8080/",
+        ] {
+            assert!(
+                parse_mcp_tool_call("browser_login", &json!({ "site": bad_site })).is_err(),
+                "browser_login must reject {bad_site:?}"
+            );
+            assert!(
+                parse_mcp_tool_call("browser_logout", &json!({ "site": bad_site })).is_err(),
+                "browser_logout must reject {bad_site:?}"
+            );
+        }
         assert!(
             parse_mcp_tool_call(
-                "browser_login",
-                &json!({ "site": "https://timpim-ai.internal" })
+                "browser_navigate",
+                &json!({ "url": "https://timpim-ai.internal./vault" })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_mcp_tool_call(
+                "browser_open_tab",
+                &json!({ "url": "http://169.254.169.254/latest" })
             )
             .is_err()
         );
@@ -4472,7 +4704,7 @@ mod tests {
         assert!(outcome.is_error);
         assert!(outcome.text.contains("tool_cancelled"));
 
-        // Verify `default_mcp_socket_path()` builds a `timpim-mcp-*.sock` path by default.
+        // Verify `default_mcp_socket_path()` builds `<temp_dir>/timpim-mcp-<uid>/mcp.sock` on Unix.
         let default_sock = default_mcp_socket_path();
         let file_name = default_sock
             .file_name()
@@ -4483,6 +4715,81 @@ mod tests {
             "default MCP socket path should end with .sock: {}",
             default_sock.display()
         );
+        #[cfg(unix)]
+        if std::env::var_os(ENV_TIMPIM_MCP_SOCKET).is_none() {
+            assert_eq!(file_name, "mcp.sock");
+            let parent_name = default_sock
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            assert_eq!(parent_name, format!("timpim-mcp-{}", current_euid()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_dir_0700_non_socket_protection_proxy_guard_batch_cap_and_idle_timeout() {
+        let _serial = TEST_SERVER_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // 1. Dedicated socket dir is created with 0700 and tightened if too permissive.
+        let pid = std::process::id();
+        let seq = TEST_SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_path = PathBuf::from(format!("/tmp/tp-dir-{pid}-{seq}"));
+        let _ = fs::remove_dir_all(&dir_path);
+        fs::create_dir_all(&dir_path).unwrap();
+        fs::set_permissions(&dir_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let sock_in_dir = dir_path.join("mcp.sock");
+
+        let server = McpServerHandle::start_unix_socket(sock_in_dir.clone(), Arc::new(|| {}))
+            .expect("start_unix_socket must tighten dir permissions to 0700");
+        let dir_meta = fs::symlink_metadata(&dir_path).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        server.shutdown();
+        let _ = fs::remove_dir_all(&dir_path);
+
+        // 2. prepare_unix_socket_path and try_run_stdio_proxy refuse regular files & symlinks without unlinking.
+        let reg_file = PathBuf::from(format!("/tmp/tp-reg-{pid}-{seq}.txt"));
+        fs::write(&reg_file, b"important-data").unwrap();
+        assert!(McpServerHandle::start_unix_socket(reg_file.clone(), Arc::new(|| {})).is_err());
+        assert_eq!(fs::read(&reg_file).unwrap(), b"important-data");
+        assert!(try_run_stdio_proxy(&reg_file).is_err());
+
+        let link_path = PathBuf::from(format!("/tmp/tp-lnk-{pid}-{seq}.sock"));
+        let _ = fs::remove_file(&link_path);
+        std::os::unix::fs::symlink(&reg_file, &link_path).unwrap();
+        assert!(try_run_stdio_proxy(&link_path).is_err());
+        assert!(McpServerHandle::start_unix_socket(link_path.clone(), Arc::new(|| {})).is_err());
+        let _ = fs::remove_file(&link_path);
+        let _ = fs::remove_file(&reg_file);
+
+        // 3. JSON-RPC batch > 32 items returns -32600 Invalid Request.
+        let (dispatcher, _inv_rx, _stop_tx) = make_test_dispatcher();
+        let oversized_batch: Vec<Value> = (0..=MAX_JSONRPC_BATCH_LEN)
+            .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+            .collect();
+        let resp = dispatcher
+            .dispatch_frame_bytes(serde_json::to_vec(&oversized_batch).unwrap().as_slice())
+            .expect("oversized batch must return error response");
+        assert_eq!(resp["error"]["code"], JSONRPC_INVALID_REQUEST);
+
+        // 4. Socket reader idle timeout fires cleanly without hanging.
+        let (sock_a, _sock_b) = UnixStream::pair().unwrap();
+        let (_wake_a, wake_b) = UnixStream::pair().unwrap();
+        let mut idle_reader = InterruptibleReader {
+            inner: sock_a,
+            target_fd: -1,
+            wake_fd: wake_b.as_raw_fd(),
+            shutdown_flag: Arc::new(AtomicBool::new(false)),
+            idle_timeout: Some(Duration::from_millis(25)),
+        };
+        // Set target_fd from inner UnixStream!
+        idle_reader.target_fd = idle_reader.inner.as_raw_fd();
+        let mut buf = [0u8; 8];
+        let err = idle_reader.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[cfg(unix)]

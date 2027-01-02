@@ -18,6 +18,12 @@ use crate::{
 
 /// Maximum CSV import size (32 MiB) to bound memory allocation on untrusted files.
 const MAX_CSV_IMPORT_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum warnings stored in [`PasswordImportSummary::warnings`] to prevent unbounded OOM.
+const MAX_CSV_WARNINGS: usize = 100;
+/// Maximum byte length accepted for a single CSV field (bounds unclosed-quote memory use).
+const MAX_CSV_FIELD_BYTES: usize = 256 * 1024;
+/// Maximum columns accepted in a single CSV row.
+const MAX_CSV_COLUMNS: usize = 256;
 
 /// Summary returned by [`PasswordVault::import_csv_bytes`] and
 /// [`PasswordVault::import_csv_file`]. Never contains passwords, usernames,
@@ -167,7 +173,20 @@ impl<'a> CsvStreamParser<'a> {
     fn parse_single_record(&mut self) -> std::result::Result<Vec<String>, ()> {
         let mut fields = Vec::new();
         loop {
-            let field = self.parse_single_field()?;
+            let field = match self.parse_single_field() {
+                Ok(field) => field,
+                Err(()) => {
+                    zeroize_string_vec(&mut fields);
+                    return Err(());
+                },
+            };
+            if fields.len() >= MAX_CSV_COLUMNS {
+                let mut dropped_field = field;
+                dropped_field.zeroize();
+                zeroize_string_vec(&mut fields);
+                self.skip_to_end_of_line();
+                return Err(());
+            }
             fields.push(field);
 
             if self.pos >= self.bytes.len() {
@@ -194,6 +213,7 @@ impl<'a> CsvStreamParser<'a> {
                     break;
                 },
                 _ => {
+                    zeroize_string_vec(&mut fields);
                     self.skip_to_end_of_line();
                     return Err(());
                 },
@@ -212,6 +232,11 @@ impl<'a> CsvStreamParser<'a> {
                 self.pos += 1;
                 if b == b'"' {
                     if self.pos < self.bytes.len() && self.bytes[self.pos] == b'"' {
+                        if out.len() >= MAX_CSV_FIELD_BYTES {
+                            out.zeroize();
+                            self.skip_to_end_of_line();
+                            return Err(());
+                        }
                         out.push(b'"');
                         self.pos += 1;
                     } else {
@@ -219,6 +244,11 @@ impl<'a> CsvStreamParser<'a> {
                         break;
                     }
                 } else {
+                    if out.len() >= MAX_CSV_FIELD_BYTES {
+                        out.zeroize();
+                        self.skip_to_end_of_line();
+                        return Err(());
+                    }
                     out.push(b);
                 }
             }
@@ -250,11 +280,13 @@ impl<'a> CsvStreamParser<'a> {
                 if matches!(b, b',' | b'\r' | b'\n') {
                     break;
                 }
+                if self.pos - start >= MAX_CSV_FIELD_BYTES {
+                    self.skip_to_end_of_line();
+                    return Err(());
+                }
                 self.pos += 1;
             }
             let slice = &self.bytes[start..self.pos];
-            // Unquoted fields must not contain stray quotes in strict RFC 4180,
-            // though only skip if quote appears inside? Wait: check cleanly as UTF-8.
             let text = std::str::from_utf8(slice).map_err(|_| ())?.to_owned();
             Ok(text)
         }
@@ -298,6 +330,37 @@ fn normalize_csv_url_to_origin(raw_url: &str) -> OriginNormalizeOutcome {
     }
 }
 
+fn zeroize_string_vec(fields: &mut Vec<String>) {
+    for field in fields.iter_mut() {
+        field.zeroize();
+    }
+    fields.clear();
+}
+
+fn push_warning_capped(
+    warnings: &mut Vec<String>,
+    omitted_warnings: &mut usize,
+    make_msg: impl FnOnce() -> String,
+) {
+    if warnings.len() < MAX_CSV_WARNINGS {
+        warnings.push(make_msg());
+    } else {
+        *omitted_warnings += 1;
+    }
+}
+
+fn finalize_capped_warnings(warnings: &mut Vec<String>, omitted_warnings: usize) {
+    if omitted_warnings > 0 {
+        let omitted_total = if warnings.len() >= MAX_CSV_WARNINGS {
+            warnings.pop();
+            omitted_warnings + 1
+        } else {
+            omitted_warnings
+        };
+        warnings.push(format!("{omitted_total} additional warnings omitted"));
+    }
+}
+
 fn opt_field(row: &[String], index: Option<usize>) -> Option<String> {
     index
         .and_then(|idx| row.get(idx))
@@ -336,6 +399,7 @@ impl PasswordVault {
         let password_idx = columns.password.expect("checked in detect_columns");
 
         let mut summary = PasswordImportSummary::default();
+        let mut omitted_warnings = 0usize;
         let mut rows_to_import: Vec<ImportedRow> = Vec::new();
         let mut row_num = 1usize;
 
@@ -345,77 +409,65 @@ impl PasswordVault {
                 ParsedRow::Row(fields) => fields,
                 ParsedRow::Malformed => {
                     summary.skipped += 1;
-                    summary
-                        .warnings
-                        .push(format!("row {row_num}: malformed CSV row"));
+                    push_warning_capped(&mut summary.warnings, &mut omitted_warnings, || {
+                        format!("row {row_num}: malformed CSV row")
+                    });
                     continue;
                 },
             };
 
             if fields.len() > col_count || url_idx >= fields.len() || password_idx >= fields.len() {
-                for field in &mut fields {
-                    field.zeroize();
-                }
+                zeroize_string_vec(&mut fields);
                 summary.skipped += 1;
-                summary
-                    .warnings
-                    .push(format!("row {row_num}: unexpected column count"));
+                push_warning_capped(&mut summary.warnings, &mut omitted_warnings, || {
+                    format!("row {row_num}: unexpected column count")
+                });
                 continue;
             }
 
             let origin = match normalize_csv_url_to_origin(&fields[url_idx]) {
                 OriginNormalizeOutcome::Origin(origin) => origin,
                 OriginNormalizeOutcome::SkipEmpty => {
-                    for field in &mut fields {
-                        field.zeroize();
-                    }
+                    zeroize_string_vec(&mut fields);
                     summary.skipped += 1;
-                    summary
-                        .warnings
-                        .push(format!("row {row_num}: skipped entry missing URL"));
+                    push_warning_capped(&mut summary.warnings, &mut omitted_warnings, || {
+                        format!("row {row_num}: skipped entry missing URL")
+                    });
                     continue;
                 },
                 OriginNormalizeOutcome::SkipNonHttp => {
-                    for field in &mut fields {
-                        field.zeroize();
-                    }
+                    zeroize_string_vec(&mut fields);
                     summary.skipped += 1;
-                    summary
-                        .warnings
-                        .push(format!("row {row_num}: skipped non-http(s) URL"));
+                    push_warning_capped(&mut summary.warnings, &mut omitted_warnings, || {
+                        format!("row {row_num}: skipped non-http(s) URL")
+                    });
                     continue;
                 },
                 OriginNormalizeOutcome::SkipInternal => {
-                    for field in &mut fields {
-                        field.zeroize();
-                    }
+                    zeroize_string_vec(&mut fields);
                     summary.skipped += 1;
-                    summary
-                        .warnings
-                        .push(format!("row {row_num}: skipped internal origin"));
+                    push_warning_capped(&mut summary.warnings, &mut omitted_warnings, || {
+                        format!("row {row_num}: skipped internal origin")
+                    });
                     continue;
                 },
                 OriginNormalizeOutcome::SkipInvalid => {
-                    for field in &mut fields {
-                        field.zeroize();
-                    }
+                    zeroize_string_vec(&mut fields);
                     summary.skipped += 1;
-                    summary
-                        .warnings
-                        .push(format!("row {row_num}: skipped invalid URL"));
+                    push_warning_capped(&mut summary.warnings, &mut omitted_warnings, || {
+                        format!("row {row_num}: skipped invalid URL")
+                    });
                     continue;
                 },
             };
 
             let password = std::mem::take(&mut fields[password_idx]);
             if password.is_empty() {
-                for field in &mut fields {
-                    field.zeroize();
-                }
+                zeroize_string_vec(&mut fields);
                 summary.skipped += 1;
-                summary
-                    .warnings
-                    .push(format!("row {row_num}: skipped entry missing password"));
+                push_warning_capped(&mut summary.warnings, &mut omitted_warnings, || {
+                    format!("row {row_num}: skipped entry missing password")
+                });
                 continue;
             }
 
@@ -434,15 +486,13 @@ impl PasswordVault {
                         bad.zeroize();
                     }
                     totp_uri = None;
-                    summary
-                        .warnings
-                        .push(format!("row {row_num}: ignored invalid TOTP value"));
+                    push_warning_capped(&mut summary.warnings, &mut omitted_warnings, || {
+                        format!("row {row_num}: ignored invalid TOTP value")
+                    });
                 }
             }
 
-            for field in &mut fields {
-                field.zeroize();
-            }
+            zeroize_string_vec(&mut fields);
 
             rows_to_import.push(ImportedRow {
                 origin,
@@ -454,20 +504,39 @@ impl PasswordVault {
             });
         }
 
+        finalize_capped_warnings(&mut summary.warnings, omitted_warnings);
         self.apply_imported_rows(&rows_to_import, &mut summary)?;
         Ok(summary)
     }
 
     /// Import credentials from a CSV file on disk (capped at 32 MiB).
+    ///
+    /// On Unix, opens with `O_NOFOLLOW | O_NONBLOCK` and verifies `fstat`
+    /// `is_file()` to reject symlinks, FIFOs, and special devices safely.
     pub fn import_csv_file(&self, path: &Path) -> Result<PasswordImportSummary> {
-        let metadata = std::fs::metadata(path)?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::File::open(path)?;
+
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_file() {
+            return Err(PasswordError::Corrupt(
+                "CSV path is not a regular file".to_owned(),
+            ));
+        }
         if metadata.len() > MAX_CSV_IMPORT_BYTES as u64 {
             return Err(PasswordError::Corrupt(format!(
                 "CSV file exceeds maximum allowed size of {MAX_CSV_IMPORT_BYTES} bytes"
             )));
         }
 
-        let file = std::fs::File::open(path)?;
         let mut bytes = Zeroizing::new(Vec::with_capacity(
             usize::try_from(metadata.len()).unwrap_or(0),
         ));
@@ -675,5 +744,61 @@ mod tests {
             vault.import_csv_bytes(&oversized),
             Err(PasswordError::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn warnings_are_capped_at_100_with_omitted_summary_and_symlinks_rejected() {
+        let vault = test_vault();
+        let mut csv = String::from("Title,URL,Username,Password\n");
+        for i in 0..150 {
+            csv.push_str(&format!("Missing{i},https://example.com,user{i},\n"));
+        }
+        let summary = vault.import_csv_bytes(csv.as_bytes()).unwrap();
+        assert_eq!(summary.skipped, 150);
+        assert_eq!(summary.warnings.len(), MAX_CSV_WARNINGS);
+        assert_eq!(
+            summary.warnings.last().map(String::as_str),
+            Some("51 additional warnings omitted")
+        );
+
+        // Exactly 100 warnings: keep all 100 with no omitted suffix.
+        let mut exact_csv = String::from("Title,URL,Username,Password\n");
+        for i in 0..MAX_CSV_WARNINGS {
+            exact_csv.push_str(&format!("Missing{i},https://example.com,user{i},\n"));
+        }
+        let exact_summary = vault.import_csv_bytes(exact_csv.as_bytes()).unwrap();
+        assert_eq!(exact_summary.warnings.len(), MAX_CSV_WARNINGS);
+        assert!(
+            !exact_summary
+                .warnings
+                .last()
+                .unwrap()
+                .contains("additional warnings omitted")
+        );
+
+        // Mid-row parser error must not leak or retain partial row fields.
+        let mut parser = CsvStreamParser::new("bad\"trailing,secret-pw\n");
+        assert!(matches!(parser.next_record(), Some(ParsedRow::Malformed)));
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real_csv = dir.path().join("real.csv");
+            std::fs::write(
+                &real_csv,
+                "url,username,password\nhttps://example.com,a,b\n",
+            )
+            .unwrap();
+            let link_csv = dir.path().join("link.csv");
+            std::os::unix::fs::symlink(&real_csv, &link_csv).unwrap();
+            assert!(
+                vault.import_csv_file(&link_csv).is_err(),
+                "import_csv_file must reject Unix symlinks via O_NOFOLLOW"
+            );
+            assert!(
+                vault.import_csv_file(dir.path()).is_err(),
+                "import_csv_file must reject non-regular files (directories)"
+            );
+        }
     }
 }

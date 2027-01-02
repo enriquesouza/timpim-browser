@@ -6,7 +6,8 @@
 //! [`servo_passwords::PasswordVault`], and `RunningAppState` without blocking the main
 //! browser event loop or exposing credentials.
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fmt;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use image::RgbaImage;
 use log::{info, warn};
 use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
-use servo::WebViewId;
+use servo::{WebViewId, is_reg_domain};
 use url::{Host, Url};
 
 use crate::browser::mcp_auth::{self, LoginCredentials, RedactedSecret};
@@ -29,7 +30,9 @@ use crate::browser::mcp_server::{
     McpReplyGuard, McpServerHandle, McpToolInvocation, McpToolOutcome, default_mcp_socket_path,
 };
 use crate::browser::timpim_ai_bridge::{encode_bounded_screenshot_jpeg, split_tool_error};
-use crate::browser::timpim_tools::{is_tool_allowed_url, sanitize_origin as sanitize_tool_origin};
+use crate::browser::timpim_tools::{
+    is_internal_domain, is_tool_allowed_url, sanitize_origin as sanitize_tool_origin,
+};
 
 /// Maximum MCP invocations pumped per `RunningAppState::spin_event_loop` tick.
 pub const MAX_MCP_INVOCATIONS_PER_TICK: usize = 16;
@@ -40,44 +43,99 @@ pub const MIN_LOAD_SETTLE_DELAY: Duration = Duration::from_millis(200);
 pub const MAX_LOGIN_NAV_WAIT: Duration = Duration::from_millis(3_000);
 /// Non-blocking delay between multi-step login actions (username -> password / OTP).
 pub const MULTI_STEP_SETTLE_DELAY: Duration = Duration::from_millis(1_800);
+/// Non-blocking delay after clicking a UI logout control so in-flight logout
+/// requests can fire before clearing local public cookies and storage.
+pub const LOGOUT_SETTLE_DELAY: Duration = Duration::from_millis(600);
 /// Overall deadline inside `McpBridge` for a single `browser_login` call (just under 60 s).
 pub const LOGIN_JOB_DEADLINE: Duration = LOGIN_TOOL_CALL_TIMEOUT;
 
-struct TimerStopSignal {
-    stopped: Mutex<bool>,
+struct TimerState {
+    deadlines: BinaryHeap<Reverse<Instant>>,
+    stopped: bool,
+}
+
+struct SharedTimer {
+    state: Mutex<TimerState>,
     cv: Condvar,
 }
 
-impl TimerStopSignal {
+impl SharedTimer {
     fn new() -> Self {
         Self {
-            stopped: Mutex::new(false),
+            state: Mutex::new(TimerState {
+                deadlines: BinaryHeap::new(),
+                stopped: false,
+            }),
             cv: Condvar::new(),
         }
     }
 
     fn signal_stop(&self) {
-        let mut stopped = self
-            .stopped
+        let mut guard = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *stopped = true;
+        guard.stopped = true;
+        guard.deadlines.clear();
         self.cv.notify_all();
     }
 
-    fn wait_timeout(&self, delay: Duration) -> bool {
-        let guard = self
-            .stopped
+    fn schedule(&self, target: Instant) -> bool {
+        let mut guard = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *guard {
-            return true;
+        if guard.stopped {
+            return false;
         }
-        let (guard, _timeout) = self
-            .cv
-            .wait_timeout_while(guard, delay, |stopped| !*stopped)
+        guard.deadlines.push(Reverse(target));
+        self.cv.notify_one();
+        true
+    }
+
+    fn run_worker(self: Arc<Self>, wake: Arc<dyn Fn() + Send + Sync>) {
+        let mut guard = self
+            .state
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard
+        loop {
+            if guard.stopped {
+                break;
+            }
+            let now = Instant::now();
+            let mut fired = false;
+            while let Some(&Reverse(earliest)) = guard.deadlines.peek() {
+                if earliest <= now {
+                    guard.deadlines.pop();
+                    fired = true;
+                } else {
+                    break;
+                }
+            }
+            if fired {
+                drop(guard);
+                (wake)();
+                guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            }
+            guard = match guard.deadlines.peek().copied() {
+                Some(Reverse(next_at)) => {
+                    let wait_dur = next_at.saturating_duration_since(now);
+                    let (next_guard, _timeout) = self
+                        .cv
+                        .wait_timeout(guard, wait_dur)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    next_guard
+                },
+                None => self
+                    .cv
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            };
+        }
     }
 }
 
@@ -177,6 +235,7 @@ pub enum LoginPhase {
 /// Pure decision produced after inspecting `build_login_detect_js()` on Step 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InitialDetectDecision {
+    AbortOriginMismatch { origin: String },
     AbortCaptcha { origin: String },
     AlreadyLoggedIn { origin: String },
     NavigateToLoginLink { url: Url },
@@ -198,6 +257,7 @@ pub enum FillStepDecision {
 /// (after `username_submitted_awaiting_password`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecondStepDetectDecision {
+    AbortOriginMismatch { origin: String },
     AbortCaptcha { origin: String },
     AlreadyLoggedIn { origin: String },
     ProceedToFillPassword,
@@ -209,6 +269,7 @@ pub enum SecondStepDetectDecision {
 /// for an OTP/2FA challenge following credential submission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TotpDetectDecision {
+    AbortOriginMismatch { origin: String },
     AbortCaptcha { origin: String },
     ProceedToFillTotp,
     FinishWithoutOtp,
@@ -224,6 +285,7 @@ pub struct PendingLoginJob {
     pub webview_id: WebViewId,
     pub tab_id: String,
     pub target_url: Url,
+    pub cred_origin: Url,
     pub username: String,
     pub password: RedactedSecret,
     pub totp_uri: Option<RedactedSecret>,
@@ -303,6 +365,7 @@ impl fmt::Debug for PendingLoginJob {
             .field("job_id", &self.job_id)
             .field("tab_id", &self.tab_id)
             .field("origin", &sanitize_tool_origin(&self.target_url))
+            .field("cred_origin", &sanitize_tool_origin(&self.cred_origin))
             .field("username", &"[REDACTED]")
             .field("password", &"[REDACTED]")
             .field("has_totp", &self.totp_uri.as_ref().map(|_| "[REDACTED]"))
@@ -322,7 +385,13 @@ impl Drop for PendingLoginJob {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogoutPhase {
     RunningUiLogout,
-    ClearingOriginStorage { ui_logout_clicked: bool },
+    WaitingBeforeSessionClear {
+        ready_at: Instant,
+        ui_logout_clicked: bool,
+    },
+    ClearingOriginStorage {
+        ui_logout_clicked: bool,
+    },
 }
 
 /// In-flight `browser_logout` job combining UI logout click, web storage cleanup,
@@ -365,8 +434,8 @@ pub struct McpBridge {
     pub pending_logouts: FxHashMap<u64, PendingLogoutJob>,
     pub in_flight_ops: Vec<InFlightAsyncMcpOp>,
     js_events: Arc<Mutex<VecDeque<McpJsEvent>>>,
-    timer_stop: Arc<TimerStopSignal>,
-    timer_threads: Vec<JoinHandle<()>>,
+    shared_timer: Arc<SharedTimer>,
+    timer_thread: Option<JoinHandle<()>>,
     next_job_seq: u64,
     shut_down: bool,
 }
@@ -432,8 +501,8 @@ impl McpBridge {
             pending_logouts: FxHashMap::default(),
             in_flight_ops: Vec::new(),
             js_events: Arc::new(Mutex::new(VecDeque::new())),
-            timer_stop: Arc::new(TimerStopSignal::new()),
-            timer_threads: Vec::new(),
+            shared_timer: Arc::new(SharedTimer::new()),
+            timer_thread: None,
             next_job_seq: 1,
             shut_down: false,
         }
@@ -531,34 +600,43 @@ impl McpBridge {
         });
     }
 
-    /// Spawn a lightweight interruptible background sleep thread that invokes `ui_wake`
-    /// once `delay` elapses (and unblocks immediately on shutdown).
+    /// Schedule a wakeup on the single lazily-started reusable `timpim-mcp-timer`
+    /// thread once `delay` elapses (unblocks immediately on shutdown).
     pub fn schedule_wakeup(&mut self, delay: Duration) {
-        self.timer_threads.retain(|handle| !handle.is_finished());
         if self.shut_down {
             return;
         }
-        let stop = Arc::clone(&self.timer_stop);
-        let wake = Arc::clone(&self.ui_wake);
-        match thread::Builder::new()
-            .name("timpim-mcp-timer".to_owned())
-            .spawn(move || {
-                if !stop.wait_timeout(delay) {
-                    (wake)();
-                }
-            }) {
-            Ok(handle) => {
-                self.timer_threads.push(handle);
-            },
-            Err(err) => {
-                warn!("Failed to spawn MCP wakeup timer thread: {err}");
-            },
+        if self
+            .timer_thread
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+            && let Some(finished) = self.timer_thread.take()
+        {
+            let _ = finished.join();
         }
+        if self.timer_thread.is_none() {
+            let shared = Arc::clone(&self.shared_timer);
+            let wake = Arc::clone(&self.ui_wake);
+            match thread::Builder::new()
+                .name("timpim-mcp-timer".to_owned())
+                .spawn(move || shared.run_worker(wake))
+            {
+                Ok(handle) => {
+                    self.timer_thread = Some(handle);
+                },
+                Err(err) => {
+                    warn!("Failed to spawn MCP wakeup timer thread: {err}");
+                    return;
+                },
+            }
+        }
+        self.shared_timer.schedule(Instant::now() + delay);
     }
 
     /// Earliest instant at which a pending `Wait`, `Login` step, `Logout`, or async op
     /// needs attention on the event loop.
     pub fn next_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
         let mut min_deadline: Option<Instant> = None;
         let mut bump = |candidate: Instant| {
             min_deadline = Some(min_deadline.map_or(candidate, |cur| cur.min(candidate)));
@@ -580,8 +658,11 @@ impl McpBridge {
                     step_deadline,
                     ..
                 } => {
-                    bump(min_wait_until);
-                    bump(step_deadline);
+                    if now < min_wait_until {
+                        bump(min_wait_until.min(step_deadline));
+                    } else {
+                        bump(step_deadline);
+                    }
                 },
                 LoginPhase::WaitingSecondStep { ready_at }
                 | LoginPhase::WaitingTotpStep { ready_at } => {
@@ -596,6 +677,9 @@ impl McpBridge {
         }
         for logout in self.pending_logouts.values() {
             bump(logout.deadline);
+            if let LogoutPhase::WaitingBeforeSessionClear { ready_at, .. } = logout.phase {
+                bump(ready_at);
+            }
         }
         min_deadline
     }
@@ -660,13 +744,13 @@ impl McpBridge {
         }
     }
 
-    /// Shut down all MCP servers, cancel pending jobs/timers, and join timer threads cleanly.
+    /// Shut down all MCP servers, cancel pending jobs/timers, and join the timer thread cleanly.
     pub fn shutdown(&mut self) {
         if self.shut_down {
             return;
         }
         self.shut_down = true;
-        self.timer_stop.signal_stop();
+        self.shared_timer.signal_stop();
 
         for wait in self.pending_waits.drain(..) {
             if let Some(guard) = wait.reply {
@@ -701,7 +785,7 @@ impl McpBridge {
             unix.shutdown();
         }
 
-        for handle in self.timer_threads.drain(..) {
+        if let Some(handle) = self.timer_thread.take() {
             let _ = handle.join();
         }
         mcp_server::shutdown();
@@ -751,6 +835,7 @@ pub fn resolve_login_target_url(site: &str) -> Option<Url> {
         }
         if let Some(known) = mcp_auth::known_login_url_for_site(trimmed)
             && let Ok(known_url) = Url::parse(&known)
+            && is_tool_allowed_url(&known_url)
         {
             return Some(known_url);
         }
@@ -759,6 +844,7 @@ pub fn resolve_login_target_url(site: &str) -> Option<Url> {
 
     if let Some(known) = mcp_auth::known_login_url_for_site(trimmed)
         && let Ok(known_url) = Url::parse(&known)
+        && is_tool_allowed_url(&known_url)
     {
         return Some(known_url);
     }
@@ -769,7 +855,7 @@ pub fn resolve_login_target_url(site: &str) -> Option<Url> {
     if !is_tool_allowed_url(&parsed) {
         return None;
     }
-    let host = parsed.host_str()?;
+    let host = parsed.host_str()?.trim_end_matches('.');
     if host.eq_ignore_ascii_case("localhost") || parsed_host_is_ip(&parsed) {
         return Some(parsed);
     }
@@ -803,9 +889,42 @@ pub fn is_same_site_for_login(a: &Url, b: &Url) -> bool {
     key_a == key_b && a.scheme() == b.scheme()
 }
 
+/// Return `true` when `current_url` is authorized to receive credentials stored for
+/// `cred_origin`: must pass [`is_tool_allowed_url`], share the same registrable site
+/// (or exact IP/localhost + port), and MUST NEVER downgrade `https` to `http`.
+pub fn is_login_origin_authorized(current_url: &Url, cred_origin: &Url) -> bool {
+    if !is_tool_allowed_url(current_url) || !is_tool_allowed_url(cred_origin) {
+        return false;
+    }
+    // Never downgrade HTTPS credentials onto an HTTP origin.
+    if cred_origin.scheme() == "https" && current_url.scheme() != "https" {
+        return false;
+    }
+    let Some(key_cur) = url_site_key(current_url) else {
+        return false;
+    };
+    let Some(key_cred) = url_site_key(cred_origin) else {
+        return false;
+    };
+    if key_cur != key_cred {
+        return false;
+    }
+    if current_url.scheme() == cred_origin.scheme() {
+        current_url.port_or_known_default() == cred_origin.port_or_known_default()
+    } else {
+        cred_origin.scheme() == "http"
+            && current_url.scheme() == "https"
+            && cred_origin.port_or_known_default() == Some(80)
+            && current_url.port_or_known_default() == Some(443)
+    }
+}
+
 /// Return `true` when an existing tab on `tab_url` is on the same site as `site_hint_url`
 /// (allowing HTTP/HTTPS matches when searching open tabs for logout).
 pub fn url_matches_site_for_logout(tab_url: &Url, site_hint_url: &Url) -> bool {
+    if !is_tool_allowed_url(tab_url) || !is_tool_allowed_url(site_hint_url) {
+        return false;
+    }
     let Some(key_a) = url_site_key(tab_url) else {
         return false;
     };
@@ -821,7 +940,7 @@ fn url_site_key(url: &Url) -> Option<String> {
         Host::Ipv6(ip) => Some(format!("[{ip}]")),
         Host::Domain(domain) => {
             let clean = domain.trim_end_matches('.').to_ascii_lowercase();
-            if clean.is_empty() || is_internal_domain(&clean) {
+            if clean.is_empty() || is_bare_multitenant_or_public_suffix(&clean) {
                 return None;
             }
             Some(extract_registrable_site(&clean).unwrap_or(clean))
@@ -829,8 +948,8 @@ fn url_site_key(url: &Url) -> Option<String> {
     }
 }
 
-/// Extract site descriptor keys suitable for `SiteDataManager::clear_site_data(&[&str], StorageType::all())`
-/// without ever emitting bare public suffixes (`com`, `com.br`, `co.uk`, `github.io`)
+/// Extract site descriptor keys suitable for `SiteDataManager::clear_public_site_data(&[&str], StorageType::all())`
+/// without ever emitting bare public suffixes (`com`, `com.br`, `com.uy`, `com.pe`, `github.io`, `supabase.co`)
 /// or `*.internal` names.
 pub fn extract_site_descriptors_for_url(url: &Url) -> Vec<String> {
     if !is_tool_allowed_url(url) {
@@ -848,7 +967,7 @@ pub fn extract_site_descriptors_for_url(url: &Url) -> Vec<String> {
         },
         Host::Domain(domain) => {
             let clean = domain.trim_end_matches('.').to_ascii_lowercase();
-            if clean.is_empty() || is_internal_domain(&clean) {
+            if clean.is_empty() || is_bare_multitenant_or_public_suffix(&clean) {
                 return Vec::new();
             }
             let mut out = Vec::new();
@@ -857,12 +976,19 @@ pub fn extract_site_descriptors_for_url(url: &Url) -> Vec<String> {
                 if clean != registrable {
                     out.push(clean);
                 }
-            } else if !clean.contains('.') {
+            } else {
                 out.push(clean);
             }
             out
         },
     }
+}
+
+/// Return `true` when `descriptor` is a safe concrete site descriptor (not empty,
+/// not `*.internal`, not a bare public suffix or shared multi-tenant suffix).
+pub fn is_allowed_site_descriptor(descriptor: &str) -> bool {
+    let clean = descriptor.trim().trim_end_matches('.').to_ascii_lowercase();
+    !clean.is_empty() && !is_bare_multitenant_or_public_suffix(&clean)
 }
 
 /// Check whether `host` belongs to `site_descriptor` (either exact match or subdomain match).
@@ -875,10 +1001,43 @@ pub fn host_matches_site_descriptor(host: &str, site_descriptor: &str) -> bool {
     clean_host == clean_site || clean_host.ends_with(&format!(".{clean_site}"))
 }
 
+fn reported_origin_is_authorized(
+    json_payload: &Value,
+    cred_origin: &Url,
+    target_url: Option<&Url>,
+) -> bool {
+    let raw_reported = json_payload
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            json_payload
+                .get("origin")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let Some(raw) = raw_reported else {
+        return false;
+    };
+    let Ok(reported_url) = Url::parse(raw) else {
+        return false;
+    };
+    if let Some(target) = target_url
+        && target.scheme() == "https"
+        && reported_url.scheme() != "https"
+    {
+        return false;
+    }
+    is_login_origin_authorized(&reported_url, cred_origin)
+}
+
 /// Decide the next action after running `mcp_auth::build_login_detect_js()` initially.
 pub fn decide_initial_detect_action(
     detect_json: &Value,
     target_url: &Url,
+    cred_origin: &Url,
     followed_login_link: bool,
 ) -> InitialDetectDecision {
     let origin = detect_json
@@ -887,6 +1046,10 @@ pub fn decide_initial_detect_action(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| sanitize_tool_origin(target_url).unwrap_or_default());
+
+    if !reported_origin_is_authorized(detect_json, cred_origin, Some(target_url)) {
+        return InitialDetectDecision::AbortOriginMismatch { origin };
+    }
 
     let state = detect_json
         .get("state")
@@ -908,6 +1071,7 @@ pub fn decide_initial_detect_action(
             && !raw_href.trim().is_empty()
             && let Ok(link_url) = Url::parse(raw_href.trim())
             && is_same_site_for_login(target_url, &link_url)
+            && is_login_origin_authorized(&link_url, cred_origin)
         {
             return InitialDetectDecision::NavigateToLoginLink { url: link_url };
         }
@@ -924,6 +1088,7 @@ pub fn decide_fill_action(
     use_totp: bool,
     has_totp_uri: bool,
     second_step: bool,
+    cred_origin: &Url,
     default_origin: &str,
 ) -> FillStepDecision {
     let origin = fill_json
@@ -932,6 +1097,21 @@ pub fn decide_fill_action(
         .filter(|s| !s.is_empty())
         .unwrap_or(default_origin)
         .to_owned();
+
+    if fill_json
+        .get("origin")
+        .and_then(Value::as_str)
+        .is_some_and(|raw| {
+            !raw.trim().is_empty()
+                && !Url::parse(raw.trim())
+                    .is_ok_and(|u| is_login_origin_authorized(&u, cred_origin))
+        })
+    {
+        return FillStepDecision::Fail {
+            error: "origin_mismatch".to_owned(),
+            message: "Page origin does not match authorized credential origin".to_owned(),
+        };
+    }
 
     if let Some(blocked) = fill_json.get("blocked").and_then(Value::as_str) {
         if blocked == "captcha_detected" {
@@ -980,6 +1160,7 @@ pub fn decide_fill_action(
 /// Decide the next action on Step 2 after submitting a username-first form.
 pub fn decide_second_step_detect_action(
     detect_json: &Value,
+    cred_origin: &Url,
     default_origin: &str,
 ) -> SecondStepDetectDecision {
     let origin = detect_json
@@ -988,6 +1169,11 @@ pub fn decide_second_step_detect_action(
         .filter(|s| !s.is_empty())
         .unwrap_or(default_origin)
         .to_owned();
+
+    if !reported_origin_is_authorized(detect_json, cred_origin, None) {
+        return SecondStepDetectDecision::AbortOriginMismatch { origin };
+    }
+
     let state = detect_json
         .get("state")
         .and_then(Value::as_str)
@@ -1018,13 +1204,22 @@ pub fn decide_second_step_detect_action(
 }
 
 /// Decide whether to fill TOTP after credential submission.
-pub fn decide_totp_detect_action(detect_json: &Value, default_origin: &str) -> TotpDetectDecision {
+pub fn decide_totp_detect_action(
+    detect_json: &Value,
+    cred_origin: &Url,
+    default_origin: &str,
+) -> TotpDetectDecision {
     let origin = detect_json
         .get("origin")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_origin)
         .to_owned();
+
+    if !reported_origin_is_authorized(detect_json, cred_origin, None) {
+        return TotpDetectDecision::AbortOriginMismatch { origin };
+    }
+
     let state = detect_json
         .get("state")
         .and_then(Value::as_str)
@@ -1043,6 +1238,20 @@ pub fn decide_totp_detect_action(detect_json: &Value, default_origin: &str) -> T
         return TotpDetectDecision::ProceedToFillTotp;
     }
     TotpDetectDecision::FinishWithoutOtp
+}
+
+/// Build the standard zero-secret origin mismatch abort outcome.
+pub fn origin_mismatch_abort_outcome(origin: &str, tab_id: &str) -> McpToolOutcome {
+    McpToolOutcome::error(
+        json!({
+            "ok": false,
+            "error": "origin_mismatch",
+            "origin": origin,
+            "tab_id": tab_id,
+            "message": "Page origin does not match authorized credential origin",
+        })
+        .to_string(),
+    )
 }
 
 /// Build the standard zero-secret CAPTCHA abort outcome.
@@ -1138,215 +1347,127 @@ pub fn outcome_from_tool_err(raw: &str, fallback_code: &str) -> McpToolOutcome {
     McpToolOutcome::error_code(&code, &msg)
 }
 
-fn is_internal_domain(domain: &str) -> bool {
-    let trimmed = domain.trim_end_matches('.');
-    trimmed.eq_ignore_ascii_case("internal") || trimmed.to_ascii_lowercase().ends_with(".internal")
+const MULTI_TENANT_HOSTING_SUFFIXES: &[&str] = &[
+    "amazonaws.com",
+    "amazonaws.com.cn",
+    "appspot.com",
+    "azurestaticapps.net",
+    "azurewebsites.net",
+    "backblazeb2.com",
+    "b-cdn.net",
+    "blogspot.com",
+    "bubbleapps.io",
+    "carrd.co",
+    "cloudapp.azure.com",
+    "cloudfront.net",
+    "cloudflareaccess.com",
+    "cloudwaysapps.com",
+    "compute.amazonaws.com",
+    "compute-1.amazonaws.com",
+    "deno.dev",
+    "digitaloceanspaces.com",
+    "duckdns.org",
+    "dynu.net",
+    "elasticbeanstalk.com",
+    "execute-api.amazonaws.com",
+    "firebaseapp.com",
+    "fly.dev",
+    "framer.app",
+    "framer.website",
+    "github.io",
+    "gitlab.io",
+    "glitch.me",
+    "herokuapp.com",
+    "herokuapp.ssl.com",
+    "koyeb.app",
+    "myshopify.com",
+    "netlify.app",
+    "netlify.com",
+    "ngrok-free.app",
+    "ngrok-free.dev",
+    "ngrok.io",
+    "now.sh",
+    "ondigitalocean.app",
+    "onrender.com",
+    "pages.dev",
+    "pythonanywhere.com",
+    "r2.dev",
+    "railway.app",
+    "render.com",
+    "repl.co",
+    "replit.app",
+    "s3.amazonaws.com",
+    "squarespace.com",
+    "storage.googleapis.com",
+    "supabase.co",
+    "supabase.in",
+    "surge.sh",
+    "trycloudflare.com",
+    "tumblr.com",
+    "up.railway.app",
+    "vercel.app",
+    "web.app",
+    "webflow.io",
+    "wixsite.com",
+    "wordpress.com",
+    "workers.dev",
+];
+
+fn is_multitenant_hosting_domain(normalized: &str) -> bool {
+    MULTI_TENANT_HOSTING_SUFFIXES.iter().any(|suffix| {
+        normalized == *suffix
+            || (normalized.len() > suffix.len()
+                && normalized.ends_with(suffix)
+                && normalized.as_bytes()[normalized.len() - suffix.len() - 1] == b'.')
+    })
 }
 
-fn is_three_label_public_suffix(s3: &str) -> bool {
-    matches!(
-        s3,
-        "s3.amazonaws.com"
-            | "compute.amazonaws.com"
-            | "execute-api.amazonaws.com"
-            | "ac.gov.br"
-            | "al.gov.br"
-            | "am.gov.br"
-            | "ap.gov.br"
-            | "ba.gov.br"
-            | "ce.gov.br"
-            | "df.gov.br"
-            | "es.gov.br"
-            | "go.gov.br"
-            | "ma.gov.br"
-            | "mg.gov.br"
-            | "ms.gov.br"
-            | "mt.gov.br"
-            | "pa.gov.br"
-            | "pb.gov.br"
-            | "pe.gov.br"
-            | "pi.gov.br"
-            | "pr.gov.br"
-            | "rj.gov.br"
-            | "rn.gov.br"
-            | "ro.gov.br"
-            | "rr.gov.br"
-            | "rs.gov.br"
-            | "sc.gov.br"
-            | "se.gov.br"
-            | "sp.gov.br"
-            | "to.gov.br"
-    )
+fn is_bare_multitenant_suffix(normalized: &str) -> bool {
+    if MULTI_TENANT_HOSTING_SUFFIXES.contains(&normalized) {
+        return true;
+    }
+    if normalized.ends_with(".amazonaws.com")
+        && (normalized.split('.').count() <= 3
+            || (normalized.starts_with("s3.") && normalized.split('.').count() == 4)
+            || (normalized.starts_with("s3.dualstack.") && normalized.split('.').count() == 5))
+    {
+        return true;
+    }
+    if let Some(prefix) = normalized.strip_suffix(".azurestaticapps.net")
+        && !prefix.contains('.')
+        && !prefix.is_empty()
+        && prefix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
 }
 
-fn is_two_label_public_suffix(s2: &str) -> bool {
-    matches!(
-        s2,
-        "com.br"
-            | "org.br"
-            | "gov.br"
-            | "net.br"
-            | "edu.br"
-            | "mil.br"
-            | "art.br"
-            | "blog.br"
-            | "coop.br"
-            | "dev.br"
-            | "eco.br"
-            | "emp.br"
-            | "eng.br"
-            | "esp.br"
-            | "far.br"
-            | "ind.br"
-            | "inf.br"
-            | "jor.br"
-            | "jus.br"
-            | "leg.br"
-            | "med.br"
-            | "mp.br"
-            | "mus.br"
-            | "nom.br"
-            | "not.br"
-            | "odo.br"
-            | "ppg.br"
-            | "pro.br"
-            | "psc.br"
-            | "psi.br"
-            | "rec.br"
-            | "srv.br"
-            | "tc.br"
-            | "tur.br"
-            | "tv.br"
-            | "vet.br"
-            | "wiki.br"
-            | "co.uk"
-            | "org.uk"
-            | "ac.uk"
-            | "gov.uk"
-            | "me.uk"
-            | "net.uk"
-            | "ltd.uk"
-            | "plc.uk"
-            | "sch.uk"
-            | "nhs.uk"
-            | "com.au"
-            | "net.au"
-            | "org.au"
-            | "edu.au"
-            | "gov.au"
-            | "co.nz"
-            | "org.nz"
-            | "govt.nz"
-            | "co.jp"
-            | "ne.jp"
-            | "or.jp"
-            | "ac.jp"
-            | "go.jp"
-            | "ed.jp"
-            | "co.kr"
-            | "or.kr"
-            | "ne.kr"
-            | "go.kr"
-            | "co.za"
-            | "org.za"
-            | "gov.za"
-            | "co.in"
-            | "org.in"
-            | "net.in"
-            | "gov.in"
-            | "ac.in"
-            | "co.il"
-            | "org.il"
-            | "gov.il"
-            | "ac.il"
-            | "com.mx"
-            | "org.mx"
-            | "gob.mx"
-            | "net.mx"
-            | "com.ar"
-            | "org.ar"
-            | "gob.ar"
-            | "com.co"
-            | "org.co"
-            | "gov.co"
-            | "com.cn"
-            | "net.cn"
-            | "org.cn"
-            | "gov.cn"
-            | "edu.cn"
-            | "com.tw"
-            | "org.tw"
-            | "net.tw"
-            | "com.hk"
-            | "org.hk"
-            | "net.hk"
-            | "com.sg"
-            | "org.sg"
-            | "com.tr"
-            | "org.tr"
-            | "gov.tr"
-            | "com.pt"
-            | "org.pt"
-            | "gov.pt"
-            | "com.es"
-            | "org.es"
-            | "gob.es"
-            | "com.pl"
-            | "org.pl"
-            | "net.pl"
-            | "com.ua"
-            | "org.ua"
-            | "co.id"
-            | "or.id"
-            | "go.id"
-            | "com.my"
-            | "org.my"
-            | "com.ph"
-            | "org.ph"
-            | "com.vn"
-            | "org.vn"
-            | "com.ng"
-            | "org.ng"
-            | "com.eg"
-            | "com.sa"
-            | "com.pk"
-            | "co.th"
-            | "or.th"
-            | "go.th"
-            | "eu.org"
-            | "us.org"
-            | "uk.com"
-            | "uk.net"
-            | "br.com"
-            | "co.com"
-            | "github.io"
-            | "gitlab.io"
-            | "herokuapp.com"
-            | "vercel.app"
-            | "netlify.app"
-            | "pages.dev"
-            | "workers.dev"
-            | "fly.dev"
-            | "onrender.com"
-            | "firebaseapp.com"
-            | "web.app"
-            | "appspot.com"
-            | "azurewebsites.net"
-            | "cloudfront.net"
-            | "blogspot.com"
-            | "wordpress.com"
-            | "tumblr.com"
-            | "myshopify.com"
-            | "wixsite.com"
-            | "squarespace.com"
-            | "repl.co"
-            | "glitch.me"
-            | "ngrok.io"
-            | "ngrok-free.app"
-            | "trycloudflare.com"
-    )
+fn is_bare_multitenant_or_public_suffix(domain: &str) -> bool {
+    let clean = domain.trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() || is_internal_domain(&clean) {
+        return true;
+    }
+    let host_for_ip = clean
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&clean);
+    if host_for_ip.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if !clean.contains('.') {
+        return clean != "localhost";
+    }
+    if is_bare_multitenant_suffix(&clean) {
+        return true;
+    }
+    is_reg_domain(&format!("timpim-probe.{clean}"))
 }
 
+/// Extract the registrable domain (`eTLD+1`) using Servo's real Public Suffix List
+/// (`servo::is_reg_domain`), failing closed (`None`) for bare public suffixes,
+/// `*.internal`, IP literals, and multi-tenant hosting suffixes so callers never
+/// cross-match or bulk-clear distinct tenants.
 fn extract_registrable_site(domain: &str) -> Option<String> {
     let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
     if normalized.is_empty() || is_internal_domain(&normalized) {
@@ -1369,31 +1490,26 @@ fn extract_registrable_site(domain: &str) -> Option<String> {
     {
         return None;
     }
-
-    if labels.len() >= 3 {
-        let s3 = format!(
-            "{}.{}.{}",
-            labels[labels.len() - 3],
-            labels[labels.len() - 2],
-            labels[labels.len() - 1]
-        );
-        if is_three_label_public_suffix(&s3) {
-            if labels.len() == 3 {
-                return None;
-            }
-            return Some(labels[labels.len() - 4..].join("."));
-        }
+    if is_multitenant_hosting_domain(&normalized) {
+        return None;
     }
 
-    let s2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if is_two_label_public_suffix(&s2) {
-        if labels.len() == 2 {
+    let mut suffix = normalized.as_str();
+    loop {
+        if !suffix.contains('.') {
             return None;
         }
-        return Some(labels[labels.len() - 3..].join("."));
+        if is_reg_domain(suffix) {
+            return Some(suffix.to_owned());
+        }
+        if is_reg_domain(&format!("timpim-probe.{suffix}")) {
+            return None;
+        }
+        let Some((_, rest)) = suffix.split_once('.') else {
+            return None;
+        };
+        suffix = rest;
     }
-
-    Some(s2)
 }
 
 #[cfg(test)]
@@ -1403,6 +1519,31 @@ mod tests {
     #[test]
     fn login_state_transitions_cover_normal_two_step_totp_and_captcha_abort() {
         let target = Url::parse("https://accounts.google.com/").unwrap();
+        let cred_origin = Url::parse("https://google.com").unwrap();
+
+        // 0. Origin mismatch / scheme downgrade must abort immediately.
+        let attacker_detect = json!({
+            "origin": "https://evil.example.com",
+            "state": "login_form_full",
+            "has_captcha": false
+        });
+        assert_eq!(
+            decide_initial_detect_action(&attacker_detect, &target, &cred_origin, false),
+            InitialDetectDecision::AbortOriginMismatch {
+                origin: "https://evil.example.com".to_owned(),
+            }
+        );
+        let downgrade_detect = json!({
+            "origin": "http://accounts.google.com",
+            "state": "login_form_full",
+            "has_captcha": false
+        });
+        assert_eq!(
+            decide_initial_detect_action(&downgrade_detect, &target, &cred_origin, false),
+            InitialDetectDecision::AbortOriginMismatch {
+                origin: "http://accounts.google.com".to_owned(),
+            }
+        );
 
         // 1. CAPTCHA detected at initial probe -> immediate abort.
         let captcha_detect = json!({
@@ -1411,7 +1552,7 @@ mod tests {
             "has_captcha": true
         });
         assert_eq!(
-            decide_initial_detect_action(&captcha_detect, &target, false),
+            decide_initial_detect_action(&captcha_detect, &target, &cred_origin, false),
             InitialDetectDecision::AbortCaptcha {
                 origin: "https://accounts.google.com".to_owned(),
             }
@@ -1424,7 +1565,7 @@ mod tests {
             "has_captcha": false
         });
         assert_eq!(
-            decide_initial_detect_action(&logged_in, &target, false),
+            decide_initial_detect_action(&logged_in, &target, &cred_origin, false),
             InitialDetectDecision::AlreadyLoggedIn {
                 origin: "https://accounts.google.com".to_owned(),
             }
@@ -1438,13 +1579,13 @@ mod tests {
             "login_link_href": "https://myaccount.google.com/signin"
         });
         assert_eq!(
-            decide_initial_detect_action(&landing, &target, false),
+            decide_initial_detect_action(&landing, &target, &cred_origin, false),
             InitialDetectDecision::NavigateToLoginLink {
                 url: Url::parse("https://myaccount.google.com/signin").unwrap(),
             }
         );
         assert_eq!(
-            decide_initial_detect_action(&landing, &target, true),
+            decide_initial_detect_action(&landing, &target, &cred_origin, true),
             InitialDetectDecision::FailNoLoginForm
         );
 
@@ -1455,7 +1596,7 @@ mod tests {
             "login_link_href": "https://evil.example.com/phish"
         });
         assert_eq!(
-            decide_initial_detect_action(&cross_site_landing, &target, false),
+            decide_initial_detect_action(&cross_site_landing, &target, &cred_origin, false),
             InitialDetectDecision::FailNoLoginForm
         );
 
@@ -1475,6 +1616,7 @@ mod tests {
                 true,
                 true,
                 false,
+                &cred_origin,
                 "https://accounts.google.com"
             ),
             FillStepDecision::WaitForSecondStep
@@ -1487,9 +1629,24 @@ mod tests {
             "has_captcha": true
         });
         assert_eq!(
-            decide_second_step_detect_action(&step2_detect_captcha, "https://accounts.google.com"),
+            decide_second_step_detect_action(
+                &step2_detect_captcha,
+                &cred_origin,
+                "https://accounts.google.com"
+            ),
             SecondStepDetectDecision::AbortCaptcha {
                 origin: "https://accounts.google.com".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            decide_second_step_detect_action(
+                &attacker_detect,
+                &cred_origin,
+                "https://accounts.google.com"
+            ),
+            SecondStepDetectDecision::AbortOriginMismatch {
+                origin: "https://evil.example.com".to_owned(),
             }
         );
 
@@ -1500,7 +1657,11 @@ mod tests {
             "has_captcha": false
         });
         assert_eq!(
-            decide_second_step_detect_action(&step2_detect_pw, "https://accounts.google.com"),
+            decide_second_step_detect_action(
+                &step2_detect_pw,
+                &cred_origin,
+                "https://accounts.google.com"
+            ),
             SecondStepDetectDecision::ProceedToFillPassword
         );
 
@@ -1519,6 +1680,7 @@ mod tests {
                 true,
                 true,
                 true,
+                &cred_origin,
                 "https://accounts.google.com"
             ),
             FillStepDecision::WaitForTotpCheck
@@ -1532,8 +1694,18 @@ mod tests {
             "has_captcha": false
         });
         assert_eq!(
-            decide_totp_detect_action(&totp_detect, "https://accounts.google.com"),
+            decide_totp_detect_action(&totp_detect, &cred_origin, "https://accounts.google.com"),
             TotpDetectDecision::ProceedToFillTotp
+        );
+        assert_eq!(
+            decide_totp_detect_action(
+                &attacker_detect,
+                &cred_origin,
+                "https://accounts.google.com"
+            ),
+            TotpDetectDecision::AbortOriginMismatch {
+                origin: "https://evil.example.com".to_owned(),
+            }
         );
 
         let fill_captcha_abort = json!({
@@ -1547,6 +1719,7 @@ mod tests {
                 true,
                 false,
                 false,
+                &cred_origin,
                 "https://accounts.google.com"
             ),
             FillStepDecision::AbortCaptcha {
@@ -1565,6 +1738,7 @@ mod tests {
             webview_id: servo_base::id::TEST_WEBVIEW_ID,
             tab_id: "tab-1-1".to_owned(),
             target_url: Url::parse("https://github.com/login").unwrap(),
+            cred_origin: Url::parse("https://github.com").unwrap(),
             username: "secret-alice@example.com".to_owned(),
             password: RedactedSecret::new("TopSecretPassword!42"),
             totp_uri: Some(RedactedSecret::new(
@@ -1627,6 +1801,16 @@ mod tests {
             vec!["alice.github.io".to_owned()]
         );
         assert_eq!(
+            extract_site_descriptors_for_url(&Url::parse("https://proj.supabase.co/auth").unwrap()),
+            vec!["proj.supabase.co".to_owned()]
+        );
+        assert_eq!(
+            extract_site_descriptors_for_url(
+                &Url::parse("https://sub.empresa.com.uy/login").unwrap()
+            ),
+            vec!["empresa.com.uy".to_owned(), "sub.empresa.com.uy".to_owned()]
+        );
+        assert_eq!(
             extract_site_descriptors_for_url(&Url::parse("http://127.0.0.1:8080/login").unwrap()),
             vec!["127.0.0.1".to_owned()]
         );
@@ -1639,9 +1823,25 @@ mod tests {
             vec!["localhost".to_owned()]
         );
 
-        // Bare public suffixes and internal/non-http origins must yield empty descriptors.
+        // Bare public/multi-tenant suffixes and internal/non-http origins must yield empty descriptors.
         assert!(
             extract_site_descriptors_for_url(&Url::parse("https://com.br/").unwrap()).is_empty()
+        );
+        assert!(
+            extract_site_descriptors_for_url(&Url::parse("https://com.uy/").unwrap()).is_empty()
+        );
+        assert!(
+            extract_site_descriptors_for_url(&Url::parse("https://com.pe/").unwrap()).is_empty()
+        );
+        assert!(
+            extract_site_descriptors_for_url(&Url::parse("https://supabase.co/").unwrap())
+                .is_empty()
+        );
+        assert!(
+            extract_site_descriptors_for_url(
+                &Url::parse("https://s3.eu-west-1.amazonaws.com/").unwrap()
+            )
+            .is_empty()
         );
         assert!(
             extract_site_descriptors_for_url(&Url::parse("https://timpim-ai.internal/").unwrap())
@@ -1659,6 +1859,19 @@ mod tests {
         assert!(!host_matches_site_descriptor(
             "evilgoogle.com",
             "google.com"
+        ));
+
+        assert!(!is_login_origin_authorized(
+            &Url::parse("http://github.com/login").unwrap(),
+            &Url::parse("https://github.com").unwrap()
+        ));
+        assert!(!is_login_origin_authorized(
+            &Url::parse("https://bob.supabase.co/login").unwrap(),
+            &Url::parse("https://alice.supabase.co").unwrap()
+        ));
+        assert!(is_login_origin_authorized(
+            &Url::parse("https://accounts.google.com/signin").unwrap(),
+            &Url::parse("https://google.com").unwrap()
         ));
     }
 
@@ -1684,5 +1897,96 @@ mod tests {
         );
         assert!(resolve_login_target_url("javascript:alert(1)").is_none());
         assert!(resolve_login_target_url("https://user:pass@github.com").is_none());
+        assert!(resolve_login_target_url("timpim-ai.internal.").is_none());
+        assert!(resolve_login_target_url("timpim-ai.internal:443").is_none());
+        assert!(resolve_login_target_url("timpim-ai.internal?x=1").is_none());
+        assert!(resolve_login_target_url("http://169.254.169.254/latest").is_none());
+        assert!(resolve_login_target_url("http://0.0.0.0:8080/").is_none());
+    }
+
+    #[test]
+    fn waiting_for_load_next_deadline_does_not_spin_past_min_wait_and_single_timer_reused() {
+        use std::sync::atomic::AtomicUsize;
+
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_clone = Arc::clone(&wake_count);
+        let mut bridge = McpBridge::new(
+            false,
+            None,
+            false,
+            Arc::new(move || {
+                wake_clone.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        let now = Instant::now();
+        let past_min_wait = now - Duration::from_millis(50);
+        let future_step = now + Duration::from_secs(2);
+        let overall = now + Duration::from_secs(30);
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        let (guard, _done) = McpReplyGuard::new(tx);
+        bridge.pending_logins.insert(
+            7,
+            PendingLoginJob {
+                job_id: 7,
+                step_seq: 1,
+                webview_id: servo_base::id::TEST_WEBVIEW_ID,
+                tab_id: "tab-1".to_owned(),
+                target_url: Url::parse("https://example.com/login").unwrap(),
+                cred_origin: Url::parse("https://example.com").unwrap(),
+                username: "u".to_owned(),
+                password: RedactedSecret::new("p"),
+                totp_uri: None,
+                submit: true,
+                use_totp: false,
+                phase: LoginPhase::WaitingForLoad {
+                    saw_started: true,
+                    min_wait_until: past_min_wait,
+                    step_deadline: future_step,
+                },
+                navigated_to_target: true,
+                followed_login_link: false,
+                filled_username: false,
+                filled_password: false,
+                filled_totp: false,
+                submitted: false,
+                last_step: String::new(),
+                overall_deadline: overall,
+                reply: Some(guard),
+            },
+        );
+
+        let deadline = bridge.next_deadline().expect("expected step deadline");
+        assert!(
+            deadline >= future_step - Duration::from_millis(10),
+            "next_deadline must return future step_deadline once min_wait_until has elapsed"
+        );
+
+        // Multiple schedule_wakeup calls reuse ONE single timer thread!
+        assert!(bridge.timer_thread.is_none());
+        let first_tid = {
+            bridge.schedule_wakeup(Duration::from_millis(20));
+            bridge
+                .timer_thread
+                .as_ref()
+                .expect("timer thread lazily started")
+                .thread()
+                .id()
+        };
+        for _ in 0..10 {
+            bridge.schedule_wakeup(Duration::from_millis(20));
+            let cur_tid = bridge
+                .timer_thread
+                .as_ref()
+                .expect("timer thread stays alive")
+                .thread()
+                .id();
+            assert_eq!(cur_tid, first_tid);
+        }
+
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(wake_count.load(Ordering::SeqCst) >= 1);
+        bridge.shutdown();
+        assert!(bridge.timer_thread.is_none());
     }
 }

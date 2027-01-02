@@ -208,22 +208,37 @@ impl SiteDataManager {
     /// The clearing is restricted to the provided `storage_types` bitflags.
     /// Both public and private browsing data are affected.
     pub fn clear_site_data(&self, sites: &[&str], storage_types: StorageType) {
+        self.clear_public_site_data(sites, storage_types);
+
         if storage_types.contains(StorageType::Cookies) {
-            self.public_resource_threads.clear_cookies_for_sites(sites);
             self.private_resource_threads.clear_cookies_for_sites(sites);
         }
 
         if storage_types.contains(StorageType::Local) {
-            self.public_storage_threads
-                .clear_webstorage_for_sites(WebStorageType::Local, sites);
             self.private_storage_threads
                 .clear_webstorage_for_sites(WebStorageType::Local, sites);
         }
 
         if storage_types.contains(StorageType::Session) {
-            self.public_storage_threads
-                .clear_webstorage_for_sites(WebStorageType::Session, sites);
             self.private_storage_threads
+                .clear_webstorage_for_sites(WebStorageType::Session, sites);
+        }
+    }
+
+    /// Clear ONLY public browsing site data for the given sites without touching
+    /// private/incognito cookies or storage.
+    pub fn clear_public_site_data(&self, sites: &[&str], storage_types: StorageType) {
+        if storage_types.contains(StorageType::Cookies) {
+            self.public_resource_threads.clear_cookies_for_sites(sites);
+        }
+
+        if storage_types.contains(StorageType::Local) {
+            self.public_storage_threads
+                .clear_webstorage_for_sites(WebStorageType::Local, sites);
+        }
+
+        if storage_types.contains(StorageType::Session) {
+            self.public_storage_threads
                 .clear_webstorage_for_sites(WebStorageType::Session, sites);
         }
     }

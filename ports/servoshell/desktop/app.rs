@@ -473,8 +473,10 @@ impl Drop for App {
     fn drop(&mut self) {
         if let AppState::Running(state) | AppState::Teardown(state) = &self.state {
             state.shutdown_timpim_ai();
+            state.shutdown_mcp();
         } else if !matches!(self.state, AppState::ShuttingDown) {
             crate::browser::timpim_ws::shutdown();
+            crate::browser::mcp_server::shutdown();
         }
     }
 }

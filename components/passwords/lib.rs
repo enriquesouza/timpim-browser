@@ -295,7 +295,8 @@ impl KeychainKeyProvider {
 
 /// One stored credential, decrypted.
 ///
-/// `Debug` redacts `password` and `totp_uri` (`"[REDACTED]"`).
+/// `Debug` redacts `password`, `notes`, and `totp_uri` (`"[REDACTED]"`).
+/// [`Drop`] zeroizes `password`, `notes`, and `totp_uri`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Credential {
     pub origin: String,
@@ -313,9 +314,21 @@ impl std::fmt::Debug for Credential {
             .field("username", &self.username)
             .field("password", &"[REDACTED]")
             .field("title", &self.title)
-            .field("notes", &self.notes)
+            .field("notes", &self.notes.as_ref().map(|_| "[REDACTED]"))
             .field("totp_uri", &self.totp_uri.as_ref().map(|_| "[REDACTED]"))
             .finish()
+    }
+}
+
+impl Drop for Credential {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        if let Some(ref mut notes) = self.notes {
+            notes.zeroize();
+        }
+        if let Some(ref mut totp) = self.totp_uri {
+            totp.zeroize();
+        }
     }
 }
 
@@ -363,7 +376,7 @@ impl std::fmt::Debug for SecretRecordPayload {
         f.debug_struct("SecretRecordPayload")
             .field("password", &"[REDACTED]")
             .field("title", &self.title)
-            .field("notes", &self.notes)
+            .field("notes", &self.notes.as_ref().map(|_| "[REDACTED]"))
             .field("totp_uri", &self.totp_uri.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
@@ -1009,9 +1022,9 @@ impl PasswordVault {
                             Ok(mut existing_cred) => {
                                 existing_cred.password.zeroize();
                                 (
-                                    existing_cred.title,
-                                    existing_cred.notes,
-                                    existing_cred.totp_uri,
+                                    existing_cred.title.take(),
+                                    existing_cred.notes.take(),
+                                    existing_cred.totp_uri.take(),
                                 )
                             },
                             Err(_) => (None, None, None),
@@ -1585,218 +1598,147 @@ fn is_internal_domain(domain: &str) -> bool {
     trimmed.eq_ignore_ascii_case("internal") || trimmed.to_ascii_lowercase().ends_with(".internal")
 }
 
-fn is_three_label_public_suffix(s3: &str) -> bool {
-    matches!(
-        s3,
-        "s3.amazonaws.com"
-            | "compute.amazonaws.com"
-            | "execute-api.amazonaws.com"
-            | "ac.gov.br"
-            | "al.gov.br"
-            | "am.gov.br"
-            | "ap.gov.br"
-            | "ba.gov.br"
-            | "ce.gov.br"
-            | "df.gov.br"
-            | "es.gov.br"
-            | "go.gov.br"
-            | "ma.gov.br"
-            | "mg.gov.br"
-            | "ms.gov.br"
-            | "mt.gov.br"
-            | "pa.gov.br"
-            | "pb.gov.br"
-            | "pe.gov.br"
-            | "pi.gov.br"
-            | "pr.gov.br"
-            | "rj.gov.br"
-            | "rn.gov.br"
-            | "ro.gov.br"
-            | "rr.gov.br"
-            | "rs.gov.br"
-            | "sc.gov.br"
-            | "se.gov.br"
-            | "sp.gov.br"
-            | "to.gov.br"
-    )
+struct PubDomainRules {
+    rules: std::collections::HashSet<String>,
+    wildcards: std::collections::HashSet<String>,
+    exceptions: std::collections::HashSet<String>,
 }
 
-fn is_two_label_public_suffix(s2: &str) -> bool {
-    matches!(
-        s2,
-        // Brazil
-        "com.br"
-            | "org.br"
-            | "gov.br"
-            | "net.br"
-            | "edu.br"
-            | "mil.br"
-            | "art.br"
-            | "blog.br"
-            | "coop.br"
-            | "dev.br"
-            | "eco.br"
-            | "emp.br"
-            | "eng.br"
-            | "esp.br"
-            | "far.br"
-            | "ind.br"
-            | "inf.br"
-            | "jor.br"
-            | "jus.br"
-            | "leg.br"
-            | "med.br"
-            | "mp.br"
-            | "mus.br"
-            | "nom.br"
-            | "not.br"
-            | "odo.br"
-            | "ppg.br"
-            | "pro.br"
-            | "psc.br"
-            | "psi.br"
-            | "rec.br"
-            | "srv.br"
-            | "tc.br"
-            | "tur.br"
-            | "tv.br"
-            | "vet.br"
-            | "wiki.br"
-            // United Kingdom
-            | "co.uk"
-            | "org.uk"
-            | "ac.uk"
-            | "gov.uk"
-            | "me.uk"
-            | "net.uk"
-            | "ltd.uk"
-            | "plc.uk"
-            | "sch.uk"
-            | "nhs.uk"
-            // Australia, New Zealand, Japan, Korea, South Africa, India, Israel
-            | "com.au"
-            | "net.au"
-            | "org.au"
-            | "edu.au"
-            | "gov.au"
-            | "co.nz"
-            | "org.nz"
-            | "govt.nz"
-            | "co.jp"
-            | "ne.jp"
-            | "or.jp"
-            | "ac.jp"
-            | "go.jp"
-            | "ed.jp"
-            | "co.kr"
-            | "or.kr"
-            | "ne.kr"
-            | "go.kr"
-            | "co.za"
-            | "org.za"
-            | "gov.za"
-            | "co.in"
-            | "org.in"
-            | "net.in"
-            | "gov.in"
-            | "ac.in"
-            | "co.il"
-            | "org.il"
-            | "gov.il"
-            | "ac.il"
-            // LatAm, Europe, Asia
-            | "com.mx"
-            | "org.mx"
-            | "gob.mx"
-            | "net.mx"
-            | "com.ar"
-            | "org.ar"
-            | "gob.ar"
-            | "com.co"
-            | "org.co"
-            | "gov.co"
-            | "com.cn"
-            | "net.cn"
-            | "org.cn"
-            | "gov.cn"
-            | "edu.cn"
-            | "com.tw"
-            | "org.tw"
-            | "net.tw"
-            | "com.hk"
-            | "org.hk"
-            | "net.hk"
-            | "com.sg"
-            | "org.sg"
-            | "com.tr"
-            | "org.tr"
-            | "gov.tr"
-            | "com.pt"
-            | "org.pt"
-            | "gov.pt"
-            | "com.es"
-            | "org.es"
-            | "gob.es"
-            | "com.pl"
-            | "org.pl"
-            | "net.pl"
-            | "com.ua"
-            | "org.ua"
-            | "co.id"
-            | "or.id"
-            | "go.id"
-            | "com.my"
-            | "org.my"
-            | "com.ph"
-            | "org.ph"
-            | "com.vn"
-            | "org.vn"
-            | "com.ng"
-            | "org.ng"
-            | "com.eg"
-            | "com.sa"
-            | "com.pk"
-            | "co.th"
-            | "or.th"
-            | "go.th"
-            | "eu.org"
-            | "us.org"
-            | "uk.com"
-            | "uk.net"
-            | "br.com"
-            | "co.com"
-            // Shared multi-tenant hosting suffixes (prevent cross-tenant credential leaks)
-            | "github.io"
-            | "gitlab.io"
-            | "herokuapp.com"
-            | "vercel.app"
-            | "netlify.app"
-            | "pages.dev"
-            | "workers.dev"
-            | "fly.dev"
-            | "onrender.com"
-            | "firebaseapp.com"
-            | "web.app"
-            | "appspot.com"
-            | "azurewebsites.net"
-            | "cloudfront.net"
-            | "blogspot.com"
-            | "wordpress.com"
-            | "tumblr.com"
-            | "myshopify.com"
-            | "wixsite.com"
-            | "squarespace.com"
-            | "repl.co"
-            | "glitch.me"
-            | "ngrok.io"
-            | "ngrok-free.app"
-            | "trycloudflare.com"
-    )
+impl PubDomainRules {
+    fn parse(content: &str) -> Self {
+        let mut out = Self {
+            rules: std::collections::HashSet::new(),
+            wildcards: std::collections::HashSet::new(),
+            exceptions: std::collections::HashSet::new(),
+        };
+        for line in content
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("//"))
+        {
+            if let Some(stripped) = line.strip_prefix('!') {
+                out.exceptions.insert(stripped.to_owned());
+            } else if let Some(stripped) = line.strip_prefix("*.") {
+                out.wildcards.insert(stripped.to_owned());
+            } else {
+                out.rules.insert(line.to_owned());
+            }
+        }
+        out
+    }
+
+    fn suffix_pair_without_trailing_dot<'a>(&self, domain: &'a str) -> (&'a str, &'a str) {
+        let mut suffix = domain;
+        let mut prev_suffix = domain;
+        for (index, _) in domain.match_indices('.') {
+            let next_suffix = &domain[index + 1..];
+            if self.exceptions.contains(suffix) {
+                return (next_suffix, suffix);
+            }
+            if self.wildcards.contains(next_suffix) || self.rules.contains(suffix) {
+                return (suffix, prev_suffix);
+            }
+            prev_suffix = suffix;
+            suffix = next_suffix;
+        }
+        (suffix, prev_suffix)
+    }
+
+    fn is_public_suffix_normalized(&self, domain: &str) -> bool {
+        match domain.find('.') {
+            None => !domain.is_empty(),
+            Some(index) => {
+                (!self.exceptions.contains(domain) && self.wildcards.contains(&domain[index + 1..]))
+                    || self.rules.contains(domain)
+            },
+        }
+    }
 }
 
-/// Extract the registrable domain (`eTLD+1`) for a non-internal DNS domain,
-/// returning `None` for single-label hosts (e.g. `localhost`), bare public
-/// suffixes (e.g. `com.br`, `co.uk`), or numeric/invalid hosts.
+static PUBLIC_SUFFIX_RULES: std::sync::LazyLock<PubDomainRules> = std::sync::LazyLock::new(|| {
+    PubDomainRules::parse(include_str!(
+        "../default-resources/resources/public_domains.txt"
+    ))
+});
+
+fn is_multitenant_hosting_domain(normalized: &str) -> bool {
+    const MULTI_TENANT_SUFFIXES: &[&str] = &[
+        "amazonaws.com",
+        "amazonaws.com.cn",
+        "appspot.com",
+        "azurestaticapps.net",
+        "azurewebsites.net",
+        "backblazeb2.com",
+        "b-cdn.net",
+        "blogspot.com",
+        "bubbleapps.io",
+        "carrd.co",
+        "cloudapp.azure.com",
+        "cloudfront.net",
+        "cloudflareaccess.com",
+        "cloudwaysapps.com",
+        "compute.amazonaws.com",
+        "compute-1.amazonaws.com",
+        "deno.dev",
+        "digitaloceanspaces.com",
+        "duckdns.org",
+        "dynu.net",
+        "elasticbeanstalk.com",
+        "execute-api.amazonaws.com",
+        "firebaseapp.com",
+        "fly.dev",
+        "framer.app",
+        "framer.website",
+        "github.io",
+        "gitlab.io",
+        "glitch.me",
+        "herokuapp.com",
+        "herokuapp.ssl.com",
+        "koyeb.app",
+        "myshopify.com",
+        "netlify.app",
+        "netlify.com",
+        "ngrok-free.app",
+        "ngrok-free.dev",
+        "ngrok.io",
+        "now.sh",
+        "ondigitalocean.app",
+        "onrender.com",
+        "pages.dev",
+        "pythonanywhere.com",
+        "r2.dev",
+        "railway.app",
+        "render.com",
+        "repl.co",
+        "replit.app",
+        "s3.amazonaws.com",
+        "squarespace.com",
+        "storage.googleapis.com",
+        "supabase.co",
+        "supabase.in",
+        "surge.sh",
+        "trycloudflare.com",
+        "tumblr.com",
+        "up.railway.app",
+        "vercel.app",
+        "web.app",
+        "webflow.io",
+        "wixsite.com",
+        "wordpress.com",
+        "workers.dev",
+    ];
+    MULTI_TENANT_SUFFIXES.iter().any(|suffix| {
+        normalized == *suffix
+            || (normalized.len() > suffix.len()
+                && normalized.ends_with(suffix)
+                && normalized.as_bytes()[normalized.len() - suffix.len() - 1] == b'.')
+    })
+}
+
+/// Extract the registrable domain (`eTLD+1`) using Servo's full Public Suffix List,
+/// returning `None` for single-label hosts (e.g. `localhost`), bare public suffixes
+/// (e.g. `com.br`, `com.uy`, `com.pe`), numeric/invalid hosts, or shared multi-tenant
+/// hosting suffixes (forcing exact-origin matching to prevent cross-tenant leaks).
 fn extract_registrable_site(domain: &str) -> Option<String> {
     let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
     if normalized.is_empty() || is_internal_domain(&normalized) {
@@ -1812,31 +1754,15 @@ fn extract_registrable_site(domain: &str) -> Option<String> {
     {
         return None;
     }
-
-    if labels.len() >= 3 {
-        let s3 = format!(
-            "{}.{}.{}",
-            labels[labels.len() - 3],
-            labels[labels.len() - 2],
-            labels[labels.len() - 1]
-        );
-        if is_three_label_public_suffix(&s3) {
-            if labels.len() == 3 {
-                return None;
-            }
-            return Some(labels[labels.len() - 4..].join("."));
-        }
+    if is_multitenant_hosting_domain(&normalized) {
+        return None;
     }
 
-    let s2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if is_two_label_public_suffix(&s2) {
-        if labels.len() == 2 {
-            return None;
-        }
-        return Some(labels[labels.len() - 3..].join("."));
+    let (public, registrable) = PUBLIC_SUFFIX_RULES.suffix_pair_without_trailing_dot(&normalized);
+    if public == registrable || PUBLIC_SUFFIX_RULES.is_public_suffix_normalized(registrable) {
+        return None;
     }
-
-    Some(s2)
+    Some(registrable.to_owned())
 }
 
 fn is_valid_scheme_prefix(prefix: &str) -> bool {
@@ -2786,7 +2712,20 @@ mod test {
         let cred_dbg = format!("{:?}", gh[0]);
         assert!(cred_dbg.contains("[REDACTED]"));
         assert!(!cred_dbg.contains("new-gh-pass"));
+        assert!(!cred_dbg.contains("work notes"));
         assert!(!cred_dbg.contains("GEZDGNBVGY3TQOJQ"));
+
+        let payload_dbg = format!(
+            "{:?}",
+            SecretRecordPayload {
+                password: "pw".to_owned(),
+                title: Some("Title".to_owned()),
+                notes: Some("super-secret-notes-value".to_owned()),
+                totp_uri: Some("otp".to_owned()),
+            }
+        );
+        assert!(payload_dbg.contains("[REDACTED]"));
+        assert!(!payload_dbg.contains("super-secret-notes-value"));
     }
 
     #[test]
@@ -3019,5 +2958,111 @@ mod test {
         assert_eq!(creds[0].title, None);
         assert_eq!(creds[0].notes, None);
         assert_eq!(creds[0].totp_uri, None);
+    }
+
+    #[test]
+    fn psl_and_multitenant_hosting_fail_closed_without_cross_tenant_leaks() {
+        let vault = PasswordVault::open_in_memory(&test_key()).unwrap();
+        for (origin, user, pw) in [
+            ("https://tenant1.supabase.co", "u1", "p1"),
+            ("https://tenant2.supabase.co", "u2", "p2"),
+            ("https://app1.railway.app", "r1", "pr1"),
+            ("https://app2.railway.app", "r2", "pr2"),
+            ("https://site1.ondigitalocean.app", "do1", "pdo1"),
+            ("https://site2.ondigitalocean.app", "do2", "pdo2"),
+            ("https://a.1.azurestaticapps.net", "az1", "paz1"),
+            ("https://b.1.azurestaticapps.net", "az2", "paz2"),
+            ("https://b1.s3.eu-west-1.amazonaws.com", "aws1", "paws1"),
+            ("https://b2.s3.eu-west-1.amazonaws.com", "aws2", "paws2"),
+            ("https://foo.com.uy", "uy1", "puy1"),
+            ("https://bar.com.uy", "uy2", "puy2"),
+            ("https://foo.com.pe", "pe1", "ppe1"),
+            ("https://bar.com.pe", "pe2", "ppe2"),
+        ] {
+            vault.put(origin, user, pw).unwrap();
+        }
+
+        assert_eq!(
+            vault
+                .find_credentials_for_url("https://tenant1.supabase.co/auth")
+                .unwrap()
+                .iter()
+                .map(|c| c.username.as_str())
+                .collect::<Vec<_>>(),
+            vec!["u1"]
+        );
+        assert_eq!(
+            vault
+                .find_credentials_for_url("https://app1.railway.app/login")
+                .unwrap()
+                .iter()
+                .map(|c| c.username.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r1"]
+        );
+        assert_eq!(
+            vault
+                .find_credentials_for_url("https://site1.ondigitalocean.app/")
+                .unwrap()
+                .iter()
+                .map(|c| c.username.as_str())
+                .collect::<Vec<_>>(),
+            vec!["do1"]
+        );
+        assert_eq!(
+            vault
+                .find_credentials_for_url("https://a.1.azurestaticapps.net/")
+                .unwrap()
+                .iter()
+                .map(|c| c.username.as_str())
+                .collect::<Vec<_>>(),
+            vec!["az1"]
+        );
+        assert_eq!(
+            vault
+                .find_credentials_for_url("https://b1.s3.eu-west-1.amazonaws.com/")
+                .unwrap()
+                .iter()
+                .map(|c| c.username.as_str())
+                .collect::<Vec<_>>(),
+            vec!["aws1"]
+        );
+
+        assert_eq!(
+            vault
+                .find_credentials_for_url("https://sub.foo.com.uy/login")
+                .unwrap()
+                .iter()
+                .map(|c| c.username.as_str())
+                .collect::<Vec<_>>(),
+            vec!["uy1"]
+        );
+        assert_eq!(
+            vault
+                .find_credentials_for_url("https://sub.foo.com.pe/login")
+                .unwrap()
+                .iter()
+                .map(|c| c.username.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pe1"]
+        );
+        assert!(
+            vault
+                .find_credentials_for_url("https://com.uy")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            vault
+                .find_credentials_for_url("https://com.pe")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            vault
+                .find_credentials_for_url("https://supabase.co")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

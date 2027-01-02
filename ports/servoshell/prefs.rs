@@ -818,6 +818,14 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         return ArgumentParsingResult::ErrorParsing;
     }
 
+    if cmd_args.mcp && matches!(cmd_args.profile, Some(OutputOptions::Stdout(_))) {
+        log::error!("--profile stdout output cannot be used with --mcp");
+        eprintln!(
+            "--profile stdout output cannot be used with --mcp (specify a file path instead)"
+        );
+        return ArgumentParsingResult::ErrorParsing;
+    }
+
     let servoshell_preferences = ServoShellPreferences {
         url: cmd_args.url,
         config_dir: persistent_config_dir,
@@ -1103,5 +1111,21 @@ fn test_mcp_and_import_passwords_flags() {
     assert_eq!(
         import_prefs.import_passwords.as_deref(),
         Some(Path::new("/tmp/apple-passwords.csv"))
+    );
+
+    // `--mcp` must reject stdout time-profiling to avoid corrupting JSON-RPC stdout.
+    assert!(matches!(
+        parse_command_line_arguments(["--mcp", "--profile"].as_slice()),
+        ArgumentParsingResult::ErrorParsing
+    ));
+    assert!(matches!(
+        parse_command_line_arguments(["--mcp", "-p", "5.0"].as_slice()),
+        ArgumentParsingResult::ErrorParsing
+    ));
+    let (mcp_file_prof_opts, _, mcp_file_prof_prefs) = test_parse("--mcp -p /tmp/mcp-prof.txt");
+    assert!(mcp_file_prof_prefs.mcp_mode);
+    assert_eq!(
+        mcp_file_prof_opts.time_profiling,
+        Some(OutputOptions::FileName(String::from("/tmp/mcp-prof.txt")))
     );
 }
