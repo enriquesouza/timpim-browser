@@ -37,7 +37,8 @@ pub(crate) fn load_script(head: &HTMLHeadElement) {
         let current_url = win.get_url();
         let userscripts = win.userscripts();
         if current_url != doc_url {
-            matching_indices.retain(|&index| {
+            matching_indices.retain(|index| {
+                let index = *index;
                 userscripts
                     .get(index)
                     .is_some_and(|user_script| user_script.matches_url(current_url.as_url()))

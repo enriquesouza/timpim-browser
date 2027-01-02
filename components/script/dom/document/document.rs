@@ -4213,7 +4213,10 @@ impl Document {
                 match value {
                     // Step 3.1: If value is a TrustedHTML object, then append value's associated data to string.
                     TrustedHTMLOrString::TrustedHTML(trusted_html) => {
-                        joined.push_str(&trusted_html.str());
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut joined,
+                            format_args!("{trusted_html}"),
+                        );
                     },
                     TrustedHTMLOrString::String(str_) => {
                         // Step 2: Let isTrusted be false if text contains a string; otherwise true.
@@ -4682,9 +4685,9 @@ impl Document {
             ignore_opens_during_unload_counter: Default::default(),
             spurious_animation_frames: Cell::new(0),
             form_id_listener_map: Default::default(),
+            tti_recorded: Cell::new(interactive_time.get_tti().is_some()),
             interactive_time: DomRefCell::new(interactive_time),
             tti_window: DomRefCell::new(InteractiveWindow::default()),
-            tti_recorded: Cell::new(interactive_time.get_tti().is_some()),
             throw_on_dynamic_markup_insertion_counter: Cell::new(0),
             page_showing: Cell::new(false),
             salvageable: Cell::new(true),

@@ -100,9 +100,9 @@ impl Service<Destination> for ServoHttpConnector {
             let Cow::Owned(replaced_host) = replace_host(auth.host())
         {
             is_host_table_mapping = true;
-            let port_suffix = auth.port().map(|p| p.as_str());
+            let port = auth.port_u16();
             let mut parts = dest.clone().into_parts();
-            let authority = match port_suffix {
+            let authority = match port {
                 Some(port) => format!("{replaced_host}:{port}"),
                 None => replaced_host,
             };

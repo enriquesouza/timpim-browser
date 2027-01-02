@@ -230,7 +230,6 @@ pub(crate) struct ServiceWorkerGlobalScope {
     #[no_trace]
     time_out_port: RefCell<Receiver<Instant>>,
 
-    #[no_trace]
     idle_timeout: Duration,
 
     #[no_trace]

@@ -4,6 +4,7 @@
 #![expect(unsafe_code)]
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash};
 use std::collections::hash_map::Entry;
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -68,7 +69,11 @@ fn native_uniform_location(location: i32) -> Option<NativeUniformLocation> {
 }
 
 #[inline]
-fn shrink_map_if_oversized<K, V, S>(map: &mut HashMap<K, V, S>) {
+fn shrink_map_if_oversized<K, V, S>(map: &mut HashMap<K, V, S>)
+where
+    K: Eq + Hash,
+    S: BuildHasher,
+{
     let cap = map.capacity();
     let len = map.len();
     if cap > 16 && len * 4 < cap {

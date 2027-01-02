@@ -527,7 +527,7 @@ fn set_bucket_mode(
 fn lookup_bottle_id(
     read_txn: &ReadTransaction,
     shed: &Shed,
-    storage_identifier: StorageIdentifier,
+    storage_identifier: &StorageIdentifier,
     origin: &str,
 ) -> Result<Option<u64>, ClientStorageError<RedbRegistryError>> {
     let storage_type = shed.storage_type();
@@ -873,7 +873,8 @@ impl RegistryEngine for RedbEngine {
         // Read-only fast path: avoid an exclusive write lock + fsync when the bottle already exists.
         {
             let read_txn = self.database.begin_read()?;
-            if let Some(bottle_id) = lookup_bottle_id(&read_txn, &shed, storage_identifier, origin)?
+            if let Some(bottle_id) =
+                lookup_bottle_id(&read_txn, &shed, &storage_identifier, origin)?
             {
                 return i64::try_from(bottle_id).map_err(|_| {
                     ClientStorageError::Internal(RedbRegistryError::IdOutOfRange(bottle_id))

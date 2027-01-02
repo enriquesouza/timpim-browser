@@ -774,18 +774,20 @@ impl MemCacheStorageEngine {
             let victim = self
                 .caches
                 .iter()
-                .filter(|(&id, list)| {
+                .filter(|(id, list)| {
+                    let id = **id;
                     protected != Some(id)
                         && !self.deleted_caches.contains(&id)
                         && self.cache_dirs.contains_key(&id)
                         && list.can_evict_to_disk()
                 })
-                .min_by_key(|(&id, _)| {
+                .min_by_key(|(id, _)| {
+                    let id = **id;
                     let has_handle = self.has_live_handle(id);
                     let last_used = self.cache_last_used.get(&id).copied().unwrap_or(0);
                     (has_handle, last_used)
                 })
-                .map(|(&id, _)| id);
+                .map(|(id, _)| *id);
             let Some(victim_id) = victim else {
                 break;
             };
@@ -1096,12 +1098,13 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         let evictable: Vec<CacheId> = self
             .caches
             .iter()
-            .filter(|(&id, list)| {
+            .filter(|(id, list)| {
+                let id = **id;
                 !self.deleted_caches.contains(&id)
                     && self.cache_dirs.contains_key(&id)
                     && list.can_evict_to_disk()
             })
-            .map(|(&id, _)| id)
+            .map(|(id, _)| *id)
             .collect();
         for id in evictable {
             self.unload_cache_to_disk(id);

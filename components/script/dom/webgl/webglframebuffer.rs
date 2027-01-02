@@ -33,6 +33,7 @@ use crate::dom::webgl::webgltexture::WebGLTexture;
 #[cfg(feature = "webxr")]
 use crate::dom::xrsession::XRSession;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CompleteForRendering {
     Complete,
     Incomplete,

@@ -1255,13 +1255,10 @@ impl ServiceWorkerManager {
                     warn!("No registration found for scope URL when storing fetched script.");
                     return true;
                 };
-                let expected = registration.get_newest_worker_script();
-                if !expected
-                    .as_ref()
-                    .is_some_and(|(script_url, expected_worker_type)| {
-                        script_url == &script.script_url && *expected_worker_type == worker_type
-                    })
-                {
+                let expected = registration.get_newest_worker_script_ref();
+                if !expected.is_some_and(|(script_url, expected_worker_type)| {
+                    *script_url == script.script_url && expected_worker_type == worker_type
+                }) {
                     warn!("Ignoring fetched script for unexpected script URL or worker type.");
                     return true;
                 }

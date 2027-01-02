@@ -200,7 +200,7 @@ pub(crate) fn translate_shader(
     let mut validator = Validator::new(validation_flags, Capabilities::empty());
     let module_info = validator
         .validate(&module)
-        .map_err(|error| format_validation_error(error, &preprocessed.source))?;
+        .map_err(|error| format_validation_error(*error, &preprocessed.source))?;
 
     // Replace user struct / UBO member names with collision-free sentinels so
     // Naga's `Namer` preserves them verbatim (even for digit-ending names like

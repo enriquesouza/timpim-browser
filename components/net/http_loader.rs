@@ -77,10 +77,7 @@ use servo_config::pref;
 use servo_url::origin::Scheme;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::futures::OwnedNotified;
-use tokio::sync::mpsc::{
-    Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
-    unbounded_channel,
-};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 #[cfg(feature = "tracing")]
@@ -714,10 +711,12 @@ fn request_body_stream_closed_error(action: &str) -> NetworkError {
 }
 
 #[cold]
-fn log_request_body_stream_closed(action: &str, error: Option<&IpcError>) {
+fn log_request_body_stream_closed(action: &str, error: Option<&dyn std::fmt::Debug>) {
     match error {
         Some(error) => {
-            error!("Request body stream has already been closed while trying to {action}: {error}")
+            error!(
+                "Request body stream has already been closed while trying to {action}: {error:?}"
+            )
         },
         None => error!("Request body stream has already been closed while trying to {action}."),
     }

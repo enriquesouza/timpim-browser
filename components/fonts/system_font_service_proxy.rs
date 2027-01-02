@@ -28,12 +28,14 @@ const FONT_TEMPLATE_CACHE_CAPACITY: usize = 256;
 /// Subset of [`FontDescriptor`] that affects font-template matching; `pt_size`
 /// and `variation_settings` are deliberately excluded so templates are shared
 /// across font sizes.
-#[derive(Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+#[derive(Debug, Hash, MallocSizeOf, PartialEq)]
 struct FontTemplateDescriptorKey {
     weight: FontWeight,
     width: FontWidth,
     style: FontStyle,
 }
+
+impl Eq for FontTemplateDescriptorKey {}
 
 #[derive(Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 struct FontTemplateCacheKey {

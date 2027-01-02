@@ -223,7 +223,7 @@ impl BackendDeInit for RustMediaBackend {
             collected
         };
         for player_arc in live_players {
-            let _ = player::Player::stop(&*lock_or_recover(&player_arc));
+            let _ = Player::stop(&*lock_or_recover(&player_arc));
         }
 
         // 2. Mute & suspend any remaining live media instances (e.g. AudioContexts)
