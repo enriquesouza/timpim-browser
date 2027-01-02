@@ -193,3 +193,6 @@ objc2-foundation = { workspace = true, features = [
     "NSDate",
     "NSError",
 ] }
+
+[dev-dependencies]
+servo-base = { workspace = true }
