@@ -58,15 +58,72 @@
 //! states, channel registry) but has no DTLS/SCTP transport, so its SDP
 //! carries a zeroed fingerprint and channel writes are dropped.
 
+#[cfg(feature = "str0m")]
 use std::collections::HashMap;
+use std::collections::HashSet;
 #[cfg(any(test, not(feature = "str0m")))]
 use std::collections::VecDeque;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Minimal zero-dependency FxHasher so `servo-webrtc` avoids SipHash overhead
+/// on internal integer channel IDs without modifying `Cargo.toml` / `Cargo.lock`.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517cc1b727220a95;
+
+    #[inline]
+    fn add_to_hash(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add_to_hash(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add_to_hash(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            self.add_to_hash(u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+}
+
+#[cfg(feature = "str0m")]
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 use servo_media_streams::registry::MediaStreamId;
 use servo_media_webrtc::datachannel::{
@@ -317,8 +374,8 @@ trait Engine: Send {
     fn close_channel(&mut self, servo_id: DataChannelId);
     fn handle_packet(&mut self, source: SocketAddr, data: &[u8], now: Instant);
     fn handle_timeout(&mut self, now: Instant);
-    fn poll_transmit(&mut self) -> Vec<(SocketAddr, Vec<u8>)>;
-    fn poll_events(&mut self) -> Vec<EngineEvent>;
+    fn poll_transmit(&mut self, out: &mut Vec<(SocketAddr, Vec<u8>)>);
+    fn poll_events(&mut self, out: &mut Vec<EngineEvent>);
     fn next_timeout(&self) -> Option<Duration>;
 }
 
@@ -566,12 +623,10 @@ impl Engine for PlaceholderEngine {
 
     fn handle_timeout(&mut self, _now: Instant) {}
 
-    fn poll_transmit(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
-        Vec::new()
-    }
+    fn poll_transmit(&mut self, _out: &mut Vec<(SocketAddr, Vec<u8>)>) {}
 
-    fn poll_events(&mut self) -> Vec<EngineEvent> {
-        self.events.drain(..).collect()
+    fn poll_events(&mut self, out: &mut Vec<EngineEvent>) {
+        out.extend(self.events.drain(..));
     }
 
     fn next_timeout(&self) -> Option<Duration> {
@@ -585,7 +640,7 @@ impl Engine for PlaceholderEngine {
 /// alone; a version bump that drifts fails to compile here first.
 #[cfg(feature = "str0m")]
 mod str0m_engine {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::VecDeque;
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -598,7 +653,7 @@ mod str0m_engine {
     use str0m::net::{Protocol, Receive};
     use str0m::{Candidate, Event, Input, Output, Rtc};
 
-    use super::{ChannelParams, Engine, EngineEvent, candidate_addr, host_candidate};
+    use super::{ChannelParams, Engine, EngineEvent, FxHashMap, candidate_addr, host_candidate};
 
     pub(super) struct Str0mEngine {
         rtc: Rtc,
@@ -612,8 +667,8 @@ mod str0m_engine {
         /// `apply()` -> `None` rounds replay this blob.
         last_offer_sdp: Option<String>,
         pending_channels: Vec<(DataChannelId, ChannelParams)>,
-        servo_to_str0m: HashMap<DataChannelId, ChannelId>,
-        str0m_to_servo: HashMap<ChannelId, DataChannelId>,
+        servo_to_str0m: FxHashMap<DataChannelId, ChannelId>,
+        str0m_to_servo: FxHashMap<ChannelId, DataChannelId>,
         transmits: VecDeque<(SocketAddr, Vec<u8>)>,
         events: VecDeque<EngineEvent>,
         deadline: Option<Instant>,
@@ -637,8 +692,8 @@ mod str0m_engine {
                 pending_answer_sdp: None,
                 last_offer_sdp: None,
                 pending_channels: Vec::new(),
-                servo_to_str0m: HashMap::new(),
-                str0m_to_servo: HashMap::new(),
+                servo_to_str0m: FxHashMap::default(),
+                str0m_to_servo: FxHashMap::default(),
                 transmits: VecDeque::new(),
                 events: VecDeque::new(),
                 deadline: None,
@@ -976,12 +1031,12 @@ mod str0m_engine {
             self.drain();
         }
 
-        fn poll_transmit(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
-            self.transmits.drain(..).collect()
+        fn poll_transmit(&mut self, out: &mut Vec<(SocketAddr, Vec<u8>)>) {
+            out.extend(self.transmits.drain(..));
         }
 
-        fn poll_events(&mut self) -> Vec<EngineEvent> {
-            self.events.drain(..).collect()
+        fn poll_events(&mut self, out: &mut Vec<EngineEvent>) {
+            out.extend(self.events.drain(..));
         }
 
         fn next_timeout(&self) -> Option<Duration> {
@@ -1126,13 +1181,19 @@ fn forward_engine_events(
     shared: &Shared,
     controller: &WebRtcController,
     socket: &UdpSocket,
+    transmits: &mut Vec<(SocketAddr, Vec<u8>)>,
+    events: &mut Vec<EngineEvent>,
 ) {
-    for (destination, bytes) in engine.poll_transmit() {
+    transmits.clear();
+    engine.poll_transmit(transmits);
+    for (destination, bytes) in transmits.drain(..) {
         if let Err(error) = socket.send_to(&bytes, destination) {
             log::debug!("webrtc spike: UDP send to {destination} failed: {error}");
         }
     }
-    for event in engine.poll_events() {
+    events.clear();
+    engine.poll_events(events);
+    for event in events.drain(..) {
         match event {
             EngineEvent::LocalCandidate(candidate) => {
                 {
@@ -1199,6 +1260,9 @@ fn run_pump(
     shared: Shared,
 ) {
     let mut buffer = vec![0u8; 2000];
+    let mut transmits = Vec::new();
+    let mut events = Vec::new();
+    let mut current_timeout: Option<Duration> = None;
     'pump: loop {
         loop {
             match commands.try_recv() {
@@ -1211,14 +1275,24 @@ fn run_pump(
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'pump,
             }
         }
-        forward_engine_events(&mut *engine, &shared, &controller, &socket);
+        forward_engine_events(
+            &mut *engine,
+            &shared,
+            &controller,
+            &socket,
+            &mut transmits,
+            &mut events,
+        );
 
         let wait = engine
             .next_timeout()
             .unwrap_or(Duration::from_millis(50))
             .clamp(Duration::from_millis(1), Duration::from_millis(50));
-        if socket.set_read_timeout(Some(wait)).is_err() {
-            break;
+        if current_timeout != Some(wait) {
+            if socket.set_read_timeout(Some(wait)).is_err() {
+                break;
+            }
+            current_timeout = Some(wait);
         }
         match socket.recv_from(&mut buffer) {
             Ok((len, source)) => {
@@ -1237,17 +1311,16 @@ fn run_pump(
                 break;
             },
         }
-        forward_engine_events(&mut *engine, &shared, &controller, &socket);
+        forward_engine_events(
+            &mut *engine,
+            &shared,
+            &controller,
+            &socket,
+            &mut transmits,
+            &mut events,
+        );
     }
     shared.lock().unwrap().ice = IceConnectionState::Closed;
-}
-
-/// RTC-side view of one data channel, mirroring the retired GStreamer
-/// controller's `DataChannelEventTarget`: events for a channel script
-/// has not materialized yet are buffered instead of dropped.
-enum ChannelSide {
-    Buffered(Vec<DataChannelEvent>),
-    Created,
 }
 
 pub struct Str0mController {
@@ -1257,7 +1330,7 @@ pub struct Str0mController {
     pump: Option<JoinHandle<()>>,
     shared: Shared,
     next_channel_id: Arc<AtomicUsize>,
-    channels: HashMap<DataChannelId, ChannelSide>,
+    channels: FxHashSet<DataChannelId>,
 }
 
 /// On failure the caller gets its signaller/controller back so
@@ -1317,7 +1390,7 @@ impl Str0mController {
             pump: Some(pump),
             shared,
             next_channel_id,
-            channels: HashMap::new(),
+            channels: FxHashSet::default(),
         })
     }
 
@@ -1489,7 +1562,7 @@ impl WebRtcControllerBackend for Str0mController {
         // Script `expect()`s this call, so it must never fail: the id
         // is allocated locally and engine problems are only logged.
         let servo_id = self.next_channel_id.fetch_add(1, Ordering::SeqCst);
-        self.channels.insert(servo_id, ChannelSide::Created);
+        self.channels.insert(servo_id);
         if let Err(error) = self.send_command(Command::AddChannel {
             servo_id,
             params: ChannelParams::from_init(init),
@@ -1509,7 +1582,7 @@ impl WebRtcControllerBackend for Str0mController {
         channel: &DataChannelId,
         message: &DataChannelMessage,
     ) -> WebRtcResult {
-        if !self.channels.contains_key(channel) {
+        if !self.channels.contains(channel) {
             log::debug!("webrtc spike: send on unknown data channel {channel} dropped");
             return Ok(());
         }
@@ -1531,48 +1604,29 @@ impl WebRtcControllerBackend for Str0mController {
                 self.signaller.on_add_stream(&stream, type_);
             },
             InternalEvent::OnDataChannelEvent(channel_id, event) => {
-                enum Side {
-                    Missing,
-                    Buffered,
-                    Created,
+                if !self.channels.contains(&channel_id) {
+                    if let DataChannelEvent::NewChannel = event {
+                        // Remote channel: announce it so script creates its object.
+                        self.channels.insert(channel_id);
+                        self.signaller.on_data_channel_event(
+                            channel_id,
+                            DataChannelEvent::NewChannel,
+                            &self.controller,
+                        );
+                    } else {
+                        // Drop late or raced events for closed/unknown channels
+                        // instead of leaking them in an undrained buffer.
+                        log::debug!(
+                            "webrtc spike: dropping event for unknown/closed data channel {channel_id}"
+                        );
+                    }
+                    return Ok(());
                 }
-                let side = match self.channels.get(&channel_id) {
-                    None => Side::Missing,
-                    Some(ChannelSide::Buffered(_)) => Side::Buffered,
-                    Some(ChannelSide::Created) => Side::Created,
-                };
-                match side {
-                    Side::Missing => {
-                        if let DataChannelEvent::NewChannel = event {
-                            // Remote channel: announce it so script
-                            // creates its object, then let follow-up
-                            // events flow instead of buffering forever.
-                            self.channels.insert(channel_id, ChannelSide::Created);
-                            self.signaller.on_data_channel_event(
-                                channel_id,
-                                DataChannelEvent::NewChannel,
-                                &self.controller,
-                            );
-                        } else {
-                            self.channels
-                                .insert(channel_id, ChannelSide::Buffered(vec![event]));
-                        }
-                    },
-                    Side::Buffered => {
-                        if let Some(ChannelSide::Buffered(events)) =
-                            self.channels.get_mut(&channel_id)
-                        {
-                            events.push(event);
-                        }
-                    },
-                    Side::Created => {
-                        let is_close = matches!(event, DataChannelEvent::Close);
-                        self.signaller
-                            .on_data_channel_event(channel_id, event, &self.controller);
-                        if is_close {
-                            self.channels.remove(&channel_id);
-                        }
-                    },
+                let is_close = matches!(event, DataChannelEvent::Close);
+                self.signaller
+                    .on_data_channel_event(channel_id, event, &self.controller);
+                if is_close {
+                    self.channels.remove(&channel_id);
                 }
             },
             InternalEvent::DescriptionAdded(callback, _, _, _) => {
@@ -1714,7 +1768,8 @@ mod test {
             .expect("alice accepts answer");
 
         // Alice's local candidate must be a valid remote candidate for Bob.
-        let events = alice.poll_events();
+        let mut events = Vec::new();
+        alice.poll_events(&mut events);
         let candidate = events
             .iter()
             .find_map(|event| match event {

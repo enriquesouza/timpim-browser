@@ -436,10 +436,12 @@ pub fn process_resolved_style_request(
         .to_css_string()
     };
 
-    node.fragments_for_pseudo(*pseudo)
-        .first()
-        .map(resolve_for_fragment)
-        .unwrap_or_else(|| computed_style(None))
+    node.with_fragments_for_pseudo(*pseudo, |fragments| {
+        fragments
+            .first()
+            .map(resolve_for_fragment)
+            .unwrap_or_else(|| computed_style(None))
+    })
 }
 
 fn resolved_size_should_be_used_value(fragment: &Fragment) -> bool {

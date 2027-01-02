@@ -583,6 +583,8 @@ impl StackingContext {
         self.children.sort_by_key(|child| child.z_index)
     }
 
+    #[cold]
+    #[inline(never)]
     fn print(&self, tree: &mut PrintTree) {
         let fragment_string = match &self.fragment {
             StackingContextFragments::Root => "Root".into(),

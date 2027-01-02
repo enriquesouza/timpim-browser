@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::{panic, process};
+use std::process;
 
 use crate::sampler::{NativeStack, Sampler};
 
@@ -23,36 +23,60 @@ struct Registers {
 
 pub struct MacOsSampler {
     thread_id: MonitoredThreadId,
+    /// Fixed stack bounds `[stack_bottom, stack_top)` for the monitored pthread.
+    /// Captured via `pthread_from_mach_thread_np` at registration time so the
+    /// sampler stays `Send` and never acquires pthread list locks while the
+    /// target thread is suspended.
+    stack_bottom: usize,
+    stack_top: usize,
 }
 
 impl Default for MacOsSampler {
     #[expect(unsafe_code)]
     fn default() -> Self {
         let thread_id = unsafe { mach2::mach_init::mach_thread_self() };
-        Self { thread_id }
+        let (stack_bottom, stack_top) = unsafe { target_stack_bounds(thread_id) };
+        Self {
+            thread_id,
+            stack_bottom,
+            stack_top,
+        }
+    }
+}
+
+impl Drop for MacOsSampler {
+    #[expect(unsafe_code)]
+    fn drop(&mut self) {
+        if self.thread_id != mach2::port::MACH_PORT_NULL {
+            unsafe {
+                let _ = mach2::mach_port::mach_port_deallocate(
+                    mach2::traps::mach_task_self(),
+                    self.thread_id,
+                );
+            }
+        }
     }
 }
 
 impl Sampler for MacOsSampler {
     #[expect(unsafe_code)]
     fn suspend_and_sample_thread(&self) -> Result<NativeStack, ()> {
+        if self.thread_id == mach2::port::MACH_PORT_NULL {
+            return Err(());
+        }
         // Warning: The "critical section" begins here.
-        // In the critical section:
-        // we must not do any dynamic memory allocation,
-        // nor try to acquire any lock
-        // or any other unshareable resource.
-        let current_hook = panic::take_hook();
-        panic::set_hook(Box::new(|_| {
-            // Avoiding any allocation or locking as part of standard panicking.
-            process::abort();
-        }));
+        // In the critical section we must not allocate, lock, or touch
+        // unshareable process-global state (including the panic hook).
         let native_stack = unsafe {
             if let Err(()) = suspend_thread(self.thread_id) {
-                panic::set_hook(current_hook);
                 return Err(());
             };
             let native_stack = match get_registers(self.thread_id) {
-                Ok(regs) => Ok(frame_pointer_stack_walk(regs)),
+                Ok(regs) => Ok(frame_pointer_stack_walk(
+                    regs,
+                    self.stack_bottom,
+                    self.stack_top,
+                )),
                 Err(()) => Err(()),
             };
             if let Err(()) = resume_thread(self.thread_id) {
@@ -60,7 +84,6 @@ impl Sampler for MacOsSampler {
             }
             native_stack
         };
-        panic::set_hook(current_hook);
         // NOTE: End of "critical section".
         native_stack
     }
@@ -127,36 +150,83 @@ unsafe fn resume_thread(thread_id: MonitoredThreadId) -> Result<(), ()> {
 }
 
 #[expect(unsafe_code)]
-unsafe fn frame_pointer_stack_walk(regs: Registers) -> NativeStack {
-    // Note: this function will only work with code build with:
+unsafe fn target_stack_bounds(thread_id: MonitoredThreadId) -> (usize, usize) {
+    if thread_id == mach2::port::MACH_PORT_NULL {
+        return (0, 0);
+    }
+    let pthread = unsafe { libc::pthread_from_mach_thread_np(thread_id) };
+    if pthread.is_null() {
+        return (0, 0);
+    }
+    // On Darwin, `pthread_get_stackaddr_np` returns the high (top) address of
+    // the downward-growing stack and `pthread_get_stacksize_np` is in bytes.
+    let stack_top_ptr = unsafe { libc::pthread_get_stackaddr_np(pthread) };
+    let stack_size = unsafe { libc::pthread_get_stacksize_np(pthread) };
+    if stack_top_ptr.is_null() || stack_size == 0 {
+        return (0, 0);
+    }
+    let stack_top = stack_top_ptr as usize;
+    let Some(stack_bottom) = stack_top.checked_sub(stack_size) else {
+        return (0, 0);
+    };
+    (stack_bottom, stack_top)
+}
+
+#[inline]
+fn strip_pac(ptr: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Clear ARM64 pointer-authentication / TBI tag bits above the 47-bit
+        // user virtual address space before recording return addresses.
+        (ptr as usize & 0x0000_7fff_ffff_ffff) as *mut std::ffi::c_void
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        ptr
+    }
+}
+
+#[expect(unsafe_code)]
+unsafe fn frame_pointer_stack_walk(
+    regs: Registers,
+    stack_bottom: usize,
+    stack_top: usize,
+) -> NativeStack {
+    // Note: this function will only work with code built with:
     // --dev,
     // or --with-frame-pointer.
     let mut native_stack = NativeStack::default();
+    if stack_bottom == 0 || stack_top <= stack_bottom {
+        return native_stack;
+    }
+    let frame_align = std::mem::align_of::<*mut std::ffi::c_void>();
+    let frame_record_bytes = 2 * std::mem::size_of::<*mut std::ffi::c_void>();
     unsafe {
-        let pthread_t = libc::pthread_self();
-        let stackaddr = libc::pthread_get_stackaddr_np(pthread_t);
-        let stacksize = libc::pthread_get_stacksize_np(pthread_t);
-        let pc = regs.instruction_ptr as *mut std::ffi::c_void;
+        let pc = strip_pac(regs.instruction_ptr as *mut std::ffi::c_void);
         let stack = regs.stack_ptr as *mut std::ffi::c_void;
         let _ = native_stack.process_register(pc, stack);
         let mut current = regs.frame_ptr as *mut *mut std::ffi::c_void;
         while !current.is_null() {
-            if (current as usize) < stackaddr as usize {
-                // Reached the end of the stack.
+            let current_addr = current as usize;
+            if current_addr & (frame_align - 1) != 0 {
                 break;
             }
-            if current as usize >= stackaddr.add(stacksize * 8) as usize {
-                // Reached the beginning of the stack.
-                // Assumining 64 bit mac(see the stacksize * 8).
+            if current_addr < stack_bottom {
+                break;
+            }
+            let Some(frame_end) = current_addr.checked_add(frame_record_bytes) else {
+                break;
+            };
+            if frame_end > stack_top {
                 break;
             }
             let next = *current as *mut *mut std::ffi::c_void;
-            let pc = current.add(1);
-            let stack = current.add(2);
-            if let Err(()) = native_stack.process_register(*pc, *stack) {
+            let lr = strip_pac(*current.add(1));
+            let caller_sp = current.add(2) as *mut std::ffi::c_void;
+            if let Err(()) = native_stack.process_register(lr, caller_sp) {
                 break;
             }
-            if (next <= current) || (next as usize & 3 != 0) {
+            if next <= current {
                 break;
             }
             current = next;

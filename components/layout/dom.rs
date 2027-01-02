@@ -557,6 +557,13 @@ pub(crate) trait NodeExt<'dom> {
 
     fn fragments_for_pseudo(&self, pseudo_element: Option<PseudoElement>) -> Vec<Fragment>;
 
+    /// Run `callback` on the fragments for `pseudo_element` without cloning them.
+    fn with_fragments_for_pseudo<T>(
+        &self,
+        pseudo_element: Option<PseudoElement>,
+        callback: impl Fn(&[Fragment]) -> T,
+    ) -> T;
+
     /// Run `callback` on the fragments without cloning them. Calls the callback on the empty array if the node has no box.
     fn with_fragments<T>(&self, callback: impl Fn(&[Fragment]) -> T) -> T;
     /// Run `callback` on the `LayoutBoxBase` of this node's box or the box of its pseudo-element.
@@ -824,6 +831,23 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 .map(|pseudo_layout_data| pseudo_layout_data.borrow().fragments())
                 .unwrap_or_default(),
             None => layout_data.fragments(),
+        }
+    }
+
+    fn with_fragments_for_pseudo<T>(
+        &self,
+        pseudo_element: Option<PseudoElement>,
+        callback: impl Fn(&[Fragment]) -> T,
+    ) -> T {
+        let Some(layout_data) = self.inner_layout_data() else {
+            return callback(&[]);
+        };
+        match pseudo_element {
+            Some(pseudo_element) => layout_data.pseudo_layout_data(pseudo_element).map_or_else(
+                || callback(&[]),
+                |pseudo_layout_data| pseudo_layout_data.borrow().with_fragments(&callback),
+            ),
+            None => layout_data.with_fragments(&callback),
         }
     }
 

@@ -67,6 +67,8 @@ impl FragmentTree {
         })
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn print(&self) {
         let mut print_tree = PrintTree::new("Fragment Tree");
         for fragment in &self.root_fragments {

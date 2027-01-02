@@ -548,6 +548,7 @@ impl ComputedValuesExt for ComputedValues {
         LogicalSides::from_physical(&self.physical_margin(), containing_block_writing_mode)
     }
 
+    #[inline]
     fn is_inline_box(&self, fragment_flags: FragmentFlags) -> bool {
         (self.get_box().display.is_inline_flow() &&
             !fragment_flags.intersects(
@@ -558,6 +559,7 @@ impl ComputedValuesExt for ComputedValues {
             matches!(self.pseudo(), Some(PseudoElement::FirstLetter))
     }
 
+    #[inline]
     fn is_atomic_inline_level(&self, fragment_flags: FragmentFlags) -> bool {
         self.get_box().display.outside() == stylo::DisplayOutside::Inline &&
             !self.is_inline_box(fragment_flags) &&
@@ -565,6 +567,7 @@ impl ComputedValuesExt for ComputedValues {
     }
 
     /// Returns true if this is a transformable element.
+    #[inline]
     fn is_transformable(&self, fragment_flags: FragmentFlags) -> bool {
         // "A transformable element is an element in one of these categories:
         //   * all elements whose layout is governed by the CSS box model except for
@@ -629,6 +632,7 @@ impl ComputedValuesExt for ComputedValues {
     /// Get the effective z-index of this fragment. Z-indices only apply to positioned elements
     /// per CSS 2 9.9.1 (<http://www.w3.org/TR/CSS2/visuren.html#z-index>), so this value may differ
     /// from the value specified in the style.
+    #[inline]
     fn effective_z_index(&self, fragment_flags: FragmentFlags) -> i32 {
         if self.z_index_applies(fragment_flags) {
             self.get_position().z_index.integer_or(0)
@@ -787,6 +791,7 @@ impl ComputedValuesExt for ComputedValues {
     }
 
     /// Whether or not the `overflow` value of this style establishes a scroll container.
+    #[inline]
     fn establishes_scroll_container(&self, fragment_flags: FragmentFlags) -> bool {
         self.effective_overflow(fragment_flags)
             .establishes_scroll_container()
@@ -803,6 +808,7 @@ impl ComputedValuesExt for ComputedValues {
     }
 
     /// Returns true if this fragment establishes a new stacking context and false otherwise.
+    #[inline]
     fn establishes_stacking_context(&self, fragment_flags: FragmentFlags) -> bool {
         // From <https://www.w3.org/TR/css-will-change/#valdef-will-change-custom-ident>:
         // > If any non-initial value of a property would create a stacking context on the element,
@@ -1133,6 +1139,7 @@ impl ComputedValuesExt for ComputedValues {
     /// If the 'unicode-bidi' property has a value other than 'normal', return the bidi control codes
     /// to inject before and after the text content of the element.
     /// See the table in <http://dev.w3.org/csswg/css-writing-modes/#unicode-bidi>.
+    #[inline]
     fn bidi_control_chars(&self) -> (&'static str, &'static str) {
         match (
             self.get_text().unicode_bidi,

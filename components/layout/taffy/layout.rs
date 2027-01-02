@@ -82,6 +82,137 @@ struct TaffyContainerContext<'a> {
 
     /// Temporary location for children specific info, which will be moved into child fragments
     child_specific_layout_infos: Vec<Option<SpecificLayoutInfo>>,
+
+    /// Tracks whether any laid-out child reported `depends_on_block_constraints`.
+    children_depend_on_block_constraints: bool,
+}
+
+fn track_breadth_has_percentage(
+    breadth: &style::values::generics::grid::TrackBreadth<
+        style::values::computed::LengthPercentage,
+    >,
+) -> bool {
+    match breadth {
+        style::values::generics::grid::TrackBreadth::Breadth(lp) => lp.has_percentage(),
+        style::values::generics::grid::TrackBreadth::Flex(_) |
+        style::values::generics::grid::TrackBreadth::Auto |
+        style::values::generics::grid::TrackBreadth::MinContent |
+        style::values::generics::grid::TrackBreadth::MaxContent => false,
+    }
+}
+
+fn track_size_has_percentage(
+    size: &style::values::generics::grid::TrackSize<style::values::computed::LengthPercentage>,
+) -> bool {
+    match size {
+        style::values::generics::grid::TrackSize::Breadth(b) => track_breadth_has_percentage(b),
+        style::values::generics::grid::TrackSize::Minmax(min, max) => {
+            track_breadth_has_percentage(min) || track_breadth_has_percentage(max)
+        },
+        style::values::generics::grid::TrackSize::FitContent(b) => track_breadth_has_percentage(b),
+    }
+}
+
+fn grid_template_rows_has_percentage(style: &ComputedValues) -> bool {
+    use style::values::generics::grid::TrackListValue;
+    use style::values::specified::GenericGridTemplateComponent;
+
+    match &style.get_position().grid_template_rows {
+        GenericGridTemplateComponent::None => false,
+        GenericGridTemplateComponent::Subgrid(_) => true,
+        GenericGridTemplateComponent::TrackList(list) => {
+            list.values.iter().any(|track| match track {
+                TrackListValue::TrackSize(size) => track_size_has_percentage(size),
+                TrackListValue::TrackRepeat(repeat) => {
+                    repeat.track_sizes.iter().any(track_size_has_percentage)
+                },
+            })
+        },
+    }
+}
+
+fn grid_auto_rows_has_percentage(style: &ComputedValues) -> bool {
+    style
+        .get_position()
+        .grid_auto_rows
+        .0
+        .iter()
+        .any(track_size_has_percentage)
+}
+
+fn gap_has_percentage(
+    gap: &style::values::generics::length::GenericLengthPercentageOrNormal<
+        style::values::generics::NonNegative<style::values::computed::LengthPercentage>,
+    >,
+) -> bool {
+    match gap {
+        style::values::generics::length::GenericLengthPercentageOrNormal::Normal => false,
+        style::values::generics::length::GenericLengthPercentageOrNormal::LengthPercentage(lp) => {
+            lp.0.has_percentage()
+        },
+    }
+}
+
+fn grid_item_may_depend_on_block_constraints(style: &ComputedValues) -> bool {
+    use style::values::computed::LengthPercentage;
+    use style::values::generics::NonNegative;
+    use style::values::generics::length::{GenericMaxSize, GenericSize};
+    use style::values::generics::position::PreferredRatio;
+
+    if !style.writing_mode.is_horizontal() {
+        return true;
+    }
+    let position = style.get_position();
+    if position.aspect_ratio.ratio != PreferredRatio::None {
+        return true;
+    }
+    let size_has_pct = |s: &GenericSize<NonNegative<LengthPercentage>>| {
+        matches!(s, GenericSize::LengthPercentage(lp) if lp.0.has_percentage())
+    };
+    let max_size_has_pct = |s: &GenericMaxSize<NonNegative<LengthPercentage>>| {
+        matches!(s, GenericMaxSize::LengthPercentage(lp) if lp.0.has_percentage())
+    };
+    size_has_pct(&position.height) ||
+        size_has_pct(&position.min_height) ||
+        max_size_has_pct(&position.max_height)
+}
+
+fn grid_depends_on_block_constraints(
+    style: &ComputedValues,
+    children_depend_on_block_constraints: bool,
+) -> bool {
+    use style::values::generics::length::{GenericMaxSize, GenericSize};
+    use style::values::generics::position::PreferredRatio;
+
+    if !style.writing_mode.is_horizontal() {
+        return true;
+    }
+    let position = style.get_position();
+    if position.aspect_ratio.ratio != PreferredRatio::None {
+        return true;
+    }
+    if !matches!(position.height, GenericSize::Auto) {
+        return true;
+    }
+    if matches!(&position.min_height, GenericSize::LengthPercentage(lp) if lp.0.has_percentage()) ||
+        matches!(&position.max_height, GenericMaxSize::LengthPercentage(lp) if lp.0.has_percentage())
+    {
+        return true;
+    }
+    if position
+        .grid_auto_flow
+        .contains(style::computed_values::grid_auto_flow::T::COLUMN) &&
+        !matches!(position.max_height, GenericMaxSize::None)
+    {
+        return true;
+    }
+    if grid_template_rows_has_percentage(style) ||
+        grid_auto_rows_has_percentage(style) ||
+        gap_has_percentage(&position.row_gap)
+    {
+        return true;
+    }
+    children_depend_on_block_constraints
 }
 
 struct ChildIter(std::ops::Range<usize>);
@@ -306,6 +437,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 );
 
                 child.child_fragments = layout.fragments;
+                self.children_depend_on_block_constraints |= layout.depends_on_block_constraints;
                 self.child_specific_layout_infos[usize::from(node_id)] =
                     layout.specific_layout_info;
 
@@ -425,6 +557,7 @@ impl ComputeInlineContentSizes for TaffyContainer {
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
+            children_depend_on_block_constraints: false,
         };
 
         let (max_content_output, min_content_output) = match style.get_display().inside() {
@@ -448,18 +581,21 @@ impl ComputeInlineContentSizes for TaffyContainer {
             .layout_style()
             .padding_border_margin(containing_block)
             .padding_border_sums;
+        let children_depend_on_block_constraints = grid_context
+            .children_depend_on_block_constraints ||
+            self.children
+                .iter()
+                .any(|child| grid_item_may_depend_on_block_constraints(&child.borrow().style));
 
         InlineContentSizesResult {
             sizes: ContentSizes {
                 max_content: Au::from_f32_px(max_content_output.size.width) - pb_sums.inline,
                 min_content: Au::from_f32_px(min_content_output.size.width) - pb_sums.inline,
             },
-
-            // TODO: determine this accurately
-            //
-            // "true" is a safe default as it will prevent Servo from performing optimizations based
-            // on the assumption that the node's size does not depend on block constraints.
-            depends_on_block_constraints: true,
+            depends_on_block_constraints: grid_depends_on_block_constraints(
+                style,
+                children_depend_on_block_constraints,
+            ),
         }
     }
 }
@@ -482,6 +618,7 @@ impl TaffyContainer {
             source_child_nodes: &self.children,
             specific_layout_info: None,
             child_specific_layout_infos: vec![None; self.children.len()],
+            children_depend_on_block_constraints: false,
         };
 
         let container_style = &content_box_size_override.style;
@@ -742,6 +879,12 @@ impl TaffyContainer {
             .collect();
         debug_assert!(out_of_flow_candidates.next().is_none());
 
+        let children_depend_on_block_constraints = container_ctx
+            .children_depend_on_block_constraints ||
+            self.children
+                .iter()
+                .any(|child| grid_item_may_depend_on_block_constraints(&child.borrow().style));
+
         IndependentFormattingContextLayoutResult {
             fragments: FragmentChildren(fragments_and_rects),
             content_block_size: container_content_size.block,
@@ -754,12 +897,10 @@ impl TaffyContainer {
                     Au::from_f32_px(baseline) - pbm.padding.block_start - pbm.border.block_start
                 }),
             },
-
-            // TODO: determine this accurately
-            //
-            // "true" is a safe default as it will prevent Servo from performing optimizations based
-            // on the assumption that the node's size does not depend on block constraints.
-            depends_on_block_constraints: true,
+            depends_on_block_constraints: grid_depends_on_block_constraints(
+                container_style,
+                children_depend_on_block_constraints,
+            ),
             specific_layout_info: container_ctx.specific_layout_info,
             collapsible_margins_in_children: CollapsedBlockMargins::zero(),
         }

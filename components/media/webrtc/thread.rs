@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 
@@ -15,19 +16,42 @@ use crate::{
     WebRtcBackend, WebRtcControllerBackend, WebRtcSignaller,
 };
 
+struct ClientAliveGuard {
+    sender: Sender<RtcThreadEvent>,
+}
+
+impl Drop for ClientAliveGuard {
+    fn drop(&mut self) {
+        let _ = self.sender.send(RtcThreadEvent::Quit);
+    }
+}
+
 #[derive(Clone, MallocSizeOf)]
 /// Entry point for all client webrtc interactions.
 pub struct WebRtcController {
     sender: Sender<RtcThreadEvent>,
+    /// Tracks whether any external (client-facing) handle is still alive.
+    /// Backends receive an internal handle with `None`, breaking the
+    /// self-referential `Sender` cycle so dropping the client stops both the
+    /// RTC thread and its backend pump.
+    #[ignore_malloc_size_of = "Lightweight Arc drop sentinel"]
+    _client_alive: Option<Arc<ClientAliveGuard>>,
 }
 
 impl WebRtcController {
     pub fn new<T: WebRtcBackend>(signaller: Box<dyn WebRtcSignaller>) -> Self {
         let (sender, receiver) = channel();
 
-        let t = WebRtcController { sender };
+        let internal = WebRtcController {
+            sender: sender.clone(),
+            _client_alive: None,
+        };
+        let external = WebRtcController {
+            sender: sender.clone(),
+            _client_alive: Some(Arc::new(ClientAliveGuard { sender })),
+        };
 
-        let mut controller = T::construct_webrtc_controller(signaller, t.clone());
+        let mut controller = T::construct_webrtc_controller(signaller, internal);
 
         thread::spawn(move || {
             while let Ok(event) = receiver.recv() {
@@ -38,7 +62,7 @@ impl WebRtcController {
             }
         });
 
-        t
+        external
     }
     pub fn configure(&self, stun_server: String, policy: BundlePolicy) {
         let _ = self

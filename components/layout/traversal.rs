@@ -185,18 +185,6 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         return damage_from_parent;
     };
 
-    // Fork (timpim): an inline `<svg>` paints a cached XML snapshot of its subtree with the
-    // computed styles baked in (see `SVGSVGElement::copy_computed_style_to_clone`). A restyle
-    // that only changes paint (a `:hover` color inherited from a button, a class toggle that
-    // changes `fill`, ...) never rebuilds the `<svg>` box, so the snapshot would silently
-    // stay stale. Hand the `<svg>` root to script after this reflow: it compares the styles
-    // computed now with the baked ones and serializes the subtree again when they differ.
-    if element.type_id() == Some(LayoutNodeType::Element(LayoutElementType::SVGSVGElement)) {
-        layout_context
-            .image_resolver
-            .queue_svg_element_for_style_check(node);
-    }
-
     let (element_damage, is_display_none) = {
         let mut element_data = element.element_data_mut();
         (
@@ -212,6 +200,20 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         has_dirty_descendants = dangerous_style_element.has_dirty_descendants();
         dangerous_style_element.unset_dirty_descendants();
     };
+
+    // Fork (timpim): an inline `<svg>` paints a cached XML snapshot of its subtree with the
+    // computed styles baked in (see `SVGSVGElement::copy_computed_style_to_clone`). A restyle
+    // that only changes paint (a `:hover` color inherited from a button, a class toggle that
+    // changes `fill`, ...) never rebuilds the `<svg>` box, so the snapshot would silently
+    // stay stale. Hand the `<svg>` root to script after this reflow only when it or a
+    // descendant actually had style/layout damage.
+    if (!element_damage.is_empty() || has_dirty_descendants) &&
+        element.type_id() == Some(LayoutNodeType::Element(LayoutElementType::SVGSVGElement))
+    {
+        layout_context
+            .image_resolver
+            .queue_svg_element_for_style_check(node);
+    }
 
     if is_display_none {
         node.unset_all_boxes();

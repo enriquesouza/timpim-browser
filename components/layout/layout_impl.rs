@@ -689,8 +689,50 @@ impl Layout for LayoutThread {
         })
     }
 
-    fn exit_now(&mut self) {}
+    fn exit_now(&mut self) {
+        self.box_tree.borrow_mut().take();
+        self.fragment_tree.borrow_mut().take();
+        self.stacking_context_tree.borrow_mut().take();
+        self.display_list_build_scroll_offsets.borrow_mut().take();
+        self.accessibility_tree.borrow_mut().take();
+        self.paint_timing_handler.borrow_mut().take();
 
+        {
+            let mut top_layer = self.top_layer.borrow_mut();
+            top_layer.clear();
+            top_layer.shrink_to_fit();
+        }
+        {
+            let mut pending_container_timing = self.pending_container_timing_records.borrow_mut();
+            pending_container_timing.clear();
+            pending_container_timing.shrink_to_fit();
+        }
+        {
+            let mut pending_actions = self.pending_accessibility_actions.borrow_mut();
+            pending_actions.clear();
+            pending_actions.shrink_to_fit();
+        }
+        {
+            let mut resolved_images_cache = self.resolved_images_cache.write();
+            resolved_images_cache.clear();
+            resolved_images_cache.shrink_to_fit();
+        }
+
+        self.need_new_display_list.set(false);
+        self.need_new_stacking_context_tree.set(false);
+        self.need_containing_block_calculation.set(false);
+        self.last_display_list_was_empty.set(true);
+        self.previously_highlighted_dom_node.set(None);
+
+        let (keys, instance_keys) = self
+            .font_context
+            .collect_unused_webrender_resources(true /* all */);
+        self.paint_api
+            .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys);
+    }
+
+    #[cold]
+    #[inline(never)]
     fn collect_reports(&self, reports: &mut Vec<Report>, ops: &mut MallocSizeOfOps) {
         // TODO: Measure more than just display list, stylist, and font context.
         let formatted_url = &format!("url({})", self.url);
@@ -747,6 +789,9 @@ impl Layout for LayoutThread {
     }
 
     fn reflow(&mut self, reflow_request: ReflowRequest) -> Option<ReflowResult> {
+        if self.time_profiler_chan.0.is_none() {
+            return with_layout_state(|| self.handle_reflow(reflow_request));
+        }
         time_profile!(
             profile_time::ProfilerCategory::Layout,
             self.profiler_metadata(),
@@ -1504,22 +1549,24 @@ impl LayoutThread {
         let mut relative_invalidation_elements = Vec::new();
         {
             let shared = &layout_context.style_context;
-            let snapshots = Snapshots::new(shared.snapshot_map);
-            for layout_element in snapshot_setter.elements_with_snapshot() {
-                let element = unsafe { (*layout_element).dangerous_style_element() };
-                if !element.has_snapshot() {
-                    continue;
-                }
-                let invalidator = RelativeSelectorInvalidator {
-                    element,
-                    quirks_mode: shared.quirks_mode(),
-                    snapshots: Some(&snapshots),
-                    invalidated: ignore_invalidated_element,
-                    did_invalidate: Cell::new(false),
-                    sibling_traversal_map: Default::default(),
-                };
-                if invalidator.invalidate_relative_selectors_for_snapshot(shared.stylist) {
-                    relative_invalidation_elements.push(*layout_element);
+            if shared.stylist.relative_invalidation_map_attributes().used {
+                let snapshots = Snapshots::new(shared.snapshot_map);
+                for layout_element in snapshot_setter.elements_with_snapshot() {
+                    let element = unsafe { (*layout_element).dangerous_style_element() };
+                    if !element.has_snapshot() {
+                        continue;
+                    }
+                    let invalidator = RelativeSelectorInvalidator {
+                        element,
+                        quirks_mode: shared.quirks_mode(),
+                        snapshots: Some(&snapshots),
+                        invalidated: ignore_invalidated_element,
+                        did_invalidate: Cell::new(false),
+                        sibling_traversal_map: Default::default(),
+                    };
+                    if invalidator.invalidate_relative_selectors_for_snapshot(shared.stylist) {
+                        relative_invalidation_elements.push(*layout_element);
+                    }
                 }
             }
         }
@@ -2045,6 +2092,8 @@ fn get_ua_stylesheets(shared_lock: &SharedRwLock) -> Rc<UserAgentStylesheets> {
         static USER_AGENT_STYLESHEETS: OnceCell<Rc<UserAgentStylesheets>> = const { OnceCell::new() };
     }
 
+    #[cold]
+    #[inline(never)]
     fn parse_ua_stylesheet(
         shared_lock: &SharedRwLock,
         filename: &str,
@@ -2313,24 +2362,44 @@ fn ignore_invalidated_element(
 
 /// Lowest common ancestor of two elements in the flat tree, including either element itself.
 fn common_traversal_ancestor<'dom>(
-    a: ServoDangerousStyleElement<'dom>,
-    b: ServoDangerousStyleElement<'dom>,
+    mut a: ServoDangerousStyleElement<'dom>,
+    mut b: ServoDangerousStyleElement<'dom>,
 ) -> ServoDangerousStyleElement<'dom> {
     if a == b {
         return a;
     }
-    let mut a_ancestors = Vec::new();
-    let mut current = Some(a);
-    while let Some(element) = current {
-        a_ancestors.push(element);
-        current = element.traversal_parent();
-    }
-    let mut current = Some(b);
-    while let Some(element) = current {
-        if a_ancestors.contains(&element) {
-            return element;
+    fn traversal_depth<'dom>(mut element: ServoDangerousStyleElement<'dom>) -> usize {
+        let mut depth = 0;
+        while let Some(parent) = element.traversal_parent() {
+            depth += 1;
+            element = parent;
         }
-        current = element.traversal_parent();
+        depth
+    }
+    let mut depth_a = traversal_depth(a);
+    let mut depth_b = traversal_depth(b);
+    while depth_a > depth_b {
+        let Some(parent) = a.traversal_parent() else {
+            return a;
+        };
+        a = parent;
+        depth_a -= 1;
+    }
+    while depth_b > depth_a {
+        let Some(parent) = b.traversal_parent() else {
+            return b;
+        };
+        b = parent;
+        depth_b -= 1;
+    }
+    while a != b {
+        match (a.traversal_parent(), b.traversal_parent()) {
+            (Some(parent_a), Some(parent_b)) => {
+                a = parent_a;
+                b = parent_b;
+            },
+            _ => return a,
+        }
     }
     a
 }

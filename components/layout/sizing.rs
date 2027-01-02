@@ -46,6 +46,7 @@ pub(crate) struct ContentSizes {
 
 /// <https://drafts.csswg.org/css-sizing/#intrinsic-sizes>
 impl ContentSizes {
+    #[inline]
     pub fn max(&self, other: Self) -> Self {
         Self {
             min_content: self.min_content.max(other.min_content),
@@ -53,10 +54,12 @@ impl ContentSizes {
         }
     }
 
+    #[inline]
     pub fn max_assign(&mut self, other: Self) {
         *self = self.max(other);
     }
 
+    #[inline]
     pub fn union(&self, other: &Self) -> Self {
         Self {
             min_content: self.min_content.max(other.min_content),
@@ -64,11 +67,13 @@ impl ContentSizes {
         }
     }
 
+    #[inline]
     pub fn union_assign(&mut self, other: &Self) {
         self.min_content.max_assign(other.min_content);
         self.max_content += other.max_content;
     }
 
+    #[inline]
     pub fn map(&self, f: impl Fn(Au) -> Au) -> Self {
         Self {
             min_content: f(self.min_content),
@@ -78,10 +83,12 @@ impl ContentSizes {
 }
 
 impl Zero for ContentSizes {
+    #[inline]
     fn zero() -> Self {
         Au::zero().into()
     }
 
+    #[inline]
     fn is_zero(&self) -> bool {
         self.min_content.is_zero() && self.max_content.is_zero()
     }
@@ -90,6 +97,7 @@ impl Zero for ContentSizes {
 impl Add for ContentSizes {
     type Output = Self;
 
+    #[inline]
     fn add(self, rhs: Self) -> Self {
         Self {
             min_content: self.min_content + rhs.min_content,
@@ -99,6 +107,7 @@ impl Add for ContentSizes {
 }
 
 impl AddAssign for ContentSizes {
+    #[inline]
     fn add_assign(&mut self, rhs: Self) {
         *self = self.add(rhs)
     }
@@ -109,6 +118,7 @@ impl ContentSizes {
     /// This is called "shrink-to-fit" in CSS2, and "fit-content" in CSS Sizing.
     /// <https://drafts.csswg.org/css2/visudet.html#shrink-to-fit-float>
     /// <https://drafts.csswg.org/css-sizing/#funcdef-width-fit-content>
+    #[inline]
     pub fn shrink_to_fit(&self, available_size: Au) -> Au {
         // This formula is slightly different than what the spec says,
         // to ensure that the minimum wins for a malformed ContentSize
@@ -118,6 +128,7 @@ impl ContentSizes {
 }
 
 impl From<Au> for ContentSizes {
+    #[inline]
     fn from(size: Au) -> Self {
         Self {
             min_content: size,
