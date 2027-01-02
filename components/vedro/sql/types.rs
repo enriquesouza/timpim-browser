@@ -22,6 +22,7 @@ pub enum Value {
 }
 
 impl Value {
+    #[inline]
     pub fn as_ref(&self) -> ValueRef<'_> {
         match self {
             Value::Null => ValueRef::Null,
@@ -32,6 +33,7 @@ impl Value {
 }
 
 impl From<ValueRef<'_>> for Value {
+    #[inline]
     fn from(value: ValueRef<'_>) -> Self {
         match value {
             ValueRef::Null => Value::Null,
@@ -58,6 +60,7 @@ pub trait RowIndex {
 }
 
 impl RowIndex for usize {
+    #[inline]
     fn index(&self) -> usize {
         *self
     }
@@ -131,12 +134,14 @@ impl_params_for_tuples! {
 }
 
 impl<T: ToSql + ?Sized> ToSql for &T {
+    #[inline]
     fn to_sql(&self) -> Result<ValueRef<'_>> {
         (**self).to_sql()
     }
 }
 
 impl<T: ToSql> ToSql for Option<T> {
+    #[inline]
     fn to_sql(&self) -> Result<ValueRef<'_>> {
         match self {
             Some(value) => value.to_sql(),
@@ -146,30 +151,35 @@ impl<T: ToSql> ToSql for Option<T> {
 }
 
 impl ToSql for ValueRef<'_> {
+    #[inline]
     fn to_sql(&self) -> Result<ValueRef<'_>> {
         Ok(*self)
     }
 }
 
 impl ToSql for Value {
+    #[inline]
     fn to_sql(&self) -> Result<ValueRef<'_>> {
         Ok(self.as_ref())
     }
 }
 
 impl ToSql for str {
+    #[inline]
     fn to_sql(&self) -> Result<ValueRef<'_>> {
         Ok(ValueRef::Text(self))
     }
 }
 
 impl ToSql for String {
+    #[inline]
     fn to_sql(&self) -> Result<ValueRef<'_>> {
         Ok(ValueRef::Text(self))
     }
 }
 
 impl ToSql for bool {
+    #[inline]
     fn to_sql(&self) -> Result<ValueRef<'_>> {
         Ok(ValueRef::Integer(*self as i64))
     }
@@ -178,12 +188,14 @@ impl ToSql for bool {
 macro_rules! impl_sql_for_integers {
     ($($integer:ty)*) => {$(
         impl ToSql for $integer {
+            #[inline]
             fn to_sql(&self) -> Result<ValueRef<'_>> {
                 i64::try_from(*self).map(ValueRef::Integer).map_err(Error::new)
             }
         }
 
         impl FromSql for $integer {
+            #[inline]
             fn from_sql(value: ValueRef<'_>) -> Result<Self> {
                 Self::try_from(i64::from_sql(value)?).map_err(Error::new)
             }
@@ -194,12 +206,14 @@ macro_rules! impl_sql_for_integers {
 impl_sql_for_integers!(i8 i16 i32 u8 u16 u32 u64 usize);
 
 impl ToSql for i64 {
+    #[inline]
     fn to_sql(&self) -> Result<ValueRef<'_>> {
         Ok(ValueRef::Integer(*self))
     }
 }
 
 impl FromSql for i64 {
+    #[inline]
     fn from_sql(value: ValueRef<'_>) -> Result<Self> {
         match value {
             ValueRef::Integer(value) => Ok(value),
@@ -209,12 +223,14 @@ impl FromSql for i64 {
 }
 
 impl FromSql for bool {
+    #[inline]
     fn from_sql(value: ValueRef<'_>) -> Result<Self> {
         Ok(i64::from_sql(value)? != 0)
     }
 }
 
 impl FromSql for String {
+    #[inline]
     fn from_sql(value: ValueRef<'_>) -> Result<Self> {
         match value {
             ValueRef::Text(value) => Ok(value.to_owned()),
@@ -224,6 +240,7 @@ impl FromSql for String {
 }
 
 impl<T: FromSql> FromSql for Option<T> {
+    #[inline]
     fn from_sql(value: ValueRef<'_>) -> Result<Self> {
         match value {
             ValueRef::Null => Ok(None),
@@ -233,6 +250,7 @@ impl<T: FromSql> FromSql for Option<T> {
 }
 
 impl FromSql for Value {
+    #[inline]
     fn from_sql(value: ValueRef<'_>) -> Result<Self> {
         Ok(value.into())
     }

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::request::{RequestBuilder, RequestClient};
 use net_traits::response::{OpaqueResponseBody, Response};
+use profile_traits::mem::ReportsChan;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_url::ImmutableOrigin;
@@ -183,6 +184,10 @@ pub enum CacheStorageThreadMessage {
         /// before persisted caches were listed.
         proxy: Option<StorageProxyMap>,
     },
+    /// Evict in-memory cached response bodies back to disk snapshots and shrink drained maps.
+    TrimMemory,
+    /// Measure memory used by this thread and send the report over the provided channel.
+    CollectMemoryReport(ReportsChan),
     Exit(GenericSender<()>),
 }
 

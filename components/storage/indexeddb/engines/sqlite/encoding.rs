@@ -44,6 +44,7 @@ impl TryFrom<u8> for KeyType {
 /// value < 0 ?
 /// (-to64bitInt(value)) :
 /// (to64bitInt(value) | 0x8000000000000000)
+#[inline]
 pub fn serialize_number(n: f64) -> [u8; 8] {
     let bits = n.to_bits();
     let signbit = 1u64 << 63;
@@ -55,6 +56,7 @@ pub fn serialize_number(n: f64) -> [u8; 8] {
     number.to_be_bytes()
 }
 
+#[inline]
 pub fn deserialize_number(bytes: &[u8]) -> Option<f64> {
     let mut array = [0u8; 8];
     let len = std::cmp::min(8, bytes.len());
@@ -133,49 +135,112 @@ fn internal_serialize(key: &IndexedDBKeyType, type_offset: u8, buffer: &mut Vec<
     }
 }
 
-pub fn serialize(key: &IndexedDBKeyType) -> Vec<u8> {
-    let mut buffer = Vec::new();
-    internal_serialize(key, 0, &mut buffer);
-    while buffer.last() == Some(&0) {
+#[inline]
+pub fn serialize_into(key: &IndexedDBKeyType, buffer: &mut Vec<u8>) {
+    let start = buffer.len();
+    internal_serialize(key, 0, buffer);
+    while buffer.len() > start && buffer.last() == Some(&0) {
         buffer.pop();
     }
+}
+
+pub fn serialize(key: &IndexedDBKeyType) -> Vec<u8> {
+    let mut buffer = Vec::with_capacity(16);
+    serialize_into(key, &mut buffer);
     buffer
 }
 
-fn decode_stringy(buffer: &[u8], pos: &mut usize) -> Option<Vec<u16>> {
-    let mut decoded = Vec::new();
-    while *pos < buffer.len() && buffer[*pos] != 0 {
-        let b = buffer[*pos];
-        if (b & 0x80) == 0 {
-            decoded.push((b - 1) as u16);
-            *pos += 1;
-        } else if (b & 0x40) == 0 {
-            let mut c = (b as u16) << 8;
-            *pos += 1;
-            if *pos < buffer.len() {
-                c |= buffer[*pos] as u16;
-                *pos += 1;
-            }
-            c = c.wrapping_sub(0x8000).wrapping_add(0x7F);
-            decoded.push(c);
+fn decode_string_key(buffer: &[u8], pos: &mut usize) -> Option<String> {
+    // Fast path for ASCII keys (0x00..=0x7E): avoids intermediate UTF-16 buffer completely.
+    let start = *pos;
+    let mut idx = start;
+    let mut ascii_only = true;
+    while idx < buffer.len() && buffer[idx] != 0 {
+        if (buffer[idx] & 0x80) != 0 {
+            ascii_only = false;
+            break;
+        }
+        idx += 1;
+    }
+    if ascii_only {
+        let mut s = String::with_capacity(idx - start);
+        for &b in &buffer[start..idx] {
+            s.push((b - 1) as char);
+        }
+        *pos = if idx < buffer.len() && buffer[idx] == 0 {
+            idx + 1
         } else {
-            let mut c = (b as u32) << 10;
-            *pos += 1;
-            if *pos < buffer.len() {
-                c |= (buffer[*pos] as u32) << 2;
-                *pos += 1;
-            }
-            if *pos < buffer.len() {
-                c |= (buffer[*pos] as u32) >> 6;
-                *pos += 1;
-            }
-            decoded.push(c as u16);
+            idx
+        };
+        return Some(s);
+    }
+
+    // Non-ASCII fallback: decode into a stack buffer first, spilling to heap only above 64 code units.
+    let mut stack_buf = [0u16; 64];
+    let mut stack_len = 0usize;
+    let mut heap_buf: Option<Vec<u16>> = None;
+    while *pos < buffer.len() && buffer[*pos] != 0 {
+        let unit = decode_stringy_unit(buffer, pos);
+        if let Some(vec) = &mut heap_buf {
+            vec.push(unit);
+        } else if stack_len < stack_buf.len() {
+            stack_buf[stack_len] = unit;
+            stack_len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(128);
+            vec.extend_from_slice(&stack_buf);
+            vec.push(unit);
+            heap_buf = Some(vec);
         }
     }
     if *pos < buffer.len() && buffer[*pos] == 0 {
         *pos += 1;
     }
+    match &heap_buf {
+        Some(vec) => String::from_utf16(vec).ok(),
+        None => String::from_utf16(&stack_buf[..stack_len]).ok(),
+    }
+}
+
+fn decode_binary_key(buffer: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    let mut decoded = Vec::new();
+    while *pos < buffer.len() && buffer[*pos] != 0 {
+        let unit = decode_stringy_unit(buffer, pos);
+        decoded.push(u8::try_from(unit).ok()?);
+    }
+    if *pos < buffer.len() && buffer[*pos] == 0 {
+        *pos += 1;
+    }
     Some(decoded)
+}
+
+#[inline]
+fn decode_stringy_unit(buffer: &[u8], pos: &mut usize) -> u16 {
+    let b = buffer[*pos];
+    if (b & 0x80) == 0 {
+        *pos += 1;
+        (b - 1) as u16
+    } else if (b & 0x40) == 0 {
+        let mut c = (b as u16) << 8;
+        *pos += 1;
+        if *pos < buffer.len() {
+            c |= buffer[*pos] as u16;
+            *pos += 1;
+        }
+        c.wrapping_sub(0x8000).wrapping_add(0x7F)
+    } else {
+        let mut c = (b as u32) << 10;
+        *pos += 1;
+        if *pos < buffer.len() {
+            c |= (buffer[*pos] as u32) << 2;
+            *pos += 1;
+        }
+        if *pos < buffer.len() {
+            c |= (buffer[*pos] as u32) >> 6;
+            *pos += 1;
+        }
+        c as u16
+    }
 }
 
 fn internal_deserialize(
@@ -204,13 +269,10 @@ fn internal_deserialize(
         Some(IndexedDBKeyType::Array(arr))
     } else if key_type == KeyType::String as u8 + type_offset {
         *pos += 1;
-        let u16s = decode_stringy(buffer, pos)?;
-        Some(IndexedDBKeyType::String(String::from_utf16(&u16s).ok()?))
+        Some(IndexedDBKeyType::String(decode_string_key(buffer, pos)?))
     } else if key_type == KeyType::Binary as u8 + type_offset {
         *pos += 1;
-        let u16s = decode_stringy(buffer, pos)?;
-        let u8s: Option<Vec<u8>> = u16s.into_iter().map(|x| x.try_into().ok()).collect();
-        Some(IndexedDBKeyType::Binary(u8s?))
+        Some(IndexedDBKeyType::Binary(decode_binary_key(buffer, pos)?))
     } else if key_type == KeyType::Date as u8 + type_offset {
         *pos += 1;
         let bytes_to_copy = std::cmp::min(8, buffer.len() - *pos);

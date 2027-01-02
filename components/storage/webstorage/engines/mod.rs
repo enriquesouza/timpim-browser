@@ -18,6 +18,9 @@ pub trait WebStorageEngine {
     fn delete(&mut self, key: &str) -> Result<(), Self::Error>;
     fn set(&mut self, key: &str, value: &str) -> Result<(), Self::Error>;
     fn save(&mut self, data: &OriginEntry);
+    fn cache_size_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Errors that can happen while opening, migrating or using a web storage engine.
@@ -57,36 +60,42 @@ impl StdError for WebStorageError {
 }
 
 impl From<::redb::Error> for WebStorageError {
+    #[cold]
     fn from(error: ::redb::Error) -> Self {
         WebStorageError::Redb(error)
     }
 }
 
 impl From<::redb::DatabaseError> for WebStorageError {
+    #[cold]
     fn from(error: ::redb::DatabaseError) -> Self {
         WebStorageError::Redb(error.into())
     }
 }
 
 impl From<::redb::TransactionError> for WebStorageError {
+    #[cold]
     fn from(error: ::redb::TransactionError) -> Self {
         WebStorageError::Redb(error.into())
     }
 }
 
 impl From<::redb::TableError> for WebStorageError {
+    #[cold]
     fn from(error: ::redb::TableError) -> Self {
         WebStorageError::Redb(error.into())
     }
 }
 
 impl From<::redb::StorageError> for WebStorageError {
+    #[cold]
     fn from(error: ::redb::StorageError) -> Self {
         WebStorageError::Redb(error.into())
     }
 }
 
 impl From<::redb::CommitError> for WebStorageError {
+    #[cold]
     fn from(error: ::redb::CommitError) -> Self {
         WebStorageError::Redb(error.into())
     }
@@ -94,12 +103,14 @@ impl From<::redb::CommitError> for WebStorageError {
 
 #[cfg(feature = "legacy-sqlite-migration")]
 impl From<rusqlite::Error> for WebStorageError {
+    #[cold]
     fn from(error: rusqlite::Error) -> Self {
         WebStorageError::LegacySqlite(error)
     }
 }
 
 impl From<std::io::Error> for WebStorageError {
+    #[cold]
     fn from(error: std::io::Error) -> Self {
         WebStorageError::Io(error)
     }

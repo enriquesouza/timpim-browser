@@ -85,48 +85,56 @@ impl std::error::Error for PasswordError {}
 
 #[cfg(feature = "legacy-sqlite-migration")]
 impl From<rusqlite::Error> for PasswordError {
+    #[cold]
     fn from(error: rusqlite::Error) -> Self {
         PasswordError::Database(error.to_string())
     }
 }
 
 impl From<redb::DatabaseError> for PasswordError {
+    #[cold]
     fn from(error: redb::DatabaseError) -> Self {
         PasswordError::Database(error.to_string())
     }
 }
 
 impl From<redb::TransactionError> for PasswordError {
+    #[cold]
     fn from(error: redb::TransactionError) -> Self {
         PasswordError::Database(error.to_string())
     }
 }
 
 impl From<redb::TableError> for PasswordError {
+    #[cold]
     fn from(error: redb::TableError) -> Self {
         PasswordError::Database(error.to_string())
     }
 }
 
 impl From<redb::StorageError> for PasswordError {
+    #[cold]
     fn from(error: redb::StorageError) -> Self {
         PasswordError::Database(error.to_string())
     }
 }
 
 impl From<redb::CommitError> for PasswordError {
+    #[cold]
     fn from(error: redb::CommitError) -> Self {
         PasswordError::Database(error.to_string())
     }
 }
 
 impl From<redb::Error> for PasswordError {
+    #[cold]
     fn from(error: redb::Error) -> Self {
         PasswordError::Database(error.to_string())
     }
 }
 
 impl From<std::io::Error> for PasswordError {
+    #[cold]
     fn from(error: std::io::Error) -> Self {
         PasswordError::Io(error)
     }
@@ -307,30 +315,100 @@ const CREDENTIALS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("c
 const SILENT_ACCESS_BLOCKED: TableDefinition<&str, u8> =
     TableDefinition::new("silent_access_blocked");
 
+/// Cap redb's in-memory page cache instead of inheriting the 1 GiB default.
+/// The password vault stores small encrypted credential records per origin/username.
+const VAULT_REDB_CACHE_SIZE: usize = 1024 * 1024;
+
+#[inline]
+fn redb_builder() -> redb::Builder {
+    let mut builder = Database::builder();
+    builder.set_cache_size(VAULT_REDB_CACHE_SIZE);
+    builder
+}
+
 /// Format version stored as the first byte of every record value.
 const VALUE_VERSION: u8 = 1;
 /// `version` + `nonce` + `created_unix_ms` + `updated_unix_ms`.
 const VALUE_HEADER_LEN: usize = 1 + NONCE_LEN + 8 + 8;
 
+/// Inline stack buffer for credential keys/prefixes, avoiding heap allocations for typical
+/// origin + username keys up to 128 bytes.
+enum KeyBuf {
+    Inline { buf: [u8; 128], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl KeyBuf {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[cfg(feature = "legacy-sqlite-migration")]
+    #[inline]
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Inline { buf, len } => buf[..len].to_vec(),
+            Self::Heap(vec) => vec,
+        }
+    }
+}
+
 /// Stable redb key for a credential: `[origin_len: u64 BE][origin][username]`.
 /// The length prefix keeps origins with common prefixes unambiguous and gives
 /// `get_for_origin` a contiguous, username-ordered key range to scan.
-fn encode_key(origin: &str, username: &str) -> Vec<u8> {
-    let mut key = encode_origin_prefix(origin);
-    key.extend_from_slice(username.as_bytes());
-    key
+#[inline]
+fn encode_key(origin: &str, username: &str) -> KeyBuf {
+    let origin_bytes = origin.as_bytes();
+    let username_bytes = username.as_bytes();
+    let total_len = 8 + origin_bytes.len() + username_bytes.len();
+    let len_bytes = (origin_bytes.len() as u64).to_be_bytes();
+    if total_len <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..8].copy_from_slice(&len_bytes);
+        let origin_end = 8 + origin_bytes.len();
+        buf[8..origin_end].copy_from_slice(origin_bytes);
+        buf[origin_end..total_len].copy_from_slice(username_bytes);
+        KeyBuf::Inline {
+            buf,
+            len: total_len,
+        }
+    } else {
+        let mut key = Vec::with_capacity(total_len);
+        key.extend_from_slice(&len_bytes);
+        key.extend_from_slice(origin_bytes);
+        key.extend_from_slice(username_bytes);
+        KeyBuf::Heap(key)
+    }
 }
 
 /// The key prefix shared by every credential stored for `origin`.
-fn encode_origin_prefix(origin: &str) -> Vec<u8> {
+#[inline]
+fn encode_origin_prefix(origin: &str) -> KeyBuf {
     let origin_bytes = origin.as_bytes();
-    let mut prefix = Vec::with_capacity(8 + origin_bytes.len());
-    prefix.extend_from_slice(&(origin_bytes.len() as u64).to_be_bytes());
-    prefix.extend_from_slice(origin_bytes);
-    prefix
+    let total_len = 8 + origin_bytes.len();
+    let len_bytes = (origin_bytes.len() as u64).to_be_bytes();
+    if total_len <= 128 {
+        let mut buf = [0u8; 128];
+        buf[..8].copy_from_slice(&len_bytes);
+        buf[8..total_len].copy_from_slice(origin_bytes);
+        KeyBuf::Inline {
+            buf,
+            len: total_len,
+        }
+    } else {
+        let mut prefix = Vec::with_capacity(total_len);
+        prefix.extend_from_slice(&len_bytes);
+        prefix.extend_from_slice(origin_bytes);
+        KeyBuf::Heap(prefix)
+    }
 }
 
 /// Byte offset just past the origin part of a record key.
+#[inline]
 fn origin_end(key: &[u8]) -> Result<usize> {
     if key.len() < 8 {
         return Err(PasswordError::Corrupt(
@@ -353,23 +431,22 @@ fn origin_end(key: &[u8]) -> Result<usize> {
     Ok(end)
 }
 
+#[inline]
 fn decode_origin(key: &[u8]) -> Result<String> {
     let end = origin_end(key)?;
-    String::from_utf8(key[8..end].to_vec())
+    std::str::from_utf8(&key[8..end])
+        .map(str::to_owned)
         .map_err(|error| PasswordError::Corrupt(format!("credential origin is not UTF-8: {error}")))
 }
 
+#[inline]
 fn decode_username(key: &[u8]) -> Result<String> {
     let end = origin_end(key)?;
-    String::from_utf8(key[end..].to_vec()).map_err(|error| {
-        PasswordError::Corrupt(format!("credential username is not UTF-8: {error}"))
-    })
-}
-
-struct StoredCredential {
-    nonce: [u8; NONCE_LEN],
-    ciphertext: Vec<u8>,
-    created_unix_ms: i64,
+    std::str::from_utf8(&key[end..])
+        .map(str::to_owned)
+        .map_err(|error| {
+            PasswordError::Corrupt(format!("credential username is not UTF-8: {error}"))
+        })
 }
 
 /// Record layout:
@@ -389,6 +466,7 @@ fn encode_value(
     value
 }
 
+#[inline]
 fn decode_value_header(bytes: &[u8]) -> Result<(i64, i64)> {
     if bytes.len() < VALUE_HEADER_LEN {
         return Err(PasswordError::Corrupt(format!(
@@ -412,15 +490,13 @@ fn decode_value_header(bytes: &[u8]) -> Result<(i64, i64)> {
     ))
 }
 
-fn decode_value(bytes: &[u8]) -> Result<StoredCredential> {
-    let (created_unix_ms, _updated_unix_ms) = decode_value_header(bytes)?;
+/// Zero-copy decode of a stored credential's nonce and ciphertext slice.
+#[inline]
+fn decode_value_ref(bytes: &[u8]) -> Result<([u8; NONCE_LEN], &[u8])> {
+    let _ = decode_value_header(bytes)?;
     let mut nonce = [0u8; NONCE_LEN];
     nonce.copy_from_slice(&bytes[1..1 + NONCE_LEN]);
-    Ok(StoredCredential {
-        nonce,
-        ciphertext: bytes[VALUE_HEADER_LEN..].to_vec(),
-        created_unix_ms,
-    })
+    Ok((nonce, &bytes[VALUE_HEADER_LEN..]))
 }
 
 fn ensure_schema(db: &Database) -> Result<()> {
@@ -447,7 +523,7 @@ fn ensure_schema(db: &Database) -> Result<()> {
 }
 
 fn create_redb(path: &Path) -> Result<Database> {
-    let db = Database::create(path)?;
+    let db = redb_builder().create(path)?;
     ensure_schema(&db)?;
     Ok(db)
 }
@@ -457,7 +533,7 @@ fn open_redb(path: &Path) -> Result<Database> {
     // `set_check_integrity_on_open(true)` repairs and commits the database
     // (header write + fsync) on every open, even for a cleanly closed vault; a
     // read-only checked open verifies the integrity without modifying the file.
-    match Database::builder()
+    match redb_builder()
         .set_check_integrity_on_open(true)
         .open_read_only(path)
     {
@@ -474,7 +550,7 @@ fn open_redb(path: &Path) -> Result<Database> {
         // writable open without modifying the file.
         Err(_) => {},
     }
-    let db = Database::open(path)?;
+    let db = redb_builder().open(path)?;
     ensure_schema(&db)?;
     Ok(db)
 }
@@ -523,6 +599,7 @@ struct LegacyRow {
 /// Run the legacy `SELECT` with the given connection flags. Only issues a
 /// `SELECT`; the caller decides which flags to try.
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn query_legacy_rows(
     legacy_path: &Path,
     flags: rusqlite::OpenFlags,
@@ -561,6 +638,7 @@ fn query_legacy_rows(
 /// SQLite can recover the WAL/lock state while still only reading rows.
 /// Returns `(key, value)` pairs encoded for redb.
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn read_legacy_rows(legacy_path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let read_only_flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -595,7 +673,7 @@ fn read_legacy_rows(legacy_path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
             ))
         })?;
         encoded.push((
-            encode_key(&origin, &username),
+            encode_key(&origin, &username).into_vec(),
             encode_value(&nonce, &ciphertext, created_unix_ms, updated_unix_ms),
         ));
     }
@@ -608,6 +686,7 @@ fn read_legacy_rows(legacy_path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
 /// temporary file is removed, no file appears at `redb_path`, and the legacy
 /// SQLite file is never modified or deleted.
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn migrate_legacy_sqlite(legacy_path: &Path, redb_path: &Path) -> Result<Database> {
     // Read the whole legacy vault before touching the redb path so that an
     // unreadable legacy database fails without creating an empty redb file.
@@ -625,7 +704,7 @@ fn migrate_legacy_sqlite(legacy_path: &Path, redb_path: &Path) -> Result<Databas
         },
     }
 
-    let db = Database::create(&temp_path).map_err(|error| {
+    let db = redb_builder().create(&temp_path).map_err(|error| {
         PasswordError::Migration(format!(
             "could not create redb vault {}: {error}",
             temp_path.display()
@@ -668,6 +747,7 @@ fn migrate_legacy_sqlite(legacy_path: &Path, redb_path: &Path) -> Result<Databas
 }
 
 #[cfg(not(feature = "legacy-sqlite-migration"))]
+#[cold]
 fn migrate_legacy_sqlite(legacy_path: &Path, redb_path: &Path) -> Result<Database> {
     log::warn!(
         "Legacy SQLite password vault {} found without {}, but the `legacy-sqlite-migration` \
@@ -723,7 +803,7 @@ impl PasswordVault {
 
     /// Open an in-memory vault. Useful for tests and ephemeral profiles.
     pub fn open_in_memory(provider: &dyn KeyProvider) -> Result<Self> {
-        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let db = redb_builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
         ensure_schema(&db)?;
         let key = provider.vault_key()?;
         let cipher = XChaCha20Poly1305::new((&key).into());
@@ -748,8 +828,8 @@ impl PasswordVault {
         {
             let mut table = write_txn.open_table(CREDENTIALS_TABLE)?;
             let created_unix_ms = match table.get(key.as_slice())? {
-                Some(existing) => decode_value(existing.value())
-                    .map(|stored| stored.created_unix_ms)
+                Some(existing) => decode_value_header(existing.value())
+                    .map(|(created_unix_ms, _updated_unix_ms)| created_unix_ms)
                     .unwrap_or(now_ms),
                 None => now_ms,
             };
@@ -827,11 +907,11 @@ impl PasswordVault {
                 break;
             }
             let username = decode_username(key_bytes)?;
-            let stored = decode_value(value.value())?;
+            let (nonce, ciphertext) = decode_value_ref(value.value())?;
             credentials.push(Credential {
                 origin: origin.to_owned(),
                 username,
-                password: self.decrypt(&stored.nonce, &stored.ciphertext)?,
+                password: self.decrypt(&nonce, ciphertext)?,
             });
         }
         Ok(credentials)
@@ -850,8 +930,8 @@ impl PasswordVault {
         let Some(value) = table.get(key.as_slice())? else {
             return Ok(None);
         };
-        let stored = decode_value(value.value())?;
-        Ok(Some(self.decrypt(&stored.nonce, &stored.ciphertext)?))
+        let (nonce, ciphertext) = decode_value_ref(value.value())?;
+        Ok(Some(self.decrypt(&nonce, ciphertext)?))
     }
 
     /// Remove the credential for (`origin`, `username`). Returns whether
@@ -889,7 +969,18 @@ impl PasswordVault {
         for entry in table.range(..)? {
             let (key, _value) = entry?;
             let key_bytes = key.value();
-            pairs.push((decode_origin(key_bytes)?, decode_username(key_bytes)?));
+            let end = origin_end(key_bytes)?;
+            let origin = std::str::from_utf8(&key_bytes[8..end])
+                .map(str::to_owned)
+                .map_err(|error| {
+                    PasswordError::Corrupt(format!("credential origin is not UTF-8: {error}"))
+                })?;
+            let username = std::str::from_utf8(&key_bytes[end..])
+                .map(str::to_owned)
+                .map_err(|error| {
+                    PasswordError::Corrupt(format!("credential username is not UTF-8: {error}"))
+                })?;
+            pairs.push((origin, username));
         }
         pairs.sort();
         Ok(pairs)

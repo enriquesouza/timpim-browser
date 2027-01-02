@@ -23,12 +23,16 @@
 //! - `origin.rs`: the state shared by all connections of a storage key
 //! - `storage_manager.rs`: StorageManager requests
 
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::thread;
 
 use crossbeam_channel::{Receiver, Select};
 use log::warn;
+use profile_traits::mem::{
+    ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, perform_memory_report,
+};
+use profile_traits::path;
+use rustc_hash::FxHashMap;
 use servo_base::generic_channel::{
     self, GenericCallback, GenericReceiver, GenericSender, RoutedReceiver,
 };
@@ -53,6 +57,11 @@ mod storage_manager;
 
 pub trait ClientStorageThreadFactory {
     fn new(storage_directory: &DataDirectory) -> Self;
+    fn new_with_memory_reporting(
+        storage_directory: &DataDirectory,
+        mem_profiler_chan: MemProfilerChan,
+        reporter_name: String,
+    ) -> Self;
 }
 
 impl ClientStorageThreadFactory for ClientStorageThreadHandle {
@@ -75,6 +84,41 @@ impl ClientStorageThreadFactory for ClientStorageThreadHandle {
 
         ClientStorageThreadHandle::new(generic_sender)
     }
+
+    fn new_with_memory_reporting(
+        storage_directory: &DataDirectory,
+        mem_profiler_chan: MemProfilerChan,
+        reporter_name: String,
+    ) -> ClientStorageThreadHandle {
+        let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
+        let storage_directory = storage_directory.subdirectory("client-storage-v1");
+        std::fs::create_dir_all(&storage_directory)
+            .expect("Failed to create ClientStorage storage directory");
+        let sender_clone = generic_sender.clone();
+        let reporter_sender = generic_sender.clone();
+        thread::Builder::new()
+            .name("ClientStorageThread".to_owned())
+            .spawn(move || {
+                mem_profiler_chan.run_with_memory_reporting(
+                    || {
+                        let engine =
+                            RedbEngine::new(storage_directory.clone()).unwrap_or_else(|error| {
+                                warn!(
+                                    "Failed to initialize ClientStorage engine into storage dir: {error:?}"
+                                );
+                                RedbEngine::memory(storage_directory).unwrap()
+                            });
+                        ClientStorageThread::new(sender_clone, generic_receiver, engine).start();
+                    },
+                    reporter_name,
+                    reporter_sender,
+                    ClientStorageThreadMessage::CollectMemoryReport,
+                );
+            })
+            .expect("Thread spawning failed");
+
+        ClientStorageThreadHandle::new(generic_sender)
+    }
 }
 
 struct ClientStorageThread<E: RegistryEngine> {
@@ -82,9 +126,9 @@ struct ClientStorageThread<E: RegistryEngine> {
     sender: GenericSender<ClientStorageThreadMessage>,
     engine: E,
     acceptor: Acceptor<ClientStorageProtocol>,
-    client_storage_connections: HashMap<ConnectionId, ClientStorageConnection>,
+    client_storage_connections: FxHashMap<ConnectionId, ClientStorageConnection>,
     /// The state of each storage key that has at least one connection.
-    origins: HashMap<StorageKey, Weak<OriginState>>,
+    origins: FxHashMap<StorageKey, Weak<OriginState>>,
     /// Requests from all connections, and the end of each connection, queued
     /// for this thread.
     events: Receiver<ConnectionEvent>,
@@ -143,8 +187,8 @@ where
             receiver: receiver.route_preserving_errors(),
             engine,
             acceptor: Acceptor::new(event_sender),
-            client_storage_connections: HashMap::new(),
-            origins: HashMap::new(),
+            client_storage_connections: FxHashMap::default(),
+            origins: FxHashMap::default(),
             events,
         }
     }
@@ -238,6 +282,11 @@ where
                     storage_key,
                     client,
                 } => self.add_client_storage_connection(storage_key, client),
+                ClientStorageThreadMessage::TrimMemory => self.trim_memory(),
+                ClientStorageThreadMessage::CollectMemoryReport(sender) => {
+                    let reports = self.collect_memory_reports();
+                    sender.send(ProcessReports::new(reports));
+                },
                 ClientStorageThreadMessage::Exit(sender) => {
                     // Release the registry (and the exclusive lock of its database file)
                     // before acknowledging, so that a storage thread started on the same
@@ -309,6 +358,36 @@ where
             ),
         };
         let _ = connection.client.send(ToClient::Response { id, response });
+    }
+
+    fn trim_memory(&mut self) {
+        self.origins.retain(|_, origin| origin.strong_count() > 0);
+        if self.origins.capacity() > 16 && self.origins.len() * 4 < self.origins.capacity() {
+            self.origins.shrink_to_fit();
+        }
+        if self.client_storage_connections.capacity() > 16
+            && self.client_storage_connections.len() * 4
+                < self.client_storage_connections.capacity()
+        {
+            self.client_storage_connections.shrink_to_fit();
+        }
+        self.engine.trim_memory();
+    }
+
+    fn collect_memory_reports(&self) -> Vec<Report> {
+        let mut reports = vec![];
+        perform_memory_report(|_ops| {
+            let connections_bytes = self.client_storage_connections.capacity()
+                * std::mem::size_of::<(ConnectionId, ClientStorageConnection)>();
+            let origins_bytes =
+                self.origins.capacity() * std::mem::size_of::<(StorageKey, Weak<OriginState>)>();
+            reports.push(Report {
+                path: path!["storage", "client"],
+                kind: ReportKind::ExplicitJemallocHeapSize,
+                size: self.engine.memory_usage_bytes() + connections_bytes + origins_bytes,
+            });
+        });
+        reports
     }
 }
 

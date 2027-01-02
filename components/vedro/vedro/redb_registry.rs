@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use redb::{
-    Builder, Database, DatabaseError, ReadableDatabase, ReadableTable, Table, TableDefinition,
-    TransactionError, WriteTransaction,
+    Builder, CompactionMode, Database, DatabaseError, ReadTransaction, ReadableDatabase,
+    ReadableTable, Table, TableDefinition, TransactionError, WriteTransaction,
 };
 #[cfg(feature = "legacy-sqlite-migration")]
 use rusqlite::types::ValueRef;
@@ -31,6 +31,17 @@ use vedro_types::{BucketMode, StorageIdentifier, StorageType};
 
 use crate::registry::{directory_size, RegistryEngine, Shed, STORAGE_SHELF_QUOTA_BYTES};
 use crate::ClientStorageError;
+
+/// Cap redb's in-memory page cache instead of inheriting the 1 GiB default.
+/// The registry holds only small metadata rows (sheds, shelves, buckets, bottles, databases).
+const REDB_CACHE_SIZE: usize = 2 * 1024 * 1024;
+
+#[inline]
+fn redb_builder() -> Builder {
+    let mut builder = Builder::new();
+    builder.set_cache_size(REDB_CACHE_SIZE);
+    builder
+}
 
 // Rows, keyed by the id the SQLite table assigned them:
 //   sheds (id, storage_type, browsing_context)
@@ -89,36 +100,42 @@ pub enum RedbRegistryError {
 }
 
 impl From<DatabaseError> for RedbRegistryError {
+    #[cold]
     fn from(error: DatabaseError) -> Self {
         RedbRegistryError::Database(error)
     }
 }
 
 impl From<TransactionError> for RedbRegistryError {
+    #[cold]
     fn from(error: TransactionError) -> Self {
         RedbRegistryError::Transaction(error)
     }
 }
 
 impl From<redb::TableError> for RedbRegistryError {
+    #[cold]
     fn from(error: redb::TableError) -> Self {
         RedbRegistryError::Table(error)
     }
 }
 
 impl From<redb::StorageError> for RedbRegistryError {
+    #[cold]
     fn from(error: redb::StorageError) -> Self {
         RedbRegistryError::Storage(error)
     }
 }
 
 impl From<redb::CommitError> for RedbRegistryError {
+    #[cold]
     fn from(error: redb::CommitError) -> Self {
         RedbRegistryError::Commit(error)
     }
 }
 
 impl From<std::io::Error> for RedbRegistryError {
+    #[cold]
     fn from(error: std::io::Error) -> Self {
         RedbRegistryError::Io(error)
     }
@@ -126,6 +143,7 @@ impl From<std::io::Error> for RedbRegistryError {
 
 #[cfg(feature = "legacy-sqlite-migration")]
 impl From<rusqlite::Error> for RedbRegistryError {
+    #[cold]
     fn from(error: rusqlite::Error) -> Self {
         RedbRegistryError::LegacySqlite(error)
     }
@@ -134,24 +152,28 @@ impl From<rusqlite::Error> for RedbRegistryError {
 // Lets `?` turn the redb errors of a registry operation into
 // `ClientStorageError<RedbRegistryError>`, as it does for `rusqlite::Error` in `SqliteEngine`.
 impl From<TransactionError> for ClientStorageError<RedbRegistryError> {
+    #[cold]
     fn from(error: TransactionError) -> Self {
         ClientStorageError::Internal(RedbRegistryError::Transaction(error))
     }
 }
 
 impl From<redb::TableError> for ClientStorageError<RedbRegistryError> {
+    #[cold]
     fn from(error: redb::TableError) -> Self {
         ClientStorageError::Internal(RedbRegistryError::Table(error))
     }
 }
 
 impl From<redb::StorageError> for ClientStorageError<RedbRegistryError> {
+    #[cold]
     fn from(error: redb::StorageError) -> Self {
         ClientStorageError::Internal(RedbRegistryError::Storage(error))
     }
 }
 
 impl From<redb::CommitError> for ClientStorageError<RedbRegistryError> {
+    #[cold]
     fn from(error: redb::CommitError) -> Self {
         ClientStorageError::Internal(RedbRegistryError::Commit(error))
     }
@@ -180,12 +202,9 @@ impl RedbEngine {
             migrate_legacy_sqlite(&legacy_sqlite_path, &redb_path, &base_dir)?;
         }
 
-        let database = Database::create(&redb_path)?;
+        let database = redb_builder().create(&redb_path)?;
         Self::init(&database)?;
-        Ok(RedbEngine {
-            database,
-            base_dir,
-        })
+        Ok(RedbEngine { database, base_dir })
     }
 
     /// Creates a registry whose redb database is kept in memory, for tests.
@@ -193,13 +212,9 @@ impl RedbEngine {
     /// Only the registry database is in memory. `create_database()` still creates directories
     /// under `base_dir/bottles`, so callers should pass a temporary directory.
     pub fn memory(base_dir: PathBuf) -> Result<Self, RedbRegistryError> {
-        let builder = Builder::new();
-        let database = builder.create_with_backend(redb::backends::InMemoryBackend::new())?;
+        let database = redb_builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
         Self::init(&database)?;
-        Ok(RedbEngine {
-            database,
-            base_dir,
-        })
+        Ok(RedbEngine { database, base_dir })
     }
 
     /// Creates the registry tables that do not exist yet.
@@ -264,15 +279,16 @@ fn next_id<V: redb::Value + 'static>(
 /// <https://storage.spec.whatwg.org/#registered-storage-endpoints>
 ///
 /// The registered storage endpoints whose types contain `storage_type`.
-fn registered_endpoints(storage_type: StorageType) -> Vec<StorageIdentifier> {
+#[inline]
+fn registered_endpoints(storage_type: StorageType) -> &'static [StorageIdentifier] {
     match storage_type {
-        StorageType::Local => vec![
+        StorageType::Local => &[
             StorageIdentifier::Caches,
             StorageIdentifier::IndexedDB,
             StorageIdentifier::LocalStorage,
             StorageIdentifier::ServiceWorkerRegistrations,
         ],
-        StorageType::Session => vec![StorageIdentifier::SessionStorage],
+        StorageType::Session => &[StorageIdentifier::SessionStorage],
     }
 }
 
@@ -505,21 +521,111 @@ fn set_bucket_mode(
     Ok(())
 }
 
-/// <https://storage.spec.whatwg.org/#storage-usage>
-///
-/// The storage usage of a storage shelf is an implementation-defined rough estimate of the amount
-/// of bytes used by it.
-///
-/// This cannot be an exact amount as user agents might, and are encouraged to, use deduplication,
-/// compression, and other techniques that obscure exactly how much bytes a storage shelf uses.
-fn storage_usage_for_bucket(bucket_id: u64, tx: &WriteTransaction) -> Result<u64, String> {
-    let bottles_index = tx
+/// Read-only lookup for an existing storage bottle id. Returns `Ok(None)` if any ancestor
+/// (shed, shelf, bucket, or bottle) does not exist yet so the caller can fall back to the
+/// creating write transaction without paying an exclusive lock + fsync on every hit.
+fn lookup_bottle_id(
+    read_txn: &ReadTransaction,
+    shed: &Shed,
+    storage_identifier: StorageIdentifier,
+    origin: &str,
+) -> Result<Option<u64>, ClientStorageError<RedbRegistryError>> {
+    let storage_type = shed.storage_type();
+    let shed_id = match shed {
+        Shed::Local => {
+            let index = read_txn.open_table(SHEDS_BY_TYPE)?;
+            let Some(id) = index.get(storage_type.as_str())? else {
+                return Ok(None);
+            };
+            id.value()
+        },
+        Shed::Session(browsing_context) => {
+            let index = read_txn.open_table(SHEDS_BY_CONTEXT)?;
+            let Some(id) = index.get(browsing_context.as_str())? else {
+                return Ok(None);
+            };
+            let id = id.value();
+            let sheds = read_txn.open_table(SHEDS)?;
+            let Some(shed_row) = sheds.get(id)? else {
+                return Ok(None);
+            };
+            let (stored_type, stored_context) = shed_row.value();
+            if stored_type != storage_type.as_str()
+                || stored_context.as_deref() != Some(browsing_context.as_str())
+            {
+                return Err(ClientStorageError::Internal(RedbRegistryError::MissingRow(
+                    "sheds",
+                )));
+            }
+            id
+        },
+    };
+    let shelf_id = {
+        let index = read_txn.open_table(SHELVES_BY_IDENTITY)?;
+        let Some(id) = index.get((shed_id, origin))? else {
+            return Ok(None);
+        };
+        id.value()
+    };
+    let bucket_id = {
+        let index = read_txn.open_table(BUCKETS_BY_SHELF)?;
+        let Some(id) = index.get(shelf_id)? else {
+            return Ok(None);
+        };
+        id.value()
+    };
+    let bottles = read_txn.open_table(BOTTLES_BY_IDENTITY)?;
+    Ok(bottles
+        .get((bucket_id, storage_identifier.as_str()))?
+        .map(|id| id.value()))
+}
+
+/// Read-only lookup for an existing local storage shelf's default bucket id.
+fn lookup_local_bucket_id(read_txn: &ReadTransaction, origin: &str) -> Result<Option<u64>, String> {
+    let sheds_by_type = read_txn
+        .open_table(SHEDS_BY_TYPE)
+        .map_err(|error| error.to_string())?;
+    let Some(shed_id) = sheds_by_type
+        .get(StorageType::Local.as_str())
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let shed_id = shed_id.value();
+
+    let shelves_by_identity = read_txn
+        .open_table(SHELVES_BY_IDENTITY)
+        .map_err(|error| error.to_string())?;
+    let Some(shelf_id) = shelves_by_identity
+        .get((shed_id, origin))
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let shelf_id = shelf_id.value();
+
+    let buckets_by_shelf = read_txn
+        .open_table(BUCKETS_BY_SHELF)
+        .map_err(|error| error.to_string())?;
+    Ok(buckets_by_shelf
+        .get(shelf_id)
+        .map_err(|error| error.to_string())?
+        .map(|id| id.value()))
+}
+
+/// Collects the database directory paths belonging to `bucket_id` inside a read transaction so
+/// the transaction can be dropped before walking the filesystem.
+fn collect_bucket_directories(
+    bucket_id: u64,
+    read_txn: &ReadTransaction,
+) -> Result<Vec<String>, String> {
+    let bottles_index = read_txn
         .open_table(BOTTLES_BY_IDENTITY)
         .map_err(|error| error.to_string())?;
-    let databases_index = tx
+    let databases_index = read_txn
         .open_table(DATABASE_IDS_BY_BOTTLE)
         .map_err(|error| error.to_string())?;
-    let directories = tx
+    let directories = read_txn
         .open_table(DIRECTORIES)
         .map_err(|error| error.to_string())?;
 
@@ -542,29 +648,24 @@ fn storage_usage_for_bucket(bucket_id: u64, tx: &WriteTransaction) -> Result<u64
         })
         .collect::<Result<Vec<u64>, String>>()?;
 
-    let mut usage = 0_u64;
+    let mut paths = Vec::new();
     for bottle_id in bottle_ids {
-        let database_ids = databases_index
+        for entry in databases_index
             .range((bottle_id, 0u64)..=(bottle_id, u64::MAX))
             .map_err(|error| error.to_string())?
-            .map(|entry| {
-                entry
-                    .map(|(key, _)| key.value().1)
-                    .map_err(|error| error.to_string())
-            })
-            .collect::<Result<Vec<u64>, String>>()?;
-        for database_id in database_ids {
+        {
+            let (key, _) = entry.map_err(|error| error.to_string())?;
+            let database_id = key.value().1;
             let Some(directory) = directories
                 .get(database_id)
                 .map_err(|error| error.to_string())?
             else {
                 continue;
             };
-            let path = directory.value();
-            usage += directory_size(&PathBuf::from(path))?;
+            paths.push(directory.value());
         }
     }
-    Ok(usage)
+    Ok(paths)
 }
 
 impl RegistryEngine for RedbEngine {
@@ -581,6 +682,23 @@ impl RegistryEngine for RedbEngine {
                 "bottles",
             )));
         };
+
+        // Read-only fast path: reopening an existing database needs no write transaction.
+        {
+            let read_txn = self.database.begin_read()?;
+            let index = read_txn.open_table(DATABASES_BY_NAME)?;
+            if let Some(database_id) = index.get((bottle_id, name.as_str()))? {
+                let database_id = database_id.value();
+                let directories = read_txn.open_table(DIRECTORIES)?;
+                let Some(directory) = directories.get(database_id)? else {
+                    return Err(ClientStorageError::Internal(RedbRegistryError::MissingRow(
+                        "directories",
+                    )));
+                };
+                return Ok((PathBuf::from(directory.value()), false));
+            }
+        }
+
         let tx = self.database.begin_write()?;
 
         let existing_database_id = {
@@ -752,6 +870,17 @@ impl RegistryEngine for RedbEngine {
         storage_identifier: StorageIdentifier,
         origin: &str,
     ) -> Result<i64, ClientStorageError<Self::Error>> {
+        // Read-only fast path: avoid an exclusive write lock + fsync when the bottle already exists.
+        {
+            let read_txn = self.database.begin_read()?;
+            if let Some(bottle_id) = lookup_bottle_id(&read_txn, &shed, storage_identifier, origin)?
+            {
+                return i64::try_from(bottle_id).map_err(|_| {
+                    ClientStorageError::Internal(RedbRegistryError::IdOutOfRange(bottle_id))
+                });
+            }
+        }
+
         let tx = self.database.begin_write()?;
 
         // Steps 1-3 (selecting the shed) are done by the caller.
@@ -786,28 +915,26 @@ impl RegistryEngine for RedbEngine {
     }
 
     fn persisted(&mut self, origin: &str) -> Result<bool, String> {
-        let tx = self
-            .database
-            .begin_write()
-            .map_err(|error| error.to_string())?;
-
         // <https://storage.spec.whatwg.org/#dom-storagemanager-persisted>
-        // Let shelf be the result of running obtain a local storage shelf with this’s relevant
-        // settings object.
-        let bucket_id =
-            obtain_a_local_storage_shelf(origin, &tx).map_err(|error| error.to_string())?;
-
-        // Let persisted be true if shelf’s bucket map["default"]’s mode is "persistent";
-        // otherwise false.
-        // It will be false when there’s an internal error.
-        let mode_is_persistent =
-            bucket_mode(bucket_id, &tx).is_ok_and(|mode| mode == BucketMode::Persistent);
-
-        // Like the SQLite engine, a false answer does not commit the transaction: dropping it
-        // rolls back the shelf that obtaining the local shelf may have created.
-        let persisted = mode_is_persistent && tx.commit().is_ok();
-
-        Ok(persisted)
+        // A newly created bucket starts in "best-effort" mode and is rolled back, so querying
+        // persistence never needs a write transaction or fsync.
+        let read_txn = self
+            .database
+            .begin_read()
+            .map_err(|error| error.to_string())?;
+        let Some(bucket_id) = lookup_local_bucket_id(&read_txn, origin)? else {
+            return Ok(false);
+        };
+        let buckets = read_txn
+            .open_table(BUCKETS)
+            .map_err(|error| error.to_string())?;
+        let Some(bucket) = buckets.get(bucket_id).map_err(|error| error.to_string())? else {
+            return Ok(false);
+        };
+        let mode_is_persistent = bucket.value().3.is_some_and(|mode| {
+            BucketMode::from_str(&mode).unwrap_or_default() == BucketMode::Persistent
+        });
+        Ok(mode_is_persistent)
     }
 
     fn persist(&mut self, origin: &str, permission_granted: bool) -> Result<bool, String> {
@@ -843,30 +970,40 @@ impl RegistryEngine for RedbEngine {
     }
 
     fn estimate(&mut self, origin: &str) -> Result<(u64, u64), String> {
-        let tx = self
-            .database
-            .begin_write()
-            .map_err(|error| error.to_string())?;
-
         // <https://storage.spec.whatwg.org/#dom-storagemanager-estimate>
-        // Let shelf be the result of running obtain a local storage shelf with this’s relevant
-        // settings object.
-        let bucket_id =
-            obtain_a_local_storage_shelf(origin, &tx).map_err(|error| error.to_string())?;
+        // Read directory paths inside a read transaction and release the transaction before
+        // traversing the filesystem (no write lock and no fsync).
+        let paths = {
+            let read_txn = self
+                .database
+                .begin_read()
+                .map_err(|error| error.to_string())?;
+            let Some(bucket_id) = lookup_local_bucket_id(&read_txn, origin)? else {
+                return Ok((0, STORAGE_SHELF_QUOTA_BYTES));
+            };
+            collect_bucket_directories(bucket_id, &read_txn)?
+        };
 
-        // Let usage be storage usage for shelf.
-        let usage = storage_usage_for_bucket(bucket_id, &tx)?;
-        // Let quota be storage quota for shelf.
-        let quota = STORAGE_SHELF_QUOTA_BYTES;
+        let mut usage = 0_u64;
+        for path in paths {
+            usage += directory_size(Path::new(&path))?;
+        }
 
-        tx.commit().map_err(|error| error.to_string())?;
+        Ok((usage, STORAGE_SHELF_QUOTA_BYTES))
+    }
 
-        Ok((usage, quota))
+    fn trim_memory(&mut self) {
+        let _ = self.database.compact(CompactionMode::Balanced);
+    }
+
+    fn memory_usage_bytes(&self) -> usize {
+        self.database.cache_stats().used_bytes()
     }
 }
 
 /// Reads a legacy column that may hold any SQLite type as text.
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn legacy_optional_text(value: ValueRef<'_>) -> Option<String> {
     match value {
         ValueRef::Null => None,
@@ -880,6 +1017,7 @@ fn legacy_optional_text(value: ValueRef<'_>) -> Option<String> {
 
 /// Reads a legacy BOOLEAN column, which SQLite may store as any type.
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn legacy_boolean(value: ValueRef<'_>) -> bool {
     match value {
         ValueRef::Null => false,
@@ -892,11 +1030,13 @@ fn legacy_boolean(value: ValueRef<'_>) -> bool {
 
 /// Converts a legacy row id into a redb key.
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn legacy_id(id: i64) -> Result<u64, RedbRegistryError> {
     u64::try_from(id).map_err(|_| RedbRegistryError::InvalidLegacyId(id))
 }
 
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn table_exists(connection: &Connection, table: &str) -> Result<bool, rusqlite::Error> {
     let count: i64 = connection.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;",
@@ -914,6 +1054,7 @@ const LEGACY_SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// Reads the legacy registry through a SQLite connection opened with `flags` and copies its rows
 /// into a new redb database at `redb_path`, preserving every id.
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn read_legacy_registry(
     sqlite_path: &Path,
     redb_path: &Path,
@@ -937,6 +1078,7 @@ fn read_legacy_registry(
 /// read-write connection used as a fallback only lets SQLite roll back a hot journal or replay a
 /// WAL file so the committed rows can be read.
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn migrate_legacy_sqlite(
     sqlite_path: &Path,
     redb_path: &Path,
@@ -965,6 +1107,7 @@ fn migrate_legacy_sqlite(
 }
 
 #[cfg(not(feature = "legacy-sqlite-migration"))]
+#[cold]
 fn migrate_legacy_sqlite(
     sqlite_path: &Path,
     redb_path: &Path,
@@ -983,11 +1126,12 @@ fn migrate_legacy_sqlite(
 /// Copies every table of the legacy SQLite registry into a new redb database at `redb_path`,
 /// preserving the row ids. Tables missing from the legacy database are left empty.
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn copy_legacy_registry(
     connection: &Connection,
     redb_path: &Path,
 ) -> Result<(), RedbRegistryError> {
-    let database = Database::create(redb_path)?;
+    let database = redb_builder().create(redb_path)?;
     let tx = database.begin_write()?;
 
     if table_exists(connection, "sheds")? {

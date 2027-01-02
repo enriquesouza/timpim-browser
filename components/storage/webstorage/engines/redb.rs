@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,26 +24,38 @@ const LEGACY_SQLITE_FILENAME: &str = "webstorage.sqlite";
 #[cfg(feature = "legacy-sqlite-migration")]
 const MIGRATING_FILENAME: &str = "webstorage.redb.migrating";
 
-/// Mirrors the legacy SQLite `PRAGMA cache_size = 2000` (~8 MiB) so that each open origin
-/// does not get redb's 1 GiB default cache cap.
-const CACHE_SIZE: usize = 8 * 1024 * 1024;
-
-enum Backend {
-    File(Database),
-    Memory(HashMap<String, String>),
-}
+/// Cap redb's page cache per open origin. Reads are served directly from `OriginEntry` in
+/// memory after `load()`, so 2 MiB is ample for single-key writes without wasting RAM.
+const CACHE_SIZE: usize = 2 * 1024 * 1024;
 
 pub struct RedbEngine {
-    backend: Backend,
+    /// `None` in private browsing mode: all state lives exclusively in `OriginEntry` without
+    /// duplicating every key/value in a second in-memory map.
+    database: Option<Database>,
 }
 
 impl RedbEngine {
     pub fn new(db_dir: &Option<PathBuf>, _pool: Arc<ThreadPool>) -> Result<Self, WebStorageError> {
-        let backend = match db_dir {
-            Some(dir) => Backend::File(Self::open_database(dir)?),
-            None => Backend::Memory(HashMap::new()),
+        let database = match db_dir {
+            Some(dir) => Some(Self::open_database(dir)?),
+            None => None,
         };
-        Ok(RedbEngine { backend })
+        Ok(RedbEngine { database })
+    }
+
+    /// Returns `true` if `db_dir` already holds a non-empty `webstorage.redb` or a legacy
+    /// `webstorage.sqlite` file. Used to avoid creating directories and empty redb databases
+    /// on read-only misses.
+    pub fn has_existing_storage(db_dir: &Path) -> bool {
+        let redb_path = db_dir.join(REDB_FILENAME);
+        if redb_path
+            .metadata()
+            .map(|metadata| metadata.len() > 0)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        db_dir.join(LEGACY_SQLITE_FILENAME).is_file()
     }
 
     fn open_database(db_dir: &Path) -> Result<Database, WebStorageError> {
@@ -81,6 +92,7 @@ impl RedbEngine {
     /// built in a temporary file and renamed into place, so a failed migration never leaves an
     /// empty or partial `webstorage.redb` that would hide the legacy data.
     #[cfg(feature = "legacy-sqlite-migration")]
+    #[cold]
     fn migrate_legacy_sqlite(
         legacy_path: &Path,
         redb_path: &Path,
@@ -129,6 +141,7 @@ impl RedbEngine {
     }
 
     #[cfg(not(feature = "legacy-sqlite-migration"))]
+    #[cold]
     fn migrate_legacy_sqlite(
         legacy_path: &Path,
         redb_path: &Path,
@@ -144,27 +157,19 @@ impl RedbEngine {
     }
 
     fn save_data(&mut self, data: &OriginEntry) -> Result<(), WebStorageError> {
-        match &mut self.backend {
-            Backend::File(db) => {
-                let write_txn = db.begin_write()?;
-                {
-                    let mut table = write_txn.open_table(DATA_TABLE)?;
-                    table.retain(|_, _| false)?;
-                    for (key, value) in data.inner() {
-                        let _ = table.insert(key.as_str(), value.as_str())?;
-                    }
-                }
-                write_txn.commit()?;
-                Ok(())
-            },
-            Backend::Memory(entries) => {
-                entries.clear();
-                for (key, value) in data.inner() {
-                    entries.insert(key.clone(), value.clone());
-                }
-                Ok(())
-            },
+        let Some(db) = &mut self.database else {
+            return Ok(());
+        };
+        let write_txn = db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(DATA_TABLE)?;
+            table.retain(|_, _| false)?;
+            for (key, value) in data.inner() {
+                let _ = table.insert(key.as_str(), value.as_str())?;
+            }
         }
+        write_txn.commit()?;
+        Ok(())
     }
 }
 
@@ -173,77 +178,59 @@ impl WebStorageEngine for RedbEngine {
 
     fn load(&self) -> Result<OriginEntry, Self::Error> {
         let mut entry = OriginEntry::default();
-        match &self.backend {
-            Backend::Memory(entries) => {
-                for (key, value) in entries {
-                    entry.insert(key.clone(), value.clone());
-                }
-            },
-            Backend::File(db) => {
-                let read_txn = db.begin_read()?;
-                let table = match read_txn.open_table(DATA_TABLE) {
-                    Ok(table) => table,
-                    // A fresh database has no table yet; it is created on the first write.
-                    Err(TableError::TableDoesNotExist(_)) => return Ok(entry),
-                    Err(error) => return Err(error.into()),
-                };
-                for item in table.iter()? {
-                    let (key, value) = item?;
-                    entry.insert(key.value().to_owned(), value.value().to_owned());
-                }
-            },
+        let Some(db) = &self.database else {
+            return Ok(entry);
+        };
+        let read_txn = db.begin_read()?;
+        let table = match read_txn.open_table(DATA_TABLE) {
+            Ok(table) => table,
+            // A fresh database has no table yet; it is created on the first write.
+            Err(TableError::TableDoesNotExist(_)) => return Ok(entry),
+            Err(error) => return Err(error.into()),
+        };
+        for item in table.iter()? {
+            let (key, value) = item?;
+            entry.insert(key.value().to_owned(), value.value().to_owned());
         }
         Ok(entry)
     }
 
     fn clear(&mut self) -> Result<(), Self::Error> {
-        match &mut self.backend {
-            Backend::Memory(entries) => {
-                entries.clear();
-            },
-            Backend::File(db) => {
-                let write_txn = db.begin_write()?;
-                {
-                    let mut table = write_txn.open_table(DATA_TABLE)?;
-                    table.retain(|_, _| false)?;
-                }
-                write_txn.commit()?;
-            },
+        let Some(db) = &mut self.database else {
+            return Ok(());
+        };
+        let write_txn = db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(DATA_TABLE)?;
+            table.retain(|_, _| false)?;
         }
+        write_txn.commit()?;
         Ok(())
     }
 
     fn delete(&mut self, key: &str) -> Result<(), Self::Error> {
-        match &mut self.backend {
-            Backend::Memory(entries) => {
-                entries.remove(key);
-            },
-            Backend::File(db) => {
-                let write_txn = db.begin_write()?;
-                {
-                    let mut table = write_txn.open_table(DATA_TABLE)?;
-                    let _ = table.remove(key)?;
-                }
-                write_txn.commit()?;
-            },
+        let Some(db) = &mut self.database else {
+            return Ok(());
+        };
+        let write_txn = db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(DATA_TABLE)?;
+            let _ = table.remove(key)?;
         }
+        write_txn.commit()?;
         Ok(())
     }
 
     fn set(&mut self, key: &str, value: &str) -> Result<(), Self::Error> {
-        match &mut self.backend {
-            Backend::Memory(entries) => {
-                entries.insert(key.to_owned(), value.to_owned());
-            },
-            Backend::File(db) => {
-                let write_txn = db.begin_write()?;
-                {
-                    let mut table = write_txn.open_table(DATA_TABLE)?;
-                    let _ = table.insert(key, value)?;
-                }
-                write_txn.commit()?;
-            },
+        let Some(db) = &mut self.database else {
+            return Ok(());
+        };
+        let write_txn = db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(DATA_TABLE)?;
+            let _ = table.insert(key, value)?;
         }
+        write_txn.commit()?;
         Ok(())
     }
 
@@ -251,5 +238,11 @@ impl WebStorageEngine for RedbEngine {
         if let Err(error) = self.save_data(data) {
             error!("localstorage save error: {:?}", error);
         }
+    }
+
+    fn cache_size_bytes(&self) -> usize {
+        self.database
+            .as_ref()
+            .map_or(0, |db| db.cache_stats().used_bytes())
     }
 }

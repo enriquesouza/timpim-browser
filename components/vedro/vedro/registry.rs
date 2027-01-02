@@ -7,7 +7,7 @@
 
 use std::fmt::Debug;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "legacy-sqlite-migration")]
 use std::str::FromStr;
 
@@ -60,6 +60,12 @@ pub trait RegistryEngine {
     fn persisted(&mut self, origin: &str) -> Result<bool, String>;
     fn persist(&mut self, origin: &str, permission_granted: bool) -> Result<bool, String>;
     fn estimate(&mut self, origin: &str) -> Result<(u64, u64), String>;
+    /// Reclaim idle memory / compact underlying storage under memory pressure.
+    fn trim_memory(&mut self) {}
+    /// Best-effort estimate of heap bytes retained by the engine's internal caches.
+    fn memory_usage_bytes(&self) -> usize {
+        0
+    }
 }
 
 #[cfg(feature = "legacy-sqlite-migration")]
@@ -412,7 +418,8 @@ fn storage_usage_for_bucket(bucket_id: i64, tx: &Transaction) -> Result<u64, Str
 
     let mut usage = 0_u64;
     for path in rows {
-        usage += directory_size(&PathBuf::from(path.map_err(|error| error.to_string())?))?;
+        let path = path.map_err(|error| error.to_string())?;
+        usage += directory_size(Path::new(&path))?;
     }
     Ok(usage)
 }
@@ -437,7 +444,7 @@ fn storage_quota_for_bucket(_bucket_id: i64, _tx: &Transaction) -> Result<u64, S
 ///
 /// The storage usage of a storage shelf is an implementation-defined rough estimate of the amount
 /// of bytes used by it.
-pub(crate) fn directory_size(path: &PathBuf) -> Result<u64, String> {
+pub(crate) fn directory_size(path: &Path) -> Result<u64, String> {
     let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
     if metadata.is_file() {
         return Ok(metadata.len());
@@ -447,10 +454,21 @@ pub(crate) fn directory_size(path: &PathBuf) -> Result<u64, String> {
         return Ok(0);
     }
 
+    directory_size_inner(path)
+}
+
+fn directory_size_inner(dir: &Path) -> Result<u64, String> {
     let mut size = 0_u64;
-    for entry in fs::read_dir(path).map_err(|error| error.to_string())? {
+    for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
-        size += directory_size(&entry.path())?;
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if file_type.is_file() {
+            size += entry.metadata().map_err(|error| error.to_string())?.len();
+        } else if file_type.is_dir() {
+            size += directory_size_inner(&entry.path())?;
+        } else if file_type.is_symlink() {
+            size += directory_size(&entry.path())?;
+        }
     }
     Ok(size)
 }

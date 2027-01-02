@@ -35,12 +35,13 @@ use redb::{
     ReadableTable, StorageError, Table, TableDefinition, TableError, TransactionError,
     WriteTransaction,
 };
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::threadpool::ThreadPool;
 use storage_traits::indexeddb::{
     AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
-    BackendError, CreateObjectResult, IndexedDBIndex, IndexedDBKeyRange, IndexedDBKeyType,
-    IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
+    BackendError, BackendResult, CreateObjectResult, IndexedDBIndex, IndexedDBKeyRange,
+    IndexedDBKeyType, IndexedDBRecord, IndexedDBTxnMode, KeyPath, PutItemResult,
 };
 
 use crate::indexeddb::IndexedDBDescription;
@@ -111,11 +112,12 @@ struct IndexRecord {
     multi_entry: bool,
 }
 
-/// Serialized key + record data pair read from [`OBJECT_DATA_TABLE`]. The key is stored without
-/// the object store id prefix.
-struct RawRecord {
-    key: Vec<u8>,
-    data: Vec<u8>,
+/// Per-transaction cached object store entry to avoid rescanning `OBJECT_STORES_TABLE` on
+/// every request and to coalesce `key_generator` updates to one write per store at commit.
+struct CachedStore {
+    id: u64,
+    record: ObjectStoreRecord,
+    key_generator_dirty: bool,
 }
 
 /// Errors returned by [`RedbEngine`].
@@ -231,6 +233,7 @@ impl From<std::io::Error> for RedbEngineError {
     }
 }
 
+#[cold]
 fn storage_error_is_disk_full(error: &StorageError) -> bool {
     match error {
         StorageError::Io(io_error) => io_error.raw_os_error() == Some(libc::ENOSPC),
@@ -244,6 +247,7 @@ fn storage_error_is_disk_full(error: &StorageError) -> bool {
 /// Returns whether `error` was caused by the storage device being full, mirroring
 /// `crate::shared::is_sqlite_disk_full_error` for the redb backend so that the caller can map
 /// it to [`BackendError::QuotaExceeded`].
+#[cold]
 pub fn is_redb_disk_full_error(error: &RedbEngineError) -> bool {
     match error {
         RedbEngineError::Database(DatabaseError::Storage(error)) |
@@ -276,6 +280,7 @@ fn deserialize_key(serialized_key: &[u8]) -> Result<IndexedDBKeyType, RedbEngine
 
 /// Maps an engine error to the script-visible error, reporting a full disk as
 /// [`BackendError::QuotaExceeded`].
+#[cold]
 fn backend_error_from_engine_error(error: &RedbEngineError) -> BackendError {
     if is_redb_disk_full_error(error) {
         BackendError::QuotaExceeded
@@ -284,54 +289,205 @@ fn backend_error_from_engine_error(error: &RedbEngineError) -> BackendError {
     }
 }
 
+#[cold]
 fn to_backend_error(error: RedbEngineError) -> BackendError {
     backend_error_from_engine_error(&error)
 }
 
-/// Notification for one request of a transaction, buffered while a write transaction is open.
+/// Concrete notification for one request of a transaction, buffered while a write transaction
+/// is open (avoiding per-request `Box<dyn FnOnce>` heap allocations).
 ///
-/// It is invoked only once the redb write transaction was resolved: with `Ok(())` when it
+/// It is dispatched only once the redb write transaction was resolved: with `Ok(())` when it
 /// committed, or with `Err(error)` when the commit failed, so that script never observes a
 /// success for data that was rolled back.
-type PendingNotification = Box<dyn FnOnce(Result<(), BackendError>)>;
+enum PendingNotification {
+    GetItem(
+        GenericCallback<BackendResult<Option<Vec<u8>>>>,
+        BackendResult<Option<Vec<u8>>>,
+    ),
+    GetKey(
+        GenericCallback<BackendResult<Option<IndexedDBKeyType>>>,
+        BackendResult<Option<IndexedDBKeyType>>,
+    ),
+    GetAllKeys(
+        GenericCallback<BackendResult<Vec<IndexedDBKeyType>>>,
+        BackendResult<Vec<IndexedDBKeyType>>,
+    ),
+    GetAllItems(
+        GenericCallback<BackendResult<Vec<Vec<u8>>>>,
+        BackendResult<Vec<Vec<u8>>>,
+    ),
+    Count(GenericCallback<BackendResult<u64>>, BackendResult<u64>),
+    Iterate(
+        GenericCallback<BackendResult<Vec<IndexedDBRecord>>>,
+        BackendResult<Vec<IndexedDBRecord>>,
+    ),
+    PutItem(
+        GenericCallback<BackendResult<PutItemResult>>,
+        BackendResult<PutItemResult>,
+    ),
+    Unit(GenericCallback<BackendResult<()>>, BackendResult<()>),
+    Schema(GenericCallback<BackendError>, Result<(), RedbEngineError>),
+    OpError(AsyncOperation, BackendError),
+}
+
+impl PendingNotification {
+    fn dispatch(self, outcome: Result<(), BackendError>) {
+        match self {
+            Self::GetItem(callback, result) => {
+                let _ = callback.send(outcome.and(result));
+            },
+            Self::GetKey(callback, result) => {
+                let _ = callback.send(outcome.and(result));
+            },
+            Self::GetAllKeys(callback, result) => {
+                let _ = callback.send(outcome.and(result));
+            },
+            Self::GetAllItems(callback, result) => {
+                let _ = callback.send(outcome.and(result));
+            },
+            Self::Count(callback, result) => {
+                let _ = callback.send(outcome.and(result));
+            },
+            Self::Iterate(callback, result) => {
+                let _ = callback.send(outcome.and(result));
+            },
+            Self::PutItem(callback, result) => {
+                let _ = callback.send(outcome.and(result));
+            },
+            Self::Unit(callback, result) => {
+                let _ = callback.send(outcome.and(result));
+            },
+            Self::Schema(callback, result) => match outcome {
+                Ok(()) => {
+                    if let Err(error) = result {
+                        let _ = callback.send(to_backend_error(error));
+                    }
+                },
+                Err(error) => {
+                    let _ = callback.send(error);
+                },
+            },
+            Self::OpError(operation, error) => {
+                operation.notify_error(outcome.err().unwrap_or(error));
+            },
+        }
+    }
+}
 
 /// Buffers the abort callback of a schema request. On commit success it receives the logical
 /// error if the schema operation failed (nothing is sent on success, like the legacy engine); on
 /// commit failure it receives the commit error.
+#[inline]
 fn buffered_schema_callback(
     callback: GenericCallback<BackendError>,
     result: Result<(), RedbEngineError>,
 ) -> PendingNotification {
-    Box::new(move |outcome: Result<(), BackendError>| match outcome {
-        Ok(()) => {
-            if let Err(error) = result {
-                let _ = callback.send(to_backend_error(error));
+    PendingNotification::Schema(callback, result)
+}
+
+/// Inline stack buffer for prefixed redb keys (`[store_id (8B BE)][encoded key]`), avoiding
+/// heap allocations for numeric, date, unbounded store-prefix, and short ASCII keys.
+enum KeyBuf {
+    Inline { buf: [u8; 64], len: usize },
+    Heap(Vec<u8>),
+}
+
+impl KeyBuf {
+    #[inline]
+    fn from_store_id(store_id: u64) -> Self {
+        let mut buf = [0u8; 64];
+        buf[..8].copy_from_slice(&store_id.to_be_bytes());
+        Self::Inline { buf, len: 8 }
+    }
+
+    #[cfg(feature = "legacy-sqlite-migration")]
+    #[inline]
+    fn from_prefixed(store_id: u64, key: &[u8]) -> Self {
+        let total_len = 8 + key.len();
+        if total_len <= 64 {
+            let mut buf = [0u8; 64];
+            buf[..8].copy_from_slice(&store_id.to_be_bytes());
+            buf[8..total_len].copy_from_slice(key);
+            Self::Inline {
+                buf,
+                len: total_len,
             }
-        },
-        Err(error) => {
-            let _ = callback.send(error);
-        },
-    })
+        } else {
+            let mut vec = Vec::with_capacity(total_len);
+            vec.extend_from_slice(&store_id.to_be_bytes());
+            vec.extend_from_slice(key);
+            Self::Heap(vec)
+        }
+    }
+
+    #[inline]
+    fn from_store_and_key(store_id: u64, key: &IndexedDBKeyType) -> Self {
+        match key {
+            IndexedDBKeyType::Number(n) => {
+                let mut buf = [0u8; 64];
+                buf[..8].copy_from_slice(&store_id.to_be_bytes());
+                buf[8] = 0x10;
+                buf[9..17].copy_from_slice(&encoding::serialize_number(*n));
+                let mut len = 17;
+                while len > 8 && buf[len - 1] == 0 {
+                    len -= 1;
+                }
+                Self::Inline { buf, len }
+            },
+            IndexedDBKeyType::Date(n) => {
+                let mut buf = [0u8; 64];
+                buf[..8].copy_from_slice(&store_id.to_be_bytes());
+                buf[8] = 0x20;
+                buf[9..17].copy_from_slice(&encoding::serialize_number(*n));
+                let mut len = 17;
+                while len > 8 && buf[len - 1] == 0 {
+                    len -= 1;
+                }
+                Self::Inline { buf, len }
+            },
+            IndexedDBKeyType::String(s) if s.len() <= 55 && s.bytes().all(|b| b <= 0x7E) => {
+                let mut buf = [0u8; 64];
+                buf[..8].copy_from_slice(&store_id.to_be_bytes());
+                buf[8] = 0x30;
+                for (i, b) in s.bytes().enumerate() {
+                    buf[9 + i] = b + 1;
+                }
+                Self::Inline {
+                    buf,
+                    len: 9 + s.len(),
+                }
+            },
+            _ => {
+                let mut vec = Vec::with_capacity(24);
+                vec.extend_from_slice(&store_id.to_be_bytes());
+                encoding::serialize_into(key, &mut vec);
+                Self::Heap(vec)
+            },
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
 }
 
-/// Builds the [`OBJECT_DATA_TABLE`] / [`INDEXES_TABLE`] key for `store_id` and `key`.
-fn prefixed_key(store_id: u64, key: &[u8]) -> Vec<u8> {
-    let mut composite = Vec::with_capacity(8 + key.len());
-    composite.extend_from_slice(&store_id.to_be_bytes());
-    composite.extend_from_slice(key);
-    composite
-}
-
-fn index_key(store_id: u64, index_id: u64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(16);
-    key.extend_from_slice(&store_id.to_be_bytes());
-    key.extend_from_slice(&index_id.to_be_bytes());
+#[inline]
+fn index_key(store_id: u64, index_id: u64) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    key[..8].copy_from_slice(&store_id.to_be_bytes());
+    key[8..].copy_from_slice(&index_id.to_be_bytes());
     key
 }
 
-/// Converts a `Vec<u8>` bound into the slice bound accepted by redb's range APIs for
+/// Converts a `KeyBuf` bound into the slice bound accepted by redb's range APIs for
 /// `TableDefinition<&[u8], _>`.
-fn bound_as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+#[inline]
+fn bound_as_slice(bound: &Bound<KeyBuf>) -> Bound<&[u8]> {
     match bound {
         Bound::Included(bytes) => Bound::Included(bytes.as_slice()),
         Bound::Excluded(bytes) => Bound::Excluded(bytes.as_slice()),
@@ -346,22 +502,21 @@ fn bound_as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
 fn object_data_bounds(
     store_id: u64,
     key_range: &IndexedDBKeyRange,
-) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
-    let prefix = store_id.to_be_bytes();
+) -> (Bound<KeyBuf>, Bound<KeyBuf>) {
     let lower = match &key_range.lower {
         Some(lower) => {
-            let key = prefixed_key(store_id, &encoding::serialize(lower));
+            let key = KeyBuf::from_store_and_key(store_id, lower);
             if key_range.lower_open {
                 Bound::Excluded(key)
             } else {
                 Bound::Included(key)
             }
         },
-        None => Bound::Included(prefix.to_vec()),
+        None => Bound::Included(KeyBuf::from_store_id(store_id)),
     };
     let upper = match &key_range.upper {
         Some(upper) => {
-            let key = prefixed_key(store_id, &encoding::serialize(upper));
+            let key = KeyBuf::from_store_and_key(store_id, upper);
             if key_range.upper_open {
                 Bound::Excluded(key)
             } else {
@@ -369,7 +524,7 @@ fn object_data_bounds(
             }
         },
         None => match store_id.checked_add(1) {
-            Some(next_store_id) => Bound::Excluded(next_store_id.to_be_bytes().to_vec()),
+            Some(next_store_id) => Bound::Excluded(KeyBuf::from_store_id(next_store_id)),
             None => Bound::Unbounded,
         },
     };
@@ -418,11 +573,11 @@ where
     Ok(indexes)
 }
 
-fn first_object_data<T>(
+fn first_object_value<T>(
     table: &T,
     store_id: u64,
     key_range: &IndexedDBKeyRange,
-) -> Result<Option<RawRecord>, RedbEngineError>
+) -> Result<Option<Vec<u8>>, RedbEngineError>
 where
     T: ReadableTable<&'static [u8], &'static [u8]>,
 {
@@ -431,19 +586,80 @@ where
     let Some(entry) = table.range(bounds)?.next() else {
         return Ok(None);
     };
-    let (key, value) = entry?;
-    Ok(Some(RawRecord {
-        key: key.value()[8..].to_vec(),
-        data: value.value().to_vec(),
-    }))
+    let (_key, value) = entry?;
+    Ok(Some(value.value().to_vec()))
 }
 
-fn collect_object_data<T>(
+fn first_object_key<T>(
+    table: &T,
+    store_id: u64,
+    key_range: &IndexedDBKeyRange,
+) -> Result<Option<IndexedDBKeyType>, RedbEngineError>
+where
+    T: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    let (lower, upper) = object_data_bounds(store_id, key_range);
+    let bounds = (bound_as_slice(&lower), bound_as_slice(&upper));
+    let Some(entry) = table.range(bounds)?.next() else {
+        return Ok(None);
+    };
+    let (key, _value) = entry?;
+    Ok(Some(deserialize_key(&key.value()[8..])?))
+}
+
+fn collect_object_keys<T>(
     table: &T,
     store_id: u64,
     key_range: &IndexedDBKeyRange,
     count: Option<u32>,
-) -> Result<Vec<RawRecord>, RedbEngineError>
+) -> Result<Vec<IndexedDBKeyType>, RedbEngineError>
+where
+    T: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    let (lower, upper) = object_data_bounds(store_id, key_range);
+    let bounds = (bound_as_slice(&lower), bound_as_slice(&upper));
+    let mut keys = Vec::new();
+    for entry in table.range(bounds)? {
+        if let Some(count) = count {
+            if keys.len() >= count as usize {
+                break;
+            }
+        }
+        let (key, _value) = entry?;
+        keys.push(deserialize_key(&key.value()[8..])?);
+    }
+    Ok(keys)
+}
+
+fn collect_object_values<T>(
+    table: &T,
+    store_id: u64,
+    key_range: &IndexedDBKeyRange,
+    count: Option<u32>,
+) -> Result<Vec<Vec<u8>>, RedbEngineError>
+where
+    T: ReadableTable<&'static [u8], &'static [u8]>,
+{
+    let (lower, upper) = object_data_bounds(store_id, key_range);
+    let bounds = (bound_as_slice(&lower), bound_as_slice(&upper));
+    let mut values = Vec::new();
+    for entry in table.range(bounds)? {
+        if let Some(count) = count {
+            if values.len() >= count as usize {
+                break;
+            }
+        }
+        let (_key, value) = entry?;
+        values.push(value.value().to_vec());
+    }
+    Ok(values)
+}
+
+fn collect_object_records<T>(
+    table: &T,
+    store_id: u64,
+    key_range: &IndexedDBKeyRange,
+) -> Result<Vec<IndexedDBRecord>, RedbEngineError>
 where
     T: ReadableTable<&'static [u8], &'static [u8]>,
 {
@@ -451,15 +667,13 @@ where
     let bounds = (bound_as_slice(&lower), bound_as_slice(&upper));
     let mut records = Vec::new();
     for entry in table.range(bounds)? {
-        if let Some(count) = count {
-            if records.len() >= count as usize {
-                break;
-            }
-        }
         let (key, value) = entry?;
-        records.push(RawRecord {
-            key: key.value()[8..].to_vec(),
-            data: value.value().to_vec(),
+        let decoded_key = deserialize_key(&key.value()[8..])?;
+        let primary_key = decoded_key.clone();
+        records.push(IndexedDBRecord {
+            key: decoded_key,
+            primary_key,
+            value: value.value().to_vec(),
         });
     }
     Ok(records)
@@ -514,113 +728,48 @@ where
             callback,
             key_range,
         } => {
-            let result = first_object_data(table, store_id, &key_range)
-                .map(|record| record.map(|record| record.data))
-                .map_err(to_backend_error);
-            Box::new(move |outcome: Result<(), BackendError>| {
-                let result = match outcome {
-                    Ok(()) => result,
-                    Err(error) => Err(error),
-                };
-                let _ = callback.send(result);
-            })
+            let result = first_object_value(table, store_id, &key_range).map_err(to_backend_error);
+            PendingNotification::GetItem(callback, result)
         },
         AsyncReadOnlyOperation::GetKey {
             callback,
             key_range,
         } => {
-            let result = first_object_data(table, store_id, &key_range)
-                .and_then(|record| match record {
-                    Some(record) => Ok(Some(deserialize_key(&record.key)?)),
-                    None => Ok(None),
-                })
-                .map_err(to_backend_error);
-            Box::new(move |outcome: Result<(), BackendError>| {
-                let result = match outcome {
-                    Ok(()) => result,
-                    Err(error) => Err(error),
-                };
-                let _ = callback.send(result);
-            })
+            let result = first_object_key(table, store_id, &key_range).map_err(to_backend_error);
+            PendingNotification::GetKey(callback, result)
         },
         AsyncReadOnlyOperation::GetAllKeys {
             callback,
             key_range,
             count,
         } => {
-            let result = collect_object_data(table, store_id, &key_range, count)
-                .and_then(|records| {
-                    records
-                        .iter()
-                        .map(|record| deserialize_key(&record.key))
-                        .collect::<Result<Vec<IndexedDBKeyType>, RedbEngineError>>()
-                })
-                .map_err(to_backend_error);
-            Box::new(move |outcome: Result<(), BackendError>| {
-                let result = match outcome {
-                    Ok(()) => result,
-                    Err(error) => Err(error),
-                };
-                let _ = callback.send(result);
-            })
+            let result =
+                collect_object_keys(table, store_id, &key_range, count).map_err(to_backend_error);
+            PendingNotification::GetAllKeys(callback, result)
         },
         AsyncReadOnlyOperation::GetAllItems {
             callback,
             key_range,
             count,
         } => {
-            let result = collect_object_data(table, store_id, &key_range, count)
-                .map(|records| records.into_iter().map(|record| record.data).collect())
-                .map_err(to_backend_error);
-            Box::new(move |outcome: Result<(), BackendError>| {
-                let result = match outcome {
-                    Ok(()) => result,
-                    Err(error) => Err(error),
-                };
-                let _ = callback.send(result);
-            })
+            let result =
+                collect_object_values(table, store_id, &key_range, count).map_err(to_backend_error);
+            PendingNotification::GetAllItems(callback, result)
         },
         AsyncReadOnlyOperation::Count {
             callback,
             key_range,
         } => {
-            let result =
-                count_object_data(table, store_id, &key_range).map_err(to_backend_error);
-            Box::new(move |outcome: Result<(), BackendError>| {
-                let result = match outcome {
-                    Ok(()) => result,
-                    Err(error) => Err(error),
-                };
-                let _ = callback.send(result);
-            })
+            let result = count_object_data(table, store_id, &key_range).map_err(to_backend_error);
+            PendingNotification::Count(callback, result)
         },
         AsyncReadOnlyOperation::Iterate {
             callback,
             key_range,
         } => {
-            let result = collect_object_data(table, store_id, &key_range, None)
-                .and_then(|records| {
-                    records
-                        .into_iter()
-                        .map(|record| {
-                            let key = deserialize_key(&record.key)?;
-                            let primary_key = key.clone();
-                            Ok(IndexedDBRecord {
-                                key,
-                                primary_key,
-                                value: record.data,
-                            })
-                        })
-                        .collect::<Result<Vec<IndexedDBRecord>, RedbEngineError>>()
-                })
-                .map_err(to_backend_error);
-            Box::new(move |outcome: Result<(), BackendError>| {
-                let result = match outcome {
-                    Ok(()) => result,
-                    Err(error) => Err(error),
-                };
-                let _ = callback.send(result);
-            })
+            let result =
+                collect_object_records(table, store_id, &key_range).map_err(to_backend_error);
+            PendingNotification::Iterate(callback, result)
         },
     }
 }
@@ -655,6 +804,7 @@ struct LegacyIndex {
 }
 
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn legacy_sequence(connection: &rusqlite::Connection, table_name: &str) -> Option<i64> {
     connection
         .query_row(
@@ -669,6 +819,7 @@ fn legacy_sequence(connection: &rusqlite::Connection, table_name: &str) -> Optio
 /// statements; a leftover WAL database may refuse a read-only open, in which case a read-write
 /// connection is used solely to read.
 #[cfg(feature = "legacy-sqlite-migration")]
+#[cold]
 fn open_legacy_sqlite(path: &Path) -> Result<rusqlite::Connection, RedbEngineError> {
     use rusqlite::OpenFlags;
 
@@ -696,6 +847,7 @@ impl LegacyDatabase {
     /// Returns `Ok(None)` when the file exists but never got the IndexedDB schema (e.g. an
     /// interrupted initialization): there is no data to migrate and the legacy engine would have
     /// initialized an empty database from scratch.
+    #[cold]
     fn read(path: &Path) -> Result<Option<Self>, RedbEngineError> {
         let connection = open_legacy_sqlite(path)?;
 
@@ -959,6 +1111,7 @@ impl RedbEngine {
     }
 
     #[cfg(feature = "legacy-sqlite-migration")]
+    #[cold]
     fn open_or_migrate_legacy_database(
         dir: &Path,
         legacy_sqlite_path: &Path,
@@ -973,6 +1126,7 @@ impl RedbEngine {
     }
 
     #[cfg(not(feature = "legacy-sqlite-migration"))]
+    #[cold]
     fn open_or_migrate_legacy_database(
         dir: &Path,
         legacy_sqlite_path: &Path,
@@ -988,6 +1142,7 @@ impl RedbEngine {
     }
 
     #[cfg(feature = "legacy-sqlite-migration")]
+    #[cold]
     fn migrate_legacy_database(
         dir: &Path,
         legacy_sqlite_path: &Path,
@@ -1074,7 +1229,7 @@ impl RedbEngine {
                             store.id
                         ))
                     })?;
-                    let composite_key = prefixed_key(store_id, &key);
+                    let composite_key = KeyBuf::from_prefixed(store_id, &key);
                     object_data_table.insert(composite_key.as_slice(), data.as_slice())?;
                 }
             }
@@ -1294,22 +1449,23 @@ impl RedbEngine {
             let indexes_table = write_txn.open_table(INDEXES_TABLE)?;
             collect_indexes(&indexes_table, store_id)?
         };
-        if !indexes
-            .iter()
-            .any(|(_, record)| record.name == index_name)
-        {
+        let mut target: Option<(Vec<u8>, IndexRecord)> = None;
+        let mut duplicate = false;
+        for (key, record) in indexes {
+            if index_name != new_name && record.name == new_name {
+                duplicate = true;
+            }
+            if target.is_none() && record.name == index_name {
+                target = Some((key, record));
+            }
+        }
+        let Some((key, mut record)) = target else {
             // The legacy engine's UPDATE affects zero rows and is not an error.
             return Ok(());
-        }
-        if index_name != new_name &&
-            indexes.iter().any(|(_, record)| record.name == new_name)
-        {
+        };
+        if duplicate {
             return Err(RedbEngineError::Duplicate);
         }
-        let (key, mut record) = indexes
-            .into_iter()
-            .find(|(_, record)| record.name == index_name)
-            .expect("index existence was checked above");
         record.name = new_name.to_string();
         let mut indexes_table = write_txn.open_table(INDEXES_TABLE)?;
         let record_bytes = serialize_record(&record)?;
@@ -1317,33 +1473,40 @@ impl RedbEngine {
         Ok(())
     }
 
-    fn put_item(
+    fn put_item_data(
         write_txn: &WriteTransaction,
         store_id: u64,
-        object_store: ObjectStoreRecord,
         key: IndexedDBKeyType,
-        value: Vec<u8>,
+        value: &[u8],
         should_overwrite: bool,
-        key_generator_current_number: Option<i64>,
     ) -> Result<PutItemResult, RedbEngineError> {
-        let serialized_key = encoding::serialize(&key);
-        let composite_key = prefixed_key(store_id, &serialized_key);
-        {
-            let mut data_table = write_txn.open_table(OBJECT_DATA_TABLE)?;
-            if data_table.get(composite_key.as_slice())?.is_some() && !should_overwrite {
-                return Ok(PutItemResult::CannotOverwrite);
-            }
-            // `insert` replaces an existing value, preserving `put()` overwrite semantics.
-            data_table.insert(composite_key.as_slice(), value.as_slice())?;
+        let composite_key = KeyBuf::from_store_and_key(store_id, &key);
+        let mut data_table = write_txn.open_table(OBJECT_DATA_TABLE)?;
+        if !should_overwrite && data_table.get(composite_key.as_slice())?.is_some() {
+            return Ok(PutItemResult::CannotOverwrite);
         }
-        if let Some(next_key_generator_current_number) = key_generator_current_number {
-            let mut stores_table = write_txn.open_table(OBJECT_STORES_TABLE)?;
-            let mut record = object_store;
-            record.key_generator = next_key_generator_current_number;
-            let record_bytes = serialize_record(&record)?;
-            stores_table.insert(store_id, record_bytes.as_slice())?;
-        }
+        // `insert` replaces an existing value, preserving `put()` overwrite semantics.
+        data_table.insert(composite_key.as_slice(), value)?;
         Ok(PutItemResult::Key(key))
+    }
+
+    fn flush_dirty_key_generators(
+        write_txn: &WriteTransaction,
+        store_cache: &mut FxHashMap<String, CachedStore>,
+    ) -> Result<(), RedbEngineError> {
+        let has_dirty = store_cache.values().any(|store| store.key_generator_dirty);
+        if !has_dirty {
+            return Ok(());
+        }
+        let mut stores_table = write_txn.open_table(OBJECT_STORES_TABLE)?;
+        for cached in store_cache.values_mut() {
+            if cached.key_generator_dirty {
+                let record_bytes = serialize_record(&cached.record)?;
+                stores_table.insert(cached.id, record_bytes.as_slice())?;
+                cached.key_generator_dirty = false;
+            }
+        }
+        Ok(())
     }
 
     /// Executes one request inside `write_txn` and returns its notification, which is only
@@ -1352,6 +1515,7 @@ impl RedbEngine {
     /// success for data that was rolled back.
     fn execute_readwrite_request(
         write_txn: &WriteTransaction,
+        store_cache: &mut FxHashMap<String, CachedStore>,
         request: KvsOperation,
     ) -> PendingNotification {
         let KvsOperation {
@@ -1367,32 +1531,110 @@ impl RedbEngine {
                 auto_increment,
             }) => {
                 let result =
-                    Self::create_store_in_txn(write_txn, &store_name, key_path, auto_increment)
-                        .map(|_| ());
+                    Self::flush_dirty_key_generators(write_txn, store_cache).and_then(|()| {
+                        store_cache.clear();
+                        Self::create_store_in_txn(write_txn, &store_name, key_path, auto_increment)
+                            .map(|_| ())
+                    });
                 return buffered_schema_callback(callback, result);
             },
             operation => operation,
         };
 
-        let store = match write_txn.open_table(OBJECT_STORES_TABLE) {
-            Ok(stores_table) => find_object_store(&stores_table, &store_name),
-            Err(error) => Err(RedbEngineError::Table(error)),
-        };
-        let (store_id, object_store) = match store {
-            Ok(Some(store)) => store,
-            Ok(None) => {
-                let error = BackendError::StoreNotFound;
-                return Box::new(move |outcome: Result<(), BackendError>| {
-                    operation.notify_error(outcome.err().unwrap_or(error));
-                });
-            },
-            Err(error) => {
-                let error = backend_error_from_engine_error(&error);
-                return Box::new(move |outcome: Result<(), BackendError>| {
-                    operation.notify_error(outcome.err().unwrap_or(error));
-                });
-            },
-        };
+        if !store_cache.contains_key(&store_name) {
+            let store = match write_txn.open_table(OBJECT_STORES_TABLE) {
+                Ok(stores_table) => find_object_store(&stores_table, &store_name),
+                Err(error) => Err(RedbEngineError::Table(error)),
+            };
+            match store {
+                Ok(Some((id, record))) => {
+                    store_cache.insert(
+                        store_name.clone(),
+                        CachedStore {
+                            id,
+                            record,
+                            key_generator_dirty: false,
+                        },
+                    );
+                },
+                Ok(None) => {
+                    return PendingNotification::OpError(operation, BackendError::StoreNotFound);
+                },
+                Err(error) => {
+                    return PendingNotification::OpError(
+                        operation,
+                        backend_error_from_engine_error(&error),
+                    );
+                },
+            }
+        }
+
+        // Remaining schema operations modify store/index metadata: flush pending key generators
+        // and invalidate the cache before executing.
+        if let AsyncOperation::Schema(schema_op) = operation {
+            let flush_result = Self::flush_dirty_key_generators(write_txn, store_cache);
+            store_cache.clear();
+            return match schema_op {
+                AsyncSchemaOperation::CreateIndex {
+                    callback,
+                    index_name,
+                    key_path,
+                    unique,
+                    multi_entry,
+                } => {
+                    let result = flush_result.and_then(|()| {
+                        Self::create_index_in_txn(
+                            write_txn,
+                            &store_name,
+                            index_name,
+                            key_path,
+                            unique,
+                            multi_entry,
+                        )
+                        .map(|_| ())
+                    });
+                    buffered_schema_callback(callback, result)
+                },
+                AsyncSchemaOperation::CreateObjectStore { .. } => {
+                    unreachable!("Should be handled above");
+                },
+                AsyncSchemaOperation::DeleteIndex {
+                    index_name,
+                    callback,
+                } => {
+                    let result = flush_result.and_then(|()| {
+                        Self::delete_index_in_txn(write_txn, &store_name, &index_name)
+                    });
+                    buffered_schema_callback(callback, result)
+                },
+                AsyncSchemaOperation::RenameObjectStore { callback, new_name } => {
+                    let result = flush_result.and_then(|()| {
+                        Self::rename_store_in_txn(write_txn, &store_name, &new_name)
+                    });
+                    buffered_schema_callback(callback, result)
+                },
+                AsyncSchemaOperation::DeleteObjectStore { callback } => {
+                    let result = flush_result
+                        .and_then(|()| Self::delete_store_in_txn(write_txn, &store_name));
+                    buffered_schema_callback(callback, result)
+                },
+                AsyncSchemaOperation::RenameIndex {
+                    index_name,
+                    new_name,
+                    callback,
+                } => {
+                    let result = flush_result.and_then(|()| {
+                        Self::rename_index_in_txn(write_txn, &store_name, &index_name, &new_name)
+                    });
+                    buffered_schema_callback(callback, result)
+                },
+            };
+        }
+
+        let cached = store_cache
+            .get_mut(&store_name)
+            .expect("store was inserted above");
+        let store_id = cached.id;
 
         match operation {
             AsyncOperation::ReadWrite(AsyncReadWriteOperation::PutItem {
@@ -1402,59 +1644,41 @@ impl RedbEngine {
                 should_overwrite,
                 key_generator_current_number,
             }) => {
-                let (key, key_generator_current_number) = match key {
+                let (key, next_key_generator) = match key {
                     Some(key) => (key, key_generator_current_number),
                     None => {
-                        if object_store.key_generator == 0 {
-                            let error = BackendError::DbErr(
-                                "Missing key for PutItem request".to_string(),
+                        if cached.record.key_generator == 0 {
+                            return PendingNotification::PutItem(
+                                callback,
+                                Err(BackendError::DbErr(
+                                    "Missing key for PutItem request".to_string(),
+                                )),
                             );
-                            return Box::new(move |outcome: Result<(), BackendError>| {
-                                let error = outcome.err().unwrap_or(error);
-                                if let Err(send_error) = callback.send(Err(error)) {
-                                    warn!(
-                                        "Failed to send PutItem missing key error: {send_error:?}"
-                                    );
-                                }
-                            });
                         }
                         let Some(next_key_generator_current_number) =
-                            object_store.key_generator.checked_add(1)
+                            cached.record.key_generator.checked_add(1)
                         else {
-                            let error =
-                                BackendError::DbErr("Key generator overflow".to_string());
-                            return Box::new(move |outcome: Result<(), BackendError>| {
-                                let error = outcome.err().unwrap_or(error);
-                                if let Err(send_error) = callback.send(Err(error)) {
-                                    warn!(
-                                        "Failed to send PutItem key generator overflow error: {send_error:?}"
-                                    );
-                                }
-                            });
+                            return PendingNotification::PutItem(
+                                callback,
+                                Err(BackendError::DbErr("Key generator overflow".to_string())),
+                            );
                         };
                         (
-                            IndexedDBKeyType::Number(object_store.key_generator as f64),
+                            IndexedDBKeyType::Number(cached.record.key_generator as f64),
                             Some(next_key_generator_current_number),
                         )
                     },
                 };
-                let result = Self::put_item(
-                    write_txn,
-                    store_id,
-                    object_store,
-                    key,
-                    value,
-                    should_overwrite,
-                    key_generator_current_number,
-                )
-                .map_err(to_backend_error);
-                Box::new(move |outcome: Result<(), BackendError>| {
-                    let result = match outcome {
-                        Ok(()) => result,
-                        Err(error) => Err(error),
-                    };
-                    let _ = callback.send(result);
-                })
+                let result =
+                    Self::put_item_data(write_txn, store_id, key, &value, should_overwrite)
+                        .map_err(to_backend_error);
+                if matches!(result, Ok(PutItemResult::Key(_)))
+                    && let Some(next_kg) = next_key_generator
+                {
+                    cached.record.key_generator = next_kg;
+                    cached.key_generator_dirty = true;
+                }
+                PendingNotification::PutItem(callback, result)
             },
             AsyncOperation::ReadWrite(AsyncReadWriteOperation::RemoveItem {
                 callback,
@@ -1465,13 +1689,7 @@ impl RedbEngine {
                     remove_object_data_in_range(&mut data_table, store_id, &key_range)
                 })()
                 .map_err(to_backend_error);
-                Box::new(move |outcome: Result<(), BackendError>| {
-                    let result = match outcome {
-                        Ok(()) => result,
-                        Err(error) => Err(error),
-                    };
-                    let _ = callback.send(result);
-                })
+                PendingNotification::Unit(callback, result)
             },
             AsyncOperation::ReadWrite(AsyncReadWriteOperation::Clear(callback)) => {
                 let result = (|| -> Result<(), RedbEngineError> {
@@ -1483,122 +1701,73 @@ impl RedbEngine {
                     )
                 })()
                 .map_err(to_backend_error);
-                Box::new(move |outcome: Result<(), BackendError>| {
-                    let result = match outcome {
-                        Ok(()) => result,
-                        Err(error) => Err(error),
-                    };
-                    let _ = callback.send(result);
-                })
+                PendingNotification::Unit(callback, result)
             },
             AsyncOperation::ReadOnly(operation) => match write_txn.open_table(OBJECT_DATA_TABLE) {
                 Ok(data_table) => execute_read_operation(store_id, operation, &data_table),
-                Err(error) => {
-                    let error = backend_error_from_engine_error(&RedbEngineError::Table(error));
-                    Box::new(move |outcome: Result<(), BackendError>| {
-                        AsyncOperation::ReadOnly(operation)
-                            .notify_error(outcome.err().unwrap_or(error));
-                    })
-                },
+                Err(error) => PendingNotification::OpError(
+                    AsyncOperation::ReadOnly(operation),
+                    backend_error_from_engine_error(&RedbEngineError::Table(error)),
+                ),
             },
-            AsyncOperation::Schema(AsyncSchemaOperation::CreateIndex {
-                callback,
-                index_name,
-                key_path,
-                unique,
-                multi_entry,
-            }) => {
-                let result = Self::create_index_in_txn(
-                    write_txn,
-                    &store_name,
-                    index_name,
-                    key_path,
-                    unique,
-                    multi_entry,
-                )
-                .map(|_| ());
-                buffered_schema_callback(callback, result)
-            },
-            AsyncOperation::Schema(AsyncSchemaOperation::CreateObjectStore { .. }) => {
-                unreachable!("Should be handled above");
-            },
-            AsyncOperation::Schema(AsyncSchemaOperation::DeleteIndex {
-                index_name,
-                callback,
-            }) => {
-                let result = Self::delete_index_in_txn(write_txn, &store_name, &index_name);
-                buffered_schema_callback(callback, result)
-            },
-            AsyncOperation::Schema(AsyncSchemaOperation::RenameObjectStore {
-                callback,
-                new_name,
-            }) => {
-                let result = Self::rename_store_in_txn(write_txn, &store_name, &new_name);
-                buffered_schema_callback(callback, result)
-            },
-            AsyncOperation::Schema(AsyncSchemaOperation::DeleteObjectStore { callback }) => {
-                let result = Self::delete_store_in_txn(write_txn, &store_name);
-                buffered_schema_callback(callback, result)
-            },
-            AsyncOperation::Schema(AsyncSchemaOperation::RenameIndex {
-                index_name,
-                new_name,
-                callback,
-            }) => {
-                let result =
-                    Self::rename_index_in_txn(write_txn, &store_name, &index_name, &new_name);
-                buffered_schema_callback(callback, result)
-            },
+            AsyncOperation::Schema(_) => unreachable!("Schema operations handled above"),
         }
     }
 
     fn execute_readonly_request(
         read_txn: &ReadTransaction,
+        store_ids: &mut FxHashMap<String, u64>,
         request: KvsOperation,
     ) -> PendingNotification {
         let KvsOperation {
             store_name,
             operation,
         } = request;
-        let store_id = match read_txn.open_table(OBJECT_STORES_TABLE) {
-            Ok(stores_table) => match find_object_store(&stores_table, &store_name) {
-                Ok(Some((store_id, _))) => store_id,
-                Ok(None) => {
-                    let error = BackendError::StoreNotFound;
-                    return Box::new(move |_outcome: Result<(), BackendError>| {
-                        operation.notify_error(error);
-                    });
+        let store_id = if let Some(&id) = store_ids.get(&store_name) {
+            id
+        } else {
+            match read_txn.open_table(OBJECT_STORES_TABLE) {
+                Ok(stores_table) => match find_object_store(&stores_table, &store_name) {
+                    Ok(Some((store_id, _))) => {
+                        store_ids.insert(store_name, store_id);
+                        store_id
+                    },
+                    Ok(None) => {
+                        return PendingNotification::OpError(
+                            operation,
+                            BackendError::StoreNotFound,
+                        );
+                    },
+                    Err(error) => {
+                        return PendingNotification::OpError(
+                            operation,
+                            backend_error_from_engine_error(&error),
+                        );
+                    },
                 },
                 Err(error) => {
-                    let error = backend_error_from_engine_error(&error);
-                    return Box::new(move |_outcome: Result<(), BackendError>| {
-                        operation.notify_error(error);
-                    });
+                    return PendingNotification::OpError(
+                        operation,
+                        backend_error_from_engine_error(&RedbEngineError::Table(error)),
+                    );
                 },
-            },
-            Err(error) => {
-                let error = backend_error_from_engine_error(&RedbEngineError::Table(error));
-                return Box::new(move |_outcome: Result<(), BackendError>| {
-                    operation.notify_error(error);
-                });
-            },
+            }
         };
 
         match operation {
             AsyncOperation::ReadOnly(operation) => match read_txn.open_table(OBJECT_DATA_TABLE) {
                 Ok(data_table) => execute_read_operation(store_id, operation, &data_table),
-                Err(error) => {
-                    let error = backend_error_from_engine_error(&RedbEngineError::Table(error));
-                    Box::new(move |_outcome: Result<(), BackendError>| {
-                        AsyncOperation::ReadOnly(operation).notify_error(error);
-                    })
-                },
+                Err(error) => PendingNotification::OpError(
+                    AsyncOperation::ReadOnly(operation),
+                    backend_error_from_engine_error(&RedbEngineError::Table(error)),
+                ),
             },
-            operation => Box::new(move |_outcome: Result<(), BackendError>| {
-                operation.notify_error(BackendError::DbErr(
+            operation => PendingNotification::OpError(
+                operation,
+                BackendError::DbErr(
                     "write operation on a readonly IndexedDB transaction".to_string(),
-                ));
-            }),
+                ),
+            ),
         }
     }
 
@@ -1617,14 +1786,28 @@ impl RedbEngine {
         // the commit resolved: on success with their buffered result, on commit failure with the
         // commit error (QuotaExceeded for a full disk), so script never sees a success for data
         // that was rolled back.
+        let mut store_cache: FxHashMap<String, CachedStore> = FxHashMap::default();
         let mut notifications = Vec::with_capacity(requests.len());
         for request in requests {
-            notifications.push(Self::execute_readwrite_request(&write_txn, request));
+            notifications.push(Self::execute_readwrite_request(
+                &write_txn,
+                &mut store_cache,
+                request,
+            ));
+        }
+        if let Err(error) = Self::flush_dirty_key_generators(&write_txn, &mut store_cache) {
+            drop(write_txn);
+            error!("Failed to flush IndexedDB key generators to redb: {error:?}");
+            let error = backend_error_from_engine_error(&error);
+            for notification in notifications {
+                notification.dispatch(Err(error.clone()));
+            }
+            return;
         }
         match write_txn.commit() {
             Ok(()) => {
                 for notification in notifications {
-                    notification(Ok(()));
+                    notification.dispatch(Ok(()));
                 }
             },
             Err(error) => {
@@ -1632,7 +1815,7 @@ impl RedbEngine {
                 error!("Failed to commit IndexedDB transaction to redb: {error:?}");
                 let error = backend_error_from_engine_error(&error);
                 for notification in notifications {
-                    notification(Err(error.clone()));
+                    notification.dispatch(Err(error.clone()));
                 }
             },
         }
@@ -1649,9 +1832,10 @@ impl RedbEngine {
                 return;
             },
         };
+        let mut store_ids: FxHashMap<String, u64> = FxHashMap::default();
         for request in requests {
-            let notification = Self::execute_readonly_request(&read_txn, request);
-            notification(Ok(()));
+            let notification = Self::execute_readonly_request(&read_txn, &mut store_ids, request);
+            notification.dispatch(Ok(()));
         }
     }
 }
@@ -1838,9 +2022,9 @@ impl KvsEngine for RedbEngine {
 
 impl MallocSizeOf for RedbEngine {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
-        // The redb page cache and the shared thread pools are external to the malloc_size_of
-        // heap accounting, so only the owned path and flag are measured.
-        self.db_path.size_of(ops) + self.created_db_path.size_of(ops)
+        self.db_path.size_of(ops)
+            + self.created_db_path.size_of(ops)
+            + self.db.cache_stats().used_bytes()
     }
 }
 
@@ -3336,16 +3520,16 @@ mod tests {
         let callback = result_callback(sender);
         let notification = buffered_schema_callback(callback.clone(), Ok(()));
         assert!(receiver.try_recv().is_err());
-        notification(Ok(()));
+        notification.dispatch(Ok(()));
         assert!(receiver.try_recv().is_err());
 
         let notification = buffered_schema_callback(callback.clone(), Ok(()));
-        notification(Err(BackendError::QuotaExceeded));
+        notification.dispatch(Err(BackendError::QuotaExceeded));
         let error: BackendError = receiver.recv().unwrap();
         assert_eq!(error, BackendError::QuotaExceeded);
 
         let notification = buffered_schema_callback(callback, Err(RedbEngineError::NotFound));
-        notification(Ok(()));
+        notification.dispatch(Ok(()));
         let error: BackendError = receiver.recv().unwrap();
         assert!(matches!(error, BackendError::DbErr(_)));
     }

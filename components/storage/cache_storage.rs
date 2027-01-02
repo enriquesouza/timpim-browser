@@ -2,10 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::{fs, thread};
 
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
@@ -17,7 +16,12 @@ use net_traits::fetch::{
     CrossOriginResourcePolicy, ForNavigation, cross_origin_resource_policy_check,
 };
 use net_traits::request::{Origin, RequestBuilder, RequestClient};
-use net_traits::response::{Response, ResponseType};
+use net_traits::response::{Response, ResponseBody, ResponseType};
+use profile_traits::mem::{
+    ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, perform_memory_report,
+};
+use profile_traits::path;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender, RoutedReceiver};
 use servo_url::ImmutableOrigin;
@@ -79,12 +83,48 @@ trait CacheStorageEngine {
         cache_name: &[u16],
         proxy_map: &StorageProxyMap,
     ) -> Result<bool, CacheStorageError<Self::Error>>;
+
+    /// Evict in-memory cached response bodies back to disk snapshots and shrink drained maps.
+    fn trim_memory(&mut self) {}
+
+    /// Estimated heap bytes retained by in-memory cached responses and metadata.
+    fn memory_usage_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// Cap total in-memory cached `Response` body bytes across resident caches; excess idle
+/// disk-backed caches are evicted back to `pending_snapshots` in LRU order.
+const MAX_CACHED_BYTES: usize = 32 * 1024 * 1024;
+
+fn response_body_bytes(response: &Response) -> usize {
+    let mut size = match &*response.body.lock() {
+        ResponseBody::Empty => 0,
+        ResponseBody::Receiving(bytes) | ResponseBody::Done(bytes) => bytes.capacity(),
+    };
+    if let Some(internal) = response.internal_response.as_deref() {
+        size = size.saturating_add(response_body_bytes(internal));
+    }
+    size
+}
+
+#[inline]
+fn entry_estimated_bytes(request: &RequestBuilder, cached: &CachedResponse) -> usize {
+    response_body_bytes(&cached.response)
+        .saturating_add(request.url.as_str().len())
+        .saturating_add(256)
 }
 
 /// <https://w3c.github.io/ServiceWorker/#dfn-request-response-list>
 struct RequestResponseList {
     /// A list of tuples consisting of a request (a request) and a response (a response)
     list: Vec<(RequestBuilder, CachedResponse)>,
+    /// Secondary index mapping `request.url[..Position::AfterPath]` to ascending indices in `list`.
+    by_path: FxHashMap<String, Vec<usize>>,
+    /// Estimated heap bytes held by entries in `list`.
+    byte_size: usize,
+    /// Number of entries carrying a session-scoped `opaque_body` IPC callback.
+    opaque_count: usize,
 }
 
 /// File holding a cache's entries inside the per-database directory owned
@@ -98,6 +138,14 @@ const SNAPSHOT_VERSION: u32 = 1;
 struct StoredCacheSnapshot {
     version: u32,
     entries: Vec<(RequestBuilder, CachedResponse)>,
+}
+
+/// Borrowing serializer with the exact same postcard wire layout as [`StoredCacheSnapshot`],
+/// avoiding deep-cloning every cached `Response` body on every `Put`/`Delete`.
+#[derive(Serialize)]
+struct StoredCacheSnapshotRef<'a> {
+    version: u32,
+    entries: &'a [(RequestBuilder, CachedResponse)],
 }
 
 /// Load a cache's persisted entries, if a readable snapshot exists.
@@ -131,9 +179,9 @@ fn load_snapshot(dir: &Path) -> Vec<(RequestBuilder, CachedResponse)> {
 
 /// Persist a cache's entries atomically (write to a temp file, then rename).
 fn save_snapshot(dir: &Path, list: &[(RequestBuilder, CachedResponse)]) -> Result<(), String> {
-    let snapshot = StoredCacheSnapshot {
+    let snapshot = StoredCacheSnapshotRef {
         version: SNAPSHOT_VERSION,
-        entries: list.to_vec(),
+        entries: list,
     };
     let bytes = postcard::to_stdvec(&snapshot).map_err(|error| error.to_string())?;
     let temp_path = dir.join(".cache-data.postcard.tmp");
@@ -192,29 +240,71 @@ fn request_matches_cached_item(
 }
 
 impl RequestResponseList {
+    fn from_entries(list: Vec<(RequestBuilder, CachedResponse)>) -> Self {
+        let mut by_path: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut byte_size = 0usize;
+        let mut opaque_count = 0usize;
+        for (idx, (request, cached)) in list.iter().enumerate() {
+            byte_size = byte_size.saturating_add(entry_estimated_bytes(request, cached));
+            if cached.opaque_body.is_some() {
+                opaque_count += 1;
+            }
+            by_path
+                .entry(request.url[..Position::AfterPath].to_owned())
+                .or_default()
+                .push(idx);
+        }
+        Self {
+            list,
+            by_path,
+            byte_size,
+            opaque_count,
+        }
+    }
+
+    #[inline]
+    fn can_evict_to_disk(&self) -> bool {
+        self.opaque_count == 0
+    }
+
+    fn rebuild_index(&mut self) {
+        self.by_path.clear();
+        for (idx, (request, _)) in self.list.iter().enumerate() {
+            self.by_path
+                .entry(request.url[..Position::AfterPath].to_owned())
+                .or_default()
+                .push(idx);
+        }
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#query-cache-algorithm>
-    fn query_cache<'a>(
-        &'a self,
-        request: Option<&'a RequestBuilder>,
-        options: &'a CacheQueryOptions,
-    ) -> impl Iterator<Item = &'a (RequestBuilder, CachedResponse)> {
-        // Step 3: If the optional argument targetStorage is omitted, set storage to the
-        // relevant request response list.
-        // Step 5: For each requestResponse of storage:
-        self.list
-            .iter()
-            .filter(move |(cached_request, cached_response)| {
-                // Step 5.3: If Request Matches Cached Item with requestQuery, cachedRequest,
-                // cachedResponse, and options returns true, then:
-                request.is_none_or(|query| {
-                    request_matches_cached_item(
-                        query,
-                        cached_request,
-                        &cached_response.response,
-                        options,
-                    )
-                })
-            })
+    fn for_each_match<E>(
+        &self,
+        request: Option<&RequestBuilder>,
+        options: &CacheQueryOptions,
+        mut f: impl FnMut(&(RequestBuilder, CachedResponse)) -> Result<(), E>,
+    ) -> Result<(), E> {
+        match request {
+            Some(query) => {
+                let path_key = &query.url[..Position::AfterPath];
+                if let Some(indices) = self.by_path.get(path_key) {
+                    for &idx in indices {
+                        let entry = &self.list[idx];
+                        if request_matches_cached_item(query, &entry.0, &entry.1.response, options)
+                        {
+                            f(entry)?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+            None => {
+                for entry in &self.list {
+                    f(entry)?;
+                }
+                Ok(())
+            },
+        }
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cache-matchall>
@@ -230,18 +320,10 @@ impl RequestResponseList {
         // Step 5.1: Let responses be an empty list.
         let mut responses = Vec::new();
         // Step 5.3.1: Let requestResponses be the result of running Query Cache with r and options.
-        for (_, cached) in self.query_cache(request, options) {
-            if matches!(mode, CacheMatchMode::All) || responses.is_empty() {
-                // Steps 5.2.1.1 and 5.3.2.1: Add a copy of requestResponse’s response to responses.
-                responses.push(cached.clone());
-            }
-            // Step 5.4: For each response of responses:
-            // Step 5.4.1: If response’s type is "opaque" and cross-origin resource policy check with
-            // promise’s relevant settings object’s origin, promise’s relevant settings object, "",
-            // and response’s internal response returns blocked, then reject promise with a TypeError
-            // and abort these steps.
-            if cached.response.response_type == ResponseType::Opaque &&
-                cross_origin_resource_policy_check(
+        self.for_each_match(request, options, |(_, cached)| {
+            // Step 5.4: Check CORP before cloning `cached` so blocked responses don't waste a copy.
+            if cached.response.response_type == ResponseType::Opaque
+                && cross_origin_resource_policy_check(
                     &origin,
                     client,
                     cached.response.actual_response(),
@@ -250,7 +332,12 @@ impl RequestResponseList {
             {
                 return Err(CacheMatchError::CrossOriginResourcePolicy);
             }
-        }
+            if matches!(mode, CacheMatchMode::All) || responses.is_empty() {
+                // Steps 5.2.1.1 and 5.3.2.1: Add a copy of requestResponse’s response to responses.
+                responses.push(cached.clone());
+            }
+            Ok(())
+        })?;
         Ok(responses)
     }
 
@@ -260,29 +347,76 @@ impl RequestResponseList {
         request: Option<&RequestBuilder>,
         options: &CacheQueryOptions,
     ) -> Vec<RequestBuilder> {
-        // Step 5.3.1: Let requestResponses be the result of running Query Cache with r and
-        // options.
-        self.query_cache(request, options)
+        let mut requests = Vec::new();
+        let _ = self.for_each_match::<()>(request, options, |(cached_request, _)| {
             // Steps 5.2.1.1 and 5.3.2.1: Add requestResponse’s request to requests.
-            .map(|(cached_request, _)| cached_request.clone())
-            .collect()
+            requests.push(cached_request.clone());
+            Ok(())
+        });
+        requests
     }
 
     /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations-algorithm>
     fn remove_matching(&mut self, request: &RequestBuilder, options: &CacheQueryOptions) -> bool {
-        let previous_len = self.list.len();
-        // Step 4.2.5.1: Set requestResponses to the result of running Query Cache with
-        // operation’s request and operation’s options.
-        // Step 4.2.5.2.1: Remove the item whose value matches requestResponse from cache.
-        self.list.retain(|(cached_request, cached_response)| {
-            !request_matches_cached_item(
+        let path_key = &request.url[..Position::AfterPath];
+        let Some(indices) = self.by_path.get(path_key) else {
+            return false;
+        };
+        let mut to_remove = Vec::new();
+        for &idx in indices {
+            let (cached_request, cached_response) = &self.list[idx];
+            if request_matches_cached_item(
                 request,
                 cached_request,
                 &cached_response.response,
                 options,
-            )
-        });
-        self.list.len() != previous_len
+            ) {
+                to_remove.push(idx);
+            }
+        }
+        if to_remove.is_empty() {
+            return false;
+        }
+        if to_remove.len() == 1 {
+            let removed_idx = to_remove[0];
+            let (old_req, old_resp) = self.list.remove(removed_idx);
+            self.byte_size = self
+                .byte_size
+                .saturating_sub(entry_estimated_bytes(&old_req, &old_resp));
+            if old_resp.opaque_body.is_some() {
+                self.opaque_count = self.opaque_count.saturating_sub(1);
+            }
+            let remove_bucket = if let Some(bucket) = self.by_path.get_mut(path_key) {
+                bucket.retain(|&idx| idx != removed_idx);
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if remove_bucket {
+                self.by_path.remove(path_key);
+            }
+            for bucket in self.by_path.values_mut() {
+                for idx in bucket.iter_mut() {
+                    if *idx > removed_idx {
+                        *idx -= 1;
+                    }
+                }
+            }
+            return true;
+        }
+        // `to_remove` is sorted ascending, so iterating in reverse removes without shifting
+        // earlier indices.
+        for &idx in to_remove.iter().rev() {
+            let (old_req, old_resp) = self.list.remove(idx);
+            self.byte_size = self
+                .byte_size
+                .saturating_sub(entry_estimated_bytes(&old_req, &old_resp));
+            if old_resp.opaque_body.is_some() {
+                self.opaque_count = self.opaque_count.saturating_sub(1);
+            }
+        }
+        self.rebuild_index();
+        true
     }
 
     /// <https://w3c.github.io/ServiceWorker/#batch-cache-operations-algorithm>
@@ -297,7 +431,16 @@ impl RequestResponseList {
         // Step 4.2.6.7.1: Remove the item whose value matches requestResponse from cache.
         self.remove_matching(&request, &CacheQueryOptions::default());
         // Step 4.2.6.8: Append operation’s request/operation’s response to cache.
+        let idx = self.list.len();
+        self.byte_size = self
+            .byte_size
+            .saturating_add(entry_estimated_bytes(&request, &response));
+        if response.opaque_body.is_some() {
+            self.opaque_count += 1;
+        }
+        let path_key = request.url[..Position::AfterPath].to_owned();
         self.list.push((request, response));
+        self.by_path.entry(path_key).or_default().push(idx);
         Ok(())
     }
 
@@ -460,7 +603,7 @@ fn cache_name_from_database_name(name: &str) -> Option<CacheName> {
             return None;
         }
         let mut units = Vec::with_capacity(hex.len() / 4);
-        for chunk in hex.as_bytes().chunks(4) {
+        for chunk in hex.as_bytes().chunks_exact(4) {
             let chunk = std::str::from_utf8(chunk).ok()?;
             units.push(u16::from_str_radix(chunk, 16).ok()?);
         }
@@ -469,35 +612,64 @@ fn cache_name_from_database_name(name: &str) -> Option<CacheName> {
     Some(name.encode_utf16().collect::<Vec<_>>().into())
 }
 
+/// Entry stored in `caches_by_origin`. Keeps only a `Weak<CacheReference>` so dropping the
+/// last script `CacheHandle` triggers `CacheReference::drop` / `CacheEvent::Released` cleanly.
+struct CacheEntry {
+    id: CacheId,
+    reference: Weak<CacheReference>,
+}
+
 pub struct MemCacheStorageEngine {
     /// “A name to cache map is an ordered map”
     /// <https://w3c.github.io/ServiceWorker/#dfn-name-to-cache-map>
-    caches_by_origin: HashMap<ImmutableOrigin, IndexMap<CacheName, Arc<CacheReference>>>,
-    caches: HashMap<CacheId, RequestResponseList>,
+    caches_by_origin: FxHashMap<ImmutableOrigin, IndexMap<CacheName, CacheEntry>>,
+    caches: FxHashMap<CacheId, RequestResponseList>,
     /// The registry-owned directory holding each cache's snapshot.
-    cache_dirs: HashMap<CacheId, PathBuf>,
+    cache_dirs: FxHashMap<CacheId, PathBuf>,
     next_cache_id: u64,
     events: Sender<CacheEvent>,
     /// Origins whose persisted caches were already loaded this session.
-    loaded_origins: HashSet<ImmutableOrigin>,
-    /// Snapshots of hydrated persisted caches not read yet: listing a
-    /// cache's name must not pay for loading its entries, so the
-    /// snapshot loads lazily on the cache's first operation.
-    pending_snapshots: HashMap<CacheId, PathBuf>,
+    loaded_origins: FxHashSet<ImmutableOrigin>,
+    /// Snapshots of hydrated or LRU-evicted persisted caches not currently resident in RAM:
+    /// listing a cache's name must not pay for loading its entries, so the snapshot loads
+    /// lazily on the cache's next operation.
+    pending_snapshots: FxHashMap<CacheId, PathBuf>,
+    /// Weak pointers to live `CacheReference`s, used to know whether any script `CacheHandle`
+    /// is still open for a cache.
+    live_refs: FxHashMap<CacheId, Weak<CacheReference>>,
+    /// Caches removed by `delete_cache` while script handles remained open; their payloads
+    /// are reclaimed as soon as `CacheEvent::Released` arrives.
+    deleted_caches: FxHashSet<CacheId>,
+    /// Last-access tick per resident cache in `self.caches` for LRU eviction.
+    cache_last_used: FxHashMap<CacheId, u64>,
+    access_tick: u64,
+    total_cached_bytes: usize,
 }
 
 impl MemCacheStorageEngine {
-    /// Create (or reopen) the registry database for a cache, restore its
-    /// snapshot and insert it into the name-to-cache map. The handle is
-    /// created before anything is persisted or inserted, so a failure
-    /// cannot leave behind a registered cache that `has`/`keys` can see
-    /// but `open` rejected.
+    #[inline]
+    fn next_access_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        self.access_tick
+    }
+
+    #[inline]
+    fn has_live_handle(&self, id: CacheId) -> bool {
+        self.live_refs
+            .get(&id)
+            .is_some_and(|weak| weak.strong_count() > 0)
+    }
+
+    /// Create (or reopen) the registry database for a cache and insert it into the
+    /// name-to-cache map. The handle is created before anything is persisted or inserted, so a
+    /// failure cannot leave behind a registered cache that `has`/`keys` can see but `open`
+    /// rejected. Snapshot hydration stays lazy via `pending_snapshots`.
     fn create_cache_entry(
         &mut self,
         origin: &ImmutableOrigin,
         cache_name: CacheName,
         proxy_map: &StorageProxyMap,
-    ) -> Result<(Arc<CacheReference>, CacheHandle), CacheStorageError<()>> {
+    ) -> Result<CacheHandle, CacheStorageError<()>> {
         let id = CacheId(self.next_cache_id);
         self.next_cache_id += 1;
         let cache = Arc::new(CacheReference {
@@ -515,16 +687,21 @@ impl MemCacheStorageEngine {
         let Ok((dir, _created)) = response else {
             return Err(CacheStorageError::Internal(()));
         };
-        let list = RequestResponseList {
-            list: load_snapshot(&dir),
-        };
-        self.cache_dirs.insert(id, dir);
-        self.caches.insert(id, list);
+        let weak = Arc::downgrade(&cache);
+        self.cache_dirs.insert(id, dir.clone());
+        self.pending_snapshots.insert(id, dir);
+        self.live_refs.insert(id, weak.clone());
         self.caches_by_origin
             .entry(origin.clone())
             .or_default()
-            .insert(cache_name, Arc::clone(&cache));
-        Ok((cache, handle))
+            .insert(
+                cache_name,
+                CacheEntry {
+                    id,
+                    reference: weak,
+                },
+            );
+        Ok(handle)
     }
 
     /// Register a persisted cache found by listing: name and directory
@@ -538,27 +715,83 @@ impl MemCacheStorageEngine {
     ) {
         let id = CacheId(self.next_cache_id);
         self.next_cache_id += 1;
-        let cache = Arc::new(CacheReference {
-            id,
-            events: self.events.clone(),
-        });
         self.cache_dirs.insert(id, dir.clone());
         self.pending_snapshots.insert(id, dir);
-        self.caches
-            .insert(id, RequestResponseList { list: Vec::new() });
         self.caches_by_origin
             .entry(origin.clone())
             .or_default()
-            .insert(cache_name, cache);
+            .insert(
+                cache_name,
+                CacheEntry {
+                    id,
+                    reference: Weak::new(),
+                },
+            );
     }
 
-    /// Reads a hydrated persisted cache's snapshot before its first use,
-    /// whether that is one of its own operations or a match across caches.
+    /// Ensures a cache's snapshot is loaded into `self.caches` and refreshes its LRU timestamp.
     fn load_pending_snapshot(&mut self, id: CacheId) {
-        if let Some(dir) = self.pending_snapshots.remove(&id) &&
-            let Some(cache) = self.caches.get_mut(&id)
+        let tick = self.next_access_tick();
+        if let Some(dir) = self.pending_snapshots.remove(&id) {
+            let list = RequestResponseList::from_entries(load_snapshot(&dir));
+            self.total_cached_bytes = self.total_cached_bytes.saturating_add(list.byte_size);
+            self.caches.insert(id, list);
+            self.cache_last_used.insert(id, tick);
+        } else if self.caches.contains_key(&id) {
+            self.cache_last_used.insert(id, tick);
+        }
+    }
+
+    /// Unloads a single disk-backed resident cache back to `pending_snapshots`, freeing its
+    /// in-memory `Response` bodies while keeping its metadata intact.
+    fn unload_cache_to_disk(&mut self, id: CacheId) -> bool {
+        if self.deleted_caches.contains(&id) {
+            return false;
+        }
+        let Some(dir) = self.cache_dirs.get(&id).cloned() else {
+            return false;
+        };
+        if !self
+            .caches
+            .get(&id)
+            .is_some_and(RequestResponseList::can_evict_to_disk)
         {
-            cache.list = load_snapshot(&dir);
+            return false;
+        }
+        if let Some(removed) = self.caches.remove(&id) {
+            self.total_cached_bytes = self.total_cached_bytes.saturating_sub(removed.byte_size);
+            self.cache_last_used.remove(&id);
+            self.pending_snapshots.insert(id, dir);
+            return true;
+        }
+        false
+    }
+
+    /// Evicts least-recently-used disk-backed caches (preferring caches with no open script
+    /// handles) until `self.total_cached_bytes <= budget` or no evictable caches remain.
+    fn evict_to_budget(&mut self, budget: usize, protected: Option<CacheId>) {
+        while self.total_cached_bytes > budget {
+            let victim = self
+                .caches
+                .iter()
+                .filter(|(&id, list)| {
+                    protected != Some(id)
+                        && !self.deleted_caches.contains(&id)
+                        && self.cache_dirs.contains_key(&id)
+                        && list.can_evict_to_disk()
+                })
+                .min_by_key(|(&id, _)| {
+                    let has_handle = self.has_live_handle(id);
+                    let last_used = self.cache_last_used.get(&id).copied().unwrap_or(0);
+                    (has_handle, last_used)
+                })
+                .map(|(&id, _)| id);
+            let Some(victim_id) = victim else {
+                break;
+            };
+            if !self.unload_cache_to_disk(victim_id) {
+                break;
+            }
         }
     }
 }
@@ -576,19 +809,40 @@ impl CacheStorageEngine for MemCacheStorageEngine {
                 );
                 self.load_pending_snapshot(id);
                 if let Some(cache) = self.caches.get_mut(&id) {
+                    let old_bytes = cache.byte_size;
                     cache.run(operation.take().unwrap());
-                    if mutating &&
-                        let Some(dir) = self.cache_dirs.get(&id) &&
-                        let Err(error) = save_snapshot(dir, &cache.list)
+                    let new_bytes = cache.byte_size;
+                    self.total_cached_bytes = self
+                        .total_cached_bytes
+                        .saturating_sub(old_bytes)
+                        .saturating_add(new_bytes);
+                    if mutating
+                        && let Some(dir) = self.cache_dirs.get(&id)
+                        && let Err(error) = save_snapshot(dir, &cache.list)
                     {
                         warn!("Failed to persist cache snapshot in {dir:?}: {error}");
                     }
                 }
+                if self.total_cached_bytes > MAX_CACHED_BYTES {
+                    self.evict_to_budget(MAX_CACHED_BYTES, Some(id));
+                }
             },
             CacheEvent::Released(id) => {
-                self.caches.remove(&id);
-                self.cache_dirs.remove(&id);
-                self.pending_snapshots.remove(&id);
+                if self.has_live_handle(id) {
+                    return;
+                }
+                self.live_refs.remove(&id);
+                if self.deleted_caches.remove(&id) {
+                    if let Some(removed) = self.caches.remove(&id) {
+                        self.total_cached_bytes =
+                            self.total_cached_bytes.saturating_sub(removed.byte_size);
+                    }
+                    self.cache_last_used.remove(&id);
+                    self.cache_dirs.remove(&id);
+                    self.pending_snapshots.remove(&id);
+                } else if self.total_cached_bytes > MAX_CACHED_BYTES {
+                    self.evict_to_budget(MAX_CACHED_BYTES, None);
+                }
             },
         }
     }
@@ -625,15 +879,15 @@ impl CacheStorageEngine for MemCacheStorageEngine {
             // registry creation order) precede any created this
             // session, even one opened before a retried hydration.
             if let Some(map) = self.caches_by_origin.get_mut(origin) {
-                let old = std::mem::take(map);
+                let mut old = std::mem::take(map);
                 let mut reordered = IndexMap::with_capacity(old.len());
                 for name in &persisted_names {
-                    if let Some(cache) = old.get(name) {
-                        reordered.insert(name.clone(), Arc::clone(cache));
+                    if let Some(entry) = old.shift_remove(name) {
+                        reordered.insert(name.clone(), entry);
                     }
                 }
-                for (name, cache) in old {
-                    reordered.entry(name).or_insert(cache);
+                for (name, entry) in old {
+                    reordered.entry(name).or_insert(entry);
                 }
                 *map = reordered;
             }
@@ -665,18 +919,30 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         origin: ImmutableOrigin,
         cache_name: CacheName,
         proxy_map: &StorageProxyMap,
-    ) -> Result<CacheHandle, CacheStorageError<Self::Error>> {
+    ) -> Result<CacheHandle, CacheStorageError<()>> {
         // Step 2.1: For each key → value of the relevant name to cache map:
         // Step 2.1.1: If cacheName matches key, then:
-        if let Some(cache) = self
+        if let Some(entry) = self
             .caches_by_origin
-            .get(&origin)
-            .and_then(|map| map.get(&cache_name))
+            .get_mut(&origin)
+            .and_then(|map| map.get_mut(&cache_name))
         {
             // Step 2.1.1.1: Resolve promise with a new Cache object that represents value.
             // Note: promise resolved in script.
             // Step 2.1.1.2: Abort these steps.
-            return cache.handle();
+            if let Some(cache) = entry.reference.upgrade() {
+                return cache.handle();
+            }
+            let id = entry.id;
+            let cache = Arc::new(CacheReference {
+                id,
+                events: self.events.clone(),
+            });
+            let handle = cache.handle()?;
+            let weak = Arc::downgrade(&cache);
+            entry.reference = weak.clone();
+            self.live_refs.insert(id, weak);
+            return Ok(handle);
         }
 
         // Step 2.2: Let cache be a new request response list.
@@ -685,7 +951,7 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         // reject promise with a QuotaExceededError and abort these steps.
         // Note: there are no quota checks storage side at this point.
         // Restores entries persisted in a previous session, if any.
-        let (_cache, handle) = self.create_cache_entry(&origin, cache_name, proxy_map)?;
+        let handle = self.create_cache_entry(&origin, cache_name, proxy_map)?;
 
         // Step 2.4: Resolve promise with a new Cache object that represents cache.
         // Note: promise resolved in script.
@@ -723,28 +989,34 @@ impl CacheStorageEngine for MemCacheStorageEngine {
                 caches
                     .iter()
                     .filter(|(name, _)| cache_name.is_none_or(|wanted| *name == wanted))
-                    .map(|(_, cache)| cache.id)
+                    .map(|(_, entry)| entry.id)
                     .collect()
             })
             .unwrap_or_default();
         // For each cacheName → cache of the relevant name to cache map:
         for id in caches {
             self.load_pending_snapshot(id);
-            let Some(cache) = self.caches.get(&id) else {
-                continue;
+            let matched = {
+                let Some(cache) = self.caches.get(&id) else {
+                    continue;
+                };
+                // The match(request, options) method of the Cache interface, run for
+                // this cache: its first response, once the cross-origin resource
+                // policy check has passed.
+                let mut responses = cache.match_all(
+                    CacheMatchMode::First,
+                    Some(request),
+                    options,
+                    origin.clone(),
+                    client,
+                )?;
+                responses.pop()
             };
-            // The match(request, options) method of the Cache interface, run for
-            // this cache: its first response, once the cross-origin resource
-            // policy check has passed.
-            let mut responses = cache.match_all(
-                CacheMatchMode::First,
-                Some(request),
-                options,
-                origin.clone(),
-                client,
-            )?;
+            if self.total_cached_bytes > MAX_CACHED_BYTES {
+                self.evict_to_budget(MAX_CACHED_BYTES, Some(id));
+            }
             // If response is not undefined, return response.
-            if let Some(response) = responses.pop() {
+            if let Some(response) = matched {
                 return Ok(Some(response));
             }
         }
@@ -776,12 +1048,30 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         // Step 2.3.1: Remove the relevant name to cache map[cacheName].
         let removed = caches.shift_remove(cache_name);
         let has = removed.is_some();
-        let removed_id = removed.map(|cache| cache.id);
         if caches.is_empty() {
             self.caches_by_origin.remove(&origin);
         }
-        if let Some(id) = removed_id {
-            self.pending_snapshots.remove(&id);
+        if let Some(entry) = removed {
+            let id = entry.id;
+            if entry.reference.strong_count() == 0 {
+                // No open script handle references this cache: reclaim its RAM immediately.
+                self.pending_snapshots.remove(&id);
+                self.cache_dirs.remove(&id);
+                if let Some(removed_list) = self.caches.remove(&id) {
+                    self.total_cached_bytes = self
+                        .total_cached_bytes
+                        .saturating_sub(removed_list.byte_size);
+                }
+                self.cache_last_used.remove(&id);
+                self.live_refs.remove(&id);
+            } else {
+                // Script still holds an open `CacheHandle`: ensure any pending snapshot is
+                // loaded before the backing directory is deleted below, and free the cache
+                // as soon as `CacheEvent::Released` fires.
+                self.load_pending_snapshot(id);
+                self.cache_dirs.remove(&id);
+                self.deleted_caches.insert(id);
+            }
         }
 
         if has {
@@ -801,10 +1091,78 @@ impl CacheStorageEngine for MemCacheStorageEngine {
         // Note: promise resolved in script.
         Ok(has)
     }
+
+    fn trim_memory(&mut self) {
+        let evictable: Vec<CacheId> = self
+            .caches
+            .iter()
+            .filter(|(&id, list)| {
+                !self.deleted_caches.contains(&id)
+                    && self.cache_dirs.contains_key(&id)
+                    && list.can_evict_to_disk()
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in evictable {
+            self.unload_cache_to_disk(id);
+        }
+        if self.caches.capacity() > 16 && self.caches.len() * 4 < self.caches.capacity() {
+            self.caches.shrink_to_fit();
+        }
+        if self.cache_last_used.capacity() > 16
+            && self.cache_last_used.len() * 4 < self.cache_last_used.capacity()
+        {
+            self.cache_last_used.shrink_to_fit();
+        }
+        if self.live_refs.capacity() > 16 && self.live_refs.len() * 4 < self.live_refs.capacity() {
+            self.live_refs.shrink_to_fit();
+        }
+        if self.deleted_caches.capacity() > 16
+            && self.deleted_caches.len() * 4 < self.deleted_caches.capacity()
+        {
+            self.deleted_caches.shrink_to_fit();
+        }
+        if self.pending_snapshots.capacity() > 16
+            && self.pending_snapshots.len() * 4 < self.pending_snapshots.capacity()
+        {
+            self.pending_snapshots.shrink_to_fit();
+        }
+        if self.caches_by_origin.capacity() > 16
+            && self.caches_by_origin.len() * 4 < self.caches_by_origin.capacity()
+        {
+            self.caches_by_origin.shrink_to_fit();
+        }
+    }
+
+    fn memory_usage_bytes(&self) -> usize {
+        self.total_cached_bytes
+            + self.caches.capacity() * std::mem::size_of::<(CacheId, RequestResponseList)>()
+            + self.cache_dirs.capacity() * std::mem::size_of::<(CacheId, PathBuf)>()
+            + self.pending_snapshots.capacity() * std::mem::size_of::<(CacheId, PathBuf)>()
+    }
 }
 
 pub trait CacheStorageThreadFactory {
     fn new() -> Self;
+    fn new_with_memory_reporting(mem_profiler_chan: MemProfilerChan, reporter_name: String)
+    -> Self;
+}
+
+fn new_mem_cache_engine(events: Sender<CacheEvent>) -> MemCacheStorageEngine {
+    MemCacheStorageEngine {
+        caches_by_origin: FxHashMap::default(),
+        caches: FxHashMap::default(),
+        cache_dirs: FxHashMap::default(),
+        next_cache_id: 0,
+        events,
+        loaded_origins: FxHashSet::default(),
+        pending_snapshots: FxHashMap::default(),
+        live_refs: FxHashMap::default(),
+        deleted_caches: FxHashSet::default(),
+        cache_last_used: FxHashMap::default(),
+        access_tick: 0,
+        total_cached_bytes: 0,
+    }
 }
 
 impl CacheStorageThreadFactory for CacheStorageThreadHandle {
@@ -819,15 +1177,7 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
         thread::Builder::new()
             .name("CacheStorageThread".to_owned())
             .spawn(move || {
-                let engine = MemCacheStorageEngine {
-                    caches_by_origin: Default::default(),
-                    caches: HashMap::new(),
-                    cache_dirs: HashMap::new(),
-                    next_cache_id: 0,
-                    events: events_sender,
-                    loaded_origins: Default::default(),
-                    pending_snapshots: HashMap::new(),
-                };
+                let engine = new_mem_cache_engine(events_sender);
                 let mut cache_storage_thread = CacheStorageThread::new(
                     sender_clone,
                     generic_receiver,
@@ -835,6 +1185,38 @@ impl CacheStorageThreadFactory for CacheStorageThreadHandle {
                     engine,
                 );
                 cache_storage_thread.start();
+            })
+            .expect("Thread spawning failed");
+
+        CacheStorageThreadHandle::new(generic_sender)
+    }
+
+    fn new_with_memory_reporting(
+        mem_profiler_chan: MemProfilerChan,
+        reporter_name: String,
+    ) -> CacheStorageThreadHandle {
+        let (generic_sender, generic_receiver) = generic_channel::channel().unwrap();
+        let sender_clone = generic_sender.clone();
+        let reporter_sender = generic_sender.clone();
+        let (events_sender, events_receiver) = unbounded();
+        thread::Builder::new()
+            .name("CacheStorageThread".to_owned())
+            .spawn(move || {
+                mem_profiler_chan.run_with_memory_reporting(
+                    || {
+                        let engine = new_mem_cache_engine(events_sender);
+                        let mut cache_storage_thread = CacheStorageThread::new(
+                            sender_clone,
+                            generic_receiver,
+                            events_receiver,
+                            engine,
+                        );
+                        cache_storage_thread.start();
+                    },
+                    reporter_name,
+                    reporter_sender,
+                    CacheStorageThreadMessage::CollectMemoryReport,
+                );
             })
             .expect("Thread spawning failed");
 
@@ -988,6 +1370,20 @@ where
                     {
                         error!("Failed to send response to script for MatchAcrossCaches message.");
                     }
+                },
+                CacheStorageThreadMessage::TrimMemory => {
+                    self.engine.trim_memory();
+                },
+                CacheStorageThreadMessage::CollectMemoryReport(sender) => {
+                    let mut reports = vec![];
+                    perform_memory_report(|_ops| {
+                        reports.push(Report {
+                            path: path!["storage", "cache"],
+                            kind: ReportKind::ExplicitJemallocHeapSize,
+                            size: self.engine.memory_usage_bytes(),
+                        });
+                    });
+                    sender.send(ProcessReports::new(reports));
                 },
                 CacheStorageThreadMessage::Exit(sender) => {
                     let _ = sender.send(());

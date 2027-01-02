@@ -106,6 +106,14 @@ pub enum WebStorageThreadMsg {
     /// clears storage data for given storage type and sites, affecting all matching origins
     ClearDataForSites(GenericSender<()>, WebStorageType, Vec<String>),
 
+    /// Removes all session storage data associated with a closed WebView and
+    /// prunes any origins no longer referenced by any open WebView.
+    RemoveWebView(WebViewId),
+
+    /// Releases idle in-memory caches and closes idle storage environments to
+    /// reclaim memory under memory pressure or after tab discards.
+    TrimMemory,
+
     /// send a reply when done cleaning up thread resources and then shut it down
     Exit(GenericSender<()>),
 

@@ -672,6 +672,9 @@ pub enum IndexedDBThreadMsg {
         txn: u64,
     },
 
+    /// Release idle database environments and shrink drained maps under memory pressure.
+    TrimMemory,
+
     /// Measure memory used by this thread and send the report over the provided channel.
     CollectMemoryReport(ReportsChan),
 }

@@ -5,6 +5,7 @@
 use malloc_size_of::malloc_size_of_is_0;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericSend, GenericSender, SendResult};
+use servo_base::id::WebViewId;
 
 use crate::cache_storage::CacheStorageThreadMessage;
 use crate::client_storage::{ClientStorageThreadHandle, ClientStorageThreadMessage};
@@ -67,6 +68,25 @@ impl StorageThreads {
                 sites,
             ));
         let _ = receiver.recv();
+    }
+
+    pub fn remove_webstorage_webview(&self, webview_id: WebViewId) {
+        let _ = self
+            .web_storage_thread
+            .send(WebStorageThreadMsg::RemoveWebView(webview_id));
+    }
+
+    pub fn trim_memory(&self) {
+        let _ = self
+            .client_storage_thread
+            .send(ClientStorageThreadMessage::TrimMemory);
+        let _ = self.idb_thread.send(IndexedDBThreadMsg::TrimMemory);
+        let _ = self
+            .web_storage_thread
+            .send(WebStorageThreadMsg::TrimMemory);
+        let _ = self
+            .cache_storage_thread
+            .send(CacheStorageThreadMessage::TrimMemory);
     }
 }
 

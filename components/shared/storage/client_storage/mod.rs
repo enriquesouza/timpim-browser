@@ -30,6 +30,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 
 use malloc_size_of_derive::MallocSizeOf;
+use profile_traits::mem::ReportsChan;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericCallback, GenericReceiver, GenericSender};
 use servo_base::id::WebViewId;
@@ -224,5 +225,9 @@ pub enum ClientStorageThreadMessage {
         storage_key: StorageKey,
         client: GenericCallback<ToClient>,
     },
+    /// Reclaim idle memory and compact the registry under memory pressure.
+    TrimMemory,
+    /// Measure memory used by this thread and send the report over the provided channel.
+    CollectMemoryReport(ReportsChan),
     Exit(GenericSender<()>),
 }

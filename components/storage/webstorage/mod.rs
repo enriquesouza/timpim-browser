@@ -19,7 +19,7 @@ use profile_traits::mem::{
     ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, perform_memory_report,
 };
 use profile_traits::path;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender};
 use servo_base::id::WebViewId;
@@ -27,6 +27,7 @@ use servo_base::threadpool::ThreadPool;
 use servo_base::{read_json_from_file, write_json_to_file};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, WebStorageType};
+use url::Host;
 use uuid::Uuid;
 
 use crate::webstorage::engines::WebStorageEngine;
@@ -34,6 +35,10 @@ use crate::webstorage::engines::WebStorageError;
 use crate::webstorage::engines::redb::RedbEngine;
 
 const QUOTA_SIZE_LIMIT: usize = 5 * 1024 * 1024;
+/// Maximum number of disk-backed `localStorage` environments (open `redb` databases +
+/// cached `OriginEntry`s) retained simultaneously. Least-recently-used origins are dropped
+/// and reloaded transparently from disk on next access.
+const MAX_OPEN_ENVIRONMENTS: usize = 16;
 
 pub trait WebStorageThreadFactory {
     fn new(
@@ -85,13 +90,26 @@ impl StorageOrigins {
     /// Returns `true` if a new origin descriptor was created, or `false` if
     /// one already existed.
     fn ensure_origin_descriptor(&mut self, origin: &ImmutableOrigin) -> bool {
-        let origin = origin.ascii_serialization().into_owned();
-        match self.origin_descriptors.entry(origin.clone()) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(entry) => {
-                entry.insert(OriginDescriptor::new(origin));
-                true
-            },
+        let serialized = origin.ascii_serialization();
+        if self.origin_descriptors.contains_key(serialized.as_ref()) {
+            return false;
+        }
+        let owned = serialized.into_owned();
+        self.origin_descriptors
+            .insert(owned.clone(), OriginDescriptor::new(owned));
+        true
+    }
+
+    fn remove_origin(&mut self, origin: &ImmutableOrigin) {
+        let serialized = origin.ascii_serialization();
+        self.origin_descriptors.remove(serialized.as_ref());
+    }
+
+    fn shrink_if_oversized(&mut self) {
+        if self.origin_descriptors.capacity() > 16
+            && self.origin_descriptors.len() * 4 < self.origin_descriptors.capacity()
+        {
+            self.origin_descriptors.shrink_to_fit();
         }
     }
 
@@ -101,7 +119,7 @@ impl StorageOrigins {
 
     fn take_origins_for_sites(&mut self, sites: &[String]) -> Vec<ImmutableOrigin> {
         // TODO: This can use `extract_if` once MSVR is bumbed (>=1.88)
-
+        let site_set: FxHashSet<&str> = sites.iter().map(String::as_str).collect();
         let mut result = Vec::new();
 
         self.origin_descriptors.retain(|_, descriptor| {
@@ -112,9 +130,12 @@ impl StorageOrigins {
                 warn!("Failed to get a registered domain name for: {url}");
                 return true;
             };
-            let domain = domain.to_string();
+            let matched = match &domain {
+                Host::Domain(host) => site_set.contains(host.as_str()),
+                other => site_set.contains(other.to_string().as_str()),
+            };
 
-            if sites.contains(&domain) {
+            if matched {
                 result.push(url.origin());
                 false
             } else {
@@ -122,6 +143,7 @@ impl StorageOrigins {
             }
         });
 
+        self.shrink_if_oversized();
         result
     }
 }
@@ -133,6 +155,7 @@ pub struct OriginEntry {
 }
 
 impl OriginEntry {
+    #[inline]
     pub fn inner(&self) -> &BTreeMap<String, String> {
         &self.tree
     }
@@ -162,6 +185,7 @@ impl OriginEntry {
         self.size = 0;
     }
 
+    #[inline]
     pub fn size(&self) -> usize {
         self.size
     }
@@ -170,39 +194,78 @@ impl OriginEntry {
 struct WebStorageEnvironment<E: WebStorageEngine> {
     engine: E,
     data: OriginEntry,
+    /// Only set when an incremental engine write failed and a full flush on `Drop` is needed.
+    dirty: bool,
+    last_used: u64,
 }
 
 impl<E: WebStorageEngine> MallocSizeOf for WebStorageEnvironment<E> {
     fn size_of(&self, ops: &mut malloc_size_of::MallocSizeOfOps) -> usize {
-        self.data.size_of(ops)
+        self.data.size_of(ops) + self.engine.cache_size_bytes()
     }
 }
 
 impl<E: WebStorageEngine> WebStorageEnvironment<E> {
-    fn new(engine: E) -> Self {
+    fn new(engine: E, last_used: u64) -> Self {
         WebStorageEnvironment {
             data: engine.load().unwrap_or_default(),
             engine,
+            dirty: false,
+            last_used,
         }
     }
 
     fn clear(&mut self) {
         self.data.clear();
-        let _ = self.engine.clear();
+        self.dirty = self.engine.clear().is_err();
     }
 
     fn delete(&mut self, key: &str) {
-        let _ = self.engine.delete(key);
+        if self.engine.delete(key).is_err() {
+            self.dirty = true;
+        }
     }
 
     fn set(&mut self, key: &str, value: &str) {
-        let _ = self.engine.set(key, value);
+        if self.engine.set(key, value).is_err() {
+            self.dirty = true;
+        }
+    }
+
+    fn discard_pending_save(&mut self) {
+        self.dirty = false;
     }
 }
 
 impl<E: WebStorageEngine> Drop for WebStorageEnvironment<E> {
     fn drop(&mut self) {
-        self.engine.save(&self.data);
+        if self.dirty {
+            self.engine.save(&self.data);
+        }
+    }
+}
+
+fn get_origin_location(
+    storage_directory: &Option<PathBuf>,
+    origin: &ImmutableOrigin,
+) -> Option<PathBuf> {
+    match storage_directory {
+        Some(storage_directory) => {
+            const NAMESPACE_SERVO_WEBSTORAGE: &uuid::Uuid = &Uuid::from_bytes([
+                0x37, 0x9e, 0x56, 0xb0, 0x1a, 0x76, 0x44, 0xc5, 0xa4, 0xdb, 0xe2, 0x18, 0xc5, 0xc8,
+                0xa3, 0x5d,
+            ]);
+            let origin_uuid = Uuid::new_v5(
+                NAMESPACE_SERVO_WEBSTORAGE,
+                origin.ascii_serialization().as_bytes(),
+            );
+            Some(
+                storage_directory
+                    .join("webstorage")
+                    .join(origin_uuid.to_string()),
+            )
+        },
+        None => None,
     }
 }
 
@@ -214,6 +277,7 @@ struct WebStorageManager {
     storage_directory: Option<PathBuf>,
     thread_pool: Arc<ThreadPool>,
     environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment<RedbEngine>>,
+    access_tick: u64,
 }
 
 impl WebStorageManager {
@@ -236,6 +300,7 @@ impl WebStorageManager {
             storage_directory,
             thread_pool: ThreadPool::global(),
             environments: FxHashMap::default(),
+            access_tick: 0,
         }
     }
 }
@@ -287,14 +352,19 @@ impl WebStorageManager {
                     self.clear_data_for_sites(storage_type, &sites);
                     let _ = sender.send(());
                 },
+                WebStorageThreadMsg::RemoveWebView(webview_id) => {
+                    self.remove_webview(webview_id);
+                },
+                WebStorageThreadMsg::TrimMemory => {
+                    self.trim_memory();
+                },
                 WebStorageThreadMsg::CollectMemoryReport(sender) => {
                     let reports = self.collect_memory_reports();
                     sender.send(ProcessReports::new(reports));
                 },
                 WebStorageThreadMsg::Exit(sender) => {
-                    // Drop the environments (which saves and closes their redb databases) before
-                    // acknowledging shutdown, so the database file locks are released by the time
-                    // the sender gets the reply.
+                    // Drop the environments (releasing their redb database file locks) before
+                    // acknowledging shutdown.
                     self.environments.clear();
                     let _ = sender.send(());
                     break;
@@ -331,72 +401,83 @@ impl WebStorageManager {
         }
     }
 
-    fn get_origin_location(&self, origin: &ImmutableOrigin) -> Option<PathBuf> {
-        match &self.storage_directory {
-            Some(storage_directory) => {
-                const NAMESPACE_SERVO_WEBSTORAGE: &uuid::Uuid = &Uuid::from_bytes([
-                    0x37, 0x9e, 0x56, 0xb0, 0x1a, 0x76, 0x44, 0xc5, 0xa4, 0xdb, 0xe2, 0x18, 0xc5,
-                    0xc8, 0xa3, 0x5d,
-                ]);
-                let origin_uuid = Uuid::new_v5(
-                    NAMESPACE_SERVO_WEBSTORAGE,
-                    origin.ascii_serialization().as_bytes(),
-                );
-                Some(
-                    storage_directory
-                        .join("webstorage")
-                        .join(origin_uuid.to_string()),
-                )
-            },
-            None => None,
-        }
+    #[inline]
+    fn next_access_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        self.access_tick
     }
 
-    fn add_new_environment(&mut self, origin: &ImmutableOrigin) -> Result<(), WebStorageError> {
-        let origin_location = self.get_origin_location(origin);
-
-        let engine = RedbEngine::new(&origin_location, self.thread_pool.clone())?;
-        let environment = WebStorageEnvironment::new(engine);
-        self.environments.insert(origin.clone(), environment);
-        Ok(())
-    }
-
-    fn get_environment(
-        &mut self,
-        origin: &ImmutableOrigin,
-    ) -> Result<&WebStorageEnvironment<RedbEngine>, WebStorageError> {
-        if self.environments.contains_key(origin) {
-            return Ok(self
-                .environments
-                .get(origin)
-                .expect("environment should exist after contains_key check"));
+    /// Evicts the least-recently-used disk-backed `localStorage` environment so the number of
+    /// simultaneously open `redb` databases stays bounded. Private-mode environments have no
+    /// disk backing and are never evicted while non-empty.
+    fn evict_lru_environment(&mut self) {
+        if self.storage_directory.is_none() {
+            return;
         }
-
-        self.add_new_environment(origin)?;
-
-        Ok(self
+        if let Some(lru_origin) = self
             .environments
-            .get(origin)
-            .expect("environment should exist after add_new_environment"))
+            .iter()
+            .min_by_key(|(_, env)| env.last_used)
+            .map(|(origin, _)| origin.clone())
+        {
+            self.environments.remove(&lru_origin);
+        }
     }
 
-    fn get_environment_mut(
+    fn get_or_open_environment_mut(
         &mut self,
         origin: &ImmutableOrigin,
     ) -> Result<&mut WebStorageEnvironment<RedbEngine>, WebStorageError> {
-        if self.environments.contains_key(origin) {
-            return Ok(self
-                .environments
-                .get_mut(origin)
-                .expect("environment should exist after contains_key check"));
+        let tick = self.next_access_tick();
+        if self.storage_directory.is_some()
+            && self.environments.len() >= MAX_OPEN_ENVIRONMENTS
+            && !self.environments.contains_key(origin)
+        {
+            self.evict_lru_environment();
         }
+        match self.environments.entry(origin.clone()) {
+            Entry::Occupied(entry) => {
+                let env = entry.into_mut();
+                env.last_used = tick;
+                Ok(env)
+            },
+            Entry::Vacant(entry) => {
+                let origin_location = get_origin_location(&self.storage_directory, origin);
+                let engine = RedbEngine::new(&origin_location, self.thread_pool.clone())?;
+                Ok(entry.insert(WebStorageEnvironment::new(engine, tick)))
+            },
+        }
+    }
 
-        self.add_new_environment(origin)?;
-
-        Ok(self
-            .environments
-            .get_mut(origin)
-            .expect("environment should exist after add_new_environment"))
+    /// Returns the environment for `origin` ONLY if it is already open or has persisted data on
+    /// disk. Never creates directories, empty `redb` files, or origin descriptors on read-only
+    /// misses.
+    fn get_existing_environment_mut(
+        &mut self,
+        origin: &ImmutableOrigin,
+    ) -> Option<&mut WebStorageEnvironment<RedbEngine>> {
+        let tick = self.next_access_tick();
+        if self.storage_directory.is_none() {
+            let env = self.environments.get_mut(origin)?;
+            env.last_used = tick;
+            return Some(env);
+        }
+        if !self.environments.contains_key(origin) {
+            let origin_location = get_origin_location(&self.storage_directory, origin)?;
+            if !RedbEngine::has_existing_storage(&origin_location) {
+                return None;
+            }
+            return match self.get_or_open_environment_mut(origin) {
+                Ok(env) => Some(env),
+                Err(e) => {
+                    warn!("Failed to get storage environment: {:?}", e);
+                    None
+                },
+            };
+        }
+        let env = self.environments.get_mut(origin)?;
+        env.last_used = tick;
+        Some(env)
     }
 
     fn select_data(
@@ -410,85 +491,9 @@ impl WebStorageManager {
                 .session_data
                 .get(&webview_id)
                 .and_then(|origin_map| origin_map.get(&origin)),
-            WebStorageType::Local => {
-                // FIXME: Selecting data for read only operations should not
-                // create a new origin descriptor. However, this currently
-                // needs to happen because get_environment always creates an
-                // environment, even for read only operations.
-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
-                    self.save_local_storage_origins();
-                }
-                match self.get_environment(&origin) {
-                    Ok(env) => Some(&env.data),
-                    Err(e) => {
-                        warn!("Failed to get storage environment: {:?}", e);
-                        None
-                    },
-                }
-            },
-        }
-    }
-
-    fn select_data_mut(
-        &mut self,
-        storage_type: WebStorageType,
-        webview_id: WebViewId,
-        origin: ImmutableOrigin,
-    ) -> Option<&mut OriginEntry> {
-        match storage_type {
-            WebStorageType::Session => self
-                .session_data
-                .get_mut(&webview_id)
-                .and_then(|origin_map| origin_map.get_mut(&origin)),
-            WebStorageType::Local => {
-                // FIXME: Selecting data for read only operations should not
-                // create a new origin descriptor. However, this currently
-                // needs to happen because get_environment always creates an
-                // environment, even for read only operations.
-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
-                    self.save_local_storage_origins();
-                }
-                match self.get_environment_mut(&origin) {
-                    Ok(env) => Some(&mut env.data),
-                    Err(e) => {
-                        warn!("Failed to get storage environment: {:?}", e);
-                        None
-                    },
-                }
-            },
-        }
-    }
-
-    fn ensure_data_mut(
-        &mut self,
-        storage_type: WebStorageType,
-        webview_id: WebViewId,
-        origin: ImmutableOrigin,
-    ) -> Option<&mut OriginEntry> {
-        match storage_type {
-            WebStorageType::Session => {
-                self.session_storage_origins
-                    .ensure_origin_descriptor(&origin);
-                Some(
-                    self.session_data
-                        .entry(webview_id)
-                        .or_default()
-                        .entry(origin)
-                        .or_default(),
-                )
-            },
-            WebStorageType::Local => {
-                if self.local_storage_origins.ensure_origin_descriptor(&origin) {
-                    self.save_local_storage_origins();
-                }
-                match self.get_environment_mut(&origin) {
-                    Ok(env) => Some(&mut env.data),
-                    Err(e) => {
-                        warn!("Failed to get storage environment: {:?}", e);
-                        None
-                    },
-                }
-            },
+            WebStorageType::Local => self
+                .get_existing_environment_mut(&origin)
+                .map(|env| &env.data),
         }
     }
 
@@ -546,35 +551,72 @@ impl WebStorageManager {
         name: String,
         value: String,
     ) {
-        let Some(entry) = self.ensure_data_mut(storage_type, webview_id, origin.clone()) else {
+        if name.len() + value.len() > QUOTA_SIZE_LIMIT {
             sender.send(Err(())).unwrap();
             return;
-        };
-        let total_size = entry.size();
-
-        let mut new_total_size = total_size + value.len();
-        if let Some(old_value) = entry.inner().get(&name) {
-            if old_value == &value {
-                sender.send(Ok((false, None))).unwrap();
-                return;
-            }
-            new_total_size -= old_value.len();
-        } else {
-            new_total_size += name.len();
         }
 
-        let message = if new_total_size > QUOTA_SIZE_LIMIT {
-            Err(())
-        } else if storage_type == WebStorageType::Local {
-            let old_value = entry.insert(name.clone(), value.clone());
-            if let Ok(env) = self.get_environment_mut(&origin) {
-                env.set(&name, &value);
-            }
-            Ok((true, old_value))
-        } else {
-            Ok((true, entry.insert(name, value)))
-        };
-        sender.send(message).unwrap();
+        match storage_type {
+            WebStorageType::Session => {
+                self.session_storage_origins
+                    .ensure_origin_descriptor(&origin);
+                let entry = self
+                    .session_data
+                    .entry(webview_id)
+                    .or_default()
+                    .entry(origin)
+                    .or_default();
+                let mut new_total_size = entry.size() + value.len();
+                if let Some(old_value) = entry.inner().get(&name) {
+                    if old_value == &value {
+                        sender.send(Ok((false, None))).unwrap();
+                        return;
+                    }
+                    new_total_size -= old_value.len();
+                } else {
+                    new_total_size += name.len();
+                }
+                let message = if new_total_size > QUOTA_SIZE_LIMIT {
+                    Err(())
+                } else {
+                    Ok((true, entry.insert(name, value)))
+                };
+                sender.send(message).unwrap();
+            },
+            WebStorageType::Local => {
+                let env = match self.get_or_open_environment_mut(&origin) {
+                    Ok(env) => env,
+                    Err(e) => {
+                        warn!("Failed to get storage environment: {:?}", e);
+                        sender.send(Err(())).unwrap();
+                        return;
+                    },
+                };
+                let mut new_total_size = env.data.size() + value.len();
+                if let Some(old_value) = env.data.inner().get(&name) {
+                    if old_value == &value {
+                        sender.send(Ok((false, None))).unwrap();
+                        return;
+                    }
+                    new_total_size -= old_value.len();
+                } else {
+                    new_total_size += name.len();
+                }
+                let message = if new_total_size > QUOTA_SIZE_LIMIT {
+                    Err(())
+                } else {
+                    // Persist before moving `name` and `value` into `env.data` so large
+                    // localStorage values (up to 5 MiB) are never cloned.
+                    env.set(&name, &value);
+                    let old_value = env.data.insert(name, value);
+                    Ok((true, old_value))
+                };
+                if message.is_ok() && self.local_storage_origins.ensure_origin_descriptor(&origin) {
+                    self.save_local_storage_origins();
+                }
+                sender.send(message).unwrap();
+            },
+        }
     }
 
     fn request_item(
@@ -600,14 +642,32 @@ impl WebStorageManager {
         origin: ImmutableOrigin,
         name: String,
     ) {
-        let data = self.select_data_mut(storage_type, webview_id, origin.clone());
-        let old_value = data.and_then(|entry| entry.remove(&name));
+        let old_value = match storage_type {
+            WebStorageType::Session => self
+                .session_data
+                .get_mut(&webview_id)
+                .and_then(|origin_map| origin_map.get_mut(&origin))
+                .and_then(|entry| entry.remove(&name)),
+            WebStorageType::Local => {
+                let old_value = self.get_existing_environment_mut(&origin).and_then(|env| {
+                    let old = env.data.remove(&name);
+                    if old.is_some() {
+                        env.delete(&name);
+                    }
+                    old
+                });
+                if self.storage_directory.is_none()
+                    && self
+                        .environments
+                        .get(&origin)
+                        .is_some_and(|env| env.data.inner().is_empty())
+                {
+                    self.environments.remove(&origin);
+                }
+                old_value
+            },
+        };
         sender.send(old_value).unwrap();
-        if storage_type == WebStorageType::Local &&
-            let Ok(env) = self.get_environment_mut(&origin)
-        {
-            env.delete(&name);
-        }
     }
 
     fn clear(
@@ -617,22 +677,37 @@ impl WebStorageManager {
         webview_id: WebViewId,
         origin: ImmutableOrigin,
     ) {
-        let data = self.select_data_mut(storage_type, webview_id, origin.clone());
-        sender
-            .send(data.is_some_and(|entry| {
-                if !entry.inner().is_empty() {
-                    entry.clear();
-                    true
-                } else {
-                    false
+        let changed = match storage_type {
+            WebStorageType::Session => self
+                .session_data
+                .get_mut(&webview_id)
+                .and_then(|origin_map| origin_map.get_mut(&origin))
+                .is_some_and(|entry| {
+                    if !entry.inner().is_empty() {
+                        entry.clear();
+                        true
+                    } else {
+                        false
+                    }
+                }),
+            WebStorageType::Local => {
+                let changed = self
+                    .get_existing_environment_mut(&origin)
+                    .is_some_and(|env| {
+                        if !env.data.inner().is_empty() {
+                            env.clear();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if self.storage_directory.is_none() && changed {
+                    self.environments.remove(&origin);
                 }
-            }))
-            .unwrap();
-        if storage_type == WebStorageType::Local &&
-            let Ok(env) = self.get_environment_mut(&origin)
-        {
-            env.clear();
-        }
+                changed
+            },
+        };
+        sender.send(changed).unwrap();
     }
 
     fn clone(&mut self, src_webview_id: WebViewId, dest_webview_id: WebViewId) {
@@ -643,6 +718,53 @@ impl WebStorageManager {
         let dest_origin_entries = src_origin_entries.clone();
         self.session_data
             .insert(dest_webview_id, dest_origin_entries);
+    }
+
+    fn remove_webview(&mut self, webview_id: WebViewId) {
+        let Some(removed_origins) = self.session_data.remove(&webview_id) else {
+            return;
+        };
+        if self.session_data.capacity() > 16
+            && self.session_data.len() * 4 < self.session_data.capacity()
+        {
+            self.session_data.shrink_to_fit();
+        }
+        for origin in removed_origins.keys() {
+            let still_referenced = self
+                .session_data
+                .values()
+                .any(|origins_map| origins_map.contains_key(origin));
+            if !still_referenced {
+                self.session_storage_origins.remove_origin(origin);
+            }
+        }
+        self.session_storage_origins.shrink_if_oversized();
+    }
+
+    fn trim_memory(&mut self) {
+        if self.storage_directory.is_some() {
+            self.environments.clear();
+            self.environments.shrink_to_fit();
+        } else {
+            self.environments
+                .retain(|_, env| !env.data.inner().is_empty());
+            if self.environments.capacity() > 16
+                && self.environments.len() * 4 < self.environments.capacity()
+            {
+                self.environments.shrink_to_fit();
+            }
+        }
+        self.session_data.retain(|_, origins_map| {
+            origins_map.retain(|_, entry| !entry.inner().is_empty());
+            !origins_map.is_empty()
+        });
+        if self.session_data.capacity() > 16
+            && self.session_data.len() * 4 < self.session_data.capacity()
+        {
+            self.session_data.shrink_to_fit();
+        }
+        self.session_storage_origins.shrink_if_oversized();
+        self.local_storage_origins.shrink_if_oversized();
     }
 
     fn origin_descriptors(&mut self, storage_type: WebStorageType) -> Vec<OriginDescriptor> {
@@ -663,19 +785,27 @@ impl WebStorageManager {
                     }
                     !origins_map.is_empty()
                 });
+                if self.session_data.capacity() > 16
+                    && self.session_data.len() * 4 < self.session_data.capacity()
+                {
+                    self.session_data.shrink_to_fit();
+                }
             },
             WebStorageType::Local => {
                 let origins = self.local_storage_origins.take_origins_for_sites(sites);
 
                 if self.storage_directory.is_some() {
                     for origin in origins {
-                        self.environments.remove(&origin);
+                        if let Some(mut env) = self.environments.remove(&origin) {
+                            env.discard_pending_save();
+                        }
 
-                        let origin_location = self
-                            .get_origin_location(&origin)
+                        let origin_location = get_origin_location(&self.storage_directory, &origin)
                             .expect("Should always be able to get origin location.");
 
-                        if let Err(error) = std::fs::remove_dir_all(&origin_location) {
+                        if let Err(error) = std::fs::remove_dir_all(&origin_location)
+                            && error.kind() != std::io::ErrorKind::NotFound
+                        {
                             warn!("Failed to delete origin location: {:?}", error);
                             self.local_storage_origins.ensure_origin_descriptor(&origin);
                         }
@@ -684,8 +814,15 @@ impl WebStorageManager {
                     self.save_local_storage_origins();
                 } else {
                     for origin in origins {
-                        self.environments.remove(&origin);
+                        if let Some(mut env) = self.environments.remove(&origin) {
+                            env.discard_pending_save();
+                        }
                     }
+                }
+                if self.environments.capacity() > 16
+                    && self.environments.len() * 4 < self.environments.capacity()
+                {
+                    self.environments.shrink_to_fit();
                 }
             },
         }

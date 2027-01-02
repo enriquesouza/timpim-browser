@@ -64,6 +64,12 @@ impl IndexedDBThreadFactory for GenericSender<IndexedDBThreadMsg> {
     }
 }
 
+/// Maximum number of idle `IndexedDBEnvironment` instances (zero open connections, empty
+/// connection queue, and no running/queued transactions) kept open in `IndexedDBManager`.
+/// Excess idle environments are dropped (releasing their redb page cache and file descriptor)
+/// and reopened transparently on demand.
+const MAX_IDLE_DATABASES: usize = 8;
+
 /// A key used to track databases.
 #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 pub struct IndexedDBDescription {
@@ -72,24 +78,18 @@ pub struct IndexedDBDescription {
 }
 
 #[derive(MallocSizeOf)]
-struct KeyGeneratorSnapshot {
-    // Mirrors IndexedDB's "key generator current number" for rollback on abort.
-    // https://w3c.github.io/IndexedDB/#key-generator-current-number
-    // Backed by i64 so we can represent the IndexedDB-mandated range.
-    store_name: String,
-    current_number: i64,
-}
-
-#[derive(MallocSizeOf)]
 struct TxnScopeStore {
     name: String,
-    key_generator_snapshot: Option<KeyGeneratorSnapshot>,
+    // Mirrors IndexedDB's "key generator current number" for rollback on abort.
+    // https://w3c.github.io/IndexedDB/#key-generator-current-number
+    key_generator_snapshot: Option<i64>,
 }
 
 #[derive(MallocSizeOf)]
 struct TxnInfo {
     created_seq: u64,
     mode: IndexedDBTxnMode,
+    /// Sorted and deduplicated by `TxnScopeStore::name` so `scopes_overlap` runs in O(|a| + |b|).
     scope: Vec<TxnScopeStore>,
     live: bool,
 }
@@ -107,11 +107,12 @@ struct IndexedDBEnvironment<E: KvsEngine> {
     queued_readwrite_set: FxHashSet<u64>,
     queued_readonly_set: FxHashSet<u64>,
     running_readwrite: Option<u64>,
-    running_readonly: HashSet<u64>,
+    running_readonly: FxHashSet<u64>,
     handled_next_unhandled_request_id: FxHashMap<u64, u64>,
-    handled_pending: FxHashMap<u64, HashSet<u64>>,
+    handled_pending: FxHashMap<u64, FxHashSet<u64>>,
     pending_commit_callbacks: FxHashMap<u64, Vec<GenericCallback<TxnCompleteMsg>>>,
     pending_abort_callbacks: FxHashMap<u64, Vec<GenericCallback<TxnCompleteMsg>>>,
+    last_used: u64,
 }
 
 impl<E: KvsEngine> IndexedDBEnvironment<E> {
@@ -130,28 +131,77 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             queued_readwrite_set: FxHashSet::default(),
             queued_readonly_set: FxHashSet::default(),
             running_readwrite: None,
-            running_readonly: HashSet::new(),
+            running_readonly: FxHashSet::default(),
             handled_next_unhandled_request_id: FxHashMap::default(),
             handled_pending: FxHashMap::default(),
             pending_commit_callbacks: FxHashMap::default(),
             pending_abort_callbacks: FxHashMap::default(),
+            last_used: 0,
         }
     }
 
-    fn register_transaction(&mut self, txn: u64, mode: IndexedDBTxnMode, scope: Vec<String>) {
+    #[inline]
+    fn is_idle(&self) -> bool {
+        self.txn_info.is_empty()
+            && self.transactions.is_empty()
+            && self.queued_readonly.is_empty()
+            && self.queued_readwrite.is_empty()
+            && self.running_readwrite.is_none()
+            && self.running_readonly.is_empty()
+            && self.pending_commit_callbacks.is_empty()
+            && self.pending_abort_callbacks.is_empty()
+    }
+
+    /// Purges orphaned transaction metadata left behind when a tab/worker closes or crashes
+    /// before sending `TransactionFinished`. Any transaction still running, queued, holding
+    /// unexecuted requests, or waiting on commit/abort callbacks is left untouched.
+    fn purge_orphaned_transactions(&mut self) {
+        let mut orphaned = Vec::new();
+        for (&txn, _info) in &self.txn_info {
+            let is_running =
+                self.running_readwrite == Some(txn) || self.running_readonly.contains(&txn);
+            let is_queued =
+                self.queued_readonly_set.contains(&txn) || self.queued_readwrite_set.contains(&txn);
+            let has_requests = self
+                .transactions
+                .get(&txn)
+                .is_some_and(|transaction| !transaction.requests.is_empty());
+            let has_callbacks = self.pending_commit_callbacks.contains_key(&txn)
+                || self.pending_abort_callbacks.contains_key(&txn);
+            if !is_running && !is_queued && !has_requests && !has_callbacks {
+                orphaned.push(txn);
+            }
+        }
+        for txn in orphaned {
+            self.txn_info.remove(&txn);
+            self.transactions.remove(&txn);
+            self.handled_next_unhandled_request_id.remove(&txn);
+            self.handled_pending.remove(&txn);
+        }
+        self.transactions.retain(|&txn, transaction| {
+            !transaction.requests.is_empty()
+                || self.txn_info.contains_key(&txn)
+                || self.running_readwrite == Some(txn)
+                || self.running_readonly.contains(&txn)
+                || self.queued_readonly_set.contains(&txn)
+                || self.queued_readwrite_set.contains(&txn)
+        });
+    }
+
+    fn register_transaction(&mut self, txn: u64, mode: IndexedDBTxnMode, mut scope: Vec<String>) {
         if self.txn_info.contains_key(&txn) {
             return;
         }
-        let scope: HashSet<String> = scope.into_iter().collect();
+        if scope.len() > 1 {
+            scope.sort_unstable();
+            scope.dedup();
+        }
+        let is_readwrite = mode == IndexedDBTxnMode::Readwrite;
         let scope: Vec<TxnScopeStore> = scope
             .into_iter()
             .map(|store_name| {
-                let key_generator_snapshot = if mode == IndexedDBTxnMode::Readwrite {
+                let key_generator_snapshot = if is_readwrite {
                     self.key_generator_current_number(&store_name)
-                        .map(|current_number| KeyGeneratorSnapshot {
-                            store_name: store_name.clone(),
-                            current_number,
-                        })
                 } else {
                     None
                 };
@@ -180,6 +230,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             });
     }
 
+    #[inline]
     fn scopes_overlap(a: &TxnInfo, b: &TxnInfo) -> bool {
         // From <https://w3c.github.io/IndexedDB/#upgrade-transaction-construct>
         // > An upgrade transaction is exclusive. The steps to open a database connection
@@ -191,16 +242,28 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         if a.mode == IndexedDBTxnMode::Versionchange || b.mode == IndexedDBTxnMode::Versionchange {
             return true;
         }
+        if a.scope.len() == 1 && b.scope.len() == 1 {
+            return a.scope[0].name == b.scope[0].name;
+        }
 
-        a.scope
-            .iter()
-            .any(|store| b.scope.iter().any(|other| other.name == store.name))
+        let (mut i, mut j) = (0, 0);
+        while i < a.scope.len() && j < b.scope.len() {
+            match a.scope[i].name.cmp(&b.scope[j].name) {
+                std::cmp::Ordering::Equal => return true,
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        false
     }
 
     fn earlier_overlapping_live_exists<F>(&self, transaction: u64, predicate: F) -> bool
     where
         F: Fn(&TxnInfo) -> bool,
     {
+        if self.txn_info.len() <= 1 {
+            return false;
+        }
         let Some(current) = self.txn_info.get(&transaction) else {
             return false;
         };
@@ -511,10 +574,12 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         }
         self.txn_info.remove(&txn);
         self.transactions.remove(&txn);
-        self.queued_readonly.retain(|queued| *queued != txn);
-        self.queued_readwrite.retain(|queued| *queued != txn);
-        self.queued_readonly_set.remove(&txn);
-        self.queued_readwrite_set.remove(&txn);
+        if self.queued_readonly_set.remove(&txn) {
+            self.queued_readonly.retain(|queued| *queued != txn);
+        }
+        if self.queued_readwrite_set.remove(&txn) {
+            self.queued_readwrite.retain(|queued| *queued != txn);
+        }
         if self.running_readwrite == Some(txn) {
             self.running_readwrite = None;
         }
@@ -522,6 +587,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         self.handled_next_unhandled_request_id.remove(&txn);
         self.handled_pending.remove(&txn);
         self.pending_commit_callbacks.remove(&txn);
+        self.pending_abort_callbacks.remove(&txn);
     }
 
     fn abort_transaction(&mut self, txn: u64) {
@@ -532,10 +598,10 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
             .map(|info| {
                 info.scope
                     .iter()
-                    .filter_map(|store| store.key_generator_snapshot.as_ref())
-                    .map(|snapshot| KeyGeneratorSnapshot {
-                        store_name: snapshot.store_name.clone(),
-                        current_number: snapshot.current_number,
+                    .filter_map(|store| {
+                        store
+                            .key_generator_snapshot
+                            .map(|current_number| (store.name.clone(), current_number))
                     })
                     .collect::<Vec<_>>()
             })
@@ -550,10 +616,12 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         // Keep scheduling metadata until script reports TransactionFinished.
         // https://w3c.github.io/IndexedDB/#transaction-lifetime
         self.transactions.remove(&txn);
-        self.queued_readonly.retain(|queued| *queued != txn);
-        self.queued_readwrite.retain(|queued| *queued != txn);
-        self.queued_readonly_set.remove(&txn);
-        self.queued_readwrite_set.remove(&txn);
+        if self.queued_readonly_set.remove(&txn) {
+            self.queued_readonly.retain(|queued| *queued != txn);
+        }
+        if self.queued_readwrite_set.remove(&txn) {
+            self.queued_readwrite.retain(|queued| *queued != txn);
+        }
         if self.running_readwrite == Some(txn) {
             self.running_readwrite = None;
         }
@@ -561,6 +629,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         self.handled_next_unhandled_request_id.remove(&txn);
         self.handled_pending.remove(&txn);
         self.pending_commit_callbacks.remove(&txn);
+        self.pending_abort_callbacks.remove(&txn);
     }
 
     fn key_generator_current_number(&self, store_name: &str) -> Option<i64> {
@@ -580,13 +649,13 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     /// <https://w3c.github.io/IndexedDB/#key-generator-construct>
     fn restore_key_generators_after_abort(
         &self,
-        key_generator_snapshots: &[KeyGeneratorSnapshot],
+        key_generator_snapshots: &[(String, i64)],
     ) -> DbResult<()> {
         // Likewise, if a transaction is aborted, the current number of the key
         // generator for each object store in the transaction’s scope is
         // reverted to the value it had before the transaction was started.
-        for snapshot in key_generator_snapshots {
-            self.set_key_generator_current_number(&snapshot.store_name, snapshot.current_number)?;
+        for (store_name, current_number) in key_generator_snapshots {
+            self.set_key_generator_current_number(store_name, *current_number)?;
         }
         Ok(())
     }
@@ -670,17 +739,9 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     }
 
     fn delete_object_store(&mut self, store_name: &str) -> DbResult<()> {
-        // https://www.w3.org/TR/IndexedDB-3/#dom-idbdatabase-deleteobjectstore
-        // Step 7. Destroy store.
-        let indexes = self
-            .engine
-            .indexes(store_name)
-            .map_err(|err| format!("{err:?}"))?;
-        for index in indexes {
-            self.engine
-                .delete_index(store_name, index.name)
-                .map_err(|err| format!("{err:?}"))?;
-        }
+        // https://www.w3c.org/TR/IndexedDB-3/#dom-idbdatabase-deleteobjectstore
+        // Step 7. Destroy store. Both RedbEngine and SqliteEngine delete the store's indexes
+        // atomically inside `delete_store`, avoiding redundant per-index write transactions.
         self.engine
             .delete_store(store_name)
             .map_err(|err| format!("{err:?}"))
@@ -694,12 +755,12 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
         &mut self,
         object_stores: &[(i64, IndexedDBObjectStore)],
     ) -> DbResult<()> {
-        let expected_store_names: HashMap<i64, &str> = object_stores
+        let expected_store_names: FxHashMap<i64, &str> = object_stores
             .iter()
             .map(|(id, store)| (*id, store.name.as_str()))
             .collect();
 
-        let mut current_store_names = HashSet::new();
+        let mut current_store_names = FxHashSet::default();
         let mut renamed_stores = Vec::new();
         for (id, store_name) in self.object_store_ids()? {
             match expected_store_names.get(&id) {
@@ -715,7 +776,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
 
         // Move renamed stores to unused names first, so that stores whose names
         // were swapped during the upgrade don't collide while being restored.
-        let mut taken_names: HashSet<String> = current_store_names
+        let mut taken_names: FxHashSet<String> = current_store_names
             .iter()
             .cloned()
             .chain(renamed_stores.iter().map(|(name, _)| name.clone()))
@@ -762,22 +823,25 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
                 self.set_key_generator_current_number(&store.name, current_number)?;
             }
 
-            let mut current_index_names: HashSet<String> = self
+            let mut current_index_names: FxHashSet<String> = self
                 .indexes(&store.name)?
                 .into_iter()
                 .map(|index| index.name)
                 .collect();
-            let expected_index_names: HashSet<String> = store
+            let expected_index_names: FxHashSet<&str> = store
                 .indexes
                 .iter()
-                .map(|index| index.name.clone())
+                .map(|index| index.name.as_str())
                 .collect();
 
-            for index_name in current_index_names.clone() {
-                if !expected_index_names.contains(&index_name) {
-                    self.delete_index(&store.name, index_name.clone())?;
-                    current_index_names.remove(&index_name);
-                }
+            let stale_indexes: Vec<String> = current_index_names
+                .iter()
+                .filter(|index_name| !expected_index_names.contains(index_name.as_str()))
+                .cloned()
+                .collect();
+            for index_name in stale_indexes {
+                self.delete_index(&store.name, index_name.clone())?;
+                current_index_names.remove(&index_name);
             }
 
             for index in &store.indexes {
@@ -849,6 +913,7 @@ impl<E: KvsEngine> IndexedDBEnvironment<E> {
     }
 }
 
+#[cold]
 fn backend_error_from_redb_error(err: RedbEngineError) -> BackendError {
     if is_redb_disk_full_error(&err) {
         BackendError::QuotaExceeded
@@ -880,13 +945,13 @@ enum OpenRequest {
         pending_upgrade: Option<VersionUpgrade>,
 
         /// This request is pending on these connections to close.
-        pending_close: HashSet<Uuid>,
+        pending_close: FxHashSet<Uuid>,
 
         /// This request is pending on these connections to fire a versionchange event.
         /// Note: This starts as equal to `pending_close`, but when all events have fired,
         /// not all connections need to have closed, in which case the `blocked` event
         /// is fired on this request.
-        pending_versionchange: HashSet<Uuid>,
+        pending_versionchange: FxHashSet<Uuid>,
 
         id: Uuid,
 
@@ -1058,7 +1123,12 @@ struct Connection {
 struct IndexedDBManager {
     port: GenericReceiver<IndexedDBThreadMsg>,
     manager_sender: GenericSender<IndexedDBThreadMsg>,
-    databases: HashMap<IndexedDBDescription, IndexedDBEnvironment<RedbEngine>>,
+    databases: FxHashMap<IndexedDBDescription, IndexedDBEnvironment<RedbEngine>>,
+    /// Lightweight version cache for databases whose `IndexedDBEnvironment` was closed while
+    /// idle so `indexedDB.databases()` and `deleteDatabase()` preserve version metadata without
+    /// retaining an open `redb::Database` (8 MiB cache + FD).
+    known_db_versions: FxHashMap<IndexedDBDescription, u64>,
+    access_tick: u64,
     thread_pool: Arc<ThreadPool>,
 
     /// A global counter to produce unique transaction ids.
@@ -1068,10 +1138,10 @@ struct IndexedDBManager {
     serial_number_counter: u64,
 
     /// <https://w3c.github.io/IndexedDB/#connection-queue>
-    connection_queues: HashMap<IndexedDBDescription, VecDeque<OpenRequest>>,
+    connection_queues: FxHashMap<IndexedDBDescription, VecDeque<OpenRequest>>,
 
     /// <https://w3c.github.io/IndexedDB/#connection>
-    connections: HashMap<IndexedDBDescription, HashMap<Uuid, Connection>>,
+    connections: FxHashMap<IndexedDBDescription, FxHashMap<Uuid, Connection>>,
 }
 
 impl IndexedDBManager {
@@ -1084,11 +1154,99 @@ impl IndexedDBManager {
         IndexedDBManager {
             port,
             manager_sender,
-            databases: HashMap::new(),
+            databases: FxHashMap::default(),
+            known_db_versions: FxHashMap::default(),
+            access_tick: 0,
             thread_pool: ThreadPool::global(),
             serial_number_counter: 0,
             connection_queues: Default::default(),
             connections: Default::default(),
+        }
+    }
+
+    #[inline]
+    fn next_access_tick(&mut self) -> u64 {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        self.access_tick
+    }
+
+    #[inline]
+    fn is_database_idle(
+        &self,
+        key: &IndexedDBDescription,
+        db: &IndexedDBEnvironment<RedbEngine>,
+    ) -> bool {
+        !self.connections.contains_key(key)
+            && !self.connection_queues.contains_key(key)
+            && db.is_idle()
+    }
+
+    fn drop_database_keeping_version(&mut self, key: &IndexedDBDescription) {
+        if let Some(db) = self.databases.remove(key) {
+            if let Ok(version) = db.version()
+                && version > 0
+            {
+                self.known_db_versions.insert(key.clone(), version);
+            }
+        }
+    }
+
+    fn evict_idle_databases(&mut self, keep_at_most: usize) {
+        let mut idle: Vec<(IndexedDBDescription, u64)> = self
+            .databases
+            .iter()
+            .filter(|(key, db)| self.is_database_idle(key, db))
+            .map(|(key, db)| (key.clone(), db.last_used))
+            .collect();
+        if idle.len() <= keep_at_most {
+            return;
+        }
+        idle.sort_unstable_by_key(|(_, last_used)| *last_used);
+        let to_evict = idle.len() - keep_at_most;
+        for (key, _) in idle.into_iter().take(to_evict) {
+            self.drop_database_keeping_version(&key);
+        }
+        if self.databases.capacity() > 16 && self.databases.len() * 4 < self.databases.capacity() {
+            self.databases.shrink_to_fit();
+        }
+    }
+
+    fn on_database_possibly_idle(&mut self, key: &IndexedDBDescription) {
+        if self.connections.contains_key(key) || self.connection_queues.contains_key(key) {
+            return;
+        }
+        let tick = self.next_access_tick();
+        let is_idle = if let Some(db) = self.databases.get_mut(key) {
+            db.purge_orphaned_transactions();
+            db.last_used = tick;
+            db.is_idle()
+        } else {
+            false
+        };
+        if is_idle {
+            self.evict_idle_databases(MAX_IDLE_DATABASES);
+        }
+    }
+
+    fn trim_memory(&mut self) {
+        for (key, db) in &mut self.databases {
+            if !self.connections.contains_key(key) && !self.connection_queues.contains_key(key) {
+                db.purge_orphaned_transactions();
+            }
+        }
+        self.evict_idle_databases(0);
+        if self.connections.capacity() > 16
+            && self.connections.len() * 4 < self.connections.capacity()
+        {
+            self.connections.shrink_to_fit();
+        }
+        if self.connection_queues.capacity() > 16
+            && self.connection_queues.len() * 4 < self.connection_queues.capacity()
+        {
+            self.connection_queues.shrink_to_fit();
+        }
+        if self.databases.capacity() > 16 && self.databases.len() * 4 < self.databases.capacity() {
+            self.databases.shrink_to_fit();
         }
     }
 }
@@ -1173,11 +1331,19 @@ impl IndexedDBManager {
 
                     if should_notify {
                         self.handle_sync_operation(SyncOperation::TxnMaybeCommit {
-                            origin,
-                            db_name,
+                            origin: origin.clone(),
+                            db_name: db_name.clone(),
                             txn,
                         });
                     }
+                    let key = IndexedDBDescription {
+                        origin,
+                        name: db_name,
+                    };
+                    self.on_database_possibly_idle(&key);
+                },
+                IndexedDBThreadMsg::TrimMemory => {
+                    self.trim_memory();
                 },
                 IndexedDBThreadMsg::CollectMemoryReport(sender) => {
                     let reports = self.collect_memory_reports();
@@ -1448,6 +1614,7 @@ impl IndexedDBManager {
         proxy_map: &StorageProxyMap,
     ) {
         if upgrade.old == 0 {
+            self.known_db_versions.remove(key);
             if let Some(db) = self.databases.remove(key) {
                 // Note: ensure db is dropped before deleting directory,
                 // to get around windows file locks.
@@ -1842,6 +2009,8 @@ impl IndexedDBManager {
 
         let requested_version = *version;
 
+        self.access_tick = self.access_tick.wrapping_add(1);
+        let tick = self.access_tick;
         // Step 4: Let db be the database named name in origin, or null otherwise.
         let db_version = match self.databases.entry(key.clone()) {
             Entry::Vacant(e) => {
@@ -1898,7 +2067,8 @@ impl IndexedDBManager {
                     },
                 };
                 let created_db_path = engine.created_db_path();
-                let db = IndexedDBEnvironment::new(engine, self.manager_sender.clone());
+                let mut db = IndexedDBEnvironment::new(engine, self.manager_sender.clone());
+                db.last_used = tick;
                 let db_version = match db.version() {
                     Ok(version) => version,
                     Err(err) => {
@@ -1924,7 +2094,8 @@ impl IndexedDBManager {
                 e.insert(db);
                 db_version
             },
-            Entry::Occupied(db) => {
+            Entry::Occupied(mut db) => {
+                db.get_mut().last_used = tick;
                 let db_version = match db.get().version() {
                     Ok(version) => version,
                     Err(err) => {
@@ -2094,6 +2265,7 @@ impl IndexedDBManager {
         };
 
         // Step 4: Let db be the database named name in storageKey, if one exists. Otherwise, return 0 (zero).
+        let cached_version = self.known_db_versions.remove(&key);
         let version = match self.databases.remove(&key) {
             Some(db) => {
                 // Step 5: Let openConnections be the set of all connections associated with db.
@@ -2127,9 +2299,9 @@ impl IndexedDBManager {
                 drop(db);
                 version
             },
-            // A database that is not open in this process is still in storage:
-            // after a restart that is every database there is.
-            None => 0,
+            // A database that is not open in this process may have been evicted while idle
+            // (version preserved in `known_db_versions`) or persisted from a prior session.
+            None => cached_version.unwrap_or(0),
         };
 
         // Step 11: Delete db.
@@ -2192,38 +2364,41 @@ impl IndexedDBManager {
         // <https://w3c.github.io/IndexedDB/#open-a-database-connection>
         // in the case that an open request is waiting for connections to close.
         let key = IndexedDBDescription { origin, name };
-        let (can_upgrade, version) = {
+        let upgrade_state = {
             self.remove_connection(&key, &id);
 
-            let Some(queue) = self.connection_queues.get_mut(&key) else {
-                return;
-            };
-            let Some(open_request) = queue.front_mut() else {
-                return;
-            };
-            if let OpenRequest::Open {
-                sender: _,
-                db_name: _,
-                version,
-                id: _,
-                processed: _,
-                pending_upgrade,
-                pending_versionchange,
-                pending_close,
-                proxy_map: _,
-            } = open_request
-            {
-                pending_close.remove(&id);
-                (
-                    // Note: need to exclude requests that have already started upgrading.
-                    pending_close.is_empty() &&
-                        pending_versionchange.is_empty() &&
-                        !pending_upgrade.is_some(),
-                    *version,
-                )
-            } else {
-                (false, None)
-            }
+            self.connection_queues
+                .get_mut(&key)
+                .and_then(|queue| queue.front_mut())
+                .map(|open_request| {
+                    if let OpenRequest::Open {
+                        sender: _,
+                        db_name: _,
+                        version,
+                        id: _,
+                        processed: _,
+                        pending_upgrade,
+                        pending_versionchange,
+                        pending_close,
+                        proxy_map: _,
+                    } = open_request
+                    {
+                        pending_close.remove(&id);
+                        (
+                            // Note: need to exclude requests that have already started upgrading.
+                            pending_close.is_empty()
+                                && pending_versionchange.is_empty()
+                                && !pending_upgrade.is_some(),
+                            *version,
+                        )
+                    } else {
+                        (false, None)
+                    }
+                })
+        };
+        let Some((can_upgrade, version)) = upgrade_state else {
+            self.on_database_possibly_idle(&key);
+            return;
         };
 
         // <https://w3c.github.io/IndexedDB/#open-a-database-connection>
@@ -2243,9 +2418,10 @@ impl IndexedDBManager {
 
             let was_pruned = self.maybe_remove_front_from_queue(&key);
             if was_pruned {
-                self.advance_connection_queue(key);
+                self.advance_connection_queue(key.clone());
             }
         }
+        self.on_database_possibly_idle(&key);
     }
 
     fn handle_sync_operation(&mut self, operation: SyncOperation) {
@@ -2261,11 +2437,14 @@ impl IndexedDBManager {
                 // For now using `self.databases`, which track connections.
 
                 // Step 4.2: Let result be a new list.
-                let info_list: Vec<DatabaseInfo> = self
+                let mut info_list: Vec<DatabaseInfo> = self
                     .databases
                     .iter()
                     .filter_map(|(description, info)| {
                         // Step 4.3: For each db of databases:
+                        if description.origin != origin {
+                            return None;
+                        }
                         if let Ok(version) = info.version() {
                             // Step 4.3.4: If db’s version is 0, then continue.
                             if version == 0 {
@@ -2275,20 +2454,28 @@ impl IndexedDBManager {
                                 // Step 4.3.6: Set info’s name dictionary member to db’s name.
                                 // Step 4.3.7: Set info’s version dictionary member to db’s version.
                                 // Step 4.3.8: Append info to result.
-                                if description.origin == origin {
-                                    Some(DatabaseInfo {
-                                        name: description.name.clone(),
-                                        version,
-                                    })
-                                } else {
-                                    None
-                                }
+                                Some(DatabaseInfo {
+                                    name: description.name.clone(),
+                                    version,
+                                })
                             }
                         } else {
                             None
                         }
                     })
                     .collect();
+
+                for (description, &version) in &self.known_db_versions {
+                    if description.origin == origin
+                        && version > 0
+                        && !self.databases.contains_key(description)
+                    {
+                        info_list.push(DatabaseInfo {
+                            name: description.name.clone(),
+                            version,
+                        });
+                    }
+                }
 
                 // IndexedDB `databases()` / "get a list of databases" returns the visible list;
                 // filtering out non-user-visible entries must not turn success into an internal error.
@@ -2436,6 +2623,11 @@ impl IndexedDBManager {
                 for candidate in maybe_commit_txns {
                     self.handle_txn_maybe_commit(origin.clone(), db_name.clone(), candidate);
                 }
+                let key = IndexedDBDescription {
+                    origin,
+                    name: db_name,
+                };
+                self.on_database_possibly_idle(&key);
             },
             SyncOperation::CreateTransaction {
                 sender,
@@ -2541,9 +2733,10 @@ impl IndexedDBManager {
             reports.push(Report {
                 path: path!["indexeddb"],
                 kind: ReportKind::ExplicitJemallocHeapSize,
-                size: self.connections.size_of(ops) +
-                    self.databases.size_of(ops) +
-                    self.connection_queues.size_of(ops),
+                size: self.connections.size_of(ops)
+                    + self.databases.size_of(ops)
+                    + self.known_db_versions.size_of(ops)
+                    + self.connection_queues.size_of(ops),
             });
         });
         reports

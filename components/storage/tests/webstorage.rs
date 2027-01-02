@@ -393,17 +393,9 @@ fn test_clear_data_for_sites(test: WebStorageTest, storage_type: WebStorageType)
     let result = test.length(storage_type, &url.origin());
     assert_eq!(result, 0);
 
-    // There should now be no descriptors.
+    // There should now be no descriptors (read-only length checks must not recreate them).
     let descriptors = threads.webstorage_origins(storage_type);
-    match storage_type {
-        WebStorageType::Session => assert_eq!(descriptors.len(), 0),
-        WebStorageType::Local =>
-        // TODO: Fix localStorage to not create origin descriptors for
-        // read only operations (the length check above).
-        {
-            assert_eq!(descriptors.len(), 1)
-        },
-    }
+    assert_eq!(descriptors.len(), 0);
 
     // Restart storage threads.
     let test = test.restart();
@@ -415,15 +407,7 @@ fn test_clear_data_for_sites(test: WebStorageTest, storage_type: WebStorageType)
 
     // There should still be no descriptors.
     let descriptors = threads.webstorage_origins(storage_type);
-    match storage_type {
-        WebStorageType::Session => assert_eq!(descriptors.len(), 0),
-        WebStorageType::Local =>
-        // TODO: Fix localStorage to not create origin descriptors for
-        // read only operations (the length check above).
-        {
-            assert_eq!(descriptors.len(), 1)
-        },
-    }
+    assert_eq!(descriptors.len(), 0);
 
     // Set a different value.
     let _ = test.set_item(storage_type, &url.origin(), "foo2", "bar2");
@@ -604,4 +588,49 @@ fn migrates_legacy_sqlite_webstorage_to_redb() {
     );
     assert_eq!(test.get_item(WebStorageType::Local, &origin, "gamma"), None);
     assert_eq!(std::fs::read(&legacy_path).unwrap(), legacy_bytes_before);
+}
+
+#[test]
+fn remove_webview_prunes_session_storage_and_origins() {
+    let test = WebStorageTest::new();
+    let threads = test.threads();
+    let url = ServoUrl::parse("https://session-leak.example").unwrap();
+    let origin = url.origin();
+
+    assert_eq!(
+        test.set_item(WebStorageType::Session, &origin, "token", "secret"),
+        Ok((true, None))
+    );
+    assert_eq!(threads.webstorage_origins(WebStorageType::Session).len(), 1);
+
+    threads.remove_webstorage_webview(TEST_WEBVIEW_ID);
+
+    assert_eq!(test.length(WebStorageType::Session, &origin), 0);
+    assert_eq!(
+        test.get_item(WebStorageType::Session, &origin, "token"),
+        None
+    );
+    assert!(
+        threads
+            .webstorage_origins(WebStorageType::Session)
+            .is_empty()
+    );
+}
+
+#[test]
+fn trim_memory_reloads_local_storage_from_disk() {
+    let test = WebStorageTest::new();
+    let threads = test.threads();
+    let url = ServoUrl::parse("https://trim-reload.example").unwrap();
+    let origin = url.origin();
+
+    assert_eq!(
+        test.set_item(WebStorageType::Local, &origin, "k", "v"),
+        Ok((true, None))
+    );
+    threads.trim_memory();
+    assert_eq!(
+        test.get_item(WebStorageType::Local, &origin, "k"),
+        Some("v".into())
+    );
 }
