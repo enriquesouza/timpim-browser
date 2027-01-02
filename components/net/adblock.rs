@@ -284,7 +284,7 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
 struct ThirdPartyTrackerRule {
     domain: &'static str,
     exempt_initiator_domains: &'static [&'static str],
-    require_script_or_pixel_when_no_initiator: bool,
+    only_pixel_paths: bool,
 }
 
 const META_EXEMPT_DOMAINS: &[&str] = &[
@@ -294,25 +294,30 @@ const META_EXEMPT_DOMAINS: &[&str] = &[
     "instagram.com",
     "messenger.com",
     "meta.com",
+    "whatsapp.com",
+    "whatsapp.net",
 ];
 
 const THIRD_PARTY_ONLY_TRACKERS: &[ThirdPartyTrackerRule] = &[
     ThirdPartyTrackerRule {
         domain: "connect.facebook.net",
         exempt_initiator_domains: META_EXEMPT_DOMAINS,
-        require_script_or_pixel_when_no_initiator: true,
+        only_pixel_paths: true,
     },
     ThirdPartyTrackerRule {
         domain: "pixel.facebook.com",
         exempt_initiator_domains: META_EXEMPT_DOMAINS,
-        require_script_or_pixel_when_no_initiator: false,
+        only_pixel_paths: false,
     },
     ThirdPartyTrackerRule {
         domain: "an.facebook.com",
         exempt_initiator_domains: META_EXEMPT_DOMAINS,
-        require_script_or_pixel_when_no_initiator: false,
+        only_pixel_paths: false,
     },
 ];
+
+/// CSS declaration block applied to each cosmetic hiding rule.
+const COSMETIC_HIDE_DECLARATION: &str = "{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;overflow:hidden!important;}";
 
 /// Standard ad-container CSS selectors hidden via cosmetic injection.
 const BUILTIN_COSMETIC_SELECTORS: &[&str] = &[
@@ -364,8 +369,8 @@ pub struct AdblockEngine {
     blocked_domains: FxHashSet<String>,
     exception_domains: FxHashSet<String>,
     allowed_sites: FxHashSet<String>,
-    cosmetic_selectors: Vec<String>,
-    cosmetic_selector_set: FxHashSet<String>,
+    user_cosmetic_selectors: Vec<String>,
+    user_cosmetic_selector_set: FxHashSet<String>,
     cosmetic_exceptions: FxHashSet<String>,
     total_blocked: AtomicU64,
     blocked_by_host: Mutex<FxHashMap<String, u64>>,
@@ -387,24 +392,12 @@ impl AdblockEngine {
             blocked_domains.insert(domain.to_owned());
         }
 
-        let mut cosmetic_selectors = Vec::with_capacity(BUILTIN_COSMETIC_SELECTORS.len());
-        let mut cosmetic_selector_set = FxHashSet::with_capacity_and_hasher(
-            BUILTIN_COSMETIC_SELECTORS.len(),
-            Default::default(),
-        );
-        for &selector in BUILTIN_COSMETIC_SELECTORS {
-            let owned = selector.to_owned();
-            if cosmetic_selector_set.insert(owned.clone()) {
-                cosmetic_selectors.push(owned);
-            }
-        }
-
         Self {
             blocked_domains,
             exception_domains: FxHashSet::default(),
             allowed_sites: FxHashSet::default(),
-            cosmetic_selectors,
-            cosmetic_selector_set,
+            user_cosmetic_selectors: Vec::new(),
+            user_cosmetic_selector_set: FxHashSet::default(),
             cosmetic_exceptions: FxHashSet::default(),
             total_blocked: AtomicU64::new(0),
             blocked_by_host: Mutex::new(FxHashMap::default()),
@@ -493,19 +486,18 @@ impl AdblockEngine {
             return true;
         }
 
-        // 7. Third-party-only tracker rules (e.g. `connect.facebook.net` pixels/scripts).
+        // 7. Third-party-only tracker rules (e.g. `connect.facebook.net` pixels).
         for rule in THIRD_PARTY_ONLY_TRACKERS {
             if host_matches_domain(&req_host, rule.domain) {
-                return match norm_initiator.as_deref() {
-                    Some(init_host) => !rule
-                        .exempt_initiator_domains
+                let is_exempt = norm_initiator.as_deref().is_some_and(|init_host| {
+                    rule.exempt_initiator_domains
                         .iter()
-                        .any(|exempt| host_matches_domain(init_host, exempt)),
-                    None => {
-                        !rule.require_script_or_pixel_when_no_initiator ||
-                            looks_like_script_or_pixel_path(request_url.path())
-                    },
-                };
+                        .any(|exempt| host_matches_domain(init_host, exempt))
+                });
+                if is_exempt {
+                    return false;
+                }
+                return !rule.only_pixel_paths || is_meta_pixel_path(request_url.path());
             }
         }
 
@@ -618,27 +610,40 @@ impl AdblockEngine {
     /// Build a compact pure-CSS stylesheet hiding standard ad containers and any
     /// global cosmetic rules loaded from `adblock-rules.txt`.
     ///
+    /// Built-in selectors are emitted in their own rule and each user selector is
+    /// emitted as an isolated rule so a single malformed user selector can never
+    /// cause the CSS parser to discard the built-in selectors or other user rules.
+    ///
     /// Suitable for injection via Servo's `UserContentManager`.
     pub fn cosmetic_hide_css(&self) -> String {
-        let active: Vec<&str> = self
-            .cosmetic_selectors
+        let mut css = String::new();
+        let active_builtin: Vec<&str> = BUILTIN_COSMETIC_SELECTORS
             .iter()
-            .map(String::as_str)
+            .copied()
             .filter(|selector| !self.cosmetic_exceptions.contains(*selector))
             .collect();
-        if active.is_empty() {
-            return String::new();
+        if !active_builtin.is_empty() {
+            css.push_str(&active_builtin.join(","));
+            css.push_str(COSMETIC_HIDE_DECLARATION);
         }
-        format!(
-            "{}{{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;overflow:hidden!important;}}",
-            active.join(",")
-        )
+        for selector in &self.user_cosmetic_selectors {
+            if !self.cosmetic_exceptions.contains(selector) {
+                if !css.is_empty() {
+                    css.push('\n');
+                }
+                css.push_str(selector);
+                css.push_str(COSMETIC_HIDE_DECLARATION);
+            }
+        }
+        css
     }
 
     /// Parse and merge filter rules from text.
     ///
     /// Supported syntax:
-    /// - `||domain.com^` (ABP domain block rule, optional `$options` ignored)
+    /// - `||domain.com^` (ABP domain block rule; broad modifiers like `$third-party`,
+    ///   `$3p`, `$all`, and `$important` are accepted, while unsupported options are
+    ///   rejected to avoid over-blocking)
     /// - `@@||allow.com^` (ABP domain exception rule)
     /// - `0.0.0.0 domain` / `127.0.0.1 domain` (hosts-file block rule)
     /// - `##.css-selector` (global cosmetic hide rule)
@@ -661,8 +666,10 @@ impl AdblockEngine {
                 if is_safe_css_selector(selector) {
                     let owned = selector.to_owned();
                     self.cosmetic_exceptions.remove(&owned);
-                    if self.cosmetic_selector_set.insert(owned.clone()) {
-                        self.cosmetic_selectors.push(owned);
+                    if !BUILTIN_COSMETIC_SELECTORS.contains(&selector)
+                        && self.user_cosmetic_selector_set.insert(owned.clone())
+                    {
+                        self.user_cosmetic_selectors.push(owned);
                     }
                     added += 1;
                 }
@@ -909,12 +916,71 @@ fn normalize_host(raw: &str) -> Cow<'_, str> {
     }
 }
 
-fn strip_www(host: &str) -> &str {
-    host.strip_prefix("www.").unwrap_or(host)
+fn has_pub_domains() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        if embedder_traits::resources::_inventory::iter::<embedder_traits::resources::ResourceReader>
+            .into_iter()
+            .next()
+            .is_none()
+        {
+            return false;
+        }
+        std::panic::catch_unwind(|| {
+            let _ = net_traits::pub_domains::reg_suffix("example.com");
+        })
+        .is_ok()
+    })
+}
+
+fn fallback_registrable_domain(normalized_host: &str) -> &str {
+    let mut dot_positions = normalized_host.rmatch_indices('.').map(|(idx, _)| idx);
+    let Some(last_dot) = dot_positions.next() else {
+        return normalized_host;
+    };
+    let Some(second_last_dot) = dot_positions.next() else {
+        return normalized_host;
+    };
+    let tld = &normalized_host[last_dot + 1..];
+    let sld = &normalized_host[second_last_dot + 1..last_dot];
+    let is_common_two_label_suffix = tld.len() == 2
+        && matches!(
+            sld,
+            "ac" | "co" | "com" | "edu" | "gov" | "mil" | "net" | "org"
+        );
+    if is_common_two_label_suffix {
+        if let Some(third_last_dot) = dot_positions.next() {
+            return &normalized_host[third_last_dot + 1..];
+        }
+        return normalized_host;
+    }
+    &normalized_host[second_last_dot + 1..]
+}
+
+fn registrable_domain(normalized_host: &str) -> &str {
+    if normalized_host.is_empty() || normalized_host.parse::<IpAddr>().is_ok() {
+        return normalized_host;
+    }
+    if has_pub_domains() {
+        let reg = net_traits::pub_domains::reg_suffix(normalized_host);
+        if !reg.is_empty() {
+            return reg;
+        }
+    }
+    fallback_registrable_domain(normalized_host)
 }
 
 fn is_first_party_host(req_host: &str, init_host: &str) -> bool {
-    req_host == init_host || strip_www(req_host) == strip_www(init_host)
+    if req_host == init_host {
+        return true;
+    }
+    if req_host.is_empty() || init_host.is_empty() {
+        return false;
+    }
+    if req_host.parse::<IpAddr>().is_ok() || init_host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    registrable_domain(req_host) == registrable_domain(init_host)
 }
 
 fn is_local_url(url: &Url) -> bool {
@@ -975,22 +1041,29 @@ fn host_matches_domain(normalized_host: &str, domain: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-fn looks_like_script_or_pixel_path(path: &str) -> bool {
+fn is_meta_pixel_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.contains("fbevents") ||
-        lower.contains("/signals/") ||
-        lower.ends_with(".js") ||
-        lower.starts_with("/tr")
+    lower.contains("/fbevents")
+        || lower.contains("/signals/")
+        || lower == "/tr"
+        || lower.starts_with("/tr/")
+}
+
+fn is_supported_abp_option(option: &str) -> bool {
+    matches!(
+        option.trim().to_ascii_lowercase().as_str(),
+        "third-party" | "3p" | "all" | "important"
+    )
 }
 
 fn parse_abp_domain(rest: &str) -> Option<String> {
-    // Strip optional `$options` suffix (e.g. `$third-party`, `$script`).
     let mut parts = rest.splitn(2, '$');
     let before_options = parts.next()?.trim();
-    if let Some(options) = parts.next() &&
-        options.split(',').any(|opt| opt.trim().starts_with("domain="))
-    {
-        return None;
+    if let Some(options) = parts.next() {
+        let trimmed_options = options.trim();
+        if trimmed_options.is_empty() || !trimmed_options.split(',').all(is_supported_abp_option) {
+            return None;
+        }
     }
     // Strip standard ABP domain-end anchors (`^`, `|`, trailing `/`).
     let candidate = before_options.trim_end_matches(['^', '|', '/']);
@@ -1051,7 +1124,12 @@ fn is_safe_css_selector(selector: &str) -> bool {
     {
         return false;
     }
-    !selector.to_ascii_lowercase().contains("</style")
+    let lower = selector.to_ascii_lowercase();
+    !(lower.contains("</style")
+        || lower.contains(":has-text")
+        || lower.contains(":-abp-")
+        || lower.contains(":upward")
+        || lower.contains(":xpath"))
 }
 
 #[cfg(test)]
@@ -1116,15 +1194,36 @@ mod tests {
     fn facebook_connect_blocked_only_for_third_party() {
         let engine = AdblockEngine::new();
 
-        // Third-party pixel/script is blocked
+        // Third-party pixel/tracker paths are blocked
         assert!(engine.should_block(
             &url("https://connect.facebook.net/en_US/fbevents.js"),
             Some("shop.example.com"),
             false,
         ));
-        // First-party / Meta sister domains remain allowed
+        assert!(engine.should_block(
+            &url("https://connect.facebook.net/signals/config/123456"),
+            Some("shop.example.com"),
+            false,
+        ));
+        assert!(engine.should_block(
+            &url("https://connect.facebook.net/tr?id=123456"),
+            Some("shop.example.com"),
+            false,
+        ));
+        // Third-party Facebook Login SDK (`sdk.js`) remains allowed
         assert!(!engine.should_block(
             &url("https://connect.facebook.net/en_US/sdk.js"),
+            Some("shop.example.com"),
+            false,
+        ));
+        assert!(!engine.should_block(
+            &url("https://connect.facebook.net/en_US/sdk.js"),
+            None,
+            false,
+        ));
+        // First-party / Meta sister domains (including WhatsApp) remain allowed
+        assert!(!engine.should_block(
+            &url("https://connect.facebook.net/en_US/fbevents.js"),
             Some("www.facebook.com"),
             false,
         ));
@@ -1134,10 +1233,146 @@ mod tests {
             false,
         ));
         assert!(!engine.should_block(
+            &url("https://connect.facebook.net/en_US/fbevents.js"),
+            Some("web.whatsapp.com"),
+            false,
+        ));
+        assert!(!engine.should_block(
+            &url("https://pixel.facebook.com/tr"),
+            Some("media.whatsapp.net"),
+            false,
+        ));
+        assert!(!engine.should_block(
             &url("https://www.facebook.com/v18.0/dialog/oauth"),
             Some("shop.example.com"),
             true,
         ));
+    }
+
+    #[test]
+    fn same_site_subdomains_are_treated_as_first_party() {
+        let engine = AdblockEngine::new();
+
+        for (request, initiator) in [
+            (
+                "https://cdn.amplitude.com/libs/amplitude.js",
+                "app.amplitude.com",
+            ),
+            (
+                "https://js-agent.newrelic.com/nr-spa.min.js",
+                "one.newrelic.com",
+            ),
+            (
+                "https://cdn.segment.com/analytics.js/v1/key/analytics.min.js",
+                "app.segment.com",
+            ),
+            (
+                "https://static.hotjar.com/c/hotjar-123.js",
+                "insights.hotjar.com",
+            ),
+            ("https://api.mixpanel.com/track", "mixpanel.com"),
+            ("https://ads.uol.com.br/banner.js", "noticias.uol.com.br"),
+        ] {
+            assert!(
+                !engine.should_block(&url(request), Some(initiator), false),
+                "same-site first-party subdomain must not be blocked: {request} on {initiator}"
+            );
+        }
+
+        // Cross-site requests to those tracker domains stay blocked.
+        assert!(engine.should_block(
+            &url("https://cdn.amplitude.com/libs/amplitude.js"),
+            Some("shop.example.com"),
+            false,
+        ));
+        assert!(engine.should_block(
+            &url("https://ads.uol.com.br/banner.js"),
+            Some("other.com.br"),
+            false,
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_abp_options_and_isolates_cosmetic_rules() {
+        let mut engine = AdblockEngine::new();
+        let rules = r#"
+            ||allowed-3p.example^$3p,important
+            ||allowed-all.example^$all
+            ||badfilter-example.example^$badfilter
+            ||googleapis.com^$ping
+            ||youtube.com^$beacon
+            ||cdn.example.org^$image
+            ||scripts.example.org^$script
+            ||csp.example.org^$csp=script-src 'none'
+            ||redir.example.org^$redirect=noopjs
+            ||param.example.org^$removeparam=utm_source
+            @@||doubleclick.net^$image
+            ##div:has-text(Sponsored)
+            ##div:-abp-contains(Ad)
+            ##div:upward(2)
+            ##div:xpath(//div)
+            ##div[unclosed
+            ##.isolated-user-ad
+        "#;
+        engine.load_rules_str(rules);
+
+        assert!(engine.should_block(
+            &url("https://allowed-3p.example/a.js"),
+            Some("site.example"),
+            false,
+        ));
+        assert!(engine.should_block(
+            &url("https://allowed-all.example/a.js"),
+            Some("site.example"),
+            false,
+        ));
+        for must_not_block in [
+            "https://badfilter-example.example/a.js",
+            "https://googleapis.com/a.js",
+            "https://youtube.com/a.js",
+            "https://cdn.example.org/a.js",
+            "https://scripts.example.org/a.js",
+            "https://csp.example.org/a.js",
+            "https://redir.example.org/a.js",
+            "https://param.example.org/a.js",
+        ] {
+            assert!(
+                !engine.should_block(&url(must_not_block), Some("site.example"), false),
+                "unsupported $option rule must be rejected: {must_not_block}"
+            );
+        }
+        // `@@||doubleclick.net^$image` must be rejected so scripts remain blocked.
+        assert!(engine.should_block(
+            &url("https://doubleclick.net/ad.js"),
+            Some("site.example"),
+            false,
+        ));
+
+        let css = engine.cosmetic_hide_css();
+        assert!(!css.contains(":has-text"));
+        assert!(!css.contains(":-abp-"));
+        assert!(!css.contains(":upward"));
+        assert!(!css.contains(":xpath"));
+        // Built-in selectors are in their own rule separated from each user rule.
+        let lines: Vec<&str> = css.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains(".adsbygoogle"));
+        assert!(!lines[0].contains(".isolated-user-ad"));
+        assert!(!lines[0].contains("div[unclosed"));
+        assert!(lines[1].starts_with("div[unclosed{"));
+        assert!(lines[2].starts_with(".isolated-user-ad{"));
+    }
+
+    #[test]
+    fn should_block_without_record_leaves_counters_untouched() {
+        let engine = AdblockEngine::new();
+        assert!(engine.should_block(
+            &url("https://doubleclick.net/ad.js"),
+            Some("private.example.com"),
+            false,
+        ));
+        assert_eq!(engine.total_blocked(), 0);
+        assert_eq!(engine.blocked_for_host("private.example.com"), 0);
     }
 
     #[test]

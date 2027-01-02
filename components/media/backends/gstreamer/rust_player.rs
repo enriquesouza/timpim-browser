@@ -132,6 +132,33 @@ fn rate_supports_audio(rate: f64) -> bool {
     rate.is_finite() && (MIN_AUDIO_PLAYBACK_RATE..=MAX_AUDIO_PLAYBACK_RATE).contains(&rate)
 }
 
+fn effective_audio_out_rate(device_rate: u32, rate: f64) -> Option<usize> {
+    if device_rate == 0 || !rate_supports_audio(rate) {
+        return None;
+    }
+    let raw = (f64::from(device_rate) / rate).round();
+    if !raw.is_finite() || raw < MIN_RESAMPLE_RATE as f64 || raw > MAX_RESAMPLE_RATE as f64 {
+        return None;
+    }
+    Some(raw as usize)
+}
+
+fn audio_params_support_rate(
+    channels: usize,
+    src_sample_rate: u32,
+    device_sample_rate: u32,
+    rate: f64,
+) -> bool {
+    let Some(out_rate) = effective_audio_out_rate(device_sample_rate, rate) else {
+        return false;
+    };
+    let in_rate = src_sample_rate as usize;
+    if in_rate == 0 || channels == 0 || channels > MAX_RESAMPLE_CHANNELS {
+        return false;
+    }
+    in_rate == out_rate || validate_resample_params(channels, in_rate, out_rate).is_ok()
+}
+
 fn validate_resample_params(
     channels: usize,
     in_rate: usize,
@@ -890,6 +917,7 @@ struct AudioState {
     /// sample timestamps to get the presentation timeline.
     media_time_us: i64,
     sample_rate: u32,
+    channels: usize,
     params: AudioCodecParameters,
     decoder: Box<dyn AudioDecoder>,
     eos: bool,
@@ -936,6 +964,9 @@ struct RustEngine {
     /// rendered (the GStreamer pipeline prerolls before reporting seek-done).
     pending_seek_event: Option<f64>,
     playing: bool,
+    /// Set when dynamic resampler creation fails at the current playback rate
+    /// so playback stays on the wall clock until the next rate change or seek.
+    audio_suppressed_for_rate: bool,
     last_position_emit: Instant,
     eos_emitted: bool,
 }
@@ -943,6 +974,39 @@ struct RustEngine {
 impl RustEngine {
     fn emit(&self, event: PlayerEvent) {
         let _ = lock_or_recover(&self.observer).send(event);
+    }
+
+    fn can_play_audio_at(&self, rate: f64) -> bool {
+        match (&self.audio, &self.audio_out) {
+            (Some(audio), Some(out)) => {
+                audio_params_support_rate(audio.channels, audio.sample_rate, out.sample_rate, rate)
+            },
+            _ => false,
+        }
+    }
+
+    fn audio_active_for_current_rate(&self) -> bool {
+        !self.audio_suppressed_for_rate && self.can_play_audio_at(self.rate)
+    }
+
+    /// Pause and clear `audio_out` and hand playback pacing over to the wall
+    /// clock so a resampler failure can never freeze `position_us()` on a
+    /// zero-progress audio clock.
+    fn fallback_to_wall_clock(&mut self) {
+        let pos_us = if self.playing {
+            self.position_us()
+        } else {
+            self.base_pos_us
+        };
+        self.audio_suppressed_for_rate = true;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.resampler = None;
+        }
+        if let Some(out) = self.audio_out.as_mut() {
+            out.pause();
+            out.clear();
+        }
+        self.rebase(pos_us);
     }
 
     fn position_us(&mut self) -> i64 {
@@ -953,7 +1017,7 @@ impl RustEngine {
             return self.base_pos_us;
         }
         let audio_eos = self.audio.as_ref().map(|audio| audio.eos);
-        let audio_clock = if rate_supports_audio(self.rate) {
+        let audio_clock = if self.audio_active_for_current_rate() {
             match &self.audio_out {
                 Some(audio_out) if audio_out.is_playing() => {
                     let played = audio_out.frames_played() as f64;
@@ -1113,16 +1177,20 @@ impl RustEngine {
                 resampler.reset();
             }
         }
+        self.audio_suppressed_for_rate = false;
+        let can_play_audio = self.audio_active_for_current_rate();
         let mut drop_audio_out = false;
         if let Some(out) = &mut self.audio_out {
             out.clear();
             // If playback was active and audio output was paused at EOS (or
             // during an unsupported playback rate), resume it now.
-            if self.playing && rate_supports_audio(self.rate) && !out.play() {
+            if self.playing && can_play_audio && !out.play() {
                 log::warn!(
                     "rust player: audio output failed to restart on seek; continuing without sound"
                 );
                 drop_audio_out = true;
+            } else if !can_play_audio {
+                out.pause();
             }
         }
         if drop_audio_out {
@@ -1154,17 +1222,20 @@ impl RustEngine {
     }
 
     fn decode_audio(&mut self, eos: bool) -> bool {
-        if !rate_supports_audio(self.rate) {
+        if !self.audio_active_for_current_rate() {
             return false;
         }
         let mut did_work = false;
+        let mut resampler_failed = false;
         let rate = self.rate;
         loop {
             let (out_rate, ahead_frames) = match self.audio_out.as_ref() {
                 Some(out) => {
-                    let device_rate = out.sample_rate as usize;
-                    let out_rate = ((device_rate as f64) / rate).round().max(1.0) as usize;
-                    let ahead = (device_rate as f64 * AUDIO_QUEUE_SECONDS).max(2048.0) as usize;
+                    let Some(out_rate) = effective_audio_out_rate(out.sample_rate, rate) else {
+                        resampler_failed = true;
+                        break;
+                    };
+                    let ahead = (out.sample_rate as f64 * AUDIO_QUEUE_SECONDS).max(2048.0) as usize;
                     (out_rate, ahead)
                 },
                 None => return did_work,
@@ -1320,10 +1391,12 @@ impl RustEngine {
                         Err(err) => {
                             log::warn!(
                                 "rust player: resampler creation failed \
-                                 (channels={src_channels}, {in_rate}->{out_rate}): {err}"
+                                 (channels={src_channels}, {in_rate}->{out_rate}): {err}; \
+                                 handing over to wall clock"
                             );
                             audio.resampler = None;
-                            continue;
+                            resampler_failed = true;
+                            break;
                         },
                     }
                 }
@@ -1340,6 +1413,9 @@ impl RustEngine {
             };
 
             push_audio_planes(self.audio_out.as_ref(), &resampled);
+        }
+        if resampler_failed {
+            self.fallback_to_wall_clock();
         }
         did_work
     }
@@ -1507,7 +1583,7 @@ impl RustEngine {
         if !self.video.eos || !self.video.flushed || !self.video.queue.is_empty() {
             return false;
         }
-        if !rate_supports_audio(self.rate) {
+        if !self.audio_active_for_current_rate() {
             return true;
         }
         match (&self.audio, &self.audio_out) {
@@ -1554,8 +1630,9 @@ impl RustEngine {
                 } else {
                     self.base_pos_us
                 };
-                let had_audio_rate = rate_supports_audio(self.rate);
-                let has_audio_rate = rate_supports_audio(rate);
+                let had_audio_rate = self.audio_active_for_current_rate();
+                self.audio_suppressed_for_rate = false;
+                let has_audio_rate = self.can_play_audio_at(rate);
                 self.rate = rate;
                 if !has_audio_rate {
                     if let Some(out) = &mut self.audio_out {
@@ -1590,7 +1667,7 @@ impl RustEngine {
                 if want_playing {
                     let pos_us = self.base_pos_us;
                     self.rebase(pos_us);
-                    if rate_supports_audio(self.rate) {
+                    if self.audio_active_for_current_rate() {
                         let audio_started = match &mut self.audio_out {
                             Some(out) => out.play(),
                             None => true,
@@ -1721,6 +1798,7 @@ fn run_worker(init: WorkerInit) {
         needs_preroll: true,
         pending_seek_event: None,
         playing: !paused,
+        audio_suppressed_for_rate: false,
         last_position_emit: Instant::now(),
         eos_emitted: false,
     };
@@ -1733,7 +1811,7 @@ fn run_worker(init: WorkerInit) {
     if let Some(duration) = duration {
         engine.emit(PlayerEvent::DurationChanged(Some(duration)));
     }
-    if !paused && rate_supports_audio(engine.rate) {
+    if !paused && engine.audio_active_for_current_rate() {
         let audio_started = match &mut engine.audio_out {
             Some(out) => out.play(),
             None => true,
@@ -1929,6 +2007,7 @@ fn prepare_rust(demuxer: Mp4Demuxer) -> Result<PreparedRust, String> {
                 timescale,
                 media_time_us,
                 sample_rate,
+                channels: usize::from(channels),
                 params,
                 decoder,
                 eos: false,
@@ -2765,8 +2844,9 @@ impl Drop for RustPlayer {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioResampler, cts_to_us, demux_seek_time, edit_time_us, insert_video_frame,
-        is_aac_lc_config, media_time_offset_us, rate_supports_audio, units_to_us,
+        AudioResampler, audio_params_support_rate, cts_to_us, demux_seek_time, edit_time_us,
+        insert_video_frame, is_aac_lc_config, media_time_offset_us, rate_supports_audio,
+        units_to_us,
     };
     use crate::video_toolbox::DecodedFrame;
     use servo_media_demux::{Mp4Demuxer, NextSample, TrackCodecConfig, TrackKind};
@@ -3003,6 +3083,19 @@ mod tests {
         assert!(!rate_supports_audio(0.001));
         assert!(!rate_supports_audio(100.0));
         assert!(!rate_supports_audio(f64::NAN));
+
+        // High-rate macOS DACs (96/192 kHz) at slow playback rates exceed
+        // `MAX_RESAMPLE_RATE`, and 8 kHz AAC on a 48 kHz device at 0.0625x
+        // exceeds `MAX_RESAMPLE_RATIO`; audio must fall back to wall clock.
+        assert!(!audio_params_support_rate(2, 48_000, 96_000, 0.0625));
+        assert!(!audio_params_support_rate(2, 48_000, 192_000, 0.125));
+        assert!(!audio_params_support_rate(1, 8_000, 48_000, 0.0625));
+        assert!(audio_params_support_rate(2, 48_000, 96_000, 1.0));
+        assert!(audio_params_support_rate(2, 44_100, 48_000, 0.5));
+        assert!(audio_params_support_rate(2, 44_100, 48_000, 2.0));
+        assert!(!audio_params_support_rate(0, 48_000, 48_000, 1.0));
+        assert!(!audio_params_support_rate(2, 0, 48_000, 1.0));
+        assert!(!audio_params_support_rate(2, 48_000, 0, 1.0));
     }
 
     #[test]

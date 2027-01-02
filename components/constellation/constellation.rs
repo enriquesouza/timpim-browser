@@ -1866,13 +1866,15 @@ where
                         return None;
                     }
                     let ctx = self.browsing_contexts.get(&pipeline.browsing_context_id)?;
-                    if ctx.pipeline_id != pipeline_id {
+                    // Nested iframe navigation (`NavigateIframe`) runs asynchronously in the
+                    // parent script thread and does not synchronously yield the replacement
+                    // `PipelineId`; reject instead of resolving with the stale pre-navigation ID.
+                    if ctx.pipeline_id != pipeline_id || ctx.parent_pipeline_id.is_some() {
                         return None;
                     }
                     let info = self.service_worker_client_info(pipeline);
                     Some((
                         pipeline.webview_id,
-                        ctx.parent_pipeline_id,
                         info.frame_type,
                         info.focused,
                         info.visible,
@@ -1880,7 +1882,7 @@ where
                 });
                 let result = match target {
                     None => NavigateWindowClientResult::Failed,
-                    Some((webview_id, parent_pipeline_id, frame_type, focused, visible)) => {
+                    Some((webview_id, frame_type, focused, visible)) => {
                         let load_data = LoadData::new_for_new_unrelated_webview(url.clone());
                         let new_pipeline_id = self.load_url(
                             webview_id,
@@ -1889,14 +1891,12 @@ where
                             NavigationHistoryBehavior::Push,
                             TargetSnapshotParams::default(),
                         );
-                        match parent_pipeline_id {
-                            Some(parent_id) => {
-                                if !self.pipelines.contains_key(&parent_id) {
-                                    NavigateWindowClientResult::Failed
-                                } else if url.origin() == registration.scope_url.origin() {
+                        match new_pipeline_id {
+                            Some(new_pid) => {
+                                if url.origin() == registration.scope_url.origin() {
                                     NavigateWindowClientResult::Navigated(ServiceWorkerClientInfo {
-                                        id: format!("{pipeline_id}"),
-                                        pipeline_id,
+                                        id: format!("{new_pid}"),
+                                        pipeline_id: new_pid,
                                         url,
                                         frame_type,
                                         focused,
@@ -1906,25 +1906,7 @@ where
                                     NavigateWindowClientResult::CrossOrigin
                                 }
                             },
-                            None => match new_pipeline_id {
-                                Some(new_pid) => {
-                                    if url.origin() == registration.scope_url.origin() {
-                                        NavigateWindowClientResult::Navigated(
-                                            ServiceWorkerClientInfo {
-                                                id: format!("{new_pid}"),
-                                                pipeline_id: new_pid,
-                                                url,
-                                                frame_type,
-                                                focused,
-                                                visible,
-                                            },
-                                        )
-                                    } else {
-                                        NavigateWindowClientResult::CrossOrigin
-                                    }
-                                },
-                                None => NavigateWindowClientResult::Failed,
-                            },
+                            None => NavigateWindowClientResult::Failed,
                         }
                     },
                 };
@@ -4957,9 +4939,9 @@ where
                 },
             };
 
-        if is_private && !is_opener_private {
+        if is_private != is_opener_private {
             warn!(
-                "{}: Refusing private auxiliary webview opened by a public opener",
+                "{}: Refusing auxiliary webview whose privacy ({is_private}) differs from its opener ({is_opener_private})",
                 new_browsing_context_id
             );
             self.reject_new_auxiliary_webview(new_webview_id, &response_sender);
@@ -5020,7 +5002,7 @@ where
             new_pipeline_id,
             None,
             viewport_details,
-            is_private || is_opener_private,
+            is_private,
             is_opener_secure,
             opener_upgrade_insecure_navigations_set,
         );

@@ -303,8 +303,8 @@ impl WorkerEventLoopMethods for ServiceWorkerGlobalScope {
 
 fn complete_module_script(
     cx: &mut JSContext,
-    worker_scope: &DomRoot<WorkerGlobalScope>,
-    service_worker_scope: &DomRoot<ServiceWorkerGlobalScope>,
+    worker_scope: &WorkerGlobalScope,
+    service_worker_scope: &ServiceWorkerGlobalScope,
     script_url: ServoUrl,
     module_tree: Option<Rc<ModuleTree>>,
 ) {
@@ -318,12 +318,16 @@ fn complete_module_script(
     }
 
     let fetched_script = module.take_fetched_script(cx.no_gc());
-    let callback_service_worker_scope = service_worker_scope.clone();
     module.set_evaluation_callback(
         cx.no_gc(),
-        Box::new(move |cx, result| match result {
-            Ok(()) => callback_service_worker_scope.finish_module_evaluation(cx),
-            Err(_) => callback_service_worker_scope.fail_module_evaluation(),
+        Box::new(|cx, global, result| {
+            let Some(service_worker_scope) = global.downcast::<ServiceWorkerGlobalScope>() else {
+                return;
+            };
+            match result {
+                Ok(()) => service_worker_scope.finish_module_evaluation(cx),
+                Err(_) => service_worker_scope.fail_module_evaluation(),
+            }
         }),
     );
 

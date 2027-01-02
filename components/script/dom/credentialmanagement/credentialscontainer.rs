@@ -159,6 +159,14 @@ impl CredentialsContainer {
             promise.reject_error(cx, Error::InvalidState(None));
             return Ok(promise);
         }
+        // Step 6. If options.signal is aborted, then return a promise rejected with options.signal’s abort reason.
+        if options.signal.as_ref().is_some_and(|s| s.aborted()) {
+            promise.reject_error(
+                cx,
+                Error::Abort(Some("The operation was aborted.".to_owned())),
+            );
+            return Ok(promise);
+        }
         // Creating a PasswordCredential from dictionary data or an HTMLFormElement
         // builds the credential object without storing it.
         if let Some(password_init) = &options.password {

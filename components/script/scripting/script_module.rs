@@ -131,7 +131,7 @@ impl Clone for RethrowError {
 pub(crate) type ModuleRequest = (ServoUrl, ModuleType);
 
 pub(crate) type ModuleEvaluationCallback =
-    Box<dyn FnOnce(&mut JSContext, Result<(), RethrowError>)>;
+    Box<dyn FnOnce(&mut JSContext, &GlobalScope, Result<(), RethrowError>)>;
 
 #[derive(JSTraceable)]
 pub(crate) enum ModuleStatus {

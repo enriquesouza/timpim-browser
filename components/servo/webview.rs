@@ -283,6 +283,7 @@ impl WebView {
         let request = CreateNewWebViewRequest {
             servo: self.servo(),
             responder: AutomaticResponder::new(response_sender, None),
+            is_private: self.is_private(),
         };
         self.delegate().request_create_new(self.clone(), request);
     }
@@ -1266,8 +1267,10 @@ impl WebViewBuilder {
         servo: &Servo,
         rendering_context: Rc<dyn RenderingContext>,
         responder: AutomaticResponder<Option<NewWebViewDetails>>,
+        is_private: bool,
     ) -> Self {
         let mut builder = Self::new(servo, rendering_context);
+        builder.is_private = is_private;
         builder.create_new_webview_responder = Some(responder);
         builder
     }

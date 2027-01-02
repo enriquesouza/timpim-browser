@@ -37,6 +37,7 @@ use crate::DomTypeHolder;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, report_pending_exception};
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
@@ -522,9 +523,11 @@ impl Callback for ReportErrorRejectionHandler {
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
+#[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct ModuleEvaluationHandler {
-    #[ignore_malloc_size_of = "Rooted module tree"]
-    module_tree: RootedTraceableBox<Rc<ModuleTree>>,
+    global: Dom<GlobalScope>,
+    #[conditional_malloc_size_of]
+    module_tree: Rc<ModuleTree>,
     #[no_trace]
     #[ignore_malloc_size_of = "Module evaluation callback"]
     callback: Rc<RefCell<Option<ModuleEvaluationCallback>>>,
@@ -539,12 +542,13 @@ impl Callback for ModuleEvaluationHandler {
             return;
         };
 
+        let global = DomRoot::from_ref(&*self.global);
         if self.rejected {
             let error = RethrowError::new(Heap::boxed(v.get()));
             self.module_tree.set_rethrow_error(cx.no_gc(), v);
-            callback(cx, Err(error));
+            callback(cx, &global, Err(error));
         } else {
-            callback(cx, Ok(()));
+            callback(cx, &global, Ok(()));
         }
     }
 }
@@ -557,21 +561,21 @@ fn append_module_evaluation_callback(
     callback: ModuleEvaluationCallback,
 ) {
     let callback = Rc::new(RefCell::new(Some(callback)));
-    let fulfilled = ModuleEvaluationHandler {
-        module_tree: RootedTraceableBox::new(Rc::clone(&**module_tree)),
-        callback: Rc::clone(&callback),
-        rejected: false,
-    };
-    let rejected = ModuleEvaluationHandler {
-        module_tree: RootedTraceableBox::new(Rc::clone(&**module_tree)),
-        callback,
-        rejected: true,
-    };
     let handler = PromiseNativeHandler::new(
         cx,
         global,
-        Some(Box::new(fulfilled)),
-        Some(Box::new(rejected)),
+        Some(Box::new(ModuleEvaluationHandler {
+            global: Dom::from_ref(global),
+            module_tree: Rc::clone(&**module_tree),
+            callback: Rc::clone(&callback),
+            rejected: false,
+        })),
+        Some(Box::new(ModuleEvaluationHandler {
+            global: Dom::from_ref(global),
+            module_tree: Rc::clone(&**module_tree),
+            callback,
+            rejected: true,
+        })),
     );
     evaluation_promise.append_native_handler(cx, &handler);
 }

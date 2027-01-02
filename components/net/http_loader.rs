@@ -151,6 +151,7 @@ pub struct HttpState {
     pub client_local: ServoClient,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
+    pub is_private: bool,
 }
 
 impl HttpState {
@@ -1124,10 +1125,19 @@ pub(crate) async fn http_fetch(
     // Checked before CORS preflight, HTTP cache lookup, and network connect;
     // never blocks top-level document navigations, local/special URLs,
     // first-party hosts, or per-site allowlisted hosts.
-    if pref!(network_adblock_enabled) &&
-        request.destination != Destination::Document &&
-        adblock::check_and_record_request(request)
-    {
+    // In private browsing mode, block matching requests without recording
+    // hostnames or incrementing process-global counters.
+    let blocked_by_adblock = pref!(network_adblock_enabled)
+        && request.destination != Destination::Document
+        && if context.state.is_private {
+            request.url_list.last().is_some_and(|claimed_url| {
+                let initiator = adblock::initiator_host_from_request(request);
+                adblock::should_block(claimed_url.url().as_url(), initiator.as_deref(), false)
+            })
+        } else {
+            adblock::check_and_record_request(request)
+        };
+    if blocked_by_adblock {
         debug!("Adblocker blocked subresource {}", request.current_url());
         return Response::network_error(NetworkError::ResourceLoadError(
             "Blocked by adblocker".into(),

@@ -121,6 +121,7 @@ pub fn authenticate_biometric(reason: &str) -> Result<bool> {
 mod macos {
     use core::ffi::{c_int, c_ulong, c_void};
     use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     use objc2::encode::{Encoding, RefEncode};
     use objc2::rc::{Retained, autoreleasepool};
@@ -145,13 +146,21 @@ mod macos {
     const LA_ERROR_APP_CANCEL: NSInteger = -9;
     const LA_ERROR_NOT_INTERACTIVE: NSInteger = -1004;
 
+    // Maximum time to wait for the LocalAuthentication reply callback before
+    // invalidating the context and failing closed so the caller cannot hang
+    // indefinitely.
+    const BIOMETRIC_AUTH_TIMEOUT: Duration = Duration::from_secs(60);
+
     // Apple Block ABI flag indicating copy & dispose helpers in the descriptor.
     const BLOCK_HAS_COPY_DISPOSE: c_int = 1 << 25;
 
-    // Bind `LocalAuthentication.framework` so `AnyClass::get(c"LAContext")`
-    // resolves at runtime without generated bindings.
+    // Bind `LocalAuthentication.framework` and reference an exported symbol so
+    // Apple's `ld64`/`ld_prime` cannot dead-strip `-framework LocalAuthentication`
+    // when `LAContext` is looked up dynamically via `AnyClass::get`.
     #[link(name = "LocalAuthentication", kind = "framework")]
-    unsafe extern "C" {}
+    unsafe extern "C" {
+        static LAErrorDomain: *const c_void;
+    }
 
     unsafe extern "C" {
         static _NSConcreteStackBlock: [*const c_void; 32];
@@ -281,6 +290,11 @@ mod macos {
     }
 
     pub(super) fn evaluate_device_owner_authentication(reason: &str) -> Result<bool> {
+        // Keep a live reference to `LAErrorDomain` so the linker retains
+        // `LC_LOAD_DYLIB` for `LocalAuthentication.framework` and `LAContext`
+        // is registered with the Objective-C runtime before lookup.
+        let _ = std::hint::black_box(unsafe { core::ptr::addr_of!(LAErrorDomain) });
+
         let Some(context_class) = AnyClass::get(c"LAContext") else {
             log::debug!("LocalAuthentication: LAContext class unavailable; falling back");
             return Ok(true);
@@ -357,12 +371,42 @@ mod macos {
             let mut guard = lock.lock().map_err(|_| {
                 PasswordError::Biometric("LocalAuthentication reply mutex poisoned".to_owned())
             })?;
+            let deadline = Instant::now() + BIOMETRIC_AUTH_TIMEOUT;
+            let mut timed_out = false;
             while guard.is_none() {
-                guard = cvar.wait(guard).map_err(|_| {
-                    PasswordError::Biometric(
-                        "LocalAuthentication reply condvar wait failed".to_owned(),
-                    )
-                })?;
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    timed_out = true;
+                    break;
+                };
+                if remaining.is_zero() {
+                    timed_out = true;
+                    break;
+                }
+                let (next_guard, wait_result) =
+                    cvar.wait_timeout(guard, remaining).map_err(|_| {
+                        PasswordError::Biometric(
+                            "LocalAuthentication reply condvar wait failed".to_owned(),
+                        )
+                    })?;
+                guard = next_guard;
+                if wait_result.timed_out() && guard.is_none() {
+                    timed_out = true;
+                    break;
+                }
+            }
+            if timed_out {
+                // Drop the mutex guard before invalidating `LAContext`, as
+                // invalidation may invoke the reply block synchronously.
+                drop(guard);
+                log::warn!(
+                    "LocalAuthentication timed out after {}s; invalidating context",
+                    BIOMETRIC_AUTH_TIMEOUT.as_secs()
+                );
+                if context_class.instance_method(sel!(invalidate)).is_some() {
+                    let _: () = unsafe { msg_send![&*context, invalidate] };
+                }
+                drop(context);
+                return Ok(false);
             }
             let outcome = guard.take().expect("checked is_some above");
             drop(guard);

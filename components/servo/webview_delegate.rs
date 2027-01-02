@@ -962,12 +962,26 @@ impl PromptDialog {
 pub struct CreateNewWebViewRequest {
     pub(crate) servo: Servo,
     pub(crate) responder: AutomaticResponder<Option<NewWebViewDetails>>,
+    pub(crate) is_private: bool,
 }
 
 impl CreateNewWebViewRequest {
+    /// Whether the opener [`WebView`] is in private browsing mode.
+    ///
+    /// Auxiliary [`WebView`]s created via [`Self::builder`] inherit this privacy
+    /// mode by default.
+    pub fn is_private(&self) -> bool {
+        self.is_private
+    }
+
     /// Returns a [`WebViewBuilder`] that can be used to create a new auxiliary [`WebView`].
     pub fn builder(self, rendering_context: Rc<dyn RenderingContext>) -> WebViewBuilder {
-        WebViewBuilder::new_for_create_request(&self.servo, rendering_context, self.responder)
+        WebViewBuilder::new_for_create_request(
+            &self.servo,
+            rendering_context,
+            self.responder,
+            self.is_private,
+        )
     }
 }
 
