@@ -9568,6 +9568,7 @@ dependencies = [
  "bytemuck",
  "crossbeam-channel",
  "euclid",
+ "hashlink",
  "kurbo",
  "log",
  "peniko",
@@ -10353,6 +10354,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
  "rav1d",
+ "rustc-hash 2.1.5",
  "servo-base",
  "servo-config",
  "servo-malloc-size-of",
@@ -10373,7 +10375,9 @@ name = "servo-media-streams"
 version = "0.9.0"
 dependencies = [
  "malloc_size_of_derive",
+ "rustc-hash 2.1.5",
  "servo-malloc-size-of",
+ "servo-media-traits",
  "uuid",
 ]
 
@@ -10641,10 +10645,17 @@ dependencies = [
  "log",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+ "pbkdf2",
  "redb",
  "rusqlite",
  "security-framework",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
  "tempfile",
+ "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -11264,6 +11275,7 @@ version = "0.9.0"
 dependencies = [
  "accesskit",
  "android_logger",
+ "async-tungstenite",
  "backtrace",
  "bpaf",
  "cfg-if",
@@ -11276,6 +11288,7 @@ dependencies = [
  "env_filter",
  "euclid",
  "flate2",
+ "futures-util",
  "gilrs",
  "glow 0.17.0",
  "headers",
@@ -11314,6 +11327,7 @@ dependencies = [
  "raw-window-handle",
  "redb",
  "rfd",
+ "rustc-hash 2.1.5",
  "rustls",
  "serde",
  "serde_json",

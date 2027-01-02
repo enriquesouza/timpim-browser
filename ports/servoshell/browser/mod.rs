@@ -11,6 +11,8 @@ pub mod bookmarks;
 pub mod downloads;
 pub mod extensions;
 pub mod history;
+pub mod mcp_auth;
+pub mod mcp_server;
 pub mod print;
 pub mod session;
 pub mod settings;
