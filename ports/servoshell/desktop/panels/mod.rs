@@ -8,6 +8,7 @@
 //! typed action enums so `gui.rs` and `running_app_state.rs` can wire them without circular
 //! dependencies.
 
+pub mod ai_panel;
 pub mod bookmarks_bar;
 pub mod downloads_panel;
 pub mod extensions_panel;
@@ -24,6 +25,10 @@ use egui::{
     Vec2, Visuals, WidgetInfo,
 };
 
+pub use self::ai_panel::{
+    AiActiveTabBadge, AiChatMessage, AiChatRole, AiConnectionStatus, AiEnvironmentChoice,
+    AiPanelAction, AiPendingRemoteApproval, AiSidebarPanel, AiSidebarState,
+};
 pub use self::bookmarks_bar::{
     BookmarkAction, BookmarkItem, BookmarksBar, BookmarksBarOutput, BookmarksManagerWindow,
 };
@@ -46,6 +51,7 @@ pub use self::settings_panel::{
 /// Unified action enum aggregating actions emitted by every browser chrome panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanelAction {
+    Ai(AiPanelAction),
     Bookmark(BookmarkAction),
     History(HistoryAction),
     Download(DownloadAction),
@@ -53,6 +59,12 @@ pub enum PanelAction {
     Settings(SettingsAction),
     Extension(ExtensionAction),
     Omnibox(OmniboxAction),
+}
+
+impl From<AiPanelAction> for PanelAction {
+    fn from(action: AiPanelAction) -> Self {
+        Self::Ai(action)
+    }
 }
 
 impl From<BookmarkAction> for PanelAction {
