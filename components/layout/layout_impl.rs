@@ -1549,7 +1549,11 @@ impl LayoutThread {
         let mut relative_invalidation_elements = Vec::new();
         {
             let shared = &layout_context.style_context;
-            if shared.stylist.relative_invalidation_map_attributes().used {
+            if shared
+                .stylist
+                .iter_origins()
+                .any(|(data, _)| data.relative_invalidation_map_attributes().used)
+            {
                 let snapshots = Snapshots::new(shared.snapshot_map);
                 for layout_element in snapshot_setter.elements_with_snapshot() {
                     let element = unsafe { (*layout_element).dangerous_style_element() };
