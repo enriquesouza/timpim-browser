@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::VecDeque;
 use std::default::Default;
 
 use dom_struct::dom_struct;
@@ -28,7 +27,7 @@ use crate::dom::bindings::codegen::Bindings::ServiceWorkerRegistrationBinding::S
 use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
 use crate::dom::bindings::codegen::UnionTypes::TrustedScriptURLOrUSVString;
 use crate::dom::bindings::error::{Error, Fallible};
-use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::USVString;
@@ -49,19 +48,11 @@ pub(crate) struct ServiceWorkerContainer {
     eventtarget: EventTarget,
     controller: MutNullableDom<ServiceWorker>,
 
-    /// Pending results for
-    /// <https://w3c.github.io/ServiceWorker/#algorithms>
-    pending_algorithm_results: DomRefCell<VecDeque<TracedPromise>>,
-
     /// The container's associated ready promise, initially null. It is
     /// never reset once created, so repeated accesses return the same
     /// promise and it resolves at most once.
     /// <https://w3c.github.io/ServiceWorker/#serviceworkercontainer-ready-promise>
     ready_promise: DomRefCell<Option<TracedPromise>>,
-
-    /// Handler of algorithm results.
-    #[no_trace]
-    callback: DomRefCell<Option<GenericCallback<ServiceWorkerAlgorithmResult>>>,
 }
 
 impl ServiceWorkerContainer {
@@ -69,9 +60,7 @@ impl ServiceWorkerContainer {
         ServiceWorkerContainer {
             eventtarget: EventTarget::new_inherited(),
             controller: Default::default(),
-            pending_algorithm_results: Default::default(),
             ready_promise: Default::default(),
-            callback: Default::default(),
         }
     }
 
@@ -325,7 +314,40 @@ impl ServiceWorkerContainer {
         };
         let mut client_url = global.creation_url();
         client_url.set_fragment(None);
-        let Some(result_handler) = self.setup_callback() else {
+        let task_source = global
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        let mut response_listener = Some(Trusted::new(self));
+        let Ok(result_handler) = GenericCallback::new(move |message| {
+            let Some(response_listener) = response_listener.take() else {
+                return;
+            };
+            let registration_info = match message {
+                Ok(ServiceWorkerAlgorithmResult::MatchForReady(registration_info)) => {
+                    registration_info
+                },
+                Ok(_) => {
+                    debug_assert!(
+                        false,
+                        "Unexpected algorithm result for MatchServiceWorkerRegistrationForReady."
+                    );
+                    return;
+                },
+                Err(err) => {
+                    error!(
+                        "Error in ServiceWorkerContainer ready lookup callback {:?}.",
+                        err
+                    );
+                    return;
+                },
+            };
+            task_source.queue(task!(service_worker_ready_match: move |cx| {
+                let container = response_listener.root();
+                container.handle_match_for_ready_result(cx, registration_info);
+            }));
+        }) else {
+            error!("Could not create ServiceWorkerContainer ready lookup callback.");
             return;
         };
         if global
@@ -346,46 +368,31 @@ impl ServiceWorkerContainer {
         }
     }
 
-    fn handle_algorithm_result(&self, cx: &mut JSContext, result: ServiceWorkerAlgorithmResult) {
+    fn handle_algorithm_result(
+        &self,
+        cx: &mut JSContext,
+        result: ServiceWorkerAlgorithmResult,
+        promise: &RootedPromise,
+    ) {
         match result {
             ServiceWorkerAlgorithmResult::Job(job_result) => {
-                let promise = self
-                    .pending_algorithm_results
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx));
-                let Some(promise) = promise else {
-                    debug_assert!(false, "No pending algorithm result.");
-                    return;
-                };
-                self.handle_job_result(cx, job_result, &promise);
+                self.handle_job_result(cx, job_result, promise);
             },
             ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(registration_info) => {
-                let promise = self
-                    .pending_algorithm_results
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx));
-                let Some(promise) = promise else {
-                    debug_assert!(false, "No pending algorithm result.");
-                    return;
-                };
-                self.handle_match_registration_result(cx, registration_info, &promise);
+                self.handle_match_registration_result(cx, registration_info, promise);
             },
             ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistrations(registration_infos) => {
-                let promise = self
-                    .pending_algorithm_results
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx));
-                let Some(promise) = promise else {
-                    debug_assert!(false, "No pending algorithm result.");
-                    return;
-                };
-                self.handle_match_registrations_result(cx, registration_infos, &promise);
+                self.handle_match_registrations_result(cx, registration_infos, promise);
             },
-            ServiceWorkerAlgorithmResult::MatchForReady(registration_info) => {
-                self.handle_match_for_ready_result(cx, registration_info);
+            ServiceWorkerAlgorithmResult::MatchForReady(_) => {
+                debug_assert!(
+                    false,
+                    "Unexpected MatchForReady result for promise-backed algorithm."
+                );
+                promise.reject_error(
+                    cx,
+                    Error::Type(c"Unexpected service worker algorithm result".to_owned()),
+                );
             },
         }
     }
@@ -437,53 +444,49 @@ impl ServiceWorkerContainer {
     }
 
     /// Setup the callback to the backend service, if this hasn't been done already.
-    fn get_or_setup_callback(
+    /// Create a per-request one-shot callback bound to `promise` so each
+    /// service worker algorithm settles independently without holding a
+    /// persistent callback reference to `ServiceWorkerContainer`.
+    fn algorithm_callback(
         &self,
         promise: &RootedPromise,
     ) -> Option<GenericCallback<ServiceWorkerAlgorithmResult>> {
-        let callback = self.setup_callback()?;
-        self.pending_algorithm_results
-            .borrow_mut()
-            .push_back(promise.to_traced());
-        Some(callback)
-    }
-
-    /// The shared result callback, without queueing a pending promise.
-    /// Used by the ready lookup, whose promise lives in `ready_promise`
-    /// and must not enter the FIFO consumed by job/match results.
-    fn setup_callback(&self) -> Option<GenericCallback<ServiceWorkerAlgorithmResult>> {
-        if let Some(cb) = self.callback.borrow_mut().as_ref() {
-            return Some(cb.clone());
-        }
-
         let global = self.global();
-        let response_listener = Trusted::new(self);
-
         let task_source = global
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
+        let mut pending = Some((Trusted::new(self), TrustedPromise::new(promise)));
         let Ok(callback) = GenericCallback::new(move |message| {
-            let response_listener = response_listener.clone();
-            let response = match message {
-                Ok(inner) => inner,
+            let Some((response_listener, promise)) = pending.take() else {
+                return;
+            };
+            match message {
+                Ok(result) => {
+                    task_source.queue(task!(set_request_result_to_database: move |cx| {
+                        let container = response_listener.root();
+                        let promise = promise.root(cx);
+                        container.handle_algorithm_result(cx, result, &promise);
+                    }));
+                },
                 Err(err) => {
-                    return error!(
+                    error!(
                         "Error in Service worker algorithm result handlings {:?}.",
                         err
                     );
+                    task_source.queue(task!(reject_service_worker_algorithm: move |cx| {
+                        let promise = promise.root(cx);
+                        promise.reject_error(
+                            cx,
+                            Error::Type(c"Service worker algorithm failed".to_owned()),
+                        );
+                    }));
                 },
-            };
-            task_source.queue(task!(set_request_result_to_database: move |cx| {
-                let container = response_listener.root();
-                container.handle_algorithm_result(cx, response)
-            }));
+            }
         }) else {
             error!("Could not create ServiceWorkerContainer callback.");
             return None;
         };
-
-        *self.callback.borrow_mut() = Some(callback.clone());
 
         Some(callback)
     }
@@ -499,7 +502,7 @@ impl ServiceWorkerContainer {
         promise: &RootedPromise,
     ) {
         let global = self.global();
-        let Some(result_handler) = self.get_or_setup_callback(promise) else {
+        let Some(result_handler) = self.algorithm_callback(promise) else {
             promise.reject_error(
                 cx,
                 Error::Type(c"Failed to unregister a ServiceWorker".to_owned()),
@@ -528,17 +531,11 @@ impl ServiceWorkerContainer {
             ))
             .is_err()
         {
-            // Note: pop the promise we just pushed, since we will not get a result back to handle it.
-            self.pending_algorithm_results.borrow_mut().pop_back();
-
             debug_assert!(
                 false,
                 "Failed to send Unregister algorithm message to the constellation."
             );
-            self.handle_algorithm_result(
-                cx,
-                ServiceWorkerAlgorithmResult::Job(JobResult::RejectPromise(JobError::TypeError)),
-            );
+            self.handle_job_result(cx, JobResult::RejectPromise(JobError::TypeError), promise);
         }
     }
 
@@ -568,7 +565,7 @@ impl ServiceWorkerContainer {
             );
             return;
         };
-        let Some(result_handler) = self.get_or_setup_callback(promise) else {
+        let Some(result_handler) = self.algorithm_callback(promise) else {
             promise.reject_error(
                 cx,
                 Error::Type(c"Failed to update a ServiceWorker".to_owned()),
@@ -593,9 +590,6 @@ impl ServiceWorkerContainer {
             ))
             .is_err()
         {
-            // Note: pop the promise we just pushed, since we will not get a result back to handle it.
-            self.pending_algorithm_results.borrow_mut().pop_back();
-
             debug_assert!(
                 false,
                 "Failed to send Update algorithm message to the constellation."
@@ -712,7 +706,7 @@ impl ServiceWorkerContainer {
             WorkerType::Classic => ConstellationWorkerType::Classic,
             WorkerType::Module => ConstellationWorkerType::Module,
         };
-        let Some(result_handler) = self.get_or_setup_callback(promise) else {
+        let Some(result_handler) = self.algorithm_callback(promise) else {
             promise.reject_error(
                 realm,
                 Error::Type(c"Failed to register a ServiceWorker".to_owned()),
@@ -744,9 +738,6 @@ impl ServiceWorkerContainer {
             ))
             .is_err()
         {
-            // Note: pop the promise we just pushed,
-            // since we will not get a result back to handle it.
-            self.pending_algorithm_results.borrow_mut().pop_back();
             debug_assert!(
                 false,
                 "Failed to send StartRegister algorithm message to the constellation."
@@ -880,7 +871,7 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
             return promise;
         }
 
-        let Some(result_handler) = self.get_or_setup_callback(&promise) else {
+        let Some(result_handler) = self.algorithm_callback(&promise) else {
             promise.reject_error(
                 realm,
                 Error::Type(c"Failed to send MatchServiceWorkerRegistration algorithm".to_owned()),
@@ -902,8 +893,6 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
             ))
             .is_err()
         {
-            // Note: pop the promise we just pushed, since we will not get a result back to handle it.
-            self.pending_algorithm_results.borrow_mut().pop_back();
             promise.reject_error(
                 realm,
                 Error::Type(c"Failed to send MatchServiceWorkerRegistration algorithm".to_owned()),
@@ -932,7 +921,7 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
             return promise;
         };
 
-        let Some(result_handler) = self.get_or_setup_callback(&promise) else {
+        let Some(result_handler) = self.algorithm_callback(&promise) else {
             promise.reject_error(
                 realm,
                 Error::Type(c"Failed to send MatchServiceWorkerRegistrations algorithm".to_owned()),
@@ -953,8 +942,6 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
             ))
             .is_err()
         {
-            // Note: pop the promise we just pushed, since we will not get a result back to handle it.
-            self.pending_algorithm_results.borrow_mut().pop_back();
             promise.reject_error(
                 realm,
                 Error::Type(c"Failed to send MatchServiceWorkerRegistrations algorithm".to_owned()),

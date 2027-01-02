@@ -57,10 +57,12 @@ use hyper_serde::Serde;
 use jiff::ZonedDateTime;
 use js::context::{JSContext, NoGC};
 use js::glue::GetWindowProxyClass;
-use js::jsapi::{GCReason, JSContext as UnsafeJSContext};
+use js::jsapi::{GCOptions, GCReason, JSContext as UnsafeJSContext};
 use js::jsval::UndefinedValue;
 use js::rust::ParentRuntime;
-use js::rust::wrappers2::{JS_AddInterruptCallback, JS_GC, SetWindowProxyClass};
+use js::rust::wrappers2::{
+    JS_AddInterruptCallback, JS_GC, NonIncrementalGC, PrepareForFullGC, SetWindowProxyClass,
+};
 use layout_api::{LayoutConfig, LayoutFactory, RestyleReason, ScriptThreadFactory};
 use media::WindowGLContext;
 use metrics::MAX_TASK_NS;
@@ -208,7 +210,7 @@ pub(crate) struct IncompleteParserContexts(RefCell<Vec<(PipelineId, ParserContex
 
 unsafe_no_jsmanaged_fields!(TaskQueue<MainThreadScriptMsg>);
 
-type NodeIdSet = HashSet<String>;
+type NodeIdSet = FxHashSet<String>;
 
 /// A simple guard structure that restore the user interacting state when dropped
 #[derive(Default)]
@@ -775,20 +777,13 @@ impl ScriptThread {
     }
 
     pub(crate) fn get_fully_active_document_ids(&self) -> FxHashSet<PipelineId> {
-        self.documents
-            .borrow()
-            .iter()
-            .filter_map(|(id, document)| {
-                if document.is_fully_active() {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .fold(FxHashSet::default(), |mut set, id| {
-                let _ = set.insert(id);
-                set
-            })
+        let mut set = FxHashSet::default();
+        for (id, document) in self.documents.borrow().iter() {
+            if document.is_fully_active() {
+                set.insert(id);
+            }
+        }
+        set
     }
 
     pub(crate) fn window_proxies() -> Rc<ScriptWindowProxies> {
@@ -1328,17 +1323,24 @@ impl ScriptThread {
         no_gc: &NoGC,
         built_any_display_lists: bool,
     ) {
-        let needs_rendering_update = self
-            .documents
-            .borrow()
-            .iter()
-            .any(|(_, document)| document.needs_rendering_update(no_gc));
-        let running_animations = self.documents.borrow().iter().any(|(_, document)| {
-            document.is_fully_active() &&
+        let mut needs_rendering_update = false;
+        let mut running_animations = false;
+        for (_, document) in self.documents.borrow().iter() {
+            if !needs_rendering_update && document.needs_rendering_update(no_gc) {
+                needs_rendering_update = true;
+            }
+            if !running_animations &&
+                document.is_fully_active() &&
                 !document.window().throttled() &&
                 (document.animation_manager().running_animation_count() != 0 ||
                     document.has_active_request_animation_frame_callbacks())
-        });
+            {
+                running_animations = true;
+            }
+            if needs_rendering_update && running_animations {
+                break;
+            }
+        }
 
         // If we are not running animations and no rendering update is
         // necessary, just exit early and schedule the next rendering update
@@ -1598,7 +1600,13 @@ impl ScriptThread {
     {
         self.background_hang_monitor
             .notify_activity(HangAnnotation::Script(category.into()));
-        let start = Instant::now();
+        let needs_tti_timing = pipeline_id.is_some_and(|pid| {
+            self.documents
+                .borrow()
+                .find_document(pid)
+                .is_none_or(|doc| !doc.has_recorded_tti_metric())
+        });
+        let start = needs_tti_timing.then(Instant::now);
         let value = if self.profile_script_events {
             let profiler_chan = self.senders.time_profiler_sender.clone();
             match category {
@@ -1754,11 +1762,12 @@ impl ScriptThread {
         } else {
             f()
         };
-        let task_duration = start.elapsed();
-        for (doc_id, doc) in self.documents.borrow().iter() {
-            if let Some(pipeline_id) = pipeline_id &&
-                pipeline_id == doc_id &&
-                task_duration.as_nanos() > MAX_TASK_NS
+        if let Some(start) = start &&
+            let Some(pipeline_id) = pipeline_id
+        {
+            let task_duration = start.elapsed();
+            if task_duration.as_nanos() > MAX_TASK_NS &&
+                let Some(doc) = self.documents.borrow().find_document(pipeline_id)
             {
                 if opts::get()
                     .debug
@@ -1771,6 +1780,8 @@ impl ScriptThread {
                 }
                 doc.start_tti();
             }
+        }
+        for (_, doc) in self.documents.borrow().iter() {
             doc.record_tti_if_necessary();
         }
         value
@@ -3086,6 +3097,7 @@ impl ScriptThread {
         );
     }
 
+    #[cold]
     fn collect_reports(&self, cx: &mut JSContext, reports_chan: ReportsChan) {
         let documents = self.documents.borrow();
         let urls = itertools::join(documents.iter().map(|(_, d)| d.url().to_string()), ", ");
@@ -3455,6 +3467,26 @@ impl ScriptThread {
         let is_204_205 = metadata.status.in_range(204..=205);
 
         if is_204_205 {
+            let mut load = {
+                let mut loads = self.incomplete_loads.borrow_mut();
+                let load = loads.remove(idx);
+                if loads.is_empty() || (loads.len() * 4 < loads.capacity() && loads.capacity() > 64)
+                {
+                    loads.shrink_to_fit();
+                }
+                load
+            };
+            load.controller.abort();
+            {
+                let mut contexts = self.incomplete_parser_contexts.0.borrow_mut();
+                contexts.retain(|(ctx_pipeline_id, _)| *ctx_pipeline_id != pipeline_id);
+                if contexts.is_empty() ||
+                    (contexts.len() * 4 < contexts.capacity() && contexts.capacity() > 64)
+                {
+                    contexts.shrink_to_fit();
+                }
+            }
+
             // If we have an existing window that is being navigated:
             if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
                 let window_proxy = window.window_proxy();
@@ -3468,6 +3500,13 @@ impl ScriptThread {
                     // or being canceled, or being aborted), whichever happens first.
                     window_proxy.stop_delaying_load_events_mode();
                 }
+            } else if load.parent_info.is_some() &&
+                let Some(window_proxy) = self
+                    .window_proxies
+                    .find_window_proxy(load.browsing_context_id) &&
+                window_proxy.parent().is_some()
+            {
+                window_proxy.stop_delaying_load_events_mode();
             }
             self.senders
                 .pipeline_to_constellation_sender
@@ -3586,12 +3625,31 @@ impl ScriptThread {
     }
 
     /// Handles a request to exit a pipeline and shut down layout.
+    #[cold]
     fn handle_exit_pipeline_msg(
         &self,
         cx: &mut JSContext,
         webview_id: WebViewId,
         pipeline_id: PipelineId,
         discard_browsing_context: DiscardBrowsingContext,
+    ) {
+        self.handle_exit_pipeline_msg_inner(
+            cx,
+            webview_id,
+            pipeline_id,
+            discard_browsing_context,
+            true,
+        );
+    }
+
+    #[cold]
+    fn handle_exit_pipeline_msg_inner(
+        &self,
+        cx: &mut JSContext,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        discard_browsing_context: DiscardBrowsingContext,
+        run_gc: bool,
     ) {
         debug!("{pipeline_id}: Starting pipeline exit.");
 
@@ -3639,9 +3697,11 @@ impl ScriptThread {
                 document.window().layout_mut().exit_now();
             }
 
-            // Clear any active animations and unroot all of the associated DOM objects.
+            // Clear any active animations, timers, DOM observers/caches, and unroot DOM objects.
             debug!("{pipeline_id}: Clearing animations");
             document.animation_manager().clear();
+            document.timers().clear();
+            document.teardown_for_exit(cx.no_gc());
 
             if !document.window_detached() {
                 // We discard the browsing context after requesting layout shut down,
@@ -3665,6 +3725,43 @@ impl ScriptThread {
             }
         }
 
+        // Ensure incomplete loads and parser contexts for an aborted/navigating pipeline
+        // are cancelled and released as well.
+        {
+            let mut loads = self.incomplete_loads.borrow_mut();
+            let mut idx = 0;
+            while idx < loads.len() {
+                if loads[idx].pipeline_id == pipeline_id {
+                    let mut load = loads.swap_remove(idx);
+                    load.controller.abort();
+                } else {
+                    idx += 1;
+                }
+            }
+            if loads.is_empty() || (loads.len() * 4 < loads.capacity() && loads.capacity() > 64) {
+                loads.shrink_to_fit();
+            }
+        }
+        {
+            let mut contexts = self.incomplete_parser_contexts.0.borrow_mut();
+            contexts.retain(|(ctx_pipeline_id, _)| *ctx_pipeline_id != pipeline_id);
+            if contexts.is_empty() ||
+                (contexts.len() * 4 < contexts.capacity() && contexts.capacity() > 64)
+            {
+                contexts.shrink_to_fit();
+            }
+        }
+        {
+            let mut webview_states = self.webview_states.borrow_mut();
+            webview_states.retain(|_, state| state.upgrade().is_some());
+            if webview_states.is_empty() ||
+                (webview_states.len() * 4 < webview_states.capacity() &&
+                    webview_states.capacity() > 64)
+            {
+                webview_states.shrink_to_fit();
+            }
+        }
+
         // Prevent any further work for this Pipeline.
         self.task_queue
             .remove_tasks_for_exiting_pipeline(&pipeline_id);
@@ -3684,7 +3781,23 @@ impl ScriptThread {
 
         #[cfg(feature = "devtools")]
         self.devtools_state.notify_pipeline_exited(pipeline_id);
-        self.pipeline_to_node_ids.borrow_mut().remove(&pipeline_id);
+        {
+            let mut pipeline_to_node_ids = self.pipeline_to_node_ids.borrow_mut();
+            pipeline_to_node_ids.remove(&pipeline_id);
+            if pipeline_to_node_ids.is_empty() ||
+                (pipeline_to_node_ids.len() * 4 < pipeline_to_node_ids.capacity() &&
+                    pipeline_to_node_ids.capacity() > 64)
+            {
+                pipeline_to_node_ids.shrink_to_fit();
+            }
+        }
+
+        if run_gc && discard_browsing_context == DiscardBrowsingContext::Yes {
+            unsafe {
+                PrepareForFullGC(cx);
+                NonIncrementalGC(cx, GCOptions::Shrink, GCReason::API);
+            }
+        }
 
         // This prunes any promises that are now no longer active due to this pipeline going away
         // or that have been dropped on other threads.
@@ -3694,27 +3807,52 @@ impl ScriptThread {
     }
 
     /// Handles a request to exit the script thread and shut down layout.
+    #[cold]
     fn handle_exit_script_thread_msg(&self, cx: &mut JSContext) {
         debug!("Exiting script thread.");
 
+        let mut seen_pipelines = FxHashSet::default();
         let mut webview_and_pipeline_ids = Vec::new();
-        webview_and_pipeline_ids.extend(
-            self.incomplete_loads
-                .borrow()
-                .iter()
-                .next()
-                .map(|load| (load.webview_id(), load.pipeline_id)),
-        );
-        webview_and_pipeline_ids.extend(
-            self.documents
-                .borrow()
-                .iter()
-                .next()
-                .map(|(pipeline_id, document)| (document.webview_id(), pipeline_id)),
-        );
+        for load in self.incomplete_loads.borrow().iter() {
+            if seen_pipelines.insert(load.pipeline_id) {
+                webview_and_pipeline_ids.push((load.webview_id(), load.pipeline_id));
+            }
+        }
+        for (pipeline_id, document) in self.documents.borrow().iter() {
+            if seen_pipelines.insert(pipeline_id) {
+                webview_and_pipeline_ids.push((document.webview_id(), pipeline_id));
+            }
+        }
 
+        let ran_any_exit = !webview_and_pipeline_ids.is_empty();
         for (webview_id, pipeline_id) in webview_and_pipeline_ids {
-            self.handle_exit_pipeline_msg(cx, webview_id, pipeline_id, DiscardBrowsingContext::Yes);
+            self.handle_exit_pipeline_msg_inner(
+                cx,
+                webview_id,
+                pipeline_id,
+                DiscardBrowsingContext::Yes,
+                false,
+            );
+        }
+
+        {
+            let mut loads = self.incomplete_loads.borrow_mut();
+            for mut load in loads.drain(..) {
+                load.controller.abort();
+            }
+            loads.shrink_to_fit();
+        }
+        {
+            let mut contexts = self.incomplete_parser_contexts.0.borrow_mut();
+            contexts.clear();
+            contexts.shrink_to_fit();
+        }
+
+        if ran_any_exit {
+            unsafe {
+                PrepareForFullGC(cx);
+                NonIncrementalGC(cx, GCOptions::Shrink, GCReason::API);
+            }
         }
 
         self.background_hang_monitor.unregister();
@@ -4797,7 +4935,7 @@ impl ScriptThread {
         context.process_response(self, cx, Ok(FetchMetadata::Unfiltered(meta)));
         context.set_policy_container(policy_container);
         context.set_about_base_url(about_base_url);
-        context.process_response_chunk(cx, Bytes::copy_from_slice(&chunk));
+        context.process_response_chunk(cx, Bytes::from(chunk));
         context.process_response_eof(
             cx,
             Ok(()),

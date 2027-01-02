@@ -4,7 +4,7 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use net_traits::{
     FetchResponseMsg, FilteredMetadata, Metadata, NetworkError, ResourceFetchTiming, fetch_async,
 };
 use pixels::CorsStatus;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cformat;
 use script_bindings::js::{JS_IsExceptionPending, JS_SetPendingException};
 use script_bindings::root::Dom;
@@ -107,6 +107,9 @@ pub(crate) struct FetchGroup {
     #[conditional_malloc_size_of]
     #[no_trace]
     pub(crate) deferred_fetch_records: FxHashMap<DeferredFetchRecordId, QueuedDeferredFetchRecord>,
+    /// IDs of deferred fetch records whose send completed and invoked activation.
+    #[no_trace]
+    activated_deferred_records: FxHashSet<DeferredFetchRecordId>,
     /// <https://fetch.spec.whatwg.org/#concept-fetch-record>
     pub(crate) fetch_records: FxHashMap<NoTrace<RequestId>, FetchRecord>,
 }
@@ -116,6 +119,7 @@ impl FetchGroup {
         Self {
             core_resource_thread,
             deferred_fetch_records: Default::default(),
+            activated_deferred_records: Default::default(),
             fetch_records: Default::default(),
         }
     }
@@ -156,15 +160,25 @@ impl FetchGroup {
         );
     }
 
-    pub(crate) fn deferred_fetches(&self) -> Vec<QueuedDeferredFetchRecord> {
-        self.deferred_fetch_records.values().cloned().collect()
+    fn prune_inactive_deferred_fetches(&mut self) {
+        self.deferred_fetch_records.retain(|_, record| {
+            record.invoke_state.get() == DeferredFetchRecordInvokeState::Pending
+        });
+        if self.deferred_fetch_records.is_empty() ||
+            (self.deferred_fetch_records.len() * 4 < self.deferred_fetch_records.capacity() &&
+                self.deferred_fetch_records.capacity() > 64)
+        {
+            self.deferred_fetch_records.shrink_to_fit();
+        }
     }
 
     fn append_deferred_fetch(
         &mut self,
-        deferred_record: DeferredFetchRecord,
+        mut deferred_record: DeferredFetchRecord,
     ) -> DeferredFetchRecordId {
+        self.prune_inactive_deferred_fetches();
         let deferred_fetch_record_id = DeferredFetchRecordId::default();
+        deferred_record.id = deferred_fetch_record_id;
         self.deferred_fetch_records
             .insert(deferred_fetch_record_id, Rc::new(deferred_record));
         deferred_fetch_record_id
@@ -176,8 +190,19 @@ impl FetchGroup {
     ) -> QueuedDeferredFetchRecord {
         self.deferred_fetch_records
             .get(deferred_fetch_record_id)
-            .expect("Should always use a generated fetch_record_id instead of passing your own")
-            .clone()
+            .cloned()
+            .unwrap_or_else(|| {
+                Rc::new(DeferredFetchRecord::settled(
+                    *deferred_fetch_record_id,
+                    self.activated_deferred_records
+                        .contains(deferred_fetch_record_id),
+                ))
+            })
+    }
+
+    fn mark_deferred_fetch_activated(&mut self, deferred_fetch_record_id: DeferredFetchRecordId) {
+        self.activated_deferred_records
+            .insert(deferred_fetch_record_id);
     }
 
     pub(crate) fn fetch_controller(
@@ -221,9 +246,17 @@ impl FetchGroup {
             }
             true
         });
+        if self.fetch_records.is_empty() ||
+            (self.fetch_records.len() * 4 < self.fetch_records.capacity() &&
+                self.fetch_records.capacity() > 64)
+        {
+            self.fetch_records.shrink_to_fit();
+        }
 
         // Step 2. Process deferred fetches for fetchGroup.
         self.process_deferred_fetches(global);
+        std::mem::take(&mut self.deferred_fetch_records);
+        std::mem::take(&mut self.activated_deferred_records);
 
         cancelled_any
     }
@@ -232,7 +265,8 @@ impl FetchGroup {
     pub(crate) fn process_deferred_fetches(&mut self, global: &GlobalScope) {
         // Step 1. For each deferred fetch record deferredRecord of fetchGroup’s
         // deferred fetch records, process a deferred fetch deferredRecord.
-        for deferred_fetch in self.deferred_fetches() {
+        let pending = std::mem::take(&mut self.deferred_fetch_records);
+        for (_, deferred_fetch) in pending {
             self.process_a_deferred_fetch(global, &deferred_fetch);
         }
     }
@@ -242,31 +276,42 @@ impl FetchGroup {
         &mut self,
         global: &GlobalScope,
         deferred_fetch: &DeferredFetchRecord,
-    ) {
+    ) -> bool {
         // Step 1. If deferredRecord’s invoke state is not "pending", then return.
         if deferred_fetch.invoke_state.get() != DeferredFetchRecordInvokeState::Pending {
-            return;
+            self.deferred_fetch_records.remove(&deferred_fetch.id);
+            self.prune_inactive_deferred_fetches();
+            return false;
         }
         // Step 2. Set deferredRecord’s invoke state to "sent".
         deferred_fetch
             .invoke_state
             .set(DeferredFetchRecordInvokeState::Sent);
-        let fetch_later_listener = FetchLaterListener {
-            url: deferred_fetch.request.url(),
+        self.deferred_fetch_records.remove(&deferred_fetch.id);
+        self.prune_inactive_deferred_fetches();
+        let Some(request) = deferred_fetch.request.borrow_mut().take() else {
+            return false;
         };
+        let fetch_later_listener = FetchLaterListener { url: request.url() };
         let task_source = global.task_manager().networking_task_source().to_sendable();
         // Step 3. Fetch deferredRecord’s request.
         self.fetch(
-            request_init_from_request(deferred_fetch.request.clone())
-                .client(global.request_client(None)),
+            request_init_from_request(request).client(global.request_client(None)),
             NetworkListener::new(fetch_later_listener, task_source),
             None, /* state */
         );
+        true
         // Step 4 is handled by caller
     }
 
     pub(crate) fn mark_fetch_request_as_done(&mut self, request_id: &RequestId) {
         self.fetch_records.remove(&NoTrace(*request_id));
+        if self.fetch_records.is_empty() ||
+            (self.fetch_records.len() * 4 < self.fetch_records.capacity() &&
+                self.fetch_records.capacity() > 64)
+        {
+            self.fetch_records.shrink_to_fit();
+        }
     }
 }
 
@@ -445,7 +490,8 @@ fn queue_deferred_fetch(
     request.keep_alive = true;
     // Step 4. Let deferredRecord be a new deferred fetch record whose request is request, and whose notify invoked is onActivatedWithoutTermination.
     let deferred_record = DeferredFetchRecord {
-        request,
+        id: DeferredFetchRecordId::default(),
+        request: RefCell::new(Some(request)),
         invoke_state: Cell::new(DeferredFetchRecordInvokeState::Pending),
         activated: Cell::new(false),
     };
@@ -463,7 +509,9 @@ fn queue_deferred_fetch(
             let mut fetch_group = global.fetch_group_mut();
             let deferred_fetch_record =
                 fetch_group.deferred_fetch_record_for_id(&deferred_fetch_record_id);
-            fetch_group.process_a_deferred_fetch(&global, &deferred_fetch_record);
+            if !fetch_group.process_a_deferred_fetch(&global, &deferred_fetch_record) {
+                return;
+            }
 
             // Last step of https://fetch.spec.whatwg.org/#process-a-deferred-fetch
             //
@@ -472,7 +520,14 @@ fn queue_deferred_fetch(
             let trusted_global = trusted_global.clone();
             global.task_manager().deferred_fetch_task_source().queue(
                 task!(notify_deferred_record: move || {
-                    trusted_global.root().fetch_group().deferred_fetch_record_for_id(&deferred_fetch_record_id).activate();
+                    let global = trusted_global.root();
+                    let mut fetch_group = global.fetch_group_mut();
+                    let record =
+                        fetch_group.deferred_fetch_record_for_id(&deferred_fetch_record_id);
+                    if record.invoke_state.get() == DeferredFetchRecordInvokeState::Sent {
+                        record.activate();
+                        fetch_group.mark_deferred_fetch_activated(deferred_fetch_record_id);
+                    }
                 }),
             );
         }),
@@ -577,14 +632,25 @@ pub(crate) enum DeferredFetchRecordInvokeState {
 /// <https://fetch.spec.whatwg.org/#deferred-fetch-record>
 #[derive(MallocSizeOf)]
 pub(crate) struct DeferredFetchRecord {
+    #[ignore_malloc_size_of = "DeferredFetchRecordId"]
+    id: DeferredFetchRecordId,
     /// <https://fetch.spec.whatwg.org/#deferred-fetch-record-request>
-    pub(crate) request: NetTraitsRequest,
+    pub(crate) request: RefCell<Option<NetTraitsRequest>>,
     /// <https://fetch.spec.whatwg.org/#deferred-fetch-record-invoke-state>
     pub(crate) invoke_state: Cell<DeferredFetchRecordInvokeState>,
     activated: Cell<bool>,
 }
 
 impl DeferredFetchRecord {
+    fn settled(id: DeferredFetchRecordId, activated: bool) -> Self {
+        Self {
+            id,
+            request: RefCell::new(None),
+            invoke_state: Cell::new(DeferredFetchRecordInvokeState::Sent),
+            activated: Cell::new(activated),
+        }
+    }
+
     /// Part of step 13 of <https://fetch.spec.whatwg.org/#dom-window-fetchlater>
     fn activate(&self) {
         // and the following step: set activated to true.
@@ -592,9 +658,12 @@ impl DeferredFetchRecord {
     }
     /// Part of step 14 of <https://fetch.spec.whatwg.org/#dom-window-fetchlater>
     pub(crate) fn abort(&self) {
-        // Set deferredRecord’s invoke state to "aborted".
-        self.invoke_state
-            .set(DeferredFetchRecordInvokeState::Aborted);
+        if self.invoke_state.get() == DeferredFetchRecordInvokeState::Pending {
+            // Set deferredRecord’s invoke state to "aborted" and release its buffered request.
+            self.invoke_state
+                .set(DeferredFetchRecordInvokeState::Aborted);
+            self.request.borrow_mut().take();
+        }
     }
     /// Part of step 15 of <https://fetch.spec.whatwg.org/#dom-window-fetchlater>
     pub(crate) fn activated_getter_steps(&self) -> bool {
@@ -921,7 +990,7 @@ pub(crate) fn load_whole_resource(
                 csp_violations_processor.process_csp_violations(cx, violations);
             },
             FetchResponseMsg::ProcessContentLength(_request_id, size) => {
-                buf.reserve(size.saturating_sub(buf.len()))
+                buf.reserve(size.saturating_sub(buf.len()).min(8 * 1024 * 1024))
             },
         }
     }

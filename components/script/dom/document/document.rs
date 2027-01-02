@@ -4,6 +4,7 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
@@ -12,7 +13,6 @@ use std::default::Default;
 use std::mem;
 use std::ops::Deref;
 use std::rc::Rc;
-use std::str::FromStr;
 use std::sync::{Arc as StdArc, LazyLock};
 use std::time::Duration;
 
@@ -394,6 +394,9 @@ pub(crate) enum DeclarativeRefresh {
     CreatedAfterLoad,
 }
 
+static SCROLL_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::from("scroll"));
+static SCROLLEND_ATOM: LazyLock<Atom> = LazyLock::new(|| Atom::from("scrollend"));
+
 #[derive(JSTraceable, MallocSizeOf, PartialEq)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct PendingScrollEvent {
@@ -598,11 +601,12 @@ pub(crate) struct Document {
     /// See <https://html.spec.whatwg.org/multipage/#form-owner>
     /// It is safe to use FxBuildHasher here as Atoms are in the string_cache
     form_id_listener_map:
-        DomRefCell<HashMapTracedValues<Atom, HashSet<Dom<Element>>, FxBuildHasher>>,
+        DomRefCell<HashMapTracedValues<Atom, FxHashSet<Dom<Element>>, FxBuildHasher>>,
     #[no_trace]
     interactive_time: DomRefCell<ProgressiveWebMetrics>,
     #[no_trace]
     tti_window: DomRefCell<InteractiveWindow>,
+    tti_recorded: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#throw-on-dynamic-markup-insertion-counter>
     throw_on_dynamic_markup_insertion_counter: Cell<u64>,
     /// <https://html.spec.whatwg.org/multipage/#page-showing>
@@ -642,7 +646,7 @@ pub(crate) struct Document {
     /// access the "privileged" document.servoGetMediaControls(id) API,
     /// where `id` needs to match any of the registered ShadowRoots
     /// hosting the media controls UI.
-    media_controls: DomRefCell<HashMap<String, Dom<ShadowRoot>>>,
+    media_controls: DomRefCell<FxHashMap<String, Dom<ShadowRoot>>>,
     /// A set of dirty HTML canvas elements that need their WebRender images updated the
     /// next time the rendering is updated.
     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
@@ -703,21 +707,23 @@ pub(crate) struct Document {
     /// The node that is currently highlighted by the devtools
     highlighted_dom_node: MutNullableDom<Node>,
     /// Resolved LCP candidate elements, keyed by their [LCPCandidateID].
-    lcp_candidates: DomRefCell<HashMapTracedValues<LCPCandidateID, LCPCandidateAndElement>>,
+    lcp_candidates:
+        DomRefCell<HashMapTracedValues<LCPCandidateID, LCPCandidateAndElement, FxBuildHasher>>,
     /// The [`PaintTimingInfo`] for this document with [`rendering_update_end_time`] set.
     /// <https://www.w3.org/TR/paint-timing/#paint-timing-info>
     #[no_trace]
     paint_timing_info: Cell<PaintTimingInfo>,
     /// Container Timing updates awaiting a paint time, keyed by their [ContainerTimingID].
-    container_timing_records:
-        DomRefCell<HashMapTracedValues<ContainerTimingID, ContainerTimingRecordAndElements>>,
+    container_timing_records: DomRefCell<
+        HashMapTracedValues<ContainerTimingID, ContainerTimingRecordAndElements, FxBuildHasher>,
+    >,
     /// The first time each container was painted, keyed by
     /// [`ContainerTimingRecord::root_element`]. Layout has no notion of when compositing
     /// happens, so this is remembered here, from the paint time of the first entry
     /// reported for a given container.
     /// <https://wicg.github.io/container-timing/#dom-performancecontainertiming-firstrendertime>
     #[no_trace]
-    container_first_render_times: DomRefCell<HashMap<OpaqueNode, CrossProcessInstant>>,
+    container_first_render_times: DomRefCell<FxHashMap<OpaqueNode, CrossProcessInstant>>,
     /// The constructed stylesheet that is adopted by this [Document].
     /// The DOM-side adopted stylesheet list for this [Document], including duplicates.
     /// <https://drafts.csswg.org/cssom/#dom-documentorshadowroot-adoptedstylesheets>
@@ -881,6 +887,7 @@ impl Document {
         &self.timers
     }
 
+    #[inline]
     pub(crate) fn pipeline_id(&self) -> PipelineId {
         self.pipeline_id
     }
@@ -1173,6 +1180,7 @@ impl Document {
         }
     }
 
+    #[inline]
     pub(crate) fn webview_id(&self) -> WebViewId {
         self.window.webview_id()
     }
@@ -1434,29 +1442,30 @@ impl Document {
         if let Some(base_element) = self.base_element.get() {
             base_element.clear_frozen_base_url();
         }
-        let new_base_element = self
+        let mut new_base_element: Option<DomRoot<HTMLBaseElement>> = None;
+        let mut new_target_base_element: Option<DomRoot<HTMLBaseElement>> = None;
+        for base in self
             .upcast::<Node>()
             .traverse_preorder(ShadowIncluding::No)
             .filter_map(DomRoot::downcast::<HTMLBaseElement>)
-            .find(|element| {
-                element
-                    .upcast::<Element>()
-                    .has_attribute(&local_name!("href"))
-            });
+        {
+            if new_target_base_element.is_none() {
+                new_target_base_element = Some(base.clone());
+            }
+            if base.upcast::<Element>().has_attribute(&local_name!("href")) {
+                new_base_element = Some(base);
+                break;
+            }
+        }
         if let Some(ref new_base_element) = new_base_element {
             new_base_element.set_frozen_base_url(cx);
         }
         self.base_element.set(new_base_element.as_deref());
-
-        let new_target_base_element = self
-            .upcast::<Node>()
-            .traverse_preorder(ShadowIncluding::No)
-            .filter_map(DomRoot::downcast::<HTMLBaseElement>)
-            .next();
         self.target_base_element
             .set(new_target_base_element.as_deref());
     }
 
+    #[inline]
     pub(crate) fn quirks_mode(&self) -> QuirksMode {
         self.quirks_mode.get()
     }
@@ -1471,6 +1480,7 @@ impl Document {
         }
     }
 
+    #[inline]
     pub(crate) fn encoding(&self) -> &'static Encoding {
         self.encoding.get()
     }
@@ -1747,8 +1757,14 @@ impl Document {
     /// Handles any updates when the document's title has changed.
     pub(crate) fn title_changed(&self) {
         if self.browsing_context().is_some() {
-            self.send_title_to_embedder();
-            let title = String::from(self.Title());
+            let computed_title = self.title().map(String::from);
+            if self.window().is_top_level() {
+                self.send_to_embedder(EmbedderMsg::ChangePageTitle(
+                    self.webview_id(),
+                    computed_title.clone(),
+                ));
+            }
+            let title = computed_title.unwrap_or_default();
             self.window
                 .send_to_constellation(ScriptToConstellationMessage::TitleChanged(
                     self.window.pipeline_id(),
@@ -1821,6 +1837,9 @@ impl Document {
 
     /// <https://drafts.csswg.org/cssom-view/#document-run-the-scroll-steps>
     pub(crate) fn run_the_scroll_steps(&self, cx: &mut JSContext) {
+        if self.pending_scroll_events.borrow().is_empty() {
+            return;
+        }
         // Step 1: For each scrolling box `box` that was scrolled:
         //
         // Note: Since scrolling is currently synchronous (no scroll animations /
@@ -1833,7 +1852,7 @@ impl Document {
             .borrow()
             .iter()
             .filter_map(|pending_event| {
-                if &*pending_event.event == "scroll" {
+                if pending_event.event == *SCROLL_ATOM {
                     Some(pending_event.target.as_rooted())
                 } else {
                     None
@@ -1863,7 +1882,7 @@ impl Document {
             // Step 1.3: If (target, "scrollend") is already in doc’s pending scroll
             // events, abort these steps.
             let mut pending_scroll_events = document.pending_scroll_events.borrow_mut();
-            let event = "scrollend".into();
+            let event = SCROLLEND_ATOM.clone();
             if pending_scroll_events
                 .iter()
                 .any(|existing| existing.equivalent(&target, &event))
@@ -1874,7 +1893,7 @@ impl Document {
             // > Step 1.4: Append (target, "scrollend") to doc’s pending scroll events.
             pending_scroll_events.push(PendingScrollEvent {
                 target: target.as_traced(),
-                event: "scrollend".into(),
+                event,
             });
         }
 
@@ -1938,7 +1957,7 @@ impl Document {
 
         // Step 3.
         // > If the element is already in doc’s pending scroll event targets, abort these steps.
-        let event = "scroll".into();
+        let event = SCROLL_ATOM.clone();
         if self
             .pending_scroll_events
             .borrow()
@@ -1954,7 +1973,7 @@ impl Document {
             .borrow_mut()
             .push(PendingScrollEvent {
                 target: Dom::from_ref(event_target),
-                event: "scroll".into(),
+                event,
             });
     }
 
@@ -2323,19 +2342,23 @@ impl Document {
         // TODO
         // Step 8.2. For each deferred fetch record deferredRecord of navigable’s active document’s
         // relevant settings object’s fetch group’s deferred fetch records:
-        let deferred_fetches = navigable.as_global_scope().fetch_group().deferred_fetches();
-        for deferred_fetch in deferred_fetches {
+        let fetch_group = navigable.as_global_scope().fetch_group();
+        for deferred_fetch in fetch_group.deferred_fetch_records.values() {
             // Step 8.2.1. If deferredRecord’s invoke state is not "pending", then continue.
             if deferred_fetch.invoke_state.get() != DeferredFetchRecordInvokeState::Pending {
                 continue;
             }
+            let request = deferred_fetch.request.borrow();
+            let Some(request) = request.as_ref() else {
+                continue;
+            };
             // Step 8.2.2. Let requestLength be the total request length of deferredRecord’s request.
-            let request_length = deferred_fetch.request.total_request_length();
+            let request_length = request.total_request_length();
             // Step 8.2.3. Decrement quota by requestLength.
             quota -= request_length as isize;
             // Step 8.2.4. If deferredRecord’s request’s URL’s origin is same origin with origin,
             // then decrement quotaForRequestOrigin by requestLength.
-            if deferred_fetch.request.url().origin() == origin {
+            if request.url().origin() == origin {
                 quota_for_request_origin -= request_length as isize;
             }
         }
@@ -3177,6 +3200,41 @@ impl Document {
         // This is not a specification step but needs to be done in order to ensure proper
         // garbage collection of this global scope.
         exited_window.as_global_scope().tear_down();
+        self.teardown_for_exit(cx.no_gc());
+    }
+
+    #[cold]
+    pub(crate) fn teardown_for_exit(&self, no_gc: &NoGC) {
+        self.clean_up_media_elements(no_gc);
+        mem::take(&mut *self.resize_observers.borrow_mut());
+        mem::take(&mut *self.intersection_observers.borrow_mut());
+        mem::take(&mut *self.lcp_candidates.borrow_mut());
+        mem::take(&mut *self.container_timing_records.borrow_mut());
+        mem::take(&mut *self.container_first_render_times.borrow_mut());
+        mem::take(&mut *self.media_controls.borrow_mut());
+        mem::take(&mut *self.responsive_images.borrow_mut());
+        mem::take(&mut *self.tag_map.borrow_mut());
+        mem::take(&mut *self.tagns_map.borrow_mut());
+        mem::take(&mut *self.classes_map.borrow_mut());
+        mem::take(&mut *self.form_id_listener_map.borrow_mut());
+        mem::take(&mut *self.dirty_canvases.borrow_mut());
+        mem::take(&mut *self.pending_scroll_events.borrow_mut());
+        mem::take(&mut *self.pending_restyles.borrow_mut());
+        mem::take(&mut *self.delayed_tasks.borrow_mut());
+        mem::take(&mut *self.shadow_roots.borrow_mut());
+        mem::take(&mut *self.adopted_stylesheets.borrow_mut());
+        mem::take(&mut *self.animation_frame_list.borrow_mut());
+        mem::take(&mut *self.state_override.borrow_mut());
+        mem::take(&mut *self.value_override.borrow_mut());
+        *self.declarative_refresh.borrow_mut() = None;
+        *self.favicon.borrow_mut() = None;
+        self.lazy_load_intersection_observer.set(None);
+        self.highlighted_dom_node.set(None);
+        self.dirty_root.set(None);
+        self.base_element.set(None);
+        self.target_base_element.set(None);
+        self.current_script.set(None);
+        self.target_element.set(None);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#active-parser>
@@ -3372,8 +3430,16 @@ impl Document {
         self.interactive_time.borrow()
     }
 
+    #[inline]
     pub(crate) fn has_recorded_tti_metric(&self) -> bool {
-        self.get_interactive_metrics().get_tti().is_some()
+        if self.tti_recorded.get() {
+            return true;
+        }
+        if self.get_interactive_metrics().get_tti().is_some() {
+            self.tti_recorded.set(true);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn start_tti(&self) {
@@ -3390,10 +3456,13 @@ impl Document {
             return;
         }
         if self.tti_window.borrow().needs_check() {
-            self.get_interactive_metrics()
-                .maybe_set_tti(InteractiveFlag::TimeToInteractive(
-                    self.tti_window.borrow().get_start(),
-                ));
+            let metrics = self.get_interactive_metrics();
+            metrics.maybe_set_tti(InteractiveFlag::TimeToInteractive(
+                self.tti_window.borrow().get_start(),
+            ));
+            if metrics.get_tti().is_some() {
+                self.tti_recorded.set(true);
+            }
         }
     }
 
@@ -3458,13 +3527,9 @@ impl Document {
     }
 
     pub(crate) fn unregister_responsive_image(&self, img: &HTMLImageElement) {
-        let index = self
-            .responsive_images
-            .borrow()
-            .iter()
-            .position(|x| **x == *img);
-        if let Some(i) = index {
-            self.responsive_images.borrow_mut().remove(i);
+        let mut responsive_images = self.responsive_images.borrow_mut();
+        if let Some(i) = responsive_images.iter().position(|x| **x == *img) {
+            responsive_images.swap_remove(i);
         }
     }
 
@@ -3796,6 +3861,7 @@ impl Document {
     }
 
     /// <https://drafts.csswg.org/resize-observer/#deliver-resize-loop-error-notification>
+    #[cold]
     pub(crate) fn deliver_resize_loop_error_notification(&self, cx: &mut JSContext) {
         let error_info: ErrorInfo = crate::dom::bindings::error::ErrorInfo {
             message: "ResizeObserver loop completed with undelivered notifications.".to_string(),
@@ -4124,40 +4190,55 @@ impl Document {
     fn write(
         &self,
         cx: &mut JSContext,
-        text: Vec<TrustedHTMLOrString>,
+        mut text: Vec<TrustedHTMLOrString>,
         line_feed: bool,
         containing_class: &str,
         field: &str,
     ) -> ErrorResult {
-        // Step 1: Let string be the empty string.
-        let mut strings: Vec<String> = Vec::with_capacity(text.len());
         // Step 2: Let isTrusted be false if text contains a string; otherwise true.
         let mut is_trusted = true;
-        // Step 3: For each value of text:
-        for value in text {
-            match value {
-                // Step 3.1: If value is a TrustedHTML object, then append value's associated data to string.
-                TrustedHTMLOrString::TrustedHTML(trusted_html) => {
-                    strings.push(trusted_html.to_string());
-                },
-                TrustedHTMLOrString::String(str_) => {
-                    // Step 2: Let isTrusted be false if text contains a string; otherwise true.
+        // Steps 1 & 3: Join each value into a single string directly.
+        let mut string = if text.len() <= 1 {
+            match text.pop() {
+                None => String::new(),
+                Some(TrustedHTMLOrString::TrustedHTML(trusted_html)) => trusted_html.to_string(),
+                Some(TrustedHTMLOrString::String(str_)) => {
                     is_trusted = false;
-                    // Step 3.2: Otherwise, append value to string.
-                    strings.push(str_.into());
+                    str_.into()
                 },
-            };
-        }
-        let mut string = itertools::join(strings, "");
+            }
+        } else {
+            let mut joined = String::new();
+            for value in text {
+                match value {
+                    // Step 3.1: If value is a TrustedHTML object, then append value's associated data to string.
+                    TrustedHTMLOrString::TrustedHTML(trusted_html) => {
+                        joined.push_str(&trusted_html.str());
+                    },
+                    TrustedHTMLOrString::String(str_) => {
+                        // Step 2: Let isTrusted be false if text contains a string; otherwise true.
+                        is_trusted = false;
+                        // Step 3.2: Otherwise, append value to string.
+                        joined.push_str(&str_.str());
+                    },
+                }
+            }
+            joined
+        };
         // Step 4: If isTrusted is false, set string to the result of invoking the
         // Get Trusted Type compliant string algorithm with TrustedHTML,
         // this's relevant global object, string, sink, and "script".
         if !is_trusted {
+            let sink: Cow<'_, str> = match (containing_class, field) {
+                ("Document", "write") => Cow::Borrowed("Document write"),
+                ("Document", "writeln") => Cow::Borrowed("Document writeln"),
+                _ => Cow::Owned(format!("{} {}", containing_class, field)),
+            };
             string = TrustedHTML::get_trusted_type_compliant_string(
                 cx,
                 &self.global(),
                 TrustedHTMLOrString::String(string.into()),
-                &format!("{} {}", containing_class, field),
+                &sink,
             )?
             .str()
             .to_owned();
@@ -4260,6 +4341,7 @@ impl Document {
         self.upcast::<Node>().child_elements_unrooted(no_gc).next()
     }
 
+    #[cold]
     pub(crate) fn collect_reports(
         &self,
         reports: &mut Vec<Report>,
@@ -4602,6 +4684,7 @@ impl Document {
             form_id_listener_map: Default::default(),
             interactive_time: DomRefCell::new(interactive_time),
             tti_window: DomRefCell::new(InteractiveWindow::default()),
+            tti_recorded: Cell::new(interactive_time.get_tti().is_some()),
             throw_on_dynamic_markup_insertion_counter: Cell::new(0),
             page_showing: Cell::new(false),
             salvageable: Cell::new(true),
@@ -4615,7 +4698,7 @@ impl Document {
             delayed_tasks: Default::default(),
             shadow_roots: Default::default(),
             shadow_roots_styles_changed: Cell::new(false),
-            media_controls: DomRefCell::new(HashMap::new()),
+            media_controls: DomRefCell::new(FxHashMap::default()),
             dirty_canvases: DomRefCell::new(Default::default()),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
@@ -4638,10 +4721,10 @@ impl Document {
             intersection_observers: Default::default(),
             lazy_load_intersection_observer: Default::default(),
             highlighted_dom_node: Default::default(),
-            lcp_candidates: DomRefCell::new(Default::default()),
+            lcp_candidates: DomRefCell::new(HashMapTracedValues::new_fx()),
             paint_timing_info: Cell::new(PaintTimingInfo::now()),
-            container_timing_records: DomRefCell::new(Default::default()),
-            container_first_render_times: DomRefCell::new(Default::default()),
+            container_timing_records: DomRefCell::new(HashMapTracedValues::new_fx()),
+            container_first_render_times: DomRefCell::new(FxHashMap::default()),
             adopted_stylesheets: Default::default(),
             pending_scroll_events: Default::default(),
             rendering_update_reasons: Default::default(),
@@ -4695,6 +4778,7 @@ impl Document {
             .cancel_all_tasks_and_ignore_future_tasks();
     }
 
+    #[inline]
     pub(crate) fn window_detached(&self) -> bool {
         self.window_detached.get()
     }
@@ -4717,11 +4801,13 @@ impl Document {
     }
 
     /// Get the [`Document`]'s [`DocumentEventHandler`].
+    #[inline]
     pub(crate) fn event_handler(&self) -> &DocumentEventHandler {
         &self.event_handler
     }
 
     /// Get the [`Document`]'s [`DocumentFocusHandler`].
+    #[inline]
     pub(crate) fn focus_handler(&self) -> &DocumentFocusHandler {
         &self.focus_handler
     }
@@ -4733,6 +4819,7 @@ impl Document {
     }
 
     /// Get the [`Document`]'s [`DocumentEmbedderControls`].
+    #[inline]
     pub(crate) fn embedder_controls(&self) -> &DocumentEmbedderControls {
         &self.embedder_controls
     }
@@ -5580,11 +5667,11 @@ impl Document {
         } else {
             return;
         };
-        let time = if let Some(time_string) = captures.name("time") {
-            u64::from_str(&String::from_utf8_lossy(time_string.as_bytes())).unwrap_or(0)
-        } else {
-            0
-        };
+        let time = captures
+            .name("time")
+            .and_then(|time_string| std::str::from_utf8(time_string.as_bytes()).ok())
+            .and_then(|time_str| time_str.parse::<u64>().ok())
+            .unwrap_or(0);
         let captured_url = captures.name("url1").or(captures
             .name("url2")
             .or(captures.name("url3").or(captures.name("url4"))));
@@ -5692,6 +5779,7 @@ impl Document {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#is-initial-about:blank>
+    #[inline]
     pub(crate) fn is_initial_about_blank(&self) -> bool {
         self.is_initial_about_blank.get()
     }
@@ -5842,7 +5930,7 @@ impl Document {
         if let Some(state) = state {
             self.state_override.borrow_mut().insert(command_name, state);
         } else {
-            self.value_override.borrow_mut().remove(&command_name);
+            self.state_override.borrow_mut().remove(&command_name);
         }
     }
 
@@ -6157,7 +6245,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://dom.spec.whatwg.org/#dom-document-url>
     fn URL(&self) -> USVString {
-        USVString(String::from(self.url().as_str()))
+        USVString(self.url.borrow().as_str().to_owned())
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-activeelement>
@@ -6262,7 +6350,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     /// <https://html.spec.whatwg.org/multipage/#dom-document-referrer>
     fn Referrer(&self) -> DOMString {
         match self.referrer {
-            Some(ref referrer) => DOMString::from(referrer.to_string()),
+            Some(ref referrer) => DOMString::from(referrer.clone()),
             None => DOMString::new(),
         }
     }
@@ -6297,10 +6385,20 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     /// <https://dom.spec.whatwg.org/#dom-document-content_type>
     fn ContentType(&self) -> DOMString {
-        DOMString::from(format!(
-            "{}/{}",
-            self.content_type.type_, self.content_type.subtype
-        ))
+        match (
+            self.content_type.type_.as_str(),
+            self.content_type.subtype.as_str(),
+        ) {
+            ("text", "html") => DOMString::from_static("text/html"),
+            ("application", "xml") => DOMString::from_static("application/xml"),
+            ("application", "xhtml+xml") => DOMString::from_static("application/xhtml+xml"),
+            ("text", "plain") => DOMString::from_static("text/plain"),
+            ("image", "svg+xml") => DOMString::from_static("image/svg+xml"),
+            _ => DOMString::from(format!(
+                "{}/{}",
+                self.content_type.type_, self.content_type.subtype
+            )),
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#dom-document-doctype>
@@ -6666,79 +6764,90 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     }
 
     /// <https://dom.spec.whatwg.org/#dom-document-createevent>
-    fn CreateEvent(
-        &self,
-        cx: &mut JSContext,
-        mut interface: DOMString,
-    ) -> Fallible<DomRoot<Event>> {
-        interface.make_ascii_lowercase();
-        match &*interface.str() {
-            "beforeunloadevent" => Ok(DomRoot::upcast(BeforeUnloadEvent::new_uninitialized(
+    fn CreateEvent(&self, cx: &mut JSContext, interface: DOMString) -> Fallible<DomRoot<Event>> {
+        let interface = interface.str();
+        if interface.eq_ignore_ascii_case("beforeunloadevent") {
+            Ok(DomRoot::upcast(BeforeUnloadEvent::new_uninitialized(
                 cx,
                 &self.window,
-            ))),
-            "compositionevent" => Ok(DomRoot::upcast(CompositionEvent::new_uninitialized(
+            )))
+        } else if interface.eq_ignore_ascii_case("compositionevent") {
+            Ok(DomRoot::upcast(CompositionEvent::new_uninitialized(
                 cx,
                 &self.window,
-            ))),
-            "customevent" => Ok(DomRoot::upcast(CustomEvent::new_uninitialized(
+            )))
+        } else if interface.eq_ignore_ascii_case("customevent") {
+            Ok(DomRoot::upcast(CustomEvent::new_uninitialized(
                 cx,
                 self.window.upcast(),
-            ))),
-            // FIXME(#25136): devicemotionevent, deviceorientationevent
-            // FIXME(#7529): dragevent
-            "events" | "event" | "htmlevents" | "svgevents" => {
-                Ok(Event::new_uninitialized(cx, self.window.upcast()))
-            },
-            "focusevent" => Ok(DomRoot::upcast(FocusEvent::new_uninitialized(
+            )))
+        } else if interface.eq_ignore_ascii_case("events") ||
+            interface.eq_ignore_ascii_case("event") ||
+            interface.eq_ignore_ascii_case("htmlevents") ||
+            interface.eq_ignore_ascii_case("svgevents")
+        {
+            Ok(Event::new_uninitialized(cx, self.window.upcast()))
+        } else if interface.eq_ignore_ascii_case("focusevent") {
+            Ok(DomRoot::upcast(FocusEvent::new_uninitialized(
                 cx,
                 &self.window,
-            ))),
-            "hashchangeevent" => Ok(DomRoot::upcast(HashChangeEvent::new_uninitialized(
+            )))
+        } else if interface.eq_ignore_ascii_case("hashchangeevent") {
+            Ok(DomRoot::upcast(HashChangeEvent::new_uninitialized(
                 cx,
                 &self.window,
-            ))),
-            "keyboardevent" => Ok(DomRoot::upcast(KeyboardEvent::new_uninitialized(
+            )))
+        } else if interface.eq_ignore_ascii_case("keyboardevent") {
+            Ok(DomRoot::upcast(KeyboardEvent::new_uninitialized(
                 cx,
                 &self.window,
-            ))),
-            "messageevent" => Ok(DomRoot::upcast(MessageEvent::new_uninitialized(
+            )))
+        } else if interface.eq_ignore_ascii_case("messageevent") {
+            Ok(DomRoot::upcast(MessageEvent::new_uninitialized(
                 cx,
                 self.window.upcast(),
-            ))),
-            "mouseevent" | "mouseevents" => Ok(DomRoot::upcast(MouseEvent::new_uninitialized(
+            )))
+        } else if interface.eq_ignore_ascii_case("mouseevent") ||
+            interface.eq_ignore_ascii_case("mouseevents")
+        {
+            Ok(DomRoot::upcast(MouseEvent::new_uninitialized(
                 cx,
                 &self.window,
-            ))),
-            "storageevent" => Ok(DomRoot::upcast(StorageEvent::new_uninitialized(
+            )))
+        } else if interface.eq_ignore_ascii_case("storageevent") {
+            Ok(DomRoot::upcast(StorageEvent::new_uninitialized(
                 cx,
                 &self.window,
                 DOMString::new(),
-            ))),
-            "textevent" => Ok(DomRoot::upcast(TextEvent::new_uninitialized(
+            )))
+        } else if interface.eq_ignore_ascii_case("textevent") {
+            Ok(DomRoot::upcast(TextEvent::new_uninitialized(
                 cx,
                 &self.window,
-            ))),
-            "touchevent" => {
-                let touches = TouchList::new(cx, &self.window, &[]);
-                let changed_touches = TouchList::new(cx, &self.window, &[]);
-                let target_touches = TouchList::new(cx, &self.window, &[]);
+            )))
+        } else if interface.eq_ignore_ascii_case("touchevent") {
+            let touches = TouchList::new(cx, &self.window, &[]);
+            let changed_touches = TouchList::new(cx, &self.window, &[]);
+            let target_touches = TouchList::new(cx, &self.window, &[]);
 
-                Ok(DomRoot::upcast(DomTouchEvent::new_uninitialized(
-                    cx,
-                    &self.window,
-                    &touches,
-                    &changed_touches,
-                    &target_touches,
-                )))
-            },
-            "uievent" | "uievents" => Ok(DomRoot::upcast(UIEvent::new_uninitialized(
+            Ok(DomRoot::upcast(DomTouchEvent::new_uninitialized(
                 cx,
                 &self.window,
-            ))),
-            _ => Err(Error::NotSupported(Some(
+                &touches,
+                &changed_touches,
+                &target_touches,
+            )))
+        } else if interface.eq_ignore_ascii_case("uievent") ||
+            interface.eq_ignore_ascii_case("uievents")
+        {
+            Ok(DomRoot::upcast(UIEvent::new_uninitialized(
+                cx,
+                &self.window,
+            )))
+        } else {
+            Err(Error::NotSupported(Some(
                 "Interface is not supported".into(),
-            ))),
+            )))
         }
     }
 

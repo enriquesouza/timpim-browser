@@ -2,8 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use dom_struct::dom_struct;
@@ -27,12 +25,12 @@ use crate::dom::bindings::codegen::GenericBindings::CacheBinding::MultiCacheQuer
 use crate::dom::bindings::codegen::UnionTypes::RequestOrUSVString;
 use crate::dom::bindings::conversions::ToJSValConvertible;
 use crate::dom::bindings::error::Error;
-use crate::dom::bindings::refcounted::Trusted;
+use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::str::{BorrowedDOMString, CodeUnits, DOMString};
 use crate::dom::fetch::request::Request;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::serviceworker::cache::Cache;
 use crate::realms::enter_auto_realm;
 
@@ -42,12 +40,6 @@ const STORAGE_KEY_ERROR: &str = "Cannot obtain a storage key for CacheStorage.";
 #[dom_struct]
 pub(crate) struct CacheStorage {
     reflector_: Reflector,
-
-    #[no_trace]
-    callback: RefCell<Option<GenericCallback<CacheStorageThreadResponse>>>,
-
-    // Dequeue of pending promises for backend operations.
-    pending_promises: RefCell<VecDeque<TracedPromise>>,
 }
 
 /// The code units of a cache name given as a `DOMString`, which is what the
@@ -64,8 +56,6 @@ impl CacheStorage {
     fn new_inherited() -> CacheStorage {
         CacheStorage {
             reflector_: Reflector::new(),
-            callback: Default::default(),
-            pending_promises: Default::default(),
         }
     }
 
@@ -73,21 +63,21 @@ impl CacheStorage {
         reflect_dom_object(cx, Box::new(CacheStorage::new_inherited()), global)
     }
 
-    /// Setup the callback to the backend service, if this hasn't been done already.
-    fn get_or_setup_callback(&self) -> GenericCallback<CacheStorageThreadResponse> {
-        if let Some(cb) = self.callback.borrow().as_ref() {
-            return cb.clone();
-        }
-
-        let global = self.global();
-        let response_listener = Trusted::new(self);
-
-        let task_source = global
+    /// Create a per-request one-shot callback bound directly to `promise` so
+    /// pending operations cannot pin `CacheStorage` in a persistent GC cycle.
+    fn response_callback(
+        promise: &RootedPromise,
+    ) -> Result<GenericCallback<CacheStorageThreadResponse>, Error> {
+        let task_source = promise
+            .global()
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
-        let callback = GenericCallback::new(move |message| {
-            let response_listener = response_listener.clone();
+        let mut trusted_promise = Some(TrustedPromise::new(promise));
+        GenericCallback::new(move |message| {
+            let Some(trusted_promise) = trusted_promise.take() else {
+                return;
+            };
             let response = match message {
                 Ok(inner) => Some(inner),
                 Err(err) => {
@@ -96,52 +86,31 @@ impl CacheStorage {
                 },
             };
             task_source.queue(task!(set_request_result_to_database: move |cx| {
-                let cache_storage = response_listener.root();
-                cache_storage.handle_response(cx, response)
+                let promise = trusted_promise.root(cx);
+                Self::handle_response(cx, &promise, response);
             }));
         })
-        .expect("Could not create CacheStorage callback");
-
-        *self.callback.borrow_mut() = Some(callback.clone());
-
-        callback
+        .map_err(|error| Error::Operation(Some(error.to_string())))
     }
 
     /// <https://w3c.github.io/ServiceWorker/#cachestorage-interface>
-    fn handle_response(&self, cx: &mut JSContext, response: Option<CacheStorageThreadResponse>) {
-        let response = match response {
-            Some(response) => response,
-            None => {
-                let Some(promise) = self
-                    .pending_promises
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx))
-                else {
-                    error!("No pending promise for CacheStorage response.");
-                    return;
-                };
-                promise.reject_error(
-                    cx,
-                    Error::Operation(Some("No response from CacheStorage backend.".to_string())),
-                );
-                return;
-            },
+    fn handle_response(
+        cx: &mut JSContext,
+        promise: &RootedPromise,
+        response: Option<CacheStorageThreadResponse>,
+    ) {
+        let Some(response) = response else {
+            promise.reject_error(
+                cx,
+                Error::Operation(Some("No response from CacheStorage backend.".to_string())),
+            );
+            return;
         };
         match response {
             // <https://w3c.github.io/ServiceWorker/#cache-storage-has>
             // the steps resolving the promise with the result.
             // Note: spec forgets to queue a task see <https://github.com/w3c/ServiceWorker/issues/1831>
             CacheStorageThreadResponse::HasCacheResult(result) => {
-                let Some(promise) = self
-                    .pending_promises
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx))
-                else {
-                    debug_assert!(false, "No pending promise for HasCacheResult response.");
-                    return;
-                };
                 let Ok(has_cache) = result else {
                     promise.reject_error(
                         cx,
@@ -162,15 +131,6 @@ impl CacheStorage {
             // <https://w3c.github.io/ServiceWorker/#cache-storage-open>
             // the steps resolving the promise with the result.
             CacheStorageThreadResponse::OpenCacheResult(result) => {
-                let Some(promise) = self
-                    .pending_promises
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx))
-                else {
-                    debug_assert!(false, "No pending promise for OpenCacheResult response.");
-                    return;
-                };
                 let handle = match result {
                     Ok(handle) => handle,
                     Err(error) => {
@@ -188,15 +148,6 @@ impl CacheStorage {
             },
             // <https://w3c.github.io/ServiceWorker/#dom-cachestorage-delete>
             CacheStorageThreadResponse::DeleteCacheResult(result) => {
-                let Some(promise) = self
-                    .pending_promises
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx))
-                else {
-                    debug_assert!(false, "No pending promise for DeleteCacheResult response.");
-                    return;
-                };
                 let Ok(deleted) = result else {
                     promise.reject_error(
                         cx,
@@ -214,18 +165,6 @@ impl CacheStorage {
             },
             // <https://w3c.github.io/ServiceWorker/#cache-storage-match>
             CacheStorageThreadResponse::MatchAcrossCachesResult(result) => {
-                let Some(promise) = self
-                    .pending_promises
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx))
-                else {
-                    debug_assert!(
-                        false,
-                        "No pending promise for MatchAcrossCachesResult response."
-                    );
-                    return;
-                };
                 let cached = match result {
                     Ok(cached) => cached,
                     Err(CacheMatchError::CrossOriginResourcePolicy) => {
@@ -249,22 +188,13 @@ impl CacheStorage {
                 Cache::resolve_match_responses(
                     cx,
                     &promise.global(),
-                    &promise,
+                    promise,
                     CacheMatchMode::First,
                     cached.into_iter().collect(),
                 );
             },
             // <https://w3c.github.io/ServiceWorker/#cache-storage-keys>
             CacheStorageThreadResponse::CacheNames(cache_keys) => {
-                let Some(promise) = self
-                    .pending_promises
-                    .borrow_mut()
-                    .pop_front()
-                    .map(|promise| promise.root(cx))
-                else {
-                    debug_assert!(false, "No pending promise for CacheNames response.");
-                    return;
-                };
                 let cache_keys: Vec<_> = cache_keys.into_iter().map(CodeUnits).collect();
                 // Step 2.2: Resolve promise with cacheKeys.
                 promise.resolve_native(cx, &cache_keys);
@@ -347,11 +277,18 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
                 return promise;
             },
         };
+        let callback = match Self::response_callback(&promise) {
+            Ok(callback) => callback,
+            Err(err) => {
+                promise.reject_error(cx, err);
+                return promise;
+            },
+        };
         if global
             .storage_threads()
             .send(CacheStorageThreadMessage::HasCache {
                 cache_name: cache_name.to_code_units(cx),
-                callback: self.get_or_setup_callback(),
+                callback,
                 proxy: proxy_map,
                 origin,
             })
@@ -363,10 +300,6 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
             );
             return promise;
         }
-
-        self.pending_promises
-            .borrow_mut()
-            .push_back(promise.to_traced());
 
         promise
     }
@@ -385,11 +318,18 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
                 return promise;
             },
         };
+        let callback = match Self::response_callback(&promise) {
+            Ok(callback) => callback,
+            Err(err) => {
+                promise.reject_error(cx, err);
+                return promise;
+            },
+        };
         if global
             .storage_threads()
             .send(CacheStorageThreadMessage::OpenCache {
                 cache_name: cache_name.to_code_units(cx),
-                callback: self.get_or_setup_callback(),
+                callback,
                 proxy: proxy_map,
                 origin,
             })
@@ -401,10 +341,6 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
             );
             return promise;
         }
-
-        self.pending_promises
-            .borrow_mut()
-            .push_back(promise.to_traced());
 
         // Step 3: Return promise.
         promise
@@ -431,11 +367,18 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
                 return promise;
             },
         };
+        let callback = match Self::response_callback(&promise) {
+            Ok(callback) => callback,
+            Err(err) => {
+                promise.reject_error(cx, err);
+                return promise;
+            },
+        };
         if global
             .storage_threads()
             .send(CacheStorageThreadMessage::DeleteCache {
                 cache_name: cache_name.to_code_units(cx),
-                callback: self.get_or_setup_callback(),
+                callback,
                 proxy: proxy_map,
                 origin,
             })
@@ -447,10 +390,6 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
             );
             return promise;
         }
-
-        self.pending_promises
-            .borrow_mut()
-            .push_back(promise.to_traced());
 
         // Step 4: Return cacheJobPromise.
         promise
@@ -476,7 +415,13 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
             },
         };
         let proxy_map = obtain_caches_proxy_map(&global, &origin);
-        let callback = self.get_or_setup_callback();
+        let callback = match Self::response_callback(&promise) {
+            Ok(callback) => callback,
+            Err(err) => {
+                promise.reject_error(cx, err);
+                return promise;
+            },
+        };
         if global
             .storage_threads()
             .send(CacheStorageThreadMessage::CacheNames {
@@ -492,10 +437,6 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
             );
             return promise;
         }
-
-        self.pending_promises
-            .borrow_mut()
-            .push_back(promise.to_traced());
 
         // Step 3: Return promise.
         promise
@@ -539,6 +480,13 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
                 return promise;
             },
         };
+        let callback = match Self::response_callback(&promise) {
+            Ok(callback) => callback,
+            Err(error) => {
+                promise.reject_error(cx, error);
+                return promise;
+            },
+        };
         if global
             .storage_threads()
             .send(CacheStorageThreadMessage::MatchAcrossCaches {
@@ -554,7 +502,7 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
                     .map(|name| code_units_of(cx, name)),
                 origin,
                 client: Box::new(global.request_client(None)),
-                callback: self.get_or_setup_callback(),
+                callback,
                 proxy: proxy_map,
             })
             .is_err()
@@ -565,10 +513,6 @@ impl CacheStorageMethods<crate::DomTypeHolder> for CacheStorage {
             );
             return promise;
         }
-
-        self.pending_promises
-            .borrow_mut()
-            .push_back(promise.to_traced());
 
         promise
     }

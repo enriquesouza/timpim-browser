@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use dom_struct::dom_struct;
@@ -14,6 +15,7 @@ use js::rust::HandleValue;
 use net_traits::fetch::headers::get_decode_and_split_header_name;
 use net_traits::request::RequestBuilder;
 use net_traits::response::{OpaqueResponseBody, Response as NetworkResponse, ResponseBody};
+use rustc_hash::FxHashSet;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::{Dom, DomRoot};
 use servo_base::generic_channel::GenericCallback;
@@ -147,9 +149,9 @@ impl Callback for CachePutRejectionHandler {
 struct CacheAddAllState {
     cache: Dom<Cache>,
     result: TracedPromise,
-    to_fetch: Vec<Dom<Request>>,
-    fetched_requests: Vec<Dom<Request>>,
-    fetched_responses: Vec<Dom<Response>>,
+    to_fetch: VecDeque<Dom<Request>>,
+    fetched_requests: VecDeque<Dom<Request>>,
+    fetched_responses: VecDeque<Dom<Response>>,
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -184,8 +186,8 @@ impl Callback for CacheAddAllFetchHandler {
             );
             return;
         }
-        state.fetched_requests.push(self.request.clone());
-        state.fetched_responses.push(Dom::from_ref(&*response));
+        state.fetched_requests.push_back(self.request.clone());
+        state.fetched_responses.push_back(Dom::from_ref(&*response));
         Cache::add_all_fetch_step(cx, state);
     }
 }
@@ -236,11 +238,10 @@ impl Cache {
     /// Fetch the next pending request of an `addAll` operation, or start
     /// storing the fetched responses once every fetch has succeeded.
     fn add_all_fetch_step(cx: &mut CurrentRealm, mut state: CacheAddAllState) {
-        if state.to_fetch.is_empty() {
+        let Some(request) = state.to_fetch.pop_front() else {
             Self::add_all_put_step(cx, state);
             return;
-        }
-        let request = state.to_fetch.remove(0);
+        };
         let global = state.cache.global();
         let result = state.result.clone();
         let fetch_promise = Fetch(
@@ -264,12 +265,13 @@ impl Cache {
     /// Store the next fetched response of an `addAll` operation, resolving
     /// the overall promise once every response has been stored.
     fn add_all_put_step(cx: &mut CurrentRealm, mut state: CacheAddAllState) {
-        if state.fetched_requests.is_empty() {
+        let (Some(request), Some(response)) = (
+            state.fetched_requests.pop_front(),
+            state.fetched_responses.pop_front(),
+        ) else {
             state.result.resolve_native(cx, &());
             return;
-        }
-        let request = state.fetched_requests.remove(0);
-        let response = state.fetched_responses.remove(0);
+        };
         let cache = DomRoot::from_ref(&*state.cache);
         let global = cache.global();
         let result = state.result.clone();
@@ -562,7 +564,9 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
 
         // Steps 2-4: Convert each RequestInfo to a Request, rejecting if any
         // of them is not an HTTP(S) GET request or duplicates another URL.
-        let mut to_fetch: Vec<Dom<Request>> = Vec::with_capacity(requests.len());
+        let mut to_fetch: VecDeque<Dom<Request>> = VecDeque::with_capacity(requests.len());
+        let mut seen_urls = (requests.len() > 8)
+            .then(|| FxHashSet::with_capacity_and_hasher(requests.len(), Default::default()));
         for input in requests {
             let request = match input {
                 RequestOrUSVString::Request(request) => request,
@@ -582,32 +586,38 @@ impl CacheMethods<crate::DomTypeHolder> for Cache {
                 },
             };
             let inner = request.request();
-            if !matches!(inner.url().scheme(), "http" | "https") || inner.method != Method::GET {
+            let url = inner.url();
+            if !matches!(url.scheme(), "http" | "https") || inner.method != Method::GET {
                 promise.reject_error(
                     cx,
                     Error::Type(c"Cache.addAll requires HTTP(S) GET requests".to_owned()),
                 );
                 return promise;
             }
-            if to_fetch
-                .iter()
-                .any(|pending| pending.request().url() == inner.url())
-            {
+            let duplicate = if let Some(seen_urls) = &mut seen_urls {
+                !seen_urls.insert(url)
+            } else {
+                to_fetch
+                    .iter()
+                    .any(|pending| pending.request().url() == url)
+            };
+            if duplicate {
                 promise.reject_error(
                     cx,
                     Error::Type(c"Cache.addAll cannot store duplicate request URLs".to_owned()),
                 );
                 return promise;
             }
-            to_fetch.push(Dom::from_ref(&*request));
+            to_fetch.push_back(Dom::from_ref(&*request));
         }
 
+        let fetched_capacity = to_fetch.len();
         let state = CacheAddAllState {
             cache: Dom::from_ref(self),
             result: promise.to_traced(),
             to_fetch,
-            fetched_requests: Vec::new(),
-            fetched_responses: Vec::new(),
+            fetched_requests: VecDeque::with_capacity(fetched_capacity),
+            fetched_responses: VecDeque::with_capacity(fetched_capacity),
         };
         let mut realm = enter_auto_realm(cx, &*global);
         Self::add_all_fetch_step(&mut realm.current_realm(), state);

@@ -4,7 +4,7 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
-use std::borrow::ToOwned;
+use std::borrow::{Cow, ToOwned};
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
@@ -104,7 +104,6 @@ use style::error_reporting::{ContextualParseError, ParseErrorReporter};
 use style::properties::PropertyId;
 use style::properties::style_structs::Font;
 use style::selector_parser::{PseudoElement, SelectorParser};
-use style::str::HTML_SPACE_CHARACTERS;
 use style::stylesheets::{Origin as StyleOrigin, UrlExtraData};
 use style_traits::CSSPixel;
 use stylo_atoms::Atom;
@@ -549,6 +548,7 @@ impl Window {
             .expect("Weak reference should always be upgradable when a ScriptThread is running")
     }
 
+    #[inline]
     pub(crate) fn webview_id(&self) -> WebViewId {
         self.webview_state.id
     }
@@ -557,6 +557,7 @@ impl Window {
         self.webview_state.clone()
     }
 
+    #[inline]
     pub(crate) fn as_global_scope(&self) -> &GlobalScope {
         self.upcast::<GlobalScope>()
     }
@@ -599,6 +600,16 @@ impl Window {
         self.as_global_scope()
             .task_manager()
             .cancel_all_tasks_and_ignore_future_tasks();
+        // Release callback, layout/raster tracking, reporting, event, and SW/cache roots on teardown.
+        std::mem::take(&mut *self.pending_image_callbacks.borrow_mut());
+        std::mem::take(&mut *self.pending_layout_images.borrow_mut());
+        std::mem::take(&mut *self.pending_images_for_rasterization.borrow_mut());
+        std::mem::take(&mut *self.reporting_observer_list.borrow_mut());
+        std::mem::take(&mut *self.report_list.borrow_mut());
+        std::mem::take(&mut *self.endpoints_list.borrow_mut());
+        self.current_event.set(None);
+        self.navigator.set(None);
+        self.caches.set(None);
     }
 
     #[expect(unsafe_code)]
@@ -880,34 +891,41 @@ impl Window {
         response: PendingImageResponse,
         cx: &mut JSContext,
     ) {
-        // We take the images here, in order to prevent maintaining a mutable borrow when
-        // image callbacks are called. These, in turn, can trigger garbage collection.
-        // Normally this shouldn't trigger more pending image notifications, but just in
-        // case we do not want to cause a double borrow here.
-        let mut images = std::mem::take(&mut *self.pending_image_callbacks.borrow_mut());
-        let Entry::Occupied(callbacks) = images.entry(response.id) else {
-            let _ = std::mem::replace(&mut *self.pending_image_callbacks.borrow_mut(), images);
+        // Remove only this image id so callbacks can run without holding a borrow
+        // and without clobbering re-entrantly registered callbacks.
+        let callbacks = {
+            let mut images = self.pending_image_callbacks.borrow_mut();
+            let removed = images.remove(&response.id);
+            if images.is_empty() || (images.len() * 4 < images.capacity() && images.capacity() > 64)
+            {
+                images.shrink_to_fit();
+            }
+            removed
+        };
+        let Some(callbacks) = callbacks else {
             return;
         };
 
-        for callback in callbacks.get() {
+        for callback in &callbacks {
             callback.0(response.clone(), cx);
         }
 
-        match response.response {
-            ImageResponse::MetadataLoaded(_) => {},
-            ImageResponse::Loaded(_, _) | ImageResponse::FailedToLoadOrDecode => {
-                callbacks.remove();
-            },
+        if matches!(response.response, ImageResponse::MetadataLoaded(_)) &&
+            self.current_state.get() == WindowState::Alive
+        {
+            self.pending_image_callbacks
+                .borrow_mut()
+                .entry(response.id)
+                .or_default()
+                .extend(callbacks);
         }
-
-        let _ = std::mem::replace(&mut *self.pending_image_callbacks.borrow_mut(), images);
     }
 
     pub(crate) fn paint_api(&self) -> &CrossProcessPaintApi {
         &self.paint_api
     }
 
+    #[inline]
     pub(crate) fn userscripts(&self) -> &[UserScript] {
         &self.user_scripts
     }
@@ -1240,42 +1258,54 @@ impl ResourceTimingListener for FontFetchListener {
 
 /// <https://html.spec.whatwg.org/multipage/#atob>
 pub(crate) fn base64_btoa(input: DOMString) -> Fallible<DOMString> {
+    let s = input.str();
     // "The btoa() method must throw an InvalidCharacterError exception if
     //  the method's first argument contains any character whose code point
     //  is greater than U+00FF."
-    if input.str().chars().any(|c: char| c > '\u{FF}') {
-        Err(Error::InvalidCharacter(None))
-    } else {
-        // "Otherwise, the user agent must convert that argument to a
-        //  sequence of octets whose nth octet is the eight-bit
-        //  representation of the code point of the nth character of
-        //  the argument,"
-        let octets = input
-            .str()
-            .chars()
-            .map(|c: char| c as u8)
-            .collect::<Vec<u8>>();
-
-        // "and then must apply the base64 algorithm to that sequence of
-        //  octets, and return the result. [RFC4648]"
-        let config =
-            base64::engine::general_purpose::GeneralPurposeConfig::new().with_encode_padding(true);
-        let engine = base64::engine::GeneralPurpose::new(&base64::alphabet::STANDARD, config);
-        Ok(DOMString::from(engine.encode(octets)))
+    if s.is_ascii() {
+        return Ok(DOMString::from(
+            base64::engine::general_purpose::STANDARD.encode(s.as_bytes()),
+        ));
     }
+
+    let mut octets = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        if c > '\u{FF}' {
+            return Err(Error::InvalidCharacter(None));
+        }
+        octets.push(c as u8);
+    }
+
+    // "and then must apply the base64 algorithm to that sequence of
+    //  octets, and return the result. [RFC4648]"
+    Ok(DOMString::from(
+        base64::engine::general_purpose::STANDARD.encode(&octets),
+    ))
 }
 
 /// <https://html.spec.whatwg.org/multipage/#atob>
 pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
-    // "Remove all space characters from input."
-    fn is_html_space(c: char) -> bool {
-        HTML_SPACE_CHARACTERS.contains(&c)
+    fn is_html_space_byte(b: u8) -> bool {
+        matches!(b, b' ' | b'\t' | b'\n' | 0x0c | b'\r')
     }
-    let without_spaces = input
-        .str()
-        .chars()
-        .filter(|&c| !is_html_space(c))
-        .collect::<String>();
+
+    let raw = input.str();
+    if !raw.is_ascii() {
+        return Err(Error::InvalidCharacter(None));
+    }
+
+    // "Remove all space characters from input."
+    let without_spaces: Cow<'_, str> = if raw.bytes().any(is_html_space_byte) {
+        let mut filtered = String::with_capacity(raw.len());
+        for c in raw.chars() {
+            if !is_html_space_byte(c as u8) {
+                filtered.push(c);
+            }
+        }
+        Cow::Owned(filtered)
+    } else {
+        Cow::Borrowed(&*raw)
+    };
     let mut input = &*without_spaces;
 
     // "If the length of input divides by 4 leaving no remainder, then:
@@ -1303,8 +1333,8 @@ pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
     //  U+002F SOLIDUS (/)
     //  Alphanumeric ASCII characters"
     if input
-        .chars()
-        .any(|c| c != '+' && c != '/' && !c.is_alphanumeric())
+        .bytes()
+        .any(|b| b != b'+' && b != b'/' && !b.is_ascii_alphanumeric())
     {
         return Err(Error::InvalidCharacter(None));
     }
@@ -1317,11 +1347,21 @@ pub(crate) fn base64_atob(input: DOMString) -> Fallible<DOMString> {
     let data = engine
         .decode(input)
         .map_err(|_| Error::InvalidCharacter(None))?;
-    Ok(data.iter().map(|&b| b as char).collect::<String>().into())
+    if data.is_ascii() {
+        return Ok(DOMString::from(
+            String::from_utf8(data).expect("ASCII byte slice is always valid UTF-8"),
+        ));
+    }
+    let mut out = String::with_capacity(data.len() * 2);
+    for &b in &data {
+        out.push(b as char);
+    }
+    Ok(DOMString::from(out))
 }
 
 impl WindowMethods<crate::DomTypeHolder> for Window {
     /// <https://html.spec.whatwg.org/multipage/#dom-alert>
+    #[cold]
     fn Alert_(&self) {
         // Step 2: If the method was invoked with no arguments, then let message be the
         // empty string; otherwise, let message be the method's first argument.
@@ -1329,6 +1369,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-alert>
+    #[cold]
     fn Alert(&self, mut message: DOMString) {
         // Step 1: If we cannot show simple dialogs for this, then return.
         if self.cannot_show_simple_dialogs() {
@@ -1388,6 +1429,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-confirm>
+    #[cold]
     fn Confirm(&self, mut message: DOMString) -> bool {
         // Step 1: If we cannot show simple dialogs for this, then return false.
         if self.cannot_show_simple_dialogs() {
@@ -1437,6 +1479,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-prompt>
+    #[cold]
     fn Prompt(&self, mut message: DOMString, default: DOMString) -> Option<DOMString> {
         // Step 1: If we cannot show simple dialogs for this, then return null.
         if self.cannot_show_simple_dialogs() {
@@ -2075,15 +2118,18 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     }
 
     fn WebdriverFrame(&self, browsing_context_id: DOMString) -> Option<DomRoot<WindowProxy>> {
+        let target = browsing_context_id.str();
+        let mut id_buf = String::new();
         self.Document()
             .iframes()
             .iter()
             .find(|iframe| {
-                iframe
-                    .browsing_context_id()
-                    .as_ref()
-                    .map(BrowsingContextId::to_string) ==
-                    Some(browsing_context_id.to_string())
+                let Some(bc_id) = iframe.browsing_context_id() else {
+                    return false;
+                };
+                id_buf.clear();
+                let _ = std::fmt::Write::write_fmt(&mut id_buf, format_args!("{bc_id}"));
+                id_buf.as_str() == &*target
             })
             .and_then(|iframe| iframe.GetContentWindow())
     }
@@ -2574,7 +2620,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
     }
 
     fn Menubar(&self, cx: &mut JSContext) -> DomRoot<BarProp> {
-        self.location_bar.or_init(|| BarProp::new(cx, self))
+        self.menu_bar.or_init(|| BarProp::new(cx, self))
     }
 
     fn Personalbar(&self, cx: &mut JSContext) -> DomRoot<BarProp> {
@@ -2676,10 +2722,6 @@ impl Window {
         if let Some(factory) = self.upcast::<GlobalScope>().indexeddb_factory() {
             factory.abort_pending_upgrades_and_close_databases();
         }
-
-        // Callbacks may contain `Trusted` references, which are rooted and would
-        // prevent the window from being GCed.
-        self.pending_image_callbacks.borrow_mut().clear();
 
         // Last, so that the teardown steps above can still use the connection.
         self.upcast::<GlobalScope>()
@@ -3147,6 +3189,7 @@ impl Window {
         }
     }
 
+    #[inline]
     pub(crate) fn layout_blocked(&self) -> bool {
         self.layout_blocker.get().layout_blocked()
     }
@@ -3691,6 +3734,7 @@ impl Window {
         }
     }
 
+    #[inline]
     pub(crate) fn viewport_details(&self) -> ViewportDetails {
         self.viewport_details.get()
     }
@@ -3820,11 +3864,13 @@ impl Window {
         self.Document().title_changed();
     }
 
+    #[inline]
     pub(crate) fn is_alive(&self) -> bool {
         self.current_state.get() == WindowState::Alive
     }
 
     /// <https://html.spec.whatwg.org/multipage/#top-level-browsing-context>
+    #[inline]
     pub(crate) fn is_top_level(&self) -> bool {
         self.parent_info.is_none()
     }
@@ -3940,6 +3986,7 @@ impl Window {
         }
     }
 
+    #[inline]
     pub(crate) fn throttled(&self) -> bool {
         self.throttled.get()
     }
@@ -4090,6 +4137,8 @@ impl Window {
     ) {
         let pipeline_id = self.pipeline_id();
         let image_cache = self.image_cache();
+        let mut seen_layout_nodes: FxHashMap<PendingImageId, FxHashSet<OpaqueNode>> =
+            FxHashMap::default();
         for image in pending_images {
             let id = image.id;
             let node = unsafe { from_untrusted_node_address(image.node) };
@@ -4116,7 +4165,17 @@ impl Window {
             }
 
             let nodes = images.entry(id).or_default();
-            if !nodes.iter().any(|n| *n.node == *node) {
+            let already_present = if let Some(seen) = seen_layout_nodes.get_mut(&id) {
+                !seen.insert(node.to_opaque())
+            } else if nodes.len() >= 16 {
+                let seen = seen_layout_nodes
+                    .entry(id)
+                    .or_insert_with(|| nodes.iter().map(|entry| entry.node.to_opaque()).collect());
+                !seen.insert(node.to_opaque())
+            } else {
+                nodes.iter().any(|n| *n.node == *node)
+            };
+            if !already_present {
                 nodes.push(PendingLayoutImageAncillaryData {
                     node: Dom::from_ref(&*node),
                     destination: image.destination,
@@ -4124,11 +4183,14 @@ impl Window {
             }
         }
 
+        let mut seen_raster_nodes: FxHashMap<PendingImageRasterizationKey, FxHashSet<OpaqueNode>> =
+            FxHashMap::default();
         for image in pending_rasterization_images {
             let node = unsafe { from_untrusted_node_address(image.node) };
 
             let mut images = self.pending_images_for_rasterization.borrow_mut();
-            if !images.contains_key(&(image.id, image.size)) {
+            let key = (image.id, image.size);
+            if !images.contains_key(&key) {
                 let image_cache_sender = self.image_cache_sender.clone();
                 image_cache.add_rasterization_complete_listener(
                     pipeline_id,
@@ -4140,8 +4202,18 @@ impl Window {
                 );
             }
 
-            let nodes = images.entry((image.id, image.size)).or_default();
-            if !nodes.iter().any(|n| **n == *node) {
+            let nodes = images.entry(key).or_default();
+            let already_present = if let Some(seen) = seen_raster_nodes.get_mut(&key) {
+                !seen.insert(node.to_opaque())
+            } else if nodes.len() >= 16 {
+                let seen = seen_raster_nodes
+                    .entry(key)
+                    .or_insert_with(|| nodes.iter().map(|entry| entry.to_opaque()).collect());
+                !seen.insert(node.to_opaque())
+            } else {
+                nodes.iter().any(|n| **n == *node)
+            };
+            if !already_present {
                 nodes.push(Dom::from_ref(&*node));
             }
         }

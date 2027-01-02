@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,9 @@ use net_traits::request::{
 use net_traits::{CustomResponse, CustomResponseMediator, Metadata, ReferrerPolicy};
 use rand::random;
 use script_bindings::interfaces::HasOrigin;
-use servo_base::generic_channel::{GenericReceiver, GenericSend, GenericSender, RoutedReceiver};
+use servo_base::generic_channel::{
+    GenericCallback, GenericReceiver, GenericSend, GenericSender, RoutedReceiver,
+};
 use servo_base::id::{
     BrowsingContextId, PipelineId, ScriptEventLoopId, ServiceWorkerId, ServiceWorkerRegistrationId,
     WebViewId,
@@ -42,6 +44,7 @@ use servo_constellation_traits::{
 };
 use servo_url::{MutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
+use timers::{TimerEventRequest, TimerId};
 use uuid::Uuid;
 
 use crate::dom::abstractworker::WorkerScriptMsg;
@@ -225,7 +228,19 @@ pub(crate) struct ServiceWorkerGlobalScope {
     /// while still draining the task-queue
     // and running all enqueued, and not cancelled, tasks.
     #[no_trace]
-    time_out_port: Receiver<Instant>,
+    time_out_port: RefCell<Receiver<Instant>>,
+
+    #[no_trace]
+    idle_timeout: Duration,
+
+    #[no_trace]
+    #[ignore_malloc_size_of = "Arc<AtomicBool>"]
+    timed_out: Arc<AtomicBool>,
+
+    #[no_trace]
+    idle_timer_id: Cell<Option<TimerId>>,
+
+    timeout_reported: Cell<bool>,
 
     #[no_trace]
     swmanager_sender: GenericSender<ServiceWorkerMsg>,
@@ -501,6 +516,7 @@ impl ServiceWorkerGlobalScope {
         own_sender: Sender<ServiceWorkerScriptMsg>,
         receiver: Receiver<ServiceWorkerScriptMsg>,
         time_out_port: Receiver<Instant>,
+        idle_timeout: Duration,
         swmanager_sender: GenericSender<ServiceWorkerMsg>,
         scope_url: ServoUrl,
         control_receiver: Receiver<ServiceWorkerControlMsg>,
@@ -536,7 +552,11 @@ impl ServiceWorkerGlobalScope {
             module_evaluation_reported: Cell::new(false),
             task_queue: TaskQueue::new(receiver),
             own_sender,
-            time_out_port,
+            time_out_port: RefCell::new(time_out_port),
+            idle_timeout,
+            timed_out: Arc::new(AtomicBool::new(false)),
+            idle_timer_id: Cell::new(None),
+            timeout_reported: Cell::new(false),
             swmanager_sender,
             scope_url,
             control_receiver,
@@ -560,6 +580,7 @@ impl ServiceWorkerGlobalScope {
         own_sender: Sender<ServiceWorkerScriptMsg>,
         receiver: Receiver<ServiceWorkerScriptMsg>,
         time_out_port: Receiver<Instant>,
+        idle_timeout: Duration,
         swmanager_sender: GenericSender<ServiceWorkerMsg>,
         scope_url: ServoUrl,
         control_receiver: Receiver<ServiceWorkerControlMsg>,
@@ -582,6 +603,7 @@ impl ServiceWorkerGlobalScope {
             own_sender,
             receiver,
             time_out_port,
+            idle_timeout,
             swmanager_sender,
             scope_url,
             control_receiver,
@@ -683,7 +705,8 @@ impl ServiceWorkerGlobalScope {
                 // Service workers are time limited
                 // https://w3c.github.io/ServiceWorker/#service-worker-lifetime
                 let sw_lifetime_timeout = pref!(dom_serviceworker_timeout_seconds) as u64;
-                let time_out_port = after(Duration::new(sw_lifetime_timeout, 0));
+                let idle_timeout = Duration::from_secs(sw_lifetime_timeout);
+                let time_out_port = after(idle_timeout);
 
                 #[cfg(feature = "devtools")]
                 let devtools_mpsc_port =
@@ -713,6 +736,7 @@ impl ServiceWorkerGlobalScope {
                     own_sender,
                     receiver,
                     time_out_port,
+                    idle_timeout,
                     swmanager_sender,
                     scope_url,
                     control_receiver,
@@ -818,6 +842,8 @@ impl ServiceWorkerGlobalScope {
                                 Some((url, bytes)) => (url, bytes, None),
                                 None => {
                                     error!("error loading script {}", serialized_worker_url);
+                                    worker_global_scope.close();
+                                    global_scope.tear_down();
                                     worker_global_scope.clear_js_runtime();
                                     return;
                                 },
@@ -917,6 +943,7 @@ impl ServiceWorkerGlobalScope {
                 }
 
                 let reporter_name = format!("service-worker-reporter-{}", random::<u64>());
+                service_worker_global_scope.schedule_idle_timeout();
                 global_scope.mem_profiler_chan().run_with_memory_reporting(
                     || {
                         // Step 18, Run the responsible event loop specified
@@ -936,6 +963,10 @@ impl ServiceWorkerGlobalScope {
                     CommonScriptMsg::CollectReports,
                 );
 
+                if service_worker_global_scope.has_timed_out() {
+                    service_worker_global_scope.report_timeout_if_needed();
+                }
+
                 // Ensure any buffered fetch responses fall through cleanly and
                 // an unreported module evaluation failure rejects its job.
                 service_worker_global_scope.drain_pending_fetch_responses();
@@ -948,6 +979,36 @@ impl ServiceWorkerGlobalScope {
             })
     }
 
+    fn schedule_idle_timeout(&self) {
+        if self.timed_out.load(Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut scheduler = self.upcast::<WorkerGlobalScope>().timer_scheduler();
+            if let Some(timer_id) = self.idle_timer_id.take() {
+                scheduler.cancel_timer(timer_id);
+            }
+            let timed_out = Arc::clone(&self.timed_out);
+            let timer_id = scheduler.schedule_timer(TimerEventRequest {
+                callback: Box::new(move || {
+                    timed_out.store(true, Ordering::SeqCst);
+                }),
+                duration: self.idle_timeout,
+            });
+            self.idle_timer_id.set(Some(timer_id));
+        }
+        *self.time_out_port.borrow_mut() = after(self.idle_timeout);
+    }
+
+    fn report_timeout_if_needed(&self) {
+        if self.timeout_reported.replace(true) {
+            return;
+        }
+        let _ = self
+            .swmanager_sender
+            .send(ServiceWorkerMsg::Timeout(self.scope_url.clone()));
+    }
+
     fn handle_mixed_message(&self, msg: MixedMessage, cx: &mut JSContext) -> bool {
         match msg {
             #[cfg(feature = "devtools")]
@@ -955,6 +1016,9 @@ impl ServiceWorkerGlobalScope {
                 .upcast::<WorkerGlobalScope>()
                 .handle_devtools_message(msg, cx),
             MixedMessage::ServiceWorker(msg) => {
+                if !matches!(msg, ServiceWorkerScriptMsg::WakeUp) {
+                    self.schedule_idle_timeout();
+                }
                 self.handle_script_event(msg, cx);
             },
             MixedMessage::Control(ServiceWorkerControlMsg::Exit) => {
@@ -973,13 +1037,24 @@ impl ServiceWorkerGlobalScope {
                     warn!("Failed to queue service worker update found event.");
                 }
             },
-            MixedMessage::Timer => {},
+            MixedMessage::Timer => {
+                if self.has_timed_out() {
+                    self.report_timeout_if_needed();
+                    return false;
+                }
+            },
         }
         true
     }
 
     fn has_timed_out(&self) -> bool {
-        // TODO: https://w3c.github.io/ServiceWorker/#service-worker-lifetime
+        if self.timed_out.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.time_out_port.borrow().try_recv().is_ok() {
+            self.timed_out.store(true, Ordering::SeqCst);
+            return true;
+        }
         false
     }
 
@@ -1231,24 +1306,38 @@ impl ServiceWorkerGlobalScope {
     /// through the mediator with the worker-provided response, if any.
     fn handle_fetch_request(&self, cx: &mut JSContext, mediator: CustomResponseMediator) {
         let global = self.upcast::<GlobalScope>();
-        let Ok(url_claim) = UrlWithBlobClaim::for_url(mediator.load_url.clone()) else {
-            let _ = mediator.response_chan.send(None);
+        let CustomResponseMediator {
+            response_chan,
+            load_url,
+            method,
+            headers,
+            body,
+            referrer,
+            referrer_policy,
+        } = mediator;
+        let Ok(url_claim) = UrlWithBlobClaim::for_url(load_url) else {
+            let _ = response_chan.send(None);
             return;
         };
         // Keep the referrer, referrer policy, cache mode, request mode,
         // destination, headers, and integrity metadata faithful on
         // `FetchEvent.request`, so inspection and `fetch(event.request)`
         // preserve request semantics.
-        let request_mode = request_mode_from_headers(&mediator.headers);
-        let destination = destination_from_headers(&mediator.headers);
-        let cache_mode = cache_mode_from_headers(&mediator.headers);
+        let request_mode = request_mode_from_headers(&headers);
+        let destination = destination_from_headers(&headers);
+        let cache_mode = cache_mode_from_headers(&headers);
         let is_navigation = request_mode == RequestMode::Navigate ||
             matches!(destination, Destination::Document | Destination::IFrame);
-        let mut builder =
-            RequestBuilder::new(global.webview_id(), url_claim, mediator.referrer.clone());
-        builder.method = mediator.method.clone();
-        builder.headers = mediator.headers.clone();
-        builder.referrer_policy = mediator.referrer_policy;
+        let same_origin_referrer = match &referrer {
+            Referrer::ReferrerUrl(url) | Referrer::Client(url) => {
+                url.origin() == self.scope_url.origin()
+            },
+            Referrer::NoReferrer => false,
+        };
+        let mut builder = RequestBuilder::new(global.webview_id(), url_claim, referrer);
+        builder.method = method;
+        builder.headers = headers.clone();
+        builder.referrer_policy = referrer_policy;
         builder.cache_mode = cache_mode;
         builder.mode = request_mode;
         builder.destination = destination;
@@ -1257,8 +1346,7 @@ impl ServiceWorkerGlobalScope {
         } else {
             CredentialsMode::CredentialsSameOrigin
         };
-        if let Some(integrity) = mediator
-            .headers
+        if let Some(integrity) = headers
             .get("x-request-integrity")
             .and_then(|v| v.to_str().ok())
         {
@@ -1268,22 +1356,16 @@ impl ServiceWorkerGlobalScope {
 
         let request = Request::from_net_request(cx, global, None, builder.build(), None);
         let dom_headers = request.Headers(cx);
-        dom_headers.set_headers(mediator.headers.clone());
+        dom_headers.set_headers(headers);
         dom_headers.set_guard(Guard::Immutable);
-        if let Some(body) = mediator.body.clone() {
+        if let Some(body) = body {
             if request.set_body_bytes(cx, body).is_err() {
-                let _ = mediator.response_chan.send(None);
+                let _ = response_chan.send(None);
                 return;
             }
         }
 
         let stable_client_id = format!("{}", global.pipeline_id());
-        let same_origin_referrer = match &mediator.referrer {
-            Referrer::ReferrerUrl(url) | Referrer::Client(url) => {
-                url.origin() == self.scope_url.origin()
-            },
-            Referrer::NoReferrer => false,
-        };
         let (client_id, resulting_client_id) = if is_navigation {
             let initiating = if same_origin_referrer {
                 DOMString::from(stable_client_id)
@@ -1322,10 +1404,10 @@ impl ServiceWorkerGlobalScope {
             } else {
                 handled.resolve_native(cx, &());
             }
-            let _ = mediator.response_chan.send(None);
+            let _ = response_chan.send(None);
             return;
         };
-        let reject_mediator = mediator.clone();
+        let reject_response_chan = response_chan.clone();
         let resolve_handled = TrustedPromise::new(&handled);
         let reject_handled = TrustedPromise::new(&handled);
         let promise = promise.root(cx);
@@ -1333,11 +1415,11 @@ impl ServiceWorkerGlobalScope {
             cx,
             global,
             Some(Box::new(FetchEventResolveHandler {
-                mediator: RefCell::new(Some(mediator)),
+                response_chan: RefCell::new(Some(response_chan)),
                 handled: RefCell::new(Some(resolve_handled)),
             })),
             Some(Box::new(FetchEventRejectHandler {
-                mediator: reject_mediator,
+                response_chan: reject_response_chan,
                 handled: RefCell::new(Some(reject_handled)),
             })),
         );
@@ -1455,7 +1537,7 @@ impl HasOrigin for ServiceWorkerGlobalScope {
 }
 
 struct PendingFetchResponse {
-    mediator: CustomResponseMediator,
+    response_chan: GenericCallback<Option<CustomResponse>>,
     headers: http::HeaderMap,
     raw_status: (http::StatusCode, String),
     /// Referrer metadata of the response the worker produced, forwarded to
@@ -1468,7 +1550,7 @@ struct PendingFetchResponse {
 
 impl PendingFetchResponse {
     fn send(self, cx: &mut JSContext, body: Vec<u8>) {
-        let _ = self.mediator.response_chan.send(Some(
+        let _ = self.response_chan.send(Some(
             CustomResponse::new(self.headers, self.raw_status, body)
                 .with_referrer(self.referrer, self.referrer_policy),
         ));
@@ -1481,7 +1563,7 @@ impl PendingFetchResponse {
     }
 
     fn fail(self, cx: &mut JSContext) {
-        let _ = self.mediator.response_chan.send(None);
+        let _ = self.response_chan.send(None);
         if let Some(handled) = self.handled {
             let promise = handled.root(cx);
             let global = promise.global();
@@ -1500,14 +1582,14 @@ impl PendingFetchResponse {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct FetchEventResolveHandler {
     #[no_trace]
-    mediator: RefCell<Option<CustomResponseMediator>>,
+    response_chan: RefCell<Option<GenericCallback<Option<CustomResponse>>>>,
     #[ignore_malloc_size_of = "TrustedPromise"]
     handled: RefCell<Option<TrustedPromise>>,
 }
 
 impl Callback for FetchEventResolveHandler {
     fn callback(&self, cx: &mut CurrentRealm, value: HandleValue) {
-        let Some(mediator) = self.mediator.take() else {
+        let Some(response_chan) = self.response_chan.take() else {
             return;
         };
         let handled = self.handled.take();
@@ -1520,12 +1602,12 @@ impl Callback for FetchEventResolveHandler {
             }
         };
         let Ok(response) = root_from_handlevalue::<Response>(cx, value) else {
-            let _ = mediator.response_chan.send(None);
+            let _ = response_chan.send(None);
             reject_invalid(cx, handled);
             return;
         };
         let Ok((snapshot, cloned_body, _opaque_body)) = response.for_cache(cx) else {
-            let _ = mediator.response_chan.send(None);
+            let _ = response_chan.send(None);
             reject_invalid(cx, handled);
             return;
         };
@@ -1533,12 +1615,12 @@ impl Callback for FetchEventResolveHandler {
         // become a synthetic response; treat it like a rejected promise and let the
         // load fall through to the network, instead of taking the process down.
         let Some(status) = snapshot.status.try_code() else {
-            let _ = mediator.response_chan.send(None);
+            let _ = response_chan.send(None);
             reject_invalid(cx, handled);
             return;
         };
         let pending = PendingFetchResponse {
-            mediator,
+            response_chan,
             headers: snapshot.headers,
             raw_status: (
                 status,
@@ -1580,14 +1662,14 @@ impl Callback for FetchEventResolveHandler {
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
 struct FetchEventRejectHandler {
     #[no_trace]
-    mediator: CustomResponseMediator,
+    response_chan: GenericCallback<Option<CustomResponse>>,
     #[ignore_malloc_size_of = "TrustedPromise"]
     handled: RefCell<Option<TrustedPromise>>,
 }
 
 impl Callback for FetchEventRejectHandler {
     fn callback(&self, cx: &mut CurrentRealm, _reason: HandleValue) {
-        let _ = self.mediator.response_chan.send(None);
+        let _ = self.response_chan.send(None);
         if let Some(handled) = self.handled.take() {
             handled.root(cx).reject_error(
                 cx,
