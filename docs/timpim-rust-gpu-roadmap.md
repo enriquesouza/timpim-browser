@@ -11,8 +11,10 @@ paths and the Service Worker are on by default") and `b8fec07a00c` ("the
 user agent says 0.2.0 too") on `timpim/rust-gpu-media`. The assembled app
 (`~/Applications/timpim.app`, build `b8fec07a00c`) was validated
 separately: page load, canvas, and the APIs a page can see. Changes of
-01/01/2027 (the redb storage move and the first Rust video slice) are
-marked in place with that date.
+01/01/2027 (the redb storage move, `ruzstd`, memory trim, and the first
+Rust video slice) and 02/01/2027 (the pure-Rust default-browser feature
+wave — separating what exists in code, what is enabled by default, and what
+is still being wired/verified) are marked in place with their dates.
 
 ## How this was verified
 
@@ -65,7 +67,16 @@ Standing rules for everything that follows, set by the project owner:
   legacy reader the migration uses, and `sea-query`/`vedro-sql`/
   `vedro-sqlite` stay in the dependency graph until the final cutover.
   Tests: passwords 11/11, disk_cache 6/6, servo-storage 62/62; the
-  combined run 553 passed and 1 skipped.
+  combined run 553 passed and 1 skipped. On 02/01/2027 (`0d279348e38`),
+  Bookmarks (`bookmarks.redb`) and Browsing History (`history.redb`) were
+  also written on `redb 5.0.1` (wiring in Wave 2).
+- **C `zstd` and dead GStreamer WebRTC libraries removed** (01/01/2027).
+  HTTP response `zstd` decoding moved from `zstd-sys` (C) to pure-Rust
+  `ruzstd 0.9` (`dae750c1abc`), removing `zstd-sys`, `zstd-safe`, `zstd`,
+  and `_ZSTD_` symbols from the binary (8 new decoder tests; `servo-net`
+  423 passed; `zlib` stays). Removing the unused GStreamer WebRTC modules
+  (`dbf9b69f497`) dropped `libgstwebrtc` and `libgstsdp` (Homebrew dynamic
+  libraries 12 → 10).
 - Measured again on the shipped 0.2.0 binary (30/12/2026): Rust 67.6 MiB
   (80.6%), C++ 11.6 MiB (13.9% — SpiderMonkey and ANGLE), C 4.6 MiB
   (5.5% — aws-lc, SQLite, jemalloc). The only dynamic libraries are
@@ -134,6 +145,68 @@ Standing rules for everything that follows, set by the project owner:
 - The `timpim.app` binary can only be built on a Mac: Servo's `mach`
   rejects `aarch64-apple-darwin` from a Linux host (E49). Linux machines
   can still run engine tests, never produce the macOS app.
+
+## Status matrix: in code, enabled by default, and in progress (02/01/2027)
+
+To avoid conflating standalone code commits with verified runtime features,
+this ledger records the state of the tree on 02/01/2027 across four
+categories:
+
+1. **Built and measured (`30/12/2026`–`01/01/2027`, on by default unless
+   noted):** Phase 1 memory/thread/font/profile fixes; `session_history_max_length = 2`
+   and post-load jemalloc purges; `redb 5.0.1` migration for the five
+   engine stores (`network_http_disk_cache_enabled` stays off); pure-Rust
+   `ruzstd 0.9` HTTP decoding; `vello_gpu` Canvas 2D; AVIF (`servo-avif` +
+   `rav1d`) and partial JPEG XL (`jxl-oxide`); GStreamer `vtdec_hw`
+   hardware video decode; Rust Symphonia `decodeAudioData`, cpal WebAudio
+   sink (ear test pending), Rust/AVFoundation device monitor, and macOS
+   AVFoundation capture (permission run pending); core Password Manager
+   (`password-vault.redb` + `about:passwords`); Service Worker + Cache API
+   baseline; partial Web Animations (`Element.animate`, `KeyframeEffect`,
+   interpolation); `:has()` invalidation, `document.all`, live SVG repaint,
+   and fast-scroll display-port clamping.
+2. **Wired in engine code (`02/01/2027`, pending Wave 2 build and test
+   run):**
+   - Built-in pure-Rust Ad & Tracker Blocker (`components/net/adblock.rs`,
+     `5f48a6ebfa4`) — **on by default** (`network_adblock_enabled: true`);
+     `servo::adblock` re-export, cosmetic CSS injection, and UI controls
+     wire in Wave 2.
+   - Service Worker C1–C5 fixes and panic removal (`488df588b4f`) — **on by
+     default** (`dom_serviceworker_enabled: true`); Wave 2 adds central
+     `ServiceWorkersMode::None` in `fetch.rs` and
+     `WindowClient.visibilityState`/`focused`; full `/service-workers/`
+     WPT re-run pending.
+   - Password Manager upgrades (`77be855f231`) — **on by default**
+     (`password_manager_enabled: true`, `dom_credential_management_enabled:
+     true`); `PasswordCredential(HTMLFormElement)`, persistent
+     `preventSilentAccess`, chooser vault API, and signed-`.app` macOS
+     Touch ID gate are in code; `servoshell` UI wiring in Wave 2 and
+     signed-app verification pending.
+   - Hardened `RustPlayer` & `servo-media-demux` (`19badc90aee`) — **off by
+     default** (`media_rust_player_enabled: false`, exposed opt-in in
+     `about:settings`); post-hardening macOS unit/video-suite verification
+     pending; GStreamer stays default and fallback.
+   - Private Browsing engine isolation (`488df588b4f`) — **opt-in window**;
+     Constellation SW/`StorageEvent` isolation in code, net-layer SW and
+     `BroadcastChannel` isolation + `Cmd+Shift+N` chrome wiring in Wave 2.
+3. **Standalone pure-Rust shell modules & `egui` panels landed in code
+   (`02/01/2027`), wiring into `servoshell` in Wave 2 before build &
+   verification:** `redb 5.0.1` Bookmarks (`bookmarks.redb`) & History
+   (`history.redb`) (`0d279348e38`); Session Restore (`session.json`,
+   `Cmd+Shift+T`), Settings (`about:settings`), and HTTPS/SHA-256 GitHub
+   Releases Auto-Updater (`e9ad37c5137`); Streaming Downloads Manager
+   (`e5d883721fb`, plus Wave 2 engine download interception); MV3
+   Content-Script Extensions & UserScripts runtime (`d247fed9510`); macOS
+   Default Browser `kAEGetURL` / LaunchServices handler and inside-out
+   `Servo.entitlements` / `--notarize` / `--dmg` packaging (`f8516f9958f`);
+   and 8 `egui 0.38.1` chrome panels (`292ba21b2a3`, plus Wave 2 shortcuts,
+   Print/Save PDF `Cmd+P`, and upgraded context menu).
+4. **Explicitly absent or unchanged by design:** SpiderMonkey stays C++
+   (JIT); GStreamer stays default and fallback for VP9, Opus, WebM, HEVC,
+   AV1, fragmented MP4, and MSE; DRM/Widevine/EME does not exist;
+   incremental layout tracks upstream Servo; single-process remains the
+   default (`-M` off); WebRTC (`dom_webrtc_enabled`) stays off; macOS
+   notarization requires Apple Developer ID credentials via `--notarize`.
 
 ## Phase 1 — applied (this change)
 
@@ -321,10 +394,22 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    (d) **done** — typing `about:passwords` in the location bar opens a
    chrome window listing saved `(origin, username)` pairs with
    reveal/hide and delete (`PasswordVault::list_stored` never
-   decrypts for the list). Still open: the `PasswordCredential(form)`
-   constructor, a chooser for mediated `get()`, persisting
-   `preventSilentAccess`, and Touch ID unlock via
-   LocalAuthentication.
+   decrypts for the list); (e) **in code (`77be855f231`, 02/01/2027),
+   UI wiring in Wave 2** — `PasswordCredential(HTMLFormElement)` and
+   `CredentialUserData` (`name`, `iconURL`) in WebIDL + DOM, persistent
+   `preventSilentAccess` in a `silent_access_blocked` table in
+   `password-vault.redb` (cleared atomically by `PasswordVault::put()`),
+   multi-account chooser vault API (`PasswordVault::list_for_origin` reads
+   metadata without decrypting + `PasswordVault::get_password` decrypts
+   only the selected account), and an optional macOS Touch ID
+   (`LocalAuthentication`) helper (`components/passwords/biometric.rs`,
+   `authenticate_biometric`) gated strictly to real code-signed `.app`
+   bundles (skipped automatically in loose dev binaries, unit tests,
+   headless runs, non-macOS, or when `TIMPIM_PASSWORD_VAULT_KEY_FILE` /
+   `TIMPIM_DISABLE_BIOMETRIC` is set). Still open: completing Wave 2
+   `servoshell` wiring (persistent `preventSilentAccess` hook, multi-account
+   `egui` chooser modal, Touch ID gate on `about:passwords` reveal) and
+   verifying end-to-end in a built, signed `.app`.
 2. **Service Worker + Cache API — on by default, measured on real
    sites** (`dom_serviceworker_enabled`, default on since `266d919c127`,
    30/12/2026; also in `--enable-experimental-web-platform-features`).
@@ -412,10 +497,28 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    pending forever; (C5) the request a `fetch` event sees carries only
    URL, method, headers and body (no referrer, client id, cache mode,
    integrity), and `WindowClient.focus()`/`navigate()` never settle.
+   **01/01–02/01/2027 C1–C5 and panic-removal update (`764a310338a`,
+   `488df588b4f`, pending post-build WPT re-run):** C1 (`Client.postMessage`
+   routed to the client's own pipeline), C2 (`{type: "module"}` evaluation
+   without deadlocking module script fetches or top-level `await`, deferring
+   only SW lifecycle/fetch/message events while keeping worker control
+   messages flowing; `ServiceWorkersMode::None` on module script fetches),
+   C3 (skipping self-interception on worker `importScripts` and XHR),
+   C4 (registration lifecycle state updates, async module install gating,
+   and non-blocking worker thread joins on a dedicated `SWThreadReaper`
+   thread during `unregister`/drop), and C5 (`WindowClient.focus()` and
+   `WindowClient.navigate(url)` routed through Constellation; `FetchEvent`
+   `clientId`, `resultingClientId`, `cancelable`, real `handled` promise,
+   immutable `request.headers`, and full request metadata) landed in engine
+   code alongside removal of `.unwrap()`/`.expect()` panics across
+   `components/script/dom/serviceworker/*`. Wave 2 adds central
+   `ServiceWorkersMode::None` in `RequestBuilder::with_global_scope` and
+   `WindowClient.visibilityState`/`focused`. Re-measuring the full
+   `/service-workers/` WPT suite after the Wave 2 build is still pending.
    Still open: request bodies
-   in intercepted fetches (GET/HEAD/OPTIONS only), control at
-   navigation time without `clients.claim()`,
-   `Clients.get/matchAll/openWindow`, `ServiceWorkerContainer.ready`,
+   in intercepted fetches (GET/HEAD/OPTIONS only), Static Router,
+   control at navigation time without `clients.claim()`,
+   `Clients.openWindow` / `ServiceWorkerContainer.ready` edge cases,
    `registration.update()` / `onupdatefound` tasks, and stored worker
    scripts (update re-fetches).
 2b. **Keychain prompt loop fixed** (macOS). Every loose dev/test binary
@@ -430,17 +533,112 @@ feature trimming (would save ~9 MiB of file and ~0 idle RAM — A12).
    save created only the file key, with zero `securityd` activity.
 3. **Web Animations, CSS counters, multi-column, container queries
    (style), `mask-image`** — the remaining gaps listed in the README,
-   in the order real sites need them. One step in: since `947f8f36155`
-   `document.getAnimations()` and `element.getAnimations()` exist,
-   without a preference, and answer an empty list (13 subtests of the
-   suite pass that did not). It is the specification's answer for a
-   page that has no animation objects, which is every page here: the
-   CSS animations the engine runs are style structures with no
-   `Animation` object in front of them, and `dom_web_animations_enabled`
-   stays off because of the timer bug noted in the preferences.
+   in the order real sites need them. Progress through `01/01/2027`
+   (`947f8f36155`, `dd76861b376`, `764a310338a`, `75b4fa39871`,
+   `5dd68b72f76`, `cadd429a3ca`): `Element.animate()`, `Document`/`Element`
+   `getAnimations()`, `KeyframeEffect` timing/easing/interpolation, and
+   `CSSAnimation`/`CSSTransition` interfaces landed (341 WPT subtests
+   FAIL→PASS before final rounds; `dom_web_animations_enabled` remains off
+   for legacy gated pieces and full spec conformance is still incomplete).
+   In parallel, `:has()` state invalidation, Blink-matching flex row
+   min-content sizing, `document.all` (`[[IsHTMLDDA]]` + callable
+   legacycaller), live SVG `viewBox`/style-key repaints, and fast-scroll
+   display-port clamping landed. CSS counters, multi-column, container
+   queries, and `mask-image` remain unimplemented.
 4. **Incremental layout adoption**: track upstream Servo's incremental
    layout work and take each piece as it lands; it is the single
    biggest speed item (E48).
+5. **Built-in pure-Rust Ad & Tracker Blocker (`components/net/adblock.rs`,
+   `5f48a6ebfa4`, 02/01/2027)** — **wired in `http_fetch` and on by
+   default** (`network_adblock_enabled: true`). Includes 229 curated
+   ad/tracker domains, 3 third-party-only Meta tracker domains (exempt on
+   Meta's own domains), 31 built-in cosmetic CSS selectors, O(label-count)
+   suffix matching (zero regex), live global/per-host counters, and an
+   ABP/hosts rule parser loading `<config_dir>/adblock-rules.txt`. Never
+   blocks top-level document navigations (`Destination::Document`),
+   first-party hosts, local/special URLs, or per-site allowlisted hosts.
+   Wave 2 re-exports `servo::adblock`, injects cosmetic CSS via
+   `UserContentManager`, and connects the toolbar shield and settings
+   toggle; post-build testing is pending.
+6. **Private Browsing Mode (`488df588b4f`, 02/01/2027 + Wave 2)** —
+   builds on Servo's separate ephemeral storage and in-memory cookie jar
+   (`private_http_state`); engine `is_private` propagation
+   (`NewWebViewDetails`, `WebViewBuilder::is_private`,
+   `WebView::is_private()`) and Constellation-side `StorageEvent` and
+   Service Worker isolation are in code. Wave 2 closes the remaining
+   net-layer Service Worker (`private_http_state` bypassing
+   `CoreResourceManager::sw_managers`) and `BroadcastChannel`
+   (`(ImmutableOrigin, bool)` key) isolation paths, and wires
+   `Cmd+Shift+N`, a private-window toolbar badge, and exclusion from
+   history, session restore, download history, and password storage.
+   Build and isolation verification are pending.
+7. **Pure-Rust `redb 5.0.1` Bookmarks & Browsing History
+   (`ports/servoshell/browser/{bookmarks,history}.rs`, `0d279348e38`,
+   02/01/2027)** — standalone stores in code: `bookmarks.redb` (folders,
+   search, Netscape HTML export, one-time atomic migration from legacy
+   `favorites.json` leaving the old file untouched) and `history.redb`
+   (visit/title tracking with private-mode and non-web-scheme exclusion,
+   plus frecency-ranked Omnibox autocomplete combining history and
+   bookmarks). Wired into `servoshell` in Wave 2; build and runtime
+   verification pending.
+8. **Pure-Rust Session Restore, Settings & GitHub Releases Auto-Updater
+   (`ports/servoshell/browser/{session,settings,updater}.rs`,
+   `e9ad37c5137`, 02/01/2027)** — standalone modules in code:
+   `session.json` (atomic `0o600` writes, private-window and internal-URL
+   exclusion, 50-entry `Cmd+Shift+T` closed-tab stack), `settings.json`
+   (`about:settings`, search engine presets + custom URL, startup behavior,
+   zoom, downloads dir, adblock/accessibility/VideoToolbox/Rust-player
+   toggles), and `updater.rs` (GitHub Releases check over strict HTTPS
+   including redirects via `hyper-rustls` + `aws-lc-rs`, SemVer compare,
+   and constant-time SHA-256 verification helper; check/link/verify only,
+   not an in-place silent self-installer). Wired in Wave 2; build and
+   runtime verification pending.
+9. **Pure-Rust Streaming Downloads Manager
+   (`ports/servoshell/browser/downloads.rs`, `e5d883721fb`, 02/01/2027)**
+   — standalone manager in code: background HTTP/HTTPS streaming (`hyper` +
+   `hyper-rustls`, up to 10 redirects, `http`/`https` checked per hop),
+   RFC 5987 / RFC 6266 `Content-Disposition` filename parsing, hostile
+   filename sanitization (traversal, NULs, controls, BiDi RTLO, reserved
+   names, 200-byte UTF-8-safe cap), atomic `.timpim.part` staging files
+   cleaned up on cancel/error, collision numbering via `create_new`, and
+   `downloads.json` (skipping private downloads). Engine download
+   interception (`Content-Disposition: attachment`, non-inline binary MIME
+   types, `<a download>`) and `about:downloads` wire in Wave 2; build and
+   runtime verification pending.
+10. **Pure-Rust MV3 Extensions & UserScripts Runtime
+    (`ports/servoshell/browser/extensions.rs`, `d247fed9510`, 02/01/2027)**
+    — standalone runtime in code: loads unpacked Manifest V3
+    content-script extensions and `.user.js` scripts from
+    `<config_dir>/extensions/` (`extensions-state.json`), zero-regex MDN
+    `MatchPattern` matcher, path-traversal-guarded installer, and injected
+    JS/CSS via `UserContentManager` with a `chrome.storage.local`
+    (+ `onChanged`), `chrome.runtime`, `browser`, and basic `GM_*` shim.
+    Wired into `servoshell` and `about:extensions` in Wave 2; build and
+    runtime verification pending. Honest scope boundary: content scripts
+    and stylesheets only — no background extension service workers,
+    `declarativeNetRequest`, popup/action pages, `webRequest`, Chrome Web
+    Store CRX install, or cross-origin `GM_xmlhttpRequest`.
+11. **macOS Default Browser Integration & Packaging (`f8516f9958f`) and
+    Pure-Rust `egui` Chrome Panels (`292ba21b2a3`, 02/01/2027)** —
+    `ports/servoshell/platform/macos/url_handler.rs` implements
+    `NSAppleEventManager` `kAEGetURL` (`'GURL'`) URL handling
+    (`http`/`https`/`file` only, rejecting `javascript:`/`data:`),
+    cold-start queueing + warm dispatch, and LaunchServices default-browser
+    query/setter, matched by `http`/`https` and HTML/PDF/SVG declarations
+    in `Info.plist`. `support/make-timpim-app.sh` signs inside-out with
+    `support/macos/Servo.entitlements` (required for SpiderMonkey JIT under
+    Hardened Runtime on Apple Silicon; no deprecated `--deep`) and adds
+    optional `--notarize` (requires Apple Developer ID signing identity and
+    `xcrun notarytool` keychain profile) and `--dmg` (UDZO installer).
+    Eight self-contained `egui 0.38.1` panel modules under
+    `ports/servoshell/desktop/panels/` cover the Bookmarks Bar,
+    `about:bookmarks`, `about:history`, `about:downloads`,
+    `about:settings`, `about:extensions`, Find-in-Page (`Cmd+F`), and
+    Omnibox dropdown. Wave 2 wires the macOS URL handler into the event
+    loop, mounts the panels in `gui.rs`, adds keyboard shortcuts and
+    Print/Save PDF (`Cmd+P`, screenshot-to-PDF-1.4 via `flate2`), and
+    upgrades the right-click context menu (`dialog.rs`); build, test, and
+    signed-`.app` verification are pending.
 
 ## Phase 4 — retire GStreamer piece by piece (no big-bang swap)
 
@@ -467,16 +665,16 @@ time, each flip gated by an A/B probe against the GStreamer path
    GStreamer keeps MP3/Vorbis encoder padding), peaks/energies
    match to resampler phase, Opus output is bit-identical via the
    fallback, and decode wall time drops from GStreamer's
-   pipeline-bound 4–56 ms to ~4 ms per clip. The AAC priming gap
-   is since closed: the decoder now cuts encoder priming/padding
-   from iTunSMPB (incl. Binary-typed tags), `Track` delay/padding,
-   or the MP4 edit list (rate-1 entries only), scoped to the
-   decoded track, distrusting stale tags whose declared total
-   disagrees with the decoded length, and never trimming a decode
-   that dropped packets — 13 unit tests green (Colab). Runtime
-   check against a real M4A still pending a Mac app build. The
-   remaining 15 workflow pieces live unverified on
-   `timpim/agents/*` branches awaiting serial integration.
+   pipeline-bound 4–56 ms to ~4 ms per clip. The AAC priming gap is
+   closed on HEAD (`audio_decoder_symphonia.rs`): the decoder cuts encoder
+   priming/padding from `iTunSMPB` (incl. Binary-typed tags), `Track`
+   delay/padding, or the MP4 edit list (rate-1 entries only), scoped to
+   the decoded track, distrusting stale tags whose declared total
+   disagrees with the decoded length, and never trimming a decode that
+   dropped packets — 13 unit tests green (Colab). Runtime check against a
+   real M4A is still pending a Mac app build. Unmerged experimental slices
+   remain on `timpim/agents/*` branches awaiting serial integration and
+   verification.
 2. **Audio output** (`audio_sink.rs`) → cpal over CoreAudio/ALSA/
    WASAPI — **on by default since `266d919c127`** (30/12/2026):
    measured against the GStreamer sink (the context runs the same time
@@ -515,12 +713,26 @@ time, each flip gated by an A/B probe against the GStreamer path
    audio codec, or a second video/audio track — replays the bytes already
    buffered into `GStreamerPlayer` and proxies to it. Measured on the
    video probe with `test-1s.mp4` (clip-h264): 1.21 s against GStreamer's
-   1.32 s without seek, and 0.72 s against 0.79 s with seek.
-   `movie_5.mp4` (`moov` at the end) is still **in validation**: its
-   worker hit a panic in the Speex resampler ("Empty input slice is not
-   allowed"), under correction. Demux tests 15/15, media-gstreamer 35/35.
-   The remaining
-   container×codec combinations (AV1, HEVC, WebM, MSE) are still to do.
+   1.32 s without seek, and 0.72 s against 0.79 s with seek (demux tests
+   15/15, media-gstreamer 35/35 before the 02/01 hardening). **Hardened in
+   code on 02/01/2027 (`19badc90aee`), kept OFF by default
+   (`media_rust_player_enabled`, exposed opt-in in `about:settings`):**
+   multi-channel `speexdsp_resampler::State` was replaced with
+   `AudioResampler` holding one mono resampler per channel — fixing both an
+   upstream `speexdsp-resampler 0.1.0` stereo channel-corruption bug and
+   the empty-slice / channel-change panics that had blocked `movie_5.mp4`
+   — with sample-rate/ratio/playbackRate bounds checks and non-empty EOS
+   drain. `moov`-at-end (`finish()`, including ISO 14496-12 §4.2
+   zero-sized trailing `moov` boxes), `sample_index_at_time` saturation on
+   `Duration::MAX`, immediate non-MP4 / fragmented-MP4 (`moof`/`mvex`) /
+   HE-AAC rejection, and single-call buffered byte replay into
+   `GStreamerPlayer` without tail loss were also hardened, with 12 new unit
+   tests across `rust_player.rs` and `servo-media-demux`. Post-hardening
+   macOS build, unit tests, and WPT video smoke runs (`movie_5.mp4`,
+   `test-1s.mp4`, `white.mp4`, WebM/MSE fallback) are pending before
+   considering flipping the default. The remaining container×codec
+   combinations (AV1, HEVC, VP9, Opus, WebM, fragmented MP4, MSE) stay on
+   GStreamer as default/fallback.
 4. **MSE** (`mse.rs`) → incremental fragmented-MP4/WebM segment
    parsing on top of the same decode path (the YouTube piece).
 5. **Camera/microphone capture** (`media_capture.rs`) →
