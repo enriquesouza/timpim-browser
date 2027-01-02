@@ -732,15 +732,15 @@ fn draw_text_runs(
     for text_run in text_runs {
         SHARED_FONT_CACHE.with(|font_cache| {
             let identifier = &text_run.font.identifier;
-            if !font_cache.borrow().contains_key(identifier) {
+            let mut font_cache = font_cache.borrow_mut();
+            if !font_cache.contains_key(identifier) {
                 let Some(font_data_and_index) = text_run.font.font_data_and_index() else {
                     return;
                 };
                 let font = font_data_and_index.convert();
-                font_cache.borrow_mut().insert(identifier.clone(), font);
+                font_cache.insert(identifier.clone(), font);
             }
 
-            let font_cache = font_cache.borrow();
             let Some(font) = font_cache.get(identifier) else {
                 return;
             };

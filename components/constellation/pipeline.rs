@@ -49,6 +49,10 @@ pub struct Pipeline {
     /// to a hash URL.
     pub url: ServoUrl,
 
+    /// Cached result of [`Self::compute_origin`], invalidated when the URL is
+    /// updated through [`Self::set_url`] / [`Self::replace_url`].
+    cached_origin: ImmutableOrigin,
+
     /// Whether this pipeline is currently running animations. Pipelines that are running
     /// animations cause composites to be continually scheduled.
     pub animation_state: AnimationState,
@@ -149,6 +153,8 @@ impl Pipeline {
         load_data: LoadData,
         target_snapshot_params: TargetSnapshotParams,
     ) -> Self {
+        let cached_origin =
+            Self::compute_origin(&load_data.url, &load_data, &target_snapshot_params);
         let pipeline = Self {
             id,
             browsing_context_id,
@@ -157,6 +163,7 @@ impl Pipeline {
             event_loop,
             paint_proxy,
             url: load_data.url.clone(),
+            cached_origin,
             children: vec![],
             animation_state: AnimationState::NoAnimationsPresent,
             document_callbacks_active: false,
@@ -183,6 +190,42 @@ impl Pipeline {
         pipeline
     }
 
+    fn compute_origin(
+        url: &ServoUrl,
+        load_data: &LoadData,
+        target_snapshot_params: &TargetSnapshotParams,
+    ) -> ImmutableOrigin {
+        let mut url_without_fragment = url.clone();
+        url_without_fragment.set_fragment(None);
+        let source_origin = match &load_data.load_origin {
+            LoadOrigin::Script(origin) => MutableOrigin::from_snapshot(origin.clone()),
+            LoadOrigin::Constellation | LoadOrigin::WebDriver => {
+                MutableOrigin::new(ImmutableOrigin::new_opaque())
+            },
+        };
+        determine_the_origin(
+            Some(&url_without_fragment),
+            target_snapshot_params.sandboxing_flags,
+            Some(source_origin),
+        )
+        .immutable()
+        .clone()
+    }
+
+    /// Updates `self.url` and refreshes the cached origin.
+    pub(crate) fn set_url(&mut self, url: ServoUrl) {
+        self.cached_origin =
+            Self::compute_origin(&url, &self.load_data, &self.target_snapshot_params);
+        self.url = url;
+    }
+
+    /// Replaces `self.url`, refreshes the cached origin, and returns the previous URL.
+    pub(crate) fn replace_url(&mut self, url: ServoUrl) -> ServoUrl {
+        let origin = Self::compute_origin(&url, &self.load_data, &self.target_snapshot_params);
+        self.cached_origin = origin;
+        std::mem::replace(&mut self.url, url)
+    }
+
     /// The origin of this pipeline's document, determined as script does when
     /// it creates the document.
     ///
@@ -192,28 +235,9 @@ impl Pipeline {
     /// TODO: Documents with an opaque origin (`data:` URLs, sandboxed frames)
     /// get a new one here each time, so it never matches the one in script.
     /// BroadcastChannel should work for them.
+    #[inline]
     pub fn origin(&self) -> ImmutableOrigin {
-        // The URL after redirects. The fragment can change later, but the
-        // origin can't.
-        //
-        // TODO: Script reports the URL with `SetFinalUrl`, `PushHistoryState`
-        // and `ReplaceHistoryState`, and the constellation doesn't check these
-        // yet.
-        let mut url = self.url.clone();
-        url.set_fragment(None);
-        let source_origin = match &self.load_data.load_origin {
-            LoadOrigin::Script(origin) => MutableOrigin::from_snapshot(origin.clone()),
-            LoadOrigin::Constellation | LoadOrigin::WebDriver => {
-                MutableOrigin::new(ImmutableOrigin::new_opaque())
-            },
-        };
-        determine_the_origin(
-            Some(&url),
-            self.target_snapshot_params.sandboxing_flags,
-            Some(source_origin),
-        )
-        .immutable()
-        .clone()
+        self.cached_origin.clone()
     }
 
     /// Let the `ScriptThread` for this [`Pipeline`] know that it has exited. If the `ScriptThread` hasn't

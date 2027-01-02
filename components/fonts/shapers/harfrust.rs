@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use app_units::Au;
@@ -12,15 +13,31 @@ use harfrust::{
     ShapePlan, ShapePlanKey, ShaperFont, Tag,
 };
 use read_fonts::types::GlyphId;
+use smallvec::SmallVec;
 
 use super::{GlyphShapingResult, unicode_script_to_iso15924_tag};
 use crate::{
     Font, ShapedGlyph, ShapedText, ShapingFlags, ShapingOptions, fixed_to_float, float_to_fixed,
 };
 
+thread_local! {
+    static SHAPING_BUFFER: RefCell<Option<Buffer>> = const { RefCell::new(None) };
+}
+
 pub(crate) struct HarfrustGlyphShapingResult {
-    data: Buffer,
+    data: Option<Buffer>,
     is_top_to_bottom: bool,
+}
+
+impl Drop for HarfrustGlyphShapingResult {
+    fn drop(&mut self) {
+        if let Some(mut buffer) = self.data.take() {
+            buffer.reset();
+            SHAPING_BUFFER.with(|slot| {
+                *slot.borrow_mut() = Some(buffer);
+            });
+        }
+    }
 }
 
 struct ShapedGlyphIterator<'a> {
@@ -46,8 +63,9 @@ impl<'a> Iterator for ShapedGlyphIterator<'a> {
         let offset = self.current_glyph_offset;
         self.current_glyph_offset += 1;
 
-        let glyph_info_i = &self.shaped_glyph_data.data.glyph_infos().get(offset)?;
-        let pos_info_i = &self.shaped_glyph_data.data.glyph_positions().get(offset)?;
+        let data = self.shaped_glyph_data.data.as_ref()?;
+        let glyph_info_i = &data.glyph_infos().get(offset)?;
+        let pos_info_i = &data.glyph_positions().get(offset)?;
 
         let x_offset = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.x_offset));
         let y_offset = Au::from_f64_px(Shaper::fixed_to_float(pos_info_i.y_offset));
@@ -81,11 +99,14 @@ impl<'a> Iterator for ShapedGlyphIterator<'a> {
 
 impl GlyphShapingResult for HarfrustGlyphShapingResult {
     fn len(&self) -> usize {
-        self.data.len()
+        self.data.as_ref().map_or(0, Buffer::len)
     }
 
     fn is_rtl(&self) -> bool {
-        let glyph_infos = self.data.glyph_infos();
+        let Some(data) = self.data.as_ref() else {
+            return false;
+        };
+        let glyph_infos = data.glyph_infos();
         if let Some(first) = glyph_infos.first() &&
             let Some(last) = glyph_infos.last()
         {
@@ -144,7 +165,7 @@ impl Shaper {
             Some(language_override) => Language::from_tag(language_override),
             None => options.language.as_str().parse::<Language>().ok(),
         };
-        let features: Vec<_> = font_features
+        let features: SmallVec<[Feature; 8]> = font_features
             .iter()
             .map(|(tag, value)| Feature::new(*tag, *value, ..))
             .collect();
@@ -162,7 +183,9 @@ impl Shaper {
             )
         });
 
-        let mut buffer = Buffer::new();
+        let mut buffer =
+            SHAPING_BUFFER.with(|slot| slot.borrow_mut().take().unwrap_or_else(Buffer::new));
+        buffer.reset();
         buffer.set_cluster_level(ClusterLevel::MonotoneCharacters);
         buffer.set_direction(direction);
         buffer.set_script(script);
@@ -196,7 +219,7 @@ impl Shaper {
         .expect("Error shaping text with HarfRust");
 
         HarfrustGlyphShapingResult {
-            data: buffer,
+            data: Some(buffer),
             is_top_to_bottom,
         }
     }

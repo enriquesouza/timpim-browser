@@ -2,9 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
-
 use malloc_size_of_derive::MallocSizeOf;
+use rustc_hash::FxHashMap;
 use style::Atom;
 use style::stylesheets::FontFeatureValuesRule;
 use style::stylesheets::font_feature_values_rule::{PairValues, SingleValue, VectorValues};
@@ -32,7 +31,7 @@ pub(crate) enum FontFeatureValue {
 /// [`@font-feature-value`]: https://drafts.csswg.org/css-fonts/#font-feature-values
 #[derive(Debug, Default, MallocSizeOf)]
 pub(crate) struct FontFeatureValueMap {
-    map: HashMap<HashKey, FontFeatureValue>,
+    map: FxHashMap<HashKey, FontFeatureValue>,
 }
 
 /// Enumerates the different variant kinds of [`font-variant-alternates`] which take a

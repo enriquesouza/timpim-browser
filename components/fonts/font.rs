@@ -53,6 +53,7 @@ use webrender_api::{
     FontVariation, SyntheticItalics,
 };
 
+use crate::FxLruCache;
 use crate::font_context::SkrifaFontCache;
 use crate::font_feature_values::ResolvedFontVariantAlternates;
 use crate::platform::font::{FontTable, PlatformFont};
@@ -1303,6 +1304,8 @@ impl FallbackKey {
 /// The maximum number of entries in [`FontGroup`]'s per-character font cache. Once it is full,
 /// further characters are looked up uncached.
 const MAXIMUM_CODEPOINT_FONT_CACHE_ENTRIES: usize = 4096;
+/// The maximum number of fallback entries cached per [`FontGroup`].
+const MAXIMUM_FALLBACK_CACHE_ENTRIES: usize = 256;
 
 /// The inputs that decide which font [`FontGroup::find_by_codepoint`] returns. The next
 /// character matters only as an emoji or text presentation selector.
@@ -1324,11 +1327,8 @@ pub struct FontGroup {
     /// The families that have been loaded for this [`FontGroup`]. This correponds to the
     /// list of fonts specified in CSS.
     families: SmallVec<[FontGroupFamily; 8]>,
-    /// A list of fallbacks that have been used in this [`FontGroup`]. Currently this
-    /// can grow indefinitely, but maybe in the future it should be an LRU cache.
-    /// It's unclear if this is the right thing to do. Perhaps fallbacks should
-    /// always be stored here as it's quite likely that they will be used again.
-    fallbacks: RwLock<FxHashMap<FallbackKey, FontRef>>,
+    /// A bounded LRU cache of fallbacks that have been used in this [`FontGroup`].
+    fallbacks: RwLock<FxLruCache<FallbackKey, FontRef>>,
     /// The font [`Self::find_by_codepoint`] returned for each [`CodepointKey`], for at most
     /// [`MAXIMUM_CODEPOINT_FONT_CACHE_ENTRIES`] keys.
     codepoint_fonts: RwLock<FxHashMap<CodepointKey, Option<FontRef>>>,
@@ -1346,7 +1346,7 @@ impl FontGroup {
         FontGroup {
             descriptor,
             families,
-            fallbacks: Default::default(),
+            fallbacks: RwLock::new(FxLruCache::new(MAXIMUM_FALLBACK_CACHE_ENTRIES)),
             codepoint_fonts: Default::default(),
         }
     }
@@ -1449,7 +1449,7 @@ impl FontGroup {
         }
 
         let fallback_key = FallbackKey::new(&options);
-        if let Some(fallback) = self.fallbacks.read().get(&fallback_key) &&
+        if let Some(fallback) = self.fallbacks.write().get(&fallback_key) &&
             char_in_template(fallback.template.clone()) &&
             font_has_glyph_and_presentation(fallback)
         {

@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use fonts_traits::{SystemFontServiceMessage, SystemFontServiceProxySender};
@@ -10,22 +9,35 @@ use hashlink::LruCache;
 use log::debug;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use servo_base::generic_channel::{self, GenericSender};
 use servo_base::id::PainterId;
 use style::values::computed::font::SingleFontFamily;
+use style::values::computed::{FontStyle, FontWeight, FontWidth};
 use webrender_api::units::Au;
 use webrender_api::{
     FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
 };
 
 use crate::font_context::FontCacheKey;
-use crate::{FontDescriptor, FontIdentifier, FontRef, FontTemplateRef, SkrifaFont};
+use crate::{FontDescriptor, FontIdentifier, FontRef, FontTemplateRef, FxLruCache, SkrifaFont};
 
 const SYSTEM_FONT_CACHE_CAPACITY: usize = 256;
+const FONT_TEMPLATE_CACHE_CAPACITY: usize = 256;
+
+/// Subset of [`FontDescriptor`] that affects font-template matching; `pt_size`
+/// and `variation_settings` are deliberately excluded so templates are shared
+/// across font sizes.
+#[derive(Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+struct FontTemplateDescriptorKey {
+    weight: FontWeight,
+    width: FontWidth,
+    style: FontStyle,
+}
 
 #[derive(Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 struct FontTemplateCacheKey {
-    font_descriptor: Option<FontDescriptor>,
+    font_descriptor: Option<FontTemplateDescriptorKey>,
     family_descriptor: SingleFontFamily,
 }
 
@@ -69,16 +81,16 @@ impl From<Option<&Arc<SkrifaFont>>> for SkrifaFontCacheEntry {
 #[derive(MallocSizeOf)]
 pub struct SystemFontServiceProxy {
     sender: GenericSender<SystemFontServiceMessage>,
-    templates: RwLock<HashMap<FontTemplateCacheKey, Vec<FontTemplateRef>>>,
+    templates: RwLock<FxLruCache<FontTemplateCacheKey, Vec<FontTemplateRef>>>,
     system_font_cache: Mutex<LruCache<FontCacheKey, Option<FontRef>>>,
-    skrifa_fonts: RwLock<HashMap<FontIdentifier, SkrifaFontCacheEntry>>,
+    skrifa_fonts: RwLock<FxHashMap<FontIdentifier, SkrifaFontCacheEntry>>,
 }
 
 impl SystemFontServiceProxy {
     pub fn new(sender: &SystemFontServiceProxySender) -> Arc<Self> {
         Self {
             sender: sender.0.clone(),
-            templates: Default::default(),
+            templates: RwLock::new(FxLruCache::new(FONT_TEMPLATE_CACHE_CAPACITY)),
             system_font_cache: Mutex::new(LruCache::new(SYSTEM_FONT_CACHE_CAPACITY)),
             skrifa_fonts: Default::default(),
         }
@@ -140,10 +152,14 @@ impl SystemFontServiceProxy {
         family_descriptor: &SingleFontFamily,
     ) -> Vec<FontTemplateRef> {
         let cache_key = FontTemplateCacheKey {
-            font_descriptor: descriptor_to_match.cloned(),
+            font_descriptor: descriptor_to_match.map(|descriptor| FontTemplateDescriptorKey {
+                weight: descriptor.weight,
+                width: descriptor.width,
+                style: descriptor.style,
+            }),
             family_descriptor: family_descriptor.clone(),
         };
-        if let Some(templates) = self.templates.read().get(&cache_key).cloned() {
+        if let Some(templates) = self.templates.write().get(&cache_key).cloned() {
             return templates;
         }
 
@@ -209,6 +225,12 @@ impl SystemFontServiceProxy {
         let _ = self
             .sender
             .send(SystemFontServiceMessage::PrefetchFontKeys(painter_id));
+    }
+
+    pub fn painter_removed(&self, painter_id: PainterId) {
+        let _ = self
+            .sender
+            .send(SystemFontServiceMessage::PainterRemoved(painter_id));
     }
 
     pub fn skrifa_font(

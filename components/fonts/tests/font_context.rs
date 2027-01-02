@@ -141,6 +141,7 @@ mod font_context {
                         break;
                     },
                     SystemFontServiceMessage::PrefetchFontKeys(_) => {},
+                    SystemFontServiceMessage::PainterRemoved(_) => {},
                     SystemFontServiceMessage::Ping => {},
                     SystemFontServiceMessage::CollectMemoryReport(..) => {},
                 }

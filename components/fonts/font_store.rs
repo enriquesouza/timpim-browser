@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -13,12 +12,13 @@ use fonts_traits::{
 use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use servo_arc::Arc as ServoArc;
 use style::values::computed::{FontStyle, FontWeight};
 
 #[derive(Default, MallocSizeOf)]
 pub(crate) struct FontStore {
-    pub(crate) families: HashMap<LowercaseFontFamilyName, FontTemplates>,
+    pub(crate) families: FxHashMap<LowercaseFontFamilyName, FontTemplates>,
 }
 
 #[derive(Default, MallocSizeOf)]

@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use embedder_traits::user_contents::UserContentManagerId;
@@ -80,7 +80,7 @@ pub(crate) struct ConstellationWebView {
 
     /// Pending viewport changes for browsing contexts that are not
     /// yet known to the constellation.
-    pending_viewport_details: HashMap<BrowsingContextId, ViewportDetails>,
+    pending_viewport_details: FxHashMap<BrowsingContextId, ViewportDetails>,
 
     /// The [`UserContentManagerId`] for all pipelines in this `WebView`. This is `Some`
     /// if the embedder has set a `UserContentManager` using the WebViewBuilder API and

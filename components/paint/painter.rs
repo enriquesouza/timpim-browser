@@ -953,8 +953,10 @@ impl Painter {
         // WebRender as well. Without this, `Scene.pipelines` accumulates one
         // entry per navigation for the lifetime of the process.
         if fully_exited {
+            self.frame_delayer.remove_pipeline(pipeline_id);
             let mut transaction = Transaction::new();
             transaction.remove_pipeline(pipeline_id.into());
+            self.finish_pending_frame_if_ready(&mut transaction);
             self.send_transaction(transaction);
         }
     }
@@ -1285,9 +1287,14 @@ impl Painter {
             }
         }
 
+        self.finish_pending_frame_if_ready(&mut txn);
+        self.send_transaction(txn);
+    }
+
+    fn finish_pending_frame_if_ready(&mut self, txn: &mut Transaction) {
         if self.frame_delayer.ready_to_generate_frame() {
             self.frame_delayer.set_pending_frame(false);
-            self.generate_frame(&mut txn, RenderReasons::SCENE);
+            self.generate_frame(txn, RenderReasons::SCENE);
             let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
 
             self.send_to_constellation(
@@ -1299,8 +1306,6 @@ impl Painter {
             self.screenshot_taker
                 .prepare_screenshot_requests_for_render(&*self);
         }
-
-        self.send_transaction(txn);
     }
 
     pub(crate) fn delay_new_frames_for_canvas(
@@ -1424,8 +1429,10 @@ impl Painter {
 
         let mut transaction = Transaction::new();
         for pipeline_id in webview_renderer.pipelines.keys() {
+            self.frame_delayer.remove_pipeline(*pipeline_id);
             transaction.remove_pipeline(pipeline_id.into());
         }
+        self.finish_pending_frame_if_ready(&mut transaction);
         self.send_transaction(transaction);
 
         self.send_root_pipeline_display_list();
@@ -1696,6 +1703,9 @@ pub(crate) struct FrameDelayer {
     image_epochs: FxHashMap<ImageKey, Epoch>,
     /// A map of all pending canvas images
     pending_canvas_images: FxHashMap<ImageKey, Epoch>,
+    /// Tracks which pipeline owns each delayed canvas image key so pipeline exit
+    /// and WebView removal can purge stale entries without hanging other tabs.
+    image_pipelines: FxHashMap<ImageKey, PipelineId>,
     /// Whether or not we have a pending frame.
     pub(crate) pending_frame: bool,
     /// A list of pipelines that should be notified when we are no longer waiting for
@@ -1707,6 +1717,20 @@ impl FrameDelayer {
     pub(crate) fn delete_image(&mut self, image_key: ImageKey) {
         self.image_epochs.remove(&image_key);
         self.pending_canvas_images.remove(&image_key);
+        self.image_pipelines.remove(&image_key);
+    }
+
+    pub(crate) fn remove_pipeline(&mut self, pipeline_id: PipelineId) {
+        self.waiting_pipelines.remove(&pipeline_id);
+        self.image_pipelines.retain(|key, owner| {
+            if *owner == pipeline_id {
+                self.image_epochs.remove(key);
+                self.pending_canvas_images.remove(key);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub(crate) fn update_image(&mut self, image_key: ImageKey, epoch: Epoch) {
@@ -1726,6 +1750,7 @@ impl FrameDelayer {
         image_keys: Vec<ImageKey>,
     ) {
         for image_key in image_keys.into_iter() {
+            self.image_pipelines.insert(image_key, pipeline_id);
             // If we've already seen the necessary epoch for this image, do not
             // start waiting for it.
             if self

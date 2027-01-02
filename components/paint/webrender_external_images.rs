@@ -60,22 +60,35 @@ impl WebGLExternalImages {
 
         if let Some(locked_front_buffer) = self.locked_front_buffers.remove(&id) &&
             let Some(locked_front_buffer) =
-                self.rendering_context.destroy_texture(locked_front_buffer)
+                self.rendering_context.destroy_texture(locked_front_buffer) &&
+            let Some(swap_chain) = self.swap_chains.get(id)
         {
-            self.swap_chains
-                .get(id)
-                .expect("Should always have a SwapChain for a busy WebGLContext")
-                .recycle_surface(locked_front_buffer);
+            swap_chain.recycle_surface(locked_front_buffer);
         }
 
         {
             let mut busy_webgl_context_map = self.busy_webgl_context_map.write();
-            *busy_webgl_context_map.entry(id).or_insert(1) -= 1;
+            if let Some(count) = busy_webgl_context_map.get_mut(&id) {
+                if *count <= 1 {
+                    busy_webgl_context_map.remove(&id);
+                } else {
+                    *count -= 1;
+                }
+            }
         }
 
         let _ = self.webgl_threads.finished_rendering_to_context(id);
 
         Some(())
+    }
+}
+
+impl Drop for WebGLExternalImages {
+    fn drop(&mut self) {
+        let locked_ids: Vec<WebGLContextId> = self.locked_front_buffers.keys().copied().collect();
+        for id in locked_ids {
+            self.unlock_swap_chain(id);
+        }
     }
 }
 

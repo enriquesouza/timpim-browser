@@ -16,6 +16,9 @@ mod system_font_service;
 mod system_font_service_proxy;
 
 // These items are not meant to be part of the public API but are used for integration tests
+use std::hash::Hash;
+use std::ops::{Deref, DerefMut};
+
 pub use font::{
     BaselineSet, Font, FontFamilyDescriptor, FontGroup, FontMetrics, FontRef, FontSearchScope,
     LAST_RESORT_GLYPH_ADVANCE, PlatformFontMethods, ShapingFlags, ShapingOptions, TypographicMode,
@@ -27,13 +30,74 @@ pub use font_context::{
 pub use font_store::FontTemplates;
 pub use fonts_traits::*;
 pub use glyph::{GlyphInfo, ShapedText, ShapedTextSlice, ShapedTextSlicer, TrailingWhiteSpace};
+use hashlink::LruCache;
 use icu_locale_core::subtags::Language;
+use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 pub use platform::font_list::fallback_font_families;
+use rustc_hash::FxBuildHasher;
 pub(crate) use shapers::*;
 pub use system_font_service::SystemFontService;
 pub use system_font_service_proxy::SystemFontServiceProxy;
 use unicode_properties::{EmojiStatus, UnicodeEmoji, emoji};
+
+/// A bounded `hashlink::LruCache` backed by `FxBuildHasher`, with
+/// `MallocSizeOf` / `MallocConditionalSizeOf` implementations matching
+/// `malloc_size_of`'s default-hasher `LruCache` and `HashMap` bounds.
+pub(crate) struct FxLruCache<K, V>(LruCache<K, V, FxBuildHasher>);
+
+impl<K: Eq + Hash, V> FxLruCache<K, V> {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self(LruCache::with_hasher(capacity, FxBuildHasher))
+    }
+}
+
+impl<K, V> Deref for FxLruCache<K, V> {
+    type Target = LruCache<K, V, FxBuildHasher>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<K, V> DerefMut for FxLruCache<K, V> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<K, V> MallocSizeOf for FxLruCache<K, V>
+where
+    K: Eq + Hash + MallocSizeOf,
+    V: MallocSizeOf,
+{
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        let pointer_size = size_of::<*const ()>();
+        self.iter()
+            .map(|(key, value)| {
+                (3 * pointer_size) + size_of::<(K, V)>() + key.size_of(ops) + value.size_of(ops)
+            })
+            .sum()
+    }
+}
+
+impl<K, V> MallocConditionalSizeOf for FxLruCache<K, V>
+where
+    K: Eq + Hash + MallocSizeOf,
+    V: MallocConditionalSizeOf,
+{
+    fn conditional_size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        let pointer_size = size_of::<*const ()>();
+        self.iter()
+            .map(|(key, value)| {
+                (3 * pointer_size) +
+                    size_of::<(K, V)>() +
+                    key.size_of(ops) +
+                    value.conditional_size_of(ops)
+            })
+            .sum()
+    }
+}
 
 /// Whether or not font fallback selection prefers the emoji or text representation
 /// of a character. If `None` then either presentation is acceptable.

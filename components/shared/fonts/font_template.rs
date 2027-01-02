@@ -158,6 +158,7 @@ impl FontTemplateDescriptor {
             weight_distance * WEIGHT_FACTOR
     }
 
+    #[inline]
     fn matches(&self, descriptor_to_match: &FontDescriptor) -> bool {
         self.weight.0 <= descriptor_to_match.weight &&
             self.weight.1 >= descriptor_to_match.weight &&

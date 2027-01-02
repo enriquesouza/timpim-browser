@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::collections::HashMap;
 use std::env;
 use std::fs::create_dir_all;
 use std::rc::Rc;
@@ -38,6 +37,7 @@ use servo_canvas_traits::webgl::{WebGLContextId, WebGLThreads};
 use servo_config::pref;
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use servo_geometry::DeviceIndependentPixel;
+use smallvec::SmallVec;
 use style_traits::CSSPixel;
 #[cfg(feature = "webgl")]
 use surfman::Device;
@@ -616,11 +616,19 @@ impl Paint {
             let mut painter = self.painter_mut(painter_id);
             painter.remove_webview(webview_id);
             if !painter.is_empty() {
+                painter.webrender_api.notify_memory_pressure();
                 return;
             }
         }
 
         self.remove_painter(painter_id);
+    }
+
+    /// Ask every WebRender instance owned by `Paint` to drop reclaimable caches.
+    pub fn notify_memory_pressure(&self) {
+        for painter in &self.painters {
+            painter.borrow().webrender_api.notify_memory_pressure();
+        }
     }
 
     /// Takes the callbacks to the embedder that `Paint` has queued. They must be called once
@@ -782,14 +790,20 @@ impl Paint {
         // at the end of this function. This prevents overdraw when more than a single message of
         // this type of received. In addition, if any of these frames need a repaint, that reflected
         // when calling `handle_new_webrender_frame_ready`.
-        let mut saw_webrender_frame_ready_for_painter = HashMap::new();
+        let mut saw_webrender_frame_ready_for_painter: SmallVec<[(PainterId, bool); 4]> =
+            SmallVec::new();
         messages.retain(|message| match message {
             PaintMessage::NewWebRenderFrameReady(painter_id, _document_id, need_repaint) => {
                 if let Some(painter) = self.maybe_painter(*painter_id) {
                     painter.decrement_pending_frames();
-                    *saw_webrender_frame_ready_for_painter
-                        .entry(*painter_id)
-                        .or_insert(*need_repaint) |= *need_repaint;
+                    if let Some((_, entry_need_repaint)) = saw_webrender_frame_ready_for_painter
+                        .iter_mut()
+                        .find(|(id, _)| id == painter_id)
+                    {
+                        *entry_need_repaint |= *need_repaint;
+                    } else {
+                        saw_webrender_frame_ready_for_painter.push((*painter_id, *need_repaint));
+                    }
                 }
 
                 false
@@ -804,9 +818,9 @@ impl Paint {
             }
         }
 
-        for (painter_id, repaint_needed) in saw_webrender_frame_ready_for_painter.iter() {
-            if let Some(painter) = self.maybe_painter(*painter_id) {
-                painter.handle_new_webrender_frame_ready(*repaint_needed);
+        for (painter_id, repaint_needed) in saw_webrender_frame_ready_for_painter {
+            if let Some(painter) = self.maybe_painter(painter_id) {
+                painter.handle_new_webrender_frame_ready(repaint_needed);
             }
         }
     }

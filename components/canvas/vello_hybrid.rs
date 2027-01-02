@@ -439,11 +439,13 @@ fn execute_buffered_command<DrawTarget: GenericDrawTarget>(
     }
 }
 
-/// One hybrid canvas: both backends resident, one active, plus the
+/// One hybrid canvas: GPU always resident, CPU allocated lazily only when a
+/// light scene selects it on a canvas with `area <= CPU_MAX_AREA`, plus the
 /// buffered scene that has not been decided yet.
 pub(crate) struct HybridCanvas {
-    cpu: Box<CanvasData<VelloCPUDrawTarget>>,
+    cpu: Option<Box<CanvasData<VelloCPUDrawTarget>>>,
     gpu: Box<CanvasData<VelloGPUDrawTarget>>,
+    paint_api: CrossProcessPaintApi,
     active: HybridBackend,
     pending: Vec<CanvasCommand>,
     pending_score: f64,
@@ -463,8 +465,11 @@ pub(crate) struct HybridCanvas {
 impl HybridCanvas {
     pub(crate) fn new(size: Size2D<u64>, paint_api: CrossProcessPaintApi) -> Self {
         Self {
-            cpu: Box::new(CanvasData::new(size, paint_api.clone())),
-            gpu: Box::new(CanvasData::new(size, paint_api)),
+            // Allocate the CPU draw target lazily so large/4K canvases never pay
+            // for an unused CPU pixmap and RenderContext.
+            cpu: None,
+            gpu: Box::new(CanvasData::new(size, paint_api.clone())),
+            paint_api,
             // Start on the GPU so a hybrid canvas is identical to
             // the `vello_gpu` default until a closed light scene
             // proves the CPU worthwhile. The dwell starts satisfied
@@ -483,7 +488,7 @@ impl HybridCanvas {
     }
 
     fn canvas_area(&self) -> u64 {
-        let size = self.cpu.size();
+        let size = self.gpu.size();
         size.width as u64 * size.height as u64
     }
 
@@ -553,7 +558,13 @@ impl HybridCanvas {
     fn apply_to_active(&mut self, command: CanvasCommand) {
         self.note_clip_effect(&command);
         match self.active {
-            HybridBackend::Cpu => execute_buffered_command(&mut self.cpu, command),
+            HybridBackend::Cpu => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    execute_buffered_command(cpu, command);
+                } else {
+                    execute_buffered_command(&mut self.gpu, command);
+                }
+            },
             HybridBackend::Gpu => execute_buffered_command(&mut self.gpu, command),
         }
     }
@@ -599,7 +610,7 @@ impl HybridCanvas {
         if transformed_rect.is_empty() {
             return false;
         }
-        let viewport: Rect<f64> = Rect::from_size(self.cpu.size().cast());
+        let viewport: Rect<f64> = Rect::from_size(self.gpu.size().cast());
         let Some(clip) = self
             .clips
             .iter()
@@ -626,29 +637,42 @@ impl HybridCanvas {
         if to == self.active {
             return;
         }
+        if to == HybridBackend::Cpu && self.canvas_area() > CPU_MAX_AREA {
+            return;
+        }
         let snapshot = match self.active {
-            HybridBackend::Cpu => self.cpu.read_pixels(None),
+            HybridBackend::Cpu => {
+                let Some(cpu) = self.cpu.as_mut() else {
+                    self.active = HybridBackend::Gpu;
+                    return;
+                };
+                cpu.read_pixels(None)
+            },
             HybridBackend::Gpu => self.gpu.read_pixels(None),
         };
         match to {
             HybridBackend::Cpu => {
-                Self::prepare_inactive(
-                    &mut self.cpu,
-                    &mut self.cpu_clip_depth,
-                    snapshot,
-                    &self.clips,
-                );
+                let size = self.gpu.size().cast();
+                let paint_api = self.paint_api.clone();
+                let cpu = self
+                    .cpu
+                    .get_or_insert_with(|| Box::new(CanvasData::new(size, paint_api)));
+                Self::prepare_inactive(cpu, &mut self.cpu_clip_depth, snapshot, &self.clips);
                 let image_key = self.gpu.take_image_key();
-                self.cpu.adopt_image_key(image_key);
+                cpu.adopt_image_key(image_key);
             },
             HybridBackend::Gpu => {
+                let Some(cpu) = self.cpu.as_mut() else {
+                    self.active = HybridBackend::Gpu;
+                    return;
+                };
                 Self::prepare_inactive(
                     &mut self.gpu,
                     &mut self.gpu_clip_depth,
                     snapshot,
                     &self.clips,
                 );
-                let image_key = self.cpu.take_image_key();
+                let image_key = cpu.take_image_key();
                 self.gpu.adopt_image_key(image_key);
             },
         }
@@ -694,17 +718,23 @@ impl HybridCanvas {
         canvas_id: CanvasId,
         ops: &mut malloc_size_of::MallocSizeOfOps,
     ) -> Vec<Report> {
-        // Both backends are resident, so report both backing
-        // buffers for this canvas.
-        let mut reports = self.cpu.collect_memory_report(canvas_id, ops);
-        reports.extend(self.gpu.collect_memory_report(canvas_id, ops));
+        let mut reports = self.gpu.collect_memory_report(canvas_id, ops);
+        if let Some(cpu) = &self.cpu {
+            reports.extend(cpu.collect_memory_report(canvas_id, ops));
+        }
         reports
     }
 
     pub(crate) fn set_image_key(&mut self, image_key: ImageKey) {
         self.flush_scene();
         match self.active {
-            HybridBackend::Cpu => self.cpu.set_image_key(image_key),
+            HybridBackend::Cpu => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    cpu.set_image_key(image_key);
+                } else {
+                    self.gpu.set_image_key(image_key);
+                }
+            },
             HybridBackend::Gpu => self.gpu.set_image_key(image_key),
         }
     }
@@ -855,7 +885,10 @@ impl HybridCanvas {
     pub(crate) fn read_pixels(&mut self, read_rect: Option<Rect<u32>>) -> Snapshot {
         self.flush_scene();
         match self.active {
-            HybridBackend::Cpu => self.cpu.read_pixels(read_rect),
+            HybridBackend::Cpu => match self.cpu.as_mut() {
+                Some(cpu) => cpu.read_pixels(read_rect),
+                None => self.gpu.read_pixels(read_rect),
+            },
             HybridBackend::Gpu => self.gpu.read_pixels(read_rect),
         }
     }
@@ -872,7 +905,13 @@ impl HybridCanvas {
     pub(crate) fn put_image_data(&mut self, snapshot: Snapshot, rect: Rect<u32>) {
         self.flush_scene();
         match self.active {
-            HybridBackend::Cpu => self.cpu.put_image_data(snapshot, rect),
+            HybridBackend::Cpu => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    cpu.put_image_data(snapshot, rect);
+                } else {
+                    self.gpu.put_image_data(snapshot, rect);
+                }
+            },
             HybridBackend::Gpu => self.gpu.put_image_data(snapshot, rect),
         }
     }
@@ -880,7 +919,13 @@ impl HybridCanvas {
     pub(crate) fn update_image_rendering(&mut self, canvas_epoch: Option<Epoch>) {
         self.flush_scene();
         match self.active {
-            HybridBackend::Cpu => self.cpu.update_image_rendering(canvas_epoch),
+            HybridBackend::Cpu => {
+                if let Some(cpu) = self.cpu.as_mut() {
+                    cpu.update_image_rendering(canvas_epoch);
+                } else {
+                    self.gpu.update_image_rendering(canvas_epoch);
+                }
+            },
             HybridBackend::Gpu => self.gpu.update_image_rendering(canvas_epoch),
         }
     }
@@ -901,7 +946,16 @@ impl HybridCanvas {
         // `recreate` updates WebRender; the other's is a no-op
         // there, as today. The active backend is kept across a
         // recreate, preserving the current pixel fingerprint.
-        self.cpu.recreate(size);
+        if let Some(cpu) = self.cpu.as_mut() {
+            let exceeds_cpu_max = size.is_some_and(|new_size| {
+                new_size.width.saturating_mul(new_size.height) > CPU_MAX_AREA
+            });
+            if self.active == HybridBackend::Gpu && exceeds_cpu_max {
+                self.cpu = None;
+            } else {
+                cpu.recreate(size);
+            }
+        }
         self.gpu.recreate(size);
     }
 }

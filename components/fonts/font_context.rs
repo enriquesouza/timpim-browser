@@ -3,7 +3,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::default::Default;
 use std::hash::{Hash, Hasher};
 use std::iter;
@@ -63,7 +62,10 @@ use crate::font_feature_values::{
 };
 use crate::font_store::{CrossThreadFontStore, FontStore};
 use crate::system_font_service_proxy::SystemFontServiceProxy;
-use crate::{FontData, LowercaseFontFamilyName, SkrifaFont};
+use crate::{FontData, FxLruCache, LowercaseFontFamilyName, SkrifaFont};
+
+const FONT_CACHE_CAPACITY: usize = 512;
+const RESOLVED_FONT_GROUPS_CAPACITY: usize = 256;
 
 #[derive(Eq, Hash, MallocSizeOf, PartialEq)]
 pub(crate) struct FontParameters {
@@ -83,7 +85,7 @@ pub type FontGroupRef = Arc<FontGroup>;
 #[derive(Default, MallocSizeOf)]
 pub struct SkrifaFontCache {
     #[conditional_malloc_size_of]
-    web_fonts: RwLock<HashMap<FontIdentifier, Option<Arc<SkrifaFont>>>>,
+    web_fonts: RwLock<FxHashMap<FontIdentifier, Option<Arc<SkrifaFont>>>>,
     #[conditional_malloc_size_of]
     system_font_service_proxy: Option<Arc<SystemFontServiceProxy>>,
 }
@@ -132,19 +134,19 @@ pub struct FontContext {
 
     /// The actual instances of fonts ie a [`FontTemplate`] combined with a size and
     /// other font properties, along with the font data and a platform font instance.
-    fonts: RwLock<HashMap<FontCacheKey, Option<FontRef>>>,
+    fonts: RwLock<FxLruCache<FontCacheKey, Option<FontRef>>>,
 
     /// A caching map between the specification of a font in CSS style and
     /// resolved [`FontGroup`] which contains information about all fonts that
     /// can be selected with that style.
     #[conditional_malloc_size_of]
-    resolved_font_groups: RwLock<FxHashMap<FontGroupCacheKey, FontGroupRef>>,
+    resolved_font_groups: RwLock<FxLruCache<FontGroupCacheKey, FontGroupRef>>,
 
     web_fonts: CrossThreadFontStore,
 
     /// A collection of WebRender [`FontKey`]s generated for the web fonts that this
     /// [`FontContext`] controls.
-    webrender_font_keys: RwLock<HashMap<FontIdentifier, FontKey>>,
+    webrender_font_keys: RwLock<FxHashMap<FontIdentifier, FontKey>>,
 
     /// A collection of WebRender [`FontInstanceKey`]s generated for the web fonts that
     /// this [`FontContext`] controls.
@@ -152,7 +154,7 @@ pub struct FontContext {
 
     /// The data for each web font [`FontIdentifier`]. This data might be used by more than one
     /// [`FontTemplate`] as each identifier refers to a URL.
-    font_data: RwLock<HashMap<FontIdentifier, FontData>>,
+    font_data: RwLock<FxHashMap<FontIdentifier, FontData>>,
 
     /// A cache of `skrifa` `Font`s used to share table data between font instances.
     skrifa_font_cache: SkrifaFontCache,
@@ -161,7 +163,7 @@ pub struct FontContext {
 
     /// Maps from a URL to all the `@font-face` rules that are currently waiting for the load to
     /// finish.
-    currently_downloading_fonts: Mutex<HashMap<ServoUrl, Vec<WebFontDownloadState>>>,
+    currently_downloading_fonts: Mutex<FxHashMap<ServoUrl, Vec<WebFontDownloadState>>>,
 
     /// The set of `@font-face` rules that are currently present in the CSS cascade. This is not necessarily
     /// equivalent to the rules that actually apply to the page, because rules that are invalid or not
@@ -248,8 +250,8 @@ impl FontContext {
             system_font_service_proxy: system_font_service_proxy.clone(),
             resource_threads: Mutex::new(core_resource_thread),
             paint_api: Mutex::new(paint_api),
-            fonts: Default::default(),
-            resolved_font_groups: Default::default(),
+            fonts: RwLock::new(FxLruCache::new(FONT_CACHE_CAPACITY)),
+            resolved_font_groups: RwLock::new(FxLruCache::new(RESOLVED_FONT_GROUPS_CAPACITY)),
             web_fonts: Default::default(),
             webrender_font_keys: RwLock::default(),
             webrender_font_instance_keys: RwLock::default(),
@@ -301,7 +303,7 @@ impl FontContext {
         size: Au,
     ) -> Arc<FontGroup> {
         let cache_key = FontGroupCacheKey { size, style };
-        if let Some(font_group) = self.resolved_font_groups.read().get(&cache_key) {
+        if let Some(font_group) = self.resolved_font_groups.write().get(&cache_key) {
             return font_group.clone();
         }
 
@@ -340,7 +342,7 @@ impl FontContext {
             line_gap_override,
         };
 
-        if let Some(font) = self.fonts.read().get(&cache_key).cloned() {
+        if let Some(font) = self.fonts.write().get(&cache_key).cloned() {
             return font;
         }
 
@@ -958,7 +960,7 @@ impl FontContext {
         let mut webrender_font_keys = self.webrender_font_keys.write();
         let mut webrender_font_instance_keys = self.webrender_font_instance_keys.write();
 
-        let mut unused_identifiers: HashSet<FontIdentifier> =
+        let mut unused_identifiers: FxHashSet<FontIdentifier> =
             webrender_font_keys.keys().cloned().collect();
         for templates in web_fonts.families.values() {
             templates.for_all_identifiers(|identifier| {
@@ -982,7 +984,7 @@ impl FontContext {
             }
         });
 
-        let mut removed_instance_keys: HashSet<FontInstanceKey> = HashSet::new();
+        let mut removed_instance_keys: FxHashSet<FontInstanceKey> = FxHashSet::default();
         webrender_font_instance_keys.retain(|font_param, instance_key| {
             if removed_keys.contains(&font_param.font_key) {
                 removed_instance_keys.insert(*instance_key);
@@ -1556,7 +1558,7 @@ struct KnownFontFaceRules {
     generation: bool,
     /// Maps from a font family name to a list of `@font-face` rules declaring fonts
     /// that belong to said family.
-    contents: HashMap<Atom, Vec<KnownFontFaceRule>>,
+    contents: FxHashMap<Atom, Vec<KnownFontFaceRule>>,
 }
 
 #[derive(MallocSizeOf)]

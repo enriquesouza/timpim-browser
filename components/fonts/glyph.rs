@@ -147,6 +147,7 @@ pub enum GlyphInfo<'a> {
 }
 
 impl GlyphInfo<'_> {
+    #[inline(always)]
     pub fn id(self) -> GlyphId {
         match self {
             GlyphInfo::Simple(entry) => entry.id(),

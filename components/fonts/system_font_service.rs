@@ -4,7 +4,6 @@
 
 use std::borrow::ToOwned;
 use std::cell::OnceCell;
-use std::collections::HashMap;
 use std::thread;
 
 use app_units::Au;
@@ -63,15 +62,14 @@ pub struct SystemFontService {
     local_families: FontStore,
     paint_api: CrossProcessPaintApi,
     // keys already have the IdNamespace for webrender
-    webrender_fonts: HashMap<(FontIdentifier, PainterId), FontKey>,
-    font_instances: HashMap<FontInstancesMapKey, FontInstanceKey>,
+    webrender_fonts: FxHashMap<(FontIdentifier, PainterId), FontKey>,
+    font_instances: FxHashMap<FontInstancesMapKey, FontInstanceKey>,
     generic_fonts: ResolvedGenericFontFamilies,
 
     /// This is an optimization that allows the [`SystemFontService`] to send font data to
     /// `Paint` asynchronously for creating WebRender fonts, while immediately
     /// returning a font key for that data. Once the free keys are exhausted, the
     /// [`SystemFontService`] will fetch a new batch.
-    /// TODO: We currently do not delete the free keys if a `WebView` is removed.
     free_font_keys: FxHashMap<PainterId, Vec<FontKey>>,
 
     /// This is an optimization that allows the [`SystemFontService`] to create WebRender font
@@ -96,8 +94,8 @@ impl SystemFontService {
                     port: receiver,
                     local_families: Default::default(),
                     paint_api,
-                    webrender_fonts: HashMap::new(),
-                    font_instances: HashMap::new(),
+                    webrender_fonts: FxHashMap::default(),
+                    font_instances: FxHashMap::default(),
                     generic_fonts: Default::default(),
                     free_font_keys: Default::default(),
                     free_font_instance_keys: Default::default(),
@@ -173,6 +171,9 @@ impl SystemFontService {
                 SystemFontServiceMessage::PrefetchFontKeys(painter_id) => {
                     self.fetch_font_keys_if_needed(painter_id);
                 },
+                SystemFontServiceMessage::PainterRemoved(painter_id) => {
+                    self.remove_painter(painter_id);
+                },
                 SystemFontServiceMessage::CollectMemoryReport(report_sender) => {
                     self.collect_memory_report(report_sender);
                 },
@@ -185,11 +186,31 @@ impl SystemFontService {
         }
     }
 
+    fn remove_painter(&mut self, painter_id: PainterId) {
+        self.webrender_fonts.retain(|(_, id), _| *id != painter_id);
+        self.font_instances
+            .retain(|key, _| key.painter_id != painter_id);
+        self.free_font_keys.remove(&painter_id);
+        self.free_font_instance_keys.remove(&painter_id);
+        if self.webrender_fonts.capacity() > 64 &&
+            self.webrender_fonts.len() * 4 < self.webrender_fonts.capacity()
+        {
+            self.webrender_fonts
+                .shrink_to((self.webrender_fonts.len() * 2).max(16));
+        }
+        if self.font_instances.capacity() > 64 &&
+            self.font_instances.len() * 4 < self.font_instances.capacity()
+        {
+            self.font_instances
+                .shrink_to((self.font_instances.len() * 2).max(16));
+        }
+    }
+
     fn collect_memory_report(&self, report_sender: ReportsChan) {
         perform_memory_report(|ops| {
             let reports = vec![Report {
                 path: path!["system-fonts"],
-                kind: ReportKind::ExplicitSystemHeapSize,
+                kind: ReportKind::ExplicitJemallocHeapSize,
                 size: self.size_of(ops),
             }];
             report_sender.send(ProcessReports::new(reports));

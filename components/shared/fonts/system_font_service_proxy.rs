@@ -35,6 +35,7 @@ pub enum SystemFontServiceMessage {
     PrefetchFontKeys(PainterId),
     GetFontKey(PainterId, GenericSender<FontKey>),
     GetFontInstanceKey(PainterId, GenericSender<FontInstanceKey>),
+    PainterRemoved(PainterId),
     CollectMemoryReport(ReportsChan),
     Exit(GenericSender<()>),
     Ping,

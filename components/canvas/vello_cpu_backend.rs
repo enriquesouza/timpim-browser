@@ -3,16 +3,17 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use euclid::default::{Point2D, Rect, Size2D, Transform2D};
 use fonts::FontIdentifier;
+use hashlink::LruCache;
 use kurbo::Shape;
 use malloc_size_of::MallocSizeOf;
 use paint_api::SerializableImageData;
 use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
 use profile_traits::mem::ReportKind;
+use rustc_hash::FxBuildHasher;
 use servo_base::generic_channel::GenericSharedMemory;
 use servo_canvas_traits::canvas::{
     CompositionOptions, CompositionOrBlending, CompositionStyle, FillOrStrokeStyle, FillRule,
@@ -25,9 +26,23 @@ use webrender_api::{ImageDescriptor, ImageDescriptorFlags};
 use crate::backend::{CanvasStoreSizesPerType, Convert, GenericDrawTarget};
 use crate::canvas_data::Filter;
 
+const SHARED_FONT_CACHE_CAPACITY: usize = 64;
+
 thread_local! {
-    /// The shared font cache used by all canvases that render on a thread.
-    pub(crate) static SHARED_FONT_CACHE: RefCell<HashMap<FontIdentifier, peniko::FontData>> = RefCell::default();
+    /// The shared bounded LRU font cache used by all canvases that render on a thread.
+    pub(crate) static SHARED_FONT_CACHE: RefCell<
+        LruCache<FontIdentifier, peniko::FontData, FxBuildHasher>,
+    > = RefCell::new(LruCache::with_hasher(
+        SHARED_FONT_CACHE_CAPACITY,
+        FxBuildHasher,
+    ));
+}
+
+/// Drops all cached font blobs on the current canvas thread.
+pub(crate) fn purge_shared_font_cache() {
+    SHARED_FONT_CACHE.with(|font_cache| {
+        font_cache.borrow_mut().clear();
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -319,15 +334,15 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             for text_run in text_runs.iter() {
                 SHARED_FONT_CACHE.with(|font_cache| {
                     let identifier = &text_run.font.identifier;
-                    if !font_cache.borrow().contains_key(identifier) {
+                    let mut font_cache = font_cache.borrow_mut();
+                    if !font_cache.contains_key(identifier) {
                         let Some(font_data_and_index) = text_run.font.font_data_and_index() else {
                             return;
                         };
                         let font = font_data_and_index.convert();
-                        font_cache.borrow_mut().insert(identifier.clone(), font);
+                        font_cache.insert(identifier.clone(), font);
                     }
 
-                    let font_cache = font_cache.borrow();
                     let Some(font) = font_cache.get(identifier) else {
                         return;
                     };
@@ -429,15 +444,15 @@ impl GenericDrawTarget for VelloCPUDrawTarget {
             for text_run in text_runs.iter() {
                 SHARED_FONT_CACHE.with(|font_cache| {
                     let identifier = &text_run.font.identifier;
-                    if !font_cache.borrow().contains_key(identifier) {
+                    let mut font_cache = font_cache.borrow_mut();
+                    if !font_cache.contains_key(identifier) {
                         let Some(font_data_and_index) = text_run.font.font_data_and_index() else {
                             return;
                         };
                         let font = font_data_and_index.convert();
-                        font_cache.borrow_mut().insert(identifier.clone(), font);
+                        font_cache.insert(identifier.clone(), font);
                     }
 
-                    let font_cache = font_cache.borrow();
                     let Some(font) = font_cache.get(identifier) else {
                         return;
                     };

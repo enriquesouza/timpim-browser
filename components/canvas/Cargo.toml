@@ -21,6 +21,7 @@ bytemuck = { workspace = true, features = ["extern_crate_alloc"] }
 crossbeam-channel = { workspace = true }
 euclid = { workspace = true }
 fonts = { workspace = true }
+hashlink = { workspace = true }
 kurbo = { workspace = true }
 log = { workspace = true }
 malloc_size_of = { workspace = true }

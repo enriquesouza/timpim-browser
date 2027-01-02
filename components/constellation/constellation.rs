@@ -265,11 +265,11 @@ pub(crate) struct BrowsingContextGroup {
     /// who are part of the same browsing-context group
     /// share an event loop, since they can use `document.domain`
     /// to become same-origin, at which point they can share DOM objects.
-    event_loops: HashMap<Host, Weak<EventLoop>>,
+    event_loops: FxHashMap<Host, Weak<EventLoop>>,
 
     /// The set of all WebGPU channels in this BrowsingContextGroup.
     #[cfg(feature = "webgpu")]
-    webgpus: HashMap<Host, WebGPU>,
+    webgpus: FxHashMap<Host, WebGPU>,
 }
 
 impl Drop for BrowsingContextGroup {
@@ -299,7 +299,7 @@ struct WorkerAnimationFrameProvider {
 /// Information about service workers that are pending a state update script task,
 /// on which we have to wait at step 21 of <https://w3c.github.io/ServiceWorker/#installation-algorithm>.
 struct ServiceWorkerPendingUpdate {
-    pipelines: HashMap<PipelineId, usize>,
+    pipelines: FxHashMap<PipelineId, usize>,
     origin: ImmutableOrigin,
 }
 
@@ -367,7 +367,7 @@ pub struct Constellation<STF, SWF> {
 
     /// Service workers waiting for their state update tasks to complete at step 21 of
     /// <https://w3c.github.io/ServiceWorker/#installation-algorithm>.
-    service_workers_pending_update: HashMap<ServiceWorkerId, ServiceWorkerPendingUpdate>,
+    service_workers_pending_update: FxHashMap<ServiceWorkerId, ServiceWorkerPendingUpdate>,
 
     /// A factory for creating layouts. This allows customizing the kind
     /// of layout created for a [`Constellation`] and prevents a circular crate
@@ -434,14 +434,14 @@ pub struct Constellation<STF, SWF> {
     pub(crate) bluetooth_ipc_sender: GenericSender<BluetoothRequest>,
 
     /// A map of origin to sender to a Service worker manager.
-    sw_managers: HashMap<ImmutableOrigin, GenericSender<ServiceWorkerMsg>>,
+    sw_managers: FxHashMap<ImmutableOrigin, GenericSender<ServiceWorkerMsg>>,
 
     /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
-    shared_worker_managers: HashMap<
+    shared_worker_managers: FxHashMap<
         (ImmutableOrigin, bool),
         (ScriptEventLoopId, GenericSender<SharedWorkerManagerMessage>),
     >,
-    shared_worker_manager_hosts: HashMap<ScriptEventLoopId, SharedWorkerManagerHost>,
+    shared_worker_manager_hosts: FxHashMap<ScriptEventLoopId, SharedWorkerManagerHost>,
     shared_worker_exit_sender: Sender<ScriptEventLoopId>,
     shared_worker_exit_receiver: Receiver<ScriptEventLoopId>,
     shared_worker_owner_activity: HashMap<PipelineId, bool>,
@@ -729,7 +729,7 @@ where
                     sw_manager_sender,
                     sw_manager_receiver,
                     shared_worker_managers: Default::default(),
-                    shared_worker_manager_hosts: HashMap::new(),
+                    shared_worker_manager_hosts: FxHashMap::default(),
                     shared_worker_exit_sender,
                     shared_worker_exit_receiver,
                     shared_worker_owner_activity: Default::default(),
@@ -825,11 +825,10 @@ where
         self.online
     }
 
-    fn event_loops(&self) -> Vec<Rc<EventLoop>> {
+    fn iter_event_loops(&self) -> impl Iterator<Item = Rc<EventLoop>> + '_ {
         self.event_loops
             .iter()
             .filter_map(|weak_event_loop| weak_event_loop.upgrade())
-            .collect()
     }
 
     pub(crate) fn add_event_loop(&mut self, event_loop: &Rc<EventLoop>) {
@@ -2116,7 +2115,6 @@ where
         user_content_manager_id: UserContentManagerId,
         callback: impl FnOnce(&mut UserContents),
     ) {
-        let event_loops = self.event_loops();
         let user_contents = self
             .user_contents_for_manager_id
             .entry(user_content_manager_id)
@@ -2124,7 +2122,7 @@ where
 
         callback(user_contents);
 
-        for event_loop in event_loops {
+        for event_loop in self.event_loops.iter().filter_map(Weak::upgrade) {
             let _ = event_loop.send(ScriptThreadMessage::SetUserContents(
                 user_content_manager_id,
                 user_contents.clone(),
@@ -2178,7 +2176,7 @@ where
                 self.user_contents_for_manager_id
                     .remove(&user_content_manager_id);
 
-                for event_loop in self.event_loops() {
+                for event_loop in self.iter_event_loops() {
                     let _ = event_loop.send(ScriptThreadMessage::DestroyUserContentManager(
                         user_content_manager_id,
                     ));
@@ -2196,7 +2194,7 @@ where
         {
             error!("Could not send message ({message:?}) to BHM: {error}");
         }
-        for event_loop in self.event_loops() {
+        for event_loop in self.iter_event_loops() {
             event_loop.send_message_to_background_hang_monitor(&message);
         }
     }
@@ -2479,7 +2477,7 @@ where
             ScriptToConstellationMessage::SetFinalUrl(final_url) => {
                 // The script may have finished loading after we already started shutting down.
                 if let Some(ref mut pipeline) = self.pipelines.get_mut(&source_pipeline_id) {
-                    pipeline.url = final_url;
+                    pipeline.set_url(final_url);
                 } else {
                     warn!("constellation got set final url message for dead pipeline");
                 }
@@ -2743,7 +2741,7 @@ where
                 }
             },
             ScriptToConstellationMessage::TriggerGarbageCollection => {
-                for event_loop in self.event_loops() {
+                for event_loop in self.iter_event_loops() {
                     let _ = event_loop.send(ScriptThreadMessage::TriggerGarbageCollection);
                 }
             },
@@ -3340,6 +3338,40 @@ where
 
     fn handle_remove_messageport_router(&mut self, router_id: MessagePortRouterId) {
         self.message_port_routers.remove(&router_id);
+        let ports_to_disentangle: Vec<(MessagePortId, Option<MessagePortId>)> = self
+            .message_ports
+            .iter()
+            .filter_map(|(&port_id, info)| match &info.state {
+                TransferState::Managed(id) |
+                TransferState::CompletionInProgress(id) |
+                TransferState::CompletionRequested(id, _)
+                    if *id == router_id =>
+                {
+                    Some((port_id, info.entangled_with))
+                },
+                _ => None,
+            })
+            .collect();
+        for (port_id, entangled_with) in ports_to_disentangle {
+            let remote_peer = entangled_with.filter(|peer| {
+                !self.message_ports.get(peer).is_some_and(|peer_info| {
+                    matches!(
+                        &peer_info.state,
+                        TransferState::Managed(id) |
+                            TransferState::CompletionInProgress(id) |
+                            TransferState::CompletionRequested(id, _)
+                            if *id == router_id
+                    )
+                })
+            });
+            self.handle_disentangle_messageports(port_id, remote_peer);
+        }
+        if self.message_ports.capacity() > 64 &&
+            self.message_ports.len() * 4 < self.message_ports.capacity()
+        {
+            self.message_ports
+                .shrink_to((self.message_ports.len() * 2).max(16));
+        }
     }
 
     fn handle_new_messageport(&mut self, router_id: MessagePortRouterId, port_id: MessagePortId) {
@@ -4056,7 +4088,7 @@ where
         };
         debug!("Panic handler for {event_loop_id:?}: {reason:?}",);
 
-        let mut webview_ids = HashSet::new();
+        let mut webview_ids = FxHashSet::default();
         let mut crashed_pipelines = Vec::new();
         for pipeline in self.pipelines.values() {
             if pipeline.event_loop.id() == event_loop_id {
@@ -4176,7 +4208,7 @@ where
         if has_system_focus {
             self.stamp_client_focus_order(focused_browsing_context_id);
         }
-        for event_loop in self.event_loops() {
+        for event_loop in self.iter_event_loops() {
             if let Err(error) =
                 event_loop.send(ScriptThreadMessage::UpdateWebViewState(state.clone()))
             {
@@ -5242,7 +5274,7 @@ where
     /// <https://html.spec.whatwg.org/multipage/#rendering-opportunity>
     #[servo_tracing::instrument(skip_all)]
     fn handle_tick_animation(&mut self, webview_ids: Vec<WebViewId>) {
-        let mut animating_event_loops = HashSet::new();
+        let mut animating_event_loops = FxHashSet::default();
         let mut animating_workers = FxHashSet::default();
 
         for webview_id in webview_ids.iter() {
@@ -5624,7 +5656,7 @@ where
     ) {
         let (webview_id, old_url) = match self.pipelines.get_mut(&pipeline_id) {
             Some(pipeline) => {
-                let old_url = replace(&mut pipeline.url, new_url.clone());
+                let old_url = pipeline.replace_url(new_url.clone());
                 (pipeline.webview_id, old_url)
             },
             None => {
@@ -6100,7 +6132,7 @@ where
     ) {
         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
             pipeline.history_state_id = history_state_id;
-            pipeline.url = url.clone();
+            pipeline.set_url(url.clone());
         }
         let msg = ScriptThreadMessage::UpdateHistoryState(pipeline_id, history_state_id, url);
         self.send_message_to_pipeline(pipeline_id, msg, "History state updated after closure");
@@ -6130,7 +6162,7 @@ where
         let (webview_id, old_state_id, old_url) = match self.pipelines.get_mut(&pipeline_id) {
             Some(pipeline) => {
                 let old_history_state_id = pipeline.history_state_id;
-                let old_url = replace(&mut pipeline.url, url.clone());
+                let old_url = pipeline.replace_url(url.clone());
                 pipeline.history_state_id = Some(history_state_id);
                 (pipeline.webview_id, old_history_state_id, old_url)
             },
@@ -6167,7 +6199,7 @@ where
         let webview_id = match self.pipelines.get_mut(&pipeline_id) {
             Some(pipeline) => {
                 pipeline.history_state_id = Some(history_state_id);
-                pipeline.url = url.clone();
+                pipeline.set_url(url.clone());
                 pipeline.webview_id
             },
             None => {
@@ -7259,7 +7291,7 @@ where
             return;
         }
         let state = webview.state();
-        for event_loop in self.event_loops() {
+        for event_loop in self.iter_event_loops() {
             if let Err(error) =
                 event_loop.send(ScriptThreadMessage::UpdateWebViewState(state.clone()))
             {
@@ -7751,7 +7783,7 @@ where
             }
         }
 
-        for event_loop in self.event_loops() {
+        for event_loop in self.iter_event_loops() {
             if let Err(error) = event_loop.send(ScriptThreadMessage::SetNetworkOnlineState(online))
             {
                 error!("Could not send network online state to event loop: {error}");
