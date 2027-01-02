@@ -464,15 +464,20 @@ impl HttpCache {
         if !self.entries.contains_key(key) {
             return;
         }
+        // Compute shard capacity BEFORE acquiring the shard write lock in `entry(...)`:
+        // `quick_cache::Cache::shard_capacity()` acquires shard 0's read lock, which
+        // self-deadlocks on non-reentrant `std::sync::RwLock` whenever `key` hashes to shard 0.
+        let max_single_entry_weight = if !self.unit_mode && self.weight_capacity > 0 {
+            Some(self.entries.shard_capacity().saturating_mul(95) / 100)
+        } else {
+            None
+        };
         let mut weight_grew = false;
         let result = self.entries.entry(key, Some(Duration::ZERO), |_, entry| {
             if entry.cached_weight != new_weight {
                 weight_grew = new_weight > entry.cached_weight;
                 entry.cached_weight = new_weight;
-                if !self.unit_mode &&
-                    self.weight_capacity > 0 &&
-                    new_weight > self.entries.shard_capacity().saturating_mul(95) / 100
-                {
+                if max_single_entry_weight.is_some_and(|limit| new_weight > limit) {
                     return EntryAction::Remove;
                 }
             }
