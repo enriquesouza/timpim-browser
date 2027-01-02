@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "components/avif",
+    "components/media/backends/rust",
     "components/media/demux",
     "components/media/examples",
     "components/passwords",
@@ -396,6 +397,7 @@ servo-media-gstreamer-render = { version = "=0.9.0", path = "components/media/ba
 servo-media-gstreamer-render-android = { version = "=0.9.0", path = "components/media/backends/gstreamer/render-android" }
 servo-media-gstreamer-render-unix = { version = "=0.9.0", path = "components/media/backends/gstreamer/render-unix" }
 servo-media-ohos = { version = "=0.9.0", path = "components/media/backends/ohos" }
+servo-media-rust = { version = "=0.9.0", path = "components/media/backends/rust" }
 servo-media-player = { version = "=0.9.0", path = "components/media/player" }
 servo-avif = { version = "=0.9.0", path = "components/avif" }
 servo-passwords = { version = "=0.9.0", path = "components/passwords" }
