@@ -330,7 +330,7 @@ impl CacheEntry {
 }
 
 #[derive(Clone, Debug, Default)]
-struct HttpByteWeighter;
+pub(crate) struct HttpByteWeighter;
 
 impl Weighter<CacheKey, CacheEntry> for HttpByteWeighter {
     #[inline]

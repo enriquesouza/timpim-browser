@@ -1892,6 +1892,10 @@ impl KvsEngine for RedbEngine {
                     Self::run_readwrite_transaction(&db, requests)
                 },
             }
+            // Drop the worker's `Arc<Database>` before signaling completion so that
+            // callers or LRU eviction triggered by `on_complete()` cannot observe
+            // `DatabaseAlreadyOpen` when immediately reopening the redb file.
+            drop(db);
             on_complete();
         });
     }
