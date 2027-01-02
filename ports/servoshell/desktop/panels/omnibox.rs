@@ -114,8 +114,8 @@ impl OmniboxDropdown {
         }
 
         // Clamp stale selection index if suggestions shrank.
-        if let Some(idx) = self.selected_index
-            && idx >= count
+        if let Some(idx) = self.selected_index &&
+            idx >= count
         {
             self.selected_index = Some(count - 1);
         }
@@ -223,8 +223,8 @@ impl OmniboxDropdown {
         // Enter / focus loss closes the popup cleanly).
         if self.open && actions.is_empty() {
             let should_dismiss = ctx.input(|input| {
-                let clicked_outside = input.pointer.any_pressed()
-                    && input.pointer.interact_pos().is_some_and(|pos| {
+                let clicked_outside = input.pointer.any_pressed() &&
+                    input.pointer.interact_pos().is_some_and(|pos| {
                         !anchor_rect.contains(pos) && !area_response.rect.contains(pos)
                     });
                 if clicked_outside {
@@ -237,9 +237,9 @@ impl OmniboxDropdown {
                     .pointer
                     .hover_pos()
                     .is_some_and(|pos| area_response.rect.contains(pos));
-                let pointer_pressing_dropdown = (input.pointer.any_down()
-                    || input.pointer.any_pressed())
-                    && input
+                let pointer_pressing_dropdown = (input.pointer.any_down() ||
+                    input.pointer.any_pressed()) &&
+                    input
                         .pointer
                         .interact_pos()
                         .or_else(|| input.pointer.press_origin())
@@ -340,13 +340,12 @@ fn render_suggestion_row(
         Label::new(RichText::new(primary_text).strong().color(primary_color)).selectable(false),
     );
 
-    let secondary = item
+    let secondary: &str = item
         .subtitle
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned)
         .unwrap_or_else(|| match item.kind {
-            SuggestionKind::Search => "Pesquisar".to_owned(),
+            SuggestionKind::Search => "Pesquisar",
             SuggestionKind::Bookmark | SuggestionKind::History => extract_domain(&item.url),
         });
 
@@ -356,7 +355,7 @@ fn render_suggestion_row(
         } else {
             RichText::new("—").small().weak()
         };
-        let secondary_text = truncate_with_ellipsis(&secondary, 36);
+        let secondary_text = truncate_with_ellipsis(secondary, 36);
         let secondary_rich = if is_selected {
             RichText::new(secondary_text).small().color(selected_fg)
         } else {

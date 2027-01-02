@@ -7,7 +7,8 @@
 use egui::{Button, Context, Id, Label, RichText, ScrollArea, Sides, TextEdit, Ui, Vec2, Window};
 
 use super::{
-    BadgeTone, danger_color, section_frame, status_badge, toggle_switch, truncate_with_ellipsis,
+    BadgeTone, contains_ignore_case, danger_color, section_frame, status_badge, toggle_switch,
+    truncate_with_ellipsis,
 };
 
 /// Kind of installed extension or script mirrored from `extensions::ExtensionKind`.
@@ -80,8 +81,8 @@ impl ExtensionsPanel {
         }
 
         // Clear stale confirmation if the extension was already removed.
-        if let Some(pending_id) = &self.confirm_uninstall_id
-            && !extensions.iter().any(|item| &item.id == pending_id)
+        if let Some(pending_id) = &self.confirm_uninstall_id &&
+            !extensions.iter().any(|item| &item.id == pending_id)
         {
             self.confirm_uninstall_id = None;
         }
@@ -266,7 +267,11 @@ impl ExtensionsPanel {
                             )
                             .truncate(),
                         )
-                        .on_hover_text(item.permissions.join("\n"));
+                        .on_hover_ui(|ui| {
+                            for perm in &item.permissions {
+                                ui.label(perm);
+                            }
+                        });
                     }
                 },
                 |ui| {
@@ -309,9 +314,9 @@ pub(crate) fn filter_extensions<'a>(
             if needle.is_empty() {
                 return true;
             }
-            item.name.to_lowercase().contains(&needle)
-                || item.description.to_lowercase().contains(&needle)
-                || item.id.to_lowercase().contains(&needle)
+            contains_ignore_case(&item.name, &needle) ||
+                contains_ignore_case(&item.description, &needle) ||
+                contains_ignore_case(&item.id, &needle)
         })
         .collect()
 }

@@ -24,8 +24,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -65,22 +65,23 @@ const WRITE_BUFFER_BYTES: usize = 64 * 1024;
 /// Minimum interval between progress wake callbacks to avoid flooding the UI loop.
 const PROGRESS_WAKE_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Minimum byte delta that triggers a progress wake callback even within the interval.
-const PROGRESS_WAKE_BYTES: u64 = 64 * 1024;
-
 /// Suffix appended to in-progress download files before atomic finalization.
 const PART_FILE_SUFFIX: &str = ".timpim.part";
 
 /// Atomic counter for unique temporary files during JSON history saves and fallbacks.
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Shared background Tokio runtime used when `start_download` is called from a
-/// non-Tokio thread (such as the desktop `winit` UI event loop).
+/// Shared background Tokio runtime used when `start_download` (or background update checks)
+/// is called from a non-Tokio thread (such as the desktop `winit` UI event loop).
 ///
 /// Stored in a `Mutex<Option<_>>` so [`shutdown`] can stop the worker threads
 /// cleanly before process exit (required on macOS where `deinit(true)` waits
 /// until `thread_count == 1`).
 static DOWNLOAD_RUNTIME: Mutex<Option<tokio::runtime::Runtime>> = Mutex::new(None);
+
+/// Shared HTTP/HTTPS client tied to [`DOWNLOAD_RUNTIME`]'s lifecycle so TLS root stores
+/// and HTTP/2 connection pools are reused across transfers and dropped on [`shutdown`].
+static DOWNLOAD_HTTP_CLIENT: Mutex<Option<DownloadHttpClient>> = Mutex::new(None);
 
 type DownloadHttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
@@ -141,11 +142,15 @@ pub struct ReservedDownloadFile {
     pub part_file: File,
 }
 
+struct ActiveTransfer {
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+}
+
 struct DownloadEntry {
     item: DownloadItem,
     is_private: bool,
-    cancel_flag: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
+    active: Option<ActiveTransfer>,
 }
 
 struct DownloadManagerInner {
@@ -154,10 +159,62 @@ struct DownloadManagerInner {
     history_path: Option<PathBuf>,
 }
 
+impl DownloadManagerInner {
+    fn prune_finished_entries(&mut self) {
+        let mut public_finished = 0usize;
+        let mut private_finished = 0usize;
+        for entry in &self.entries {
+            if entry.item.state.is_finished() {
+                if entry.is_private {
+                    private_finished += 1;
+                } else {
+                    public_finished += 1;
+                }
+            }
+        }
+
+        let mut drop_public = public_finished.saturating_sub(MAX_HISTORY_ITEMS);
+        let mut drop_private = private_finished.saturating_sub(MAX_HISTORY_ITEMS);
+        if drop_public == 0 && drop_private == 0 {
+            return;
+        }
+
+        self.entries.retain(|entry| {
+            if !entry.item.state.is_finished() {
+                return true;
+            }
+            if entry.is_private {
+                if drop_private > 0 {
+                    drop_private -= 1;
+                    return false;
+                }
+            } else if drop_public > 0 {
+                drop_public -= 1;
+                return false;
+            }
+            true
+        });
+
+        if self.entries.capacity() > MAX_HISTORY_ITEMS * 2 &&
+            self.entries.len().saturating_mul(4) < self.entries.capacity()
+        {
+            self.entries.shrink_to(MAX_HISTORY_ITEMS);
+        }
+    }
+
+    fn count_active(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.item.is_active())
+            .count()
+    }
+}
+
 /// Thread-safe streaming download manager with atomic JSON history persistence.
 #[derive(Clone)]
 pub struct DownloadManager {
     inner: Arc<Mutex<DownloadManagerInner>>,
+    active_count: Arc<AtomicUsize>,
     /// Serializes disk writes so concurrent updates can never overwrite newer state.
     /// Lock ordering invariant: ALWAYS acquire `persist_lock` before `inner`.
     persist_lock: Arc<Mutex<()>>,
@@ -179,6 +236,7 @@ impl DownloadManager {
                 Ok(contents) => match serde_json::from_str::<Vec<DownloadItem>>(&contents) {
                     Ok(items) => {
                         let now = now_epoch_ms();
+                        entries.reserve(items.len().min(MAX_HISTORY_ITEMS));
                         for mut item in items {
                             max_id = max_id.max(item.id.0);
                             if matches!(item.state, DownloadState::InProgress) {
@@ -189,10 +247,10 @@ impl DownloadManager {
                             entries.push(DownloadEntry {
                                 item,
                                 is_private: false,
-                                cancel_flag: Arc::new(AtomicBool::new(false)),
-                                cancel_notify: Arc::new(Notify::new()),
+                                active: None,
                             });
                         }
+                        entries.sort_by_key(|entry| entry.item.id);
                     },
                     Err(err) => {
                         warn!(
@@ -211,12 +269,16 @@ impl DownloadManager {
             }
         }
 
+        let mut inner = DownloadManagerInner {
+            next_id: max_id.saturating_add(1).max(1),
+            entries,
+            history_path,
+        };
+        inner.prune_finished_entries();
+
         Self {
-            inner: Arc::new(Mutex::new(DownloadManagerInner {
-                next_id: max_id.saturating_add(1).max(1),
-                entries,
-                history_path,
-            })),
+            inner: Arc::new(Mutex::new(inner)),
+            active_count: Arc::new(AtomicUsize::new(0)),
             persist_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -267,15 +329,18 @@ impl DownloadManager {
             None
         };
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        let cancel_notify = Arc::new(Notify::new());
+        let active_handles = if scheme_error.is_none() {
+            Some((Arc::new(AtomicBool::new(false)), Arc::new(Notify::new())))
+        } else {
+            None
+        };
 
         let (id, state) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let id = DownloadId(inner.next_id);
             inner.next_id = inner.next_id.saturating_add(1);
 
-            let (state, completed_at_ms) = match scheme_error.clone() {
+            let (state, completed_at_ms) = match scheme_error {
                 Some(reason) => (DownloadState::Failed(reason), Some(now)),
                 None => (DownloadState::InProgress, None),
             };
@@ -293,12 +358,22 @@ impl DownloadManager {
                 mime_type: None,
             };
 
+            let active =
+                active_handles
+                    .as_ref()
+                    .map(|(cancel_flag, cancel_notify)| ActiveTransfer {
+                        cancel_flag: cancel_flag.clone(),
+                        cancel_notify: cancel_notify.clone(),
+                    });
+
             inner.entries.push(DownloadEntry {
                 item,
                 is_private,
-                cancel_flag: cancel_flag.clone(),
-                cancel_notify: cancel_notify.clone(),
+                active,
             });
+            inner.prune_finished_entries();
+            self.active_count
+                .store(inner.count_active(), Ordering::Release);
             (id, state)
         };
 
@@ -307,6 +382,9 @@ impl DownloadManager {
         }
         invoke_wake(&wake_cb);
 
+        let Some((cancel_flag, cancel_notify)) = active_handles else {
+            return id;
+        };
         if state.is_finished() {
             return id;
         }
@@ -346,11 +424,17 @@ impl DownloadManager {
             if !entry.item.is_active() {
                 return;
             }
-            entry.cancel_flag.store(true, Ordering::Release);
-            entry.cancel_notify.notify_waiters();
+            if let Some(active) = entry.active.take() {
+                active.cancel_flag.store(true, Ordering::Release);
+                active.cancel_notify.notify_waiters();
+            }
             entry.item.state = DownloadState::Cancelled;
             entry.item.completed_at_ms = Some(now_epoch_ms());
-            (true, !entry.is_private)
+            let should_persist = !entry.is_private;
+            inner.prune_finished_entries();
+            self.active_count
+                .store(inner.count_active(), Ordering::Release);
+            (true, should_persist)
         };
 
         if changed && should_persist {
@@ -361,13 +445,12 @@ impl DownloadManager {
     /// Returns a snapshot of all tracked downloads, ordered newest-first.
     pub fn list(&self) -> Vec<DownloadItem> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut items: Vec<DownloadItem> = inner
+        inner
             .entries
             .iter()
+            .rev()
             .map(|entry| entry.item.clone())
-            .collect();
-        items.sort_by(|a, b| b.id.cmp(&a.id));
-        items
+            .collect()
     }
 
     /// Returns a snapshot of a single download by ID, if present.
@@ -375,19 +458,15 @@ impl DownloadManager {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
             .entries
-            .iter()
-            .find(|entry| entry.item.id == id)
-            .map(|entry| entry.item.clone())
+            .binary_search_by_key(&id, |entry| entry.item.id)
+            .ok()
+            .map(|idx| inner.entries[idx].item.clone())
     }
 
     /// Returns the number of currently active (`InProgress`) downloads.
+    #[inline]
     pub fn active_count(&self) -> usize {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .entries
-            .iter()
-            .filter(|entry| entry.item.is_active())
-            .count()
+        self.active_count.load(Ordering::Acquire)
     }
 
     /// Removes all finished (`Completed`, `Failed`, `Cancelled`) entries while keeping
@@ -402,6 +481,11 @@ impl DownloadManager {
             inner
                 .entries
                 .retain(|entry| !entry.item.state.is_finished());
+            if inner.entries.capacity() > 32 {
+                inner.entries.shrink_to_fit();
+            }
+            self.active_count
+                .store(inner.count_active(), Ordering::Release);
             had_non_private_finished
         };
 
@@ -415,14 +499,24 @@ impl DownloadManager {
     pub fn remove(&self, id: DownloadId) {
         let should_persist = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(pos) = inner.entries.iter().position(|entry| entry.item.id == id) else {
+            let Ok(pos) = inner
+                .entries
+                .binary_search_by_key(&id, |entry| entry.item.id)
+            else {
                 return;
             };
-            let entry = inner.entries.remove(pos);
-            if entry.item.is_active() {
-                entry.cancel_flag.store(true, Ordering::Release);
-                entry.cancel_notify.notify_waiters();
+            let mut entry = inner.entries.remove(pos);
+            if entry.item.is_active() &&
+                let Some(active) = entry.active.take()
+            {
+                active.cancel_flag.store(true, Ordering::Release);
+                active.cancel_notify.notify_waiters();
             }
+            if inner.entries.is_empty() && inner.entries.capacity() > 32 {
+                inner.entries.shrink_to_fit();
+            }
+            self.active_count
+                .store(inner.count_active(), Ordering::Release);
             !entry.is_private
         };
 
@@ -463,7 +557,9 @@ impl DownloadManager {
             } => {
                 {
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = inner.entries.iter_mut().find(|e| e.item.id == id) {
+                    if let Ok(idx) = inner.entries.binary_search_by_key(&id, |e| e.item.id) {
+                        let entry = &mut inner.entries[idx];
+                        entry.active = None;
                         entry.item.save_path = final_path;
                         entry.item.filename = filename;
                         entry.item.received_bytes = received_bytes;
@@ -473,6 +569,9 @@ impl DownloadManager {
                         entry.item.state = DownloadState::Completed;
                         entry.item.completed_at_ms = Some(now_epoch_ms());
                     }
+                    inner.prune_finished_entries();
+                    self.active_count
+                        .store(inner.count_active(), Ordering::Release);
                 }
                 if !is_private {
                     self.persist_now();
@@ -509,7 +608,7 @@ impl DownloadManager {
             return DownloadOutcome::Cancelled;
         }
 
-        let client = match build_http_client() {
+        let client = match shared_http_client() {
             Ok(client) => client,
             Err(err) => return DownloadOutcome::Failed(err),
         };
@@ -674,7 +773,6 @@ impl DownloadManager {
         let mut body = response.into_body();
         let mut received_bytes: u64 = 0;
         let mut last_wake_at = Instant::now();
-        let mut last_wake_bytes: u64 = 0;
         let mut stream_error: Option<String> = None;
         let mut was_cancelled = false;
 
@@ -731,17 +829,13 @@ impl DownloadManager {
 
                     {
                         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(entry) = inner.entries.iter_mut().find(|e| e.item.id == id) {
-                            entry.item.received_bytes = received_bytes;
+                        if let Ok(idx) = inner.entries.binary_search_by_key(&id, |e| e.item.id) {
+                            inner.entries[idx].item.received_bytes = received_bytes;
                         }
                     }
 
-                    let bytes_since_wake = received_bytes.saturating_sub(last_wake_bytes);
-                    if bytes_since_wake >= PROGRESS_WAKE_BYTES
-                        || last_wake_at.elapsed() >= PROGRESS_WAKE_INTERVAL
-                    {
+                    if last_wake_at.elapsed() >= PROGRESS_WAKE_INTERVAL {
                         last_wake_at = Instant::now();
-                        last_wake_bytes = received_bytes;
                         invoke_wake(wake_cb);
                     }
                 },
@@ -813,14 +907,19 @@ impl DownloadManager {
     fn mark_terminal(&self, id: DownloadId, state: DownloadState, is_private: bool) {
         let updated = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = inner.entries.iter_mut().find(|e| e.item.id == id) {
-                if !matches!(entry.item.state, DownloadState::Cancelled)
-                    || matches!(state, DownloadState::Cancelled)
+            if let Ok(idx) = inner.entries.binary_search_by_key(&id, |e| e.item.id) {
+                let entry = &mut inner.entries[idx];
+                entry.active = None;
+                if !matches!(entry.item.state, DownloadState::Cancelled) ||
+                    matches!(state, DownloadState::Cancelled)
                 {
                     entry.item.state = state;
                 }
                 entry.item.completed_at_ms =
                     entry.item.completed_at_ms.or_else(|| Some(now_epoch_ms()));
+                inner.prune_finished_entries();
+                self.active_count
+                    .store(inner.count_active(), Ordering::Release);
                 true
             } else {
                 false
@@ -942,8 +1041,8 @@ pub fn parse_content_disposition_filename(header: &str) -> Option<String> {
         let val = raw_val.trim();
 
         if key == "filename*" {
-            if let Some(decoded) = parse_rfc5987_ext_value(val)
-                && !decoded.trim().is_empty()
+            if let Some(decoded) = parse_rfc5987_ext_value(val) &&
+                !decoded.trim().is_empty()
             {
                 filename_star = Some(decoded);
             }
@@ -979,20 +1078,24 @@ pub fn sanitize_filename(raw: &str) -> String {
         .unwrap_or("");
 
     let mut cleaned = String::with_capacity(leaf.len().min(MAX_FILENAME_BYTES));
+    let mut prev_dot = false;
     for ch in leaf.chars() {
-        if ch == '\0'
-            || ch.is_control()
-            || is_bidi_control(ch)
-            || matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
+        if ch == '\0' ||
+            ch.is_control() ||
+            is_bidi_control(ch) ||
+            matches!(ch, '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*')
         {
             continue;
         }
+        if ch == '.' {
+            if prev_dot {
+                continue;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
         cleaned.push(ch);
-    }
-
-    // Collapse any `..` sequences so `..` can never appear anywhere in the result.
-    while cleaned.contains("..") {
-        cleaned = cleaned.replace("..", ".");
     }
 
     let trimmed = cleaned
@@ -1013,17 +1116,13 @@ pub fn sanitize_filename(raw: &str) -> String {
         candidate = truncate_filename_preserving_ext(&candidate, MAX_FILENAME_BYTES);
     }
 
-    // Final defensive re-check after truncation.
-    while candidate.contains("..") {
-        candidate = candidate.replace("..", ".");
-    }
-    let final_trimmed = candidate
-        .trim_matches(|ch: char| ch.is_whitespace() || ch == '.')
-        .to_string();
+    let final_trimmed = candidate.trim_matches(|ch: char| ch.is_whitespace() || ch == '.');
     if final_trimmed.is_empty() {
         "download".to_string()
+    } else if final_trimmed.len() == candidate.len() {
+        candidate
     } else {
-        final_trimmed
+        final_trimmed.to_string()
     }
 }
 
@@ -1189,9 +1288,9 @@ pub fn should_download_response(
         }
     }
 
-    if let Some(cd) = content_disposition
-        && let Some(filename) = parse_content_disposition_filename(cd)
-        && has_downloadable_extension(&filename)
+    if let Some(cd) = content_disposition &&
+        let Some(filename) = parse_content_disposition_filename(cd) &&
+        has_downloadable_extension(&filename)
     {
         return true;
     }
@@ -1213,34 +1312,34 @@ pub fn has_downloadable_extension(filename_or_path: &str) -> bool {
     };
     matches!(
         ext,
-        "dmg"
-            | "pkg"
-            | "zip"
-            | "tgz"
-            | "gz"
-            | "bz2"
-            | "xz"
-            | "zst"
-            | "tar"
-            | "7z"
-            | "rar"
-            | "exe"
-            | "msi"
-            | "deb"
-            | "rpm"
-            | "appimage"
-            | "iso"
-            | "apk"
-            | "jar"
-            | "pdf"
-            | "doc"
-            | "docx"
-            | "xls"
-            | "xlsx"
-            | "ppt"
-            | "pptx"
-            | "epub"
-            | "torrent"
+        "dmg" |
+            "pkg" |
+            "zip" |
+            "tgz" |
+            "gz" |
+            "bz2" |
+            "xz" |
+            "zst" |
+            "tar" |
+            "7z" |
+            "rar" |
+            "exe" |
+            "msi" |
+            "deb" |
+            "rpm" |
+            "appimage" |
+            "iso" |
+            "apk" |
+            "jar" |
+            "pdf" |
+            "doc" |
+            "docx" |
+            "xls" |
+            "xlsx" |
+            "ppt" |
+            "pptx" |
+            "epub" |
+            "torrent"
     )
 }
 
@@ -1351,9 +1450,16 @@ pub fn open_downloaded_file(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Shut down the shared background download Tokio runtime so its worker threads
-/// exit cleanly before process teardown (e.g. macOS `deinit`).
+/// Shut down the shared background download Tokio runtime (and pooled HTTP client)
+/// so its worker threads exit cleanly before process teardown (e.g. macOS `deinit`
+/// and cross-platform `App::exiting`).
 pub fn shutdown() {
+    {
+        let mut client_guard = DOWNLOAD_HTTP_CLIENT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = client_guard.take();
+    }
     let runtime = {
         let mut guard = DOWNLOAD_RUNTIME
             .lock()
@@ -1366,18 +1472,11 @@ pub fn shutdown() {
 }
 
 #[cfg(target_os = "macos")]
-fn run_macos_open(cmd: &mut Command, action_desc: &str) -> io::Result<()> {
-    let status = cmd.status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "/usr/bin/open {action_desc} failed (status: {status})"
-        )))
-    }
+fn run_macos_open(cmd: &mut Command, _action_desc: &str) -> io::Result<()> {
+    spawn_and_reap(cmd)
 }
 
-#[cfg(any(all(unix, not(target_os = "macos")), target_os = "windows"))]
+#[cfg(any(unix, target_os = "windows"))]
 fn spawn_and_reap(cmd: &mut Command) -> io::Result<()> {
     let child = Arc::new(Mutex::new(Some(cmd.spawn()?)));
     let child_for_thread = Arc::clone(&child);
@@ -1405,6 +1504,18 @@ fn spawn_and_reap(cmd: &mut Command) -> io::Result<()> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
+fn shared_http_client() -> Result<DownloadHttpClient, String> {
+    let mut guard = DOWNLOAD_HTTP_CLIENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Ok(existing.clone());
+    }
+    let created = build_http_client()?;
+    *guard = Some(created.clone());
+    Ok(created)
+}
+
 fn build_http_client() -> Result<DownloadHttpClient, String> {
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
@@ -1423,6 +1534,13 @@ fn build_http_client() -> Result<DownloadHttpClient, String> {
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(Duration::from_secs(30))
         .build(https))
+}
+
+pub(crate) fn spawn_background_future<F>(fut: F) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    spawn_download_future(fut)
 }
 
 fn spawn_download_future<F>(fut: F) -> Result<(), String>
@@ -1497,16 +1615,19 @@ fn path_entry_exists(path: &Path) -> bool {
 fn is_redirect_status(status: StatusCode) -> bool {
     matches!(
         status,
-        StatusCode::MOVED_PERMANENTLY
-            | StatusCode::FOUND
-            | StatusCode::SEE_OTHER
-            | StatusCode::TEMPORARY_REDIRECT
-            | StatusCode::PERMANENT_REDIRECT
+        StatusCode::MOVED_PERMANENTLY |
+            StatusCode::FOUND |
+            StatusCode::SEE_OTHER |
+            StatusCode::TEMPORARY_REDIRECT |
+            StatusCode::PERMANENT_REDIRECT
     )
 }
 
-fn download_user_agent() -> String {
-    format!("timpim/{}", crate::TIMPIM_VERSION)
+fn download_user_agent() -> &'static str {
+    static USER_AGENT: OnceLock<String> = OnceLock::new();
+    USER_AGENT
+        .get_or_init(|| format!("timpim/{}", crate::TIMPIM_VERSION))
+        .as_str()
 }
 
 fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
@@ -1603,8 +1724,8 @@ fn finalize_part_file(part_path: &Path, desired_final_path: &Path) -> io::Result
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+    if let Some(parent) = path.parent() &&
+        !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
@@ -1758,9 +1879,9 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        if bytes[i] == b'%' &&
+            i + 2 < bytes.len() &&
+            let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
         {
             out.push((hi << 4) | lo);
             i += 3;
@@ -1793,32 +1914,13 @@ fn is_bidi_control(ch: char) -> bool {
 
 fn is_windows_reserved_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end();
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    RESERVED
+        .iter()
+        .any(|candidate| stem.eq_ignore_ascii_case(candidate))
 }
 
 /// Splits a sanitized filename into `(stem, ext)` where `ext` includes the leading `.`
@@ -1827,11 +1929,12 @@ fn split_stem_and_extension(filename: &str) -> (&str, &str) {
     const COMPOUND_EXTS: &[&str] = &[
         ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz", ".tar.lz4",
     ];
-    let lower = filename.to_ascii_lowercase();
     for compound in COMPOUND_EXTS {
-        if lower.ends_with(compound) && filename.len() > compound.len() {
+        if filename.len() > compound.len() {
             let split_at = filename.len() - compound.len();
-            if filename.is_char_boundary(split_at) {
+            if filename.is_char_boundary(split_at) &&
+                filename[split_at..].eq_ignore_ascii_case(compound)
+            {
                 return (&filename[..split_at], &filename[split_at..]);
             }
         }
@@ -1909,91 +2012,91 @@ fn format_unique_fallback_filename(stem: &str, ext: &str) -> String {
 }
 
 fn is_downloadable_mime(mime: &str) -> bool {
-    if mime.starts_with("application/vnd.openxmlformats-officedocument.")
-        || mime.starts_with("application/vnd.oasis.opendocument.")
+    if mime.starts_with("application/vnd.openxmlformats-officedocument.") ||
+        mime.starts_with("application/vnd.oasis.opendocument.")
     {
         return true;
     }
 
     matches!(
         mime,
-        "application/octet-stream"
-            | "application/force-download"
-            | "application/x-download"
-            | "binary/octet-stream"
-            | "application/zip"
-            | "application/x-zip"
-            | "application/x-zip-compressed"
-            | "application/gzip"
-            | "application/x-gzip"
-            | "application/x-tar"
-            | "application/tar"
-            | "application/x-gtar"
-            | "application/x-bzip"
-            | "application/x-bzip2"
-            | "application/x-xz"
-            | "application/zstd"
-            | "application/x-zstd"
-            | "application/x-7z-compressed"
-            | "application/vnd.rar"
-            | "application/x-rar"
-            | "application/x-rar-compressed"
-            | "application/x-compress"
-            | "application/x-lzip"
-            | "application/x-lzma"
-            | "application/x-apple-diskimage"
-            | "application/vnd.apple.installer+xml"
-            | "application/x-xar"
-            | "application/x-newton-compatible-pkg"
-            | "application/x-msdownload"
-            | "application/x-msdos-program"
-            | "application/x-dosexec"
-            | "application/vnd.microsoft.portable-executable"
-            | "application/x-msi"
-            | "application/x-debian-package"
-            | "application/vnd.debian.binary-package"
-            | "application/x-rpm"
-            | "application/x-redhat-package-manager"
-            | "application/vnd.appimage"
-            | "application/x-iso9660-image"
-            | "application/vnd.android.package-archive"
-            | "application/java-archive"
-            | "application/x-java-archive"
-            | "application/pdf"
-            | "application/msword"
-            | "application/vnd.ms-excel"
-            | "application/vnd.ms-powerpoint"
-            | "application/epub+zip"
-            | "application/rtf"
-            | "application/x-bittorrent"
-            | "application/x-sqlite3"
-            | "application/vnd.sqlite3"
+        "application/octet-stream" |
+            "application/force-download" |
+            "application/x-download" |
+            "binary/octet-stream" |
+            "application/zip" |
+            "application/x-zip" |
+            "application/x-zip-compressed" |
+            "application/gzip" |
+            "application/x-gzip" |
+            "application/x-tar" |
+            "application/tar" |
+            "application/x-gtar" |
+            "application/x-bzip" |
+            "application/x-bzip2" |
+            "application/x-xz" |
+            "application/zstd" |
+            "application/x-zstd" |
+            "application/x-7z-compressed" |
+            "application/vnd.rar" |
+            "application/x-rar" |
+            "application/x-rar-compressed" |
+            "application/x-compress" |
+            "application/x-lzip" |
+            "application/x-lzma" |
+            "application/x-apple-diskimage" |
+            "application/vnd.apple.installer+xml" |
+            "application/x-xar" |
+            "application/x-newton-compatible-pkg" |
+            "application/x-msdownload" |
+            "application/x-msdos-program" |
+            "application/x-dosexec" |
+            "application/vnd.microsoft.portable-executable" |
+            "application/x-msi" |
+            "application/x-debian-package" |
+            "application/vnd.debian.binary-package" |
+            "application/x-rpm" |
+            "application/x-redhat-package-manager" |
+            "application/vnd.appimage" |
+            "application/x-iso9660-image" |
+            "application/vnd.android.package-archive" |
+            "application/java-archive" |
+            "application/x-java-archive" |
+            "application/pdf" |
+            "application/msword" |
+            "application/vnd.ms-excel" |
+            "application/vnd.ms-powerpoint" |
+            "application/epub+zip" |
+            "application/rtf" |
+            "application/x-bittorrent" |
+            "application/x-sqlite3" |
+            "application/vnd.sqlite3"
     )
 }
 
 fn is_inline_web_mime(mime: &str) -> bool {
-    if mime.starts_with("text/")
-        || mime.starts_with("image/")
-        || mime.starts_with("audio/")
-        || mime.starts_with("video/")
-        || mime.starts_with("font/")
-        || mime.starts_with("multipart/")
+    if mime.starts_with("text/") ||
+        mime.starts_with("image/") ||
+        mime.starts_with("audio/") ||
+        mime.starts_with("video/") ||
+        mime.starts_with("font/") ||
+        mime.starts_with("multipart/")
     {
         return true;
     }
 
     matches!(
         mime,
-        "application/xhtml+xml"
-            | "application/xml"
-            | "application/json"
-            | "application/javascript"
-            | "application/ecmascript"
-            | "application/x-javascript"
-            | "application/svg+xml"
-            | "application/wasm"
-    ) || mime.ends_with("+json")
-        || mime.ends_with("+xml")
+        "application/xhtml+xml" |
+            "application/xml" |
+            "application/json" |
+            "application/javascript" |
+            "application/ecmascript" |
+            "application/x-javascript" |
+            "application/svg+xml" |
+            "application/wasm"
+    ) || mime.ends_with("+json") ||
+        mime.ends_with("+xml")
 }
 
 // ---------------------------------------------------------------------------
@@ -2466,8 +2569,8 @@ mod tests {
                 let _ = stream.flush();
                 // Hold connection open until cancelled by the client.
                 let hold_deadline = Instant::now() + Duration::from_secs(5);
-                while !stop_server_thread.load(AtomicOrdering::Acquire)
-                    && Instant::now() < hold_deadline
+                while !stop_server_thread.load(AtomicOrdering::Acquire) &&
+                    Instant::now() < hold_deadline
                 {
                     thread::sleep(Duration::from_millis(20));
                 }
@@ -2609,8 +2712,8 @@ mod tests {
         let mode = fs::metadata(&history_path)
             .expect("stat downloads.json")
             .permissions()
-            .mode()
-            & 0o777;
+            .mode() &
+            0o777;
         assert_eq!(mode, 0o600, "downloads.json must be 0600 on Unix");
 
         // A dangling symlink at the desired destination must not be overwritten.

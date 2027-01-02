@@ -11,16 +11,16 @@
 //! ignored and never touch the database, and embedded URL credentials are stripped
 //! before storing.
 
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{error, warn};
 use redb::{
-    ConcurrencyMode, Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError,
-    TableDefinition,
+    ConcurrencyMode, Database, DatabaseError, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, StorageError, TableDefinition,
 };
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -28,8 +28,10 @@ use super::bookmarks::BookmarkEntry;
 
 /// Name of the redb database file inside `<config_dir>`.
 const REDB_FILE_NAME: &str = "history.redb";
-/// Bounded cache cap (8 MiB) so the store does not claim redb's 1 GiB default.
-const CACHE_SIZE: usize = 8 * 1024 * 1024;
+/// Bounded cache cap (2 MiB) so the store never claims redb's 1 GiB default.
+const CACHE_SIZE: usize = 2 * 1024 * 1024;
+/// Maximum number of unique URLs retained in `history.redb` (oldest pruned on overflow).
+pub const MAX_HISTORY_ENTRIES: usize = 20_000;
 
 /// Primary table mapping normalized URL string -> JSON-encoded [`HistoryEntry`].
 const HISTORY_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("history");
@@ -172,13 +174,17 @@ impl HistoryStore {
             return Vec::new();
         }
         let mut entries = self.all_entries();
-        entries.sort_by(|a, b| {
+        let cmp = |a: &HistoryEntry, b: &HistoryEntry| {
             b.last_visited_ms
                 .cmp(&a.last_visited_ms)
                 .then_with(|| b.visit_count.cmp(&a.visit_count))
                 .then_with(|| a.url.cmp(&b.url))
-        });
-        entries.truncate(limit);
+        };
+        if entries.len() > limit {
+            entries.select_nth_unstable_by(limit - 1, cmp);
+            entries.truncate(limit);
+        }
+        entries.sort_by(cmp);
         entries
     }
 
@@ -305,6 +311,17 @@ impl HistoryStore {
     }
 
     fn record_visit_at(&self, url: &str, title: &str, is_private: bool, timestamp_ms: u64) {
+        self.record_visit_at_with_cap(url, title, is_private, timestamp_ms, MAX_HISTORY_ENTRIES);
+    }
+
+    fn record_visit_at_with_cap(
+        &self,
+        url: &str,
+        title: &str,
+        is_private: bool,
+        timestamp_ms: u64,
+        max_entries: usize,
+    ) {
         if is_private {
             return;
         }
@@ -329,6 +346,7 @@ impl HistoryStore {
                     Some(guard) => serde_json::from_slice::<HistoryEntry>(guard.value()).ok(),
                     None => None,
                 };
+                let is_new = existing.is_none();
                 let entry = match existing {
                     Some(prev) => HistoryEntry {
                         url: normalized_url.clone(),
@@ -353,6 +371,14 @@ impl HistoryStore {
                 table
                     .insert(normalized_url.as_str(), encoded.as_slice())
                     .map_err(redb_error_to_io)?;
+
+                if is_new && max_entries > 0 {
+                    let current_len =
+                        usize::try_from(table.len().map_err(redb_error_to_io)?).unwrap_or(0);
+                    if current_len > max_entries {
+                        prune_oldest_history_entries(&mut table, current_len - max_entries)?;
+                    }
+                }
             }
             write_txn.commit().map_err(redb_error_to_io)?;
             Ok(())
@@ -374,20 +400,22 @@ impl HistoryStore {
             return Vec::new();
         }
 
-        struct Candidate {
-            url: String,
+        struct CandidateMeta {
             title: String,
             visit_count: u64,
             last_visited_ms: u64,
             is_bookmark: bool,
         }
 
-        let mut candidates: HashMap<String, Candidate> = HashMap::new();
-        for entry in self.all_entries() {
+        let history_entries = self.all_entries();
+        let mut candidates: FxHashMap<String, CandidateMeta> = FxHashMap::with_capacity_and_hasher(
+            history_entries.len().saturating_add(bookmarks.len()),
+            Default::default(),
+        );
+        for entry in history_entries {
             candidates.insert(
-                entry.url.clone(),
-                Candidate {
-                    url: entry.url,
+                entry.url,
+                CandidateMeta {
                     title: entry.title,
                     visit_count: entry.visit_count,
                     last_visited_ms: entry.last_visited_ms,
@@ -401,7 +429,7 @@ impl HistoryStore {
                 normalize_url(&bookmark.url).unwrap_or_else(|| bookmark.url.clone());
             let bookmark_title = bookmark.title.trim();
             candidates
-                .entry(normalized_url.clone())
+                .entry(normalized_url)
                 .and_modify(|candidate| {
                     candidate.is_bookmark = true;
                     if !bookmark_title.is_empty() {
@@ -411,8 +439,7 @@ impl HistoryStore {
                         candidate.last_visited_ms = bookmark.created_at_ms;
                     }
                 })
-                .or_insert_with(|| Candidate {
-                    url: normalized_url,
+                .or_insert_with(|| CandidateMeta {
                     title: bookmark_title.to_owned(),
                     visit_count: 0,
                     last_visited_ms: bookmark.created_at_ms,
@@ -425,12 +452,12 @@ impl HistoryStore {
         let tokens: Vec<&str> = query_lower.split_whitespace().collect();
 
         let mut suggestions: Vec<OmniboxSuggestion> = candidates
-            .into_values()
-            .filter_map(|candidate| {
+            .into_iter()
+            .filter_map(|(url, candidate)| {
                 let tier_score = if tokens.is_empty() {
                     0.0
                 } else {
-                    match_tier_score(&candidate.url, &candidate.title, &query_lower, &tokens)?
+                    match_tier_score(&url, &candidate.title, &query_lower, &tokens)?
                 };
                 let frecency = frecency_weight(
                     candidate.visit_count,
@@ -439,7 +466,7 @@ impl HistoryStore {
                     now_ms,
                 );
                 Some(OmniboxSuggestion {
-                    url: candidate.url,
+                    url,
                     title: candidate.title,
                     score: tier_score + frecency,
                     is_bookmark: candidate.is_bookmark,
@@ -447,8 +474,14 @@ impl HistoryStore {
             })
             .collect();
 
-        suggestions.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.url.cmp(&b.url)));
-        suggestions.truncate(limit);
+        let cmp = |a: &OmniboxSuggestion, b: &OmniboxSuggestion| {
+            b.score.total_cmp(&a.score).then_with(|| a.url.cmp(&b.url))
+        };
+        if suggestions.len() > limit {
+            suggestions.select_nth_unstable_by(limit - 1, cmp);
+            suggestions.truncate(limit);
+        }
+        suggestions.sort_by(cmp);
         suggestions
     }
 
@@ -459,7 +492,8 @@ impl HistoryStore {
         let result = (|| -> Result<Vec<HistoryEntry>, redb::Error> {
             let read_txn = db.begin_read()?;
             let table = read_txn.open_table(HISTORY_TABLE)?;
-            let mut entries = Vec::new();
+            let cap = usize::try_from(table.len().unwrap_or(0)).unwrap_or(0);
+            let mut entries = Vec::with_capacity(cap);
             for row in table.iter()? {
                 let (key, value) = row?;
                 match serde_json::from_slice::<HistoryEntry>(value.value()) {
@@ -490,11 +524,108 @@ impl HistoryStore {
     }
 }
 
+fn prune_oldest_history_entries(
+    table: &mut redb::Table<'_, &str, &[u8]>,
+    excess: usize,
+) -> io::Result<()> {
+    if excess == 0 {
+        return Ok(());
+    }
+    if excess == 1 {
+        let mut oldest: Option<(u64, u64, String)> = None;
+        for row in table.iter().map_err(redb_error_to_io)? {
+            let (key, value) = row.map_err(redb_error_to_io)?;
+            let (last_ms, first_ms) = serde_json::from_slice::<HistoryEntry>(value.value())
+                .map(|e| (e.last_visited_ms, e.first_visited_ms))
+                .unwrap_or((0, 0));
+            let key_str = key.value();
+            let is_older = match &oldest {
+                None => true,
+                Some((best_last, best_first, best_key)) => {
+                    (last_ms, first_ms, key_str) < (*best_last, *best_first, best_key.as_str())
+                },
+            };
+            if is_older {
+                oldest = Some((last_ms, first_ms, key_str.to_owned()));
+            }
+        }
+        if let Some((_, _, oldest_key)) = oldest {
+            table
+                .remove(oldest_key.as_str())
+                .map_err(redb_error_to_io)?;
+        }
+        return Ok(());
+    }
+
+    let cap = usize::try_from(table.len().unwrap_or(0)).unwrap_or(0);
+    let mut keys_by_age: Vec<(u64, u64, String)> = Vec::with_capacity(cap);
+    for row in table.iter().map_err(redb_error_to_io)? {
+        let (key, value) = row.map_err(redb_error_to_io)?;
+        let (last_ms, first_ms) = serde_json::from_slice::<HistoryEntry>(value.value())
+            .map(|e| (e.last_visited_ms, e.first_visited_ms))
+            .unwrap_or((0, 0));
+        keys_by_age.push((last_ms, first_ms, key.value().to_owned()));
+    }
+    let to_remove = excess.min(keys_by_age.len());
+    if to_remove < keys_by_age.len() {
+        keys_by_age.select_nth_unstable(to_remove - 1);
+    }
+    for (_, _, key) in keys_by_age.into_iter().take(to_remove) {
+        table.remove(key.as_str()).map_err(redb_error_to_io)?;
+    }
+    Ok(())
+}
+
 /// Score the match quality between `(url, title)` and a lowercased query.
 ///
 /// Returns `None` if any token in `tokens` fails to match either `url` or `title`.
 /// Strictly preserves: prefix match > host match > title/substring match.
 fn match_tier_score(url: &str, title: &str, query_lower: &str, tokens: &[&str]) -> Option<f64> {
+    if url.is_ascii() && title.is_ascii() && query_lower.is_ascii() {
+        if !tokens.iter().all(|&token| {
+            ascii_contains_ignore_case(url, token) || ascii_contains_ignore_case(title, token)
+        }) {
+            return None;
+        }
+
+        let without_scheme = strip_scheme(url);
+        let without_www = if ascii_starts_with_ignore_case(without_scheme, "www.") {
+            &without_scheme[4..]
+        } else {
+            without_scheme
+        };
+
+        if ascii_starts_with_ignore_case(url, query_lower) ||
+            ascii_starts_with_ignore_case(without_scheme, query_lower) ||
+            ascii_starts_with_ignore_case(without_www, query_lower)
+        {
+            return Some(TIER_PREFIX_BASE);
+        }
+
+        let host = slice_host_from_url(url);
+        if !host.is_empty() &&
+            (ascii_contains_ignore_case(host, query_lower) ||
+                tokens
+                    .iter()
+                    .all(|&token| ascii_contains_ignore_case(host, token)))
+        {
+            return Some(TIER_HOST_BASE);
+        }
+
+        if ascii_starts_with_ignore_case(title, query_lower) {
+            return Some(TIER_TITLE_PREFIX_BASE);
+        }
+        if ascii_contains_ignore_case(title, query_lower) ||
+            tokens
+                .iter()
+                .all(|&token| ascii_contains_ignore_case(title, token))
+        {
+            return Some(TIER_TITLE_SUBSTRING_BASE);
+        }
+
+        return Some(TIER_URL_SUBSTRING_BASE);
+    }
+
     let url_lower = url.to_lowercase();
     let title_lower = title.to_lowercase();
 
@@ -510,21 +641,17 @@ fn match_tier_score(url: &str, title: &str, query_lower: &str, tokens: &[&str]) 
         .strip_prefix("www.")
         .unwrap_or(without_scheme);
 
-    if url_lower.starts_with(query_lower)
-        || without_scheme.starts_with(query_lower)
-        || without_www.starts_with(query_lower)
+    if url_lower.starts_with(query_lower) ||
+        without_scheme.starts_with(query_lower) ||
+        without_www.starts_with(query_lower)
     {
         return Some(TIER_PREFIX_BASE);
     }
 
-    let host_lower = Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_lowercase))
-        .unwrap_or_default();
-
-    if !host_lower.is_empty()
-        && (host_lower.contains(query_lower)
-            || tokens.iter().all(|&token| host_lower.contains(token)))
+    let host_lower = slice_host_from_url(&url_lower);
+    if !host_lower.is_empty() &&
+        (host_lower.contains(query_lower) ||
+            tokens.iter().all(|&token| host_lower.contains(token)))
     {
         return Some(TIER_HOST_BASE);
     }
@@ -540,11 +667,68 @@ fn match_tier_score(url: &str, title: &str, query_lower: &str, tokens: &[&str]) 
     Some(TIER_URL_SUBSTRING_BASE)
 }
 
+#[inline]
+fn slice_host_from_url(url: &str) -> &str {
+    let Some((_, after_scheme)) = url.split_once("://") else {
+        return "";
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() {
+        return "";
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.starts_with('[') {
+        if let Some(close) = host_port.find(']') {
+            return &host_port[..=close];
+        }
+        return host_port;
+    }
+    host_port
+        .split_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(host_port)
+}
+
+#[inline]
+fn ascii_starts_with_ignore_case(haystack: &str, prefix_lower: &str) -> bool {
+    haystack.len() >= prefix_lower.len() &&
+        haystack.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower.as_bytes())
+}
+
+#[inline]
+fn ascii_contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last_start = hay.len() - needle.len();
+    for i in 0..=last_start {
+        if hay[i].to_ascii_lowercase() == first &&
+            hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Compute a bounded frecency weight combining visit count, recency decay, and
 /// bookmark status. Always finite and strictly less than 235.0 so tier ordering
 /// (`prefix > host > title/substring`) is preserved.
+#[inline]
 fn frecency_weight(visit_count: u64, last_visited_ms: u64, is_bookmark: bool, now_ms: u64) -> f64 {
-    let visit_ln = (1.0 + visit_count as f64).ln();
+    let visit_ln = (visit_count as f64).ln_1p();
     let visit_norm = visit_ln / (visit_ln + 3.0);
     let visit_score = VISIT_WEIGHT_MAX * visit_norm;
 
@@ -581,6 +765,7 @@ fn open_or_create_on_disk(config_dir: &Path) -> Result<Database, redb::Error> {
     create_new_redb(&db_path)
 }
 
+#[cold]
 fn open_in_memory() -> Result<Database, redb::Error> {
     let mut builder = Database::builder();
     builder.set_cache_size(CACHE_SIZE);
@@ -618,8 +803,8 @@ fn create_new_redb(path: &Path) -> Result<Database, redb::Error> {
     let db = match builder.create(path) {
         Ok(db) => db,
         Err(error)
-            if preferred != ConcurrencyMode::ExclusiveWriter
-                && is_concurrency_mode_unsupported(&error) =>
+            if preferred != ConcurrencyMode::ExclusiveWriter &&
+                is_concurrency_mode_unsupported(&error) =>
         {
             warn!(
                 "Multi-writer redb mode unsupported for {}; falling back to ExclusiveWriter: {error}",
@@ -643,8 +828,8 @@ fn open_existing_redb(path: &Path) -> Result<Database, redb::Error> {
     ro_builder.set_check_integrity_on_open(true);
     let ro_result = match ro_builder.open_read_only(path) {
         Err(error)
-            if preferred != ConcurrencyMode::ExclusiveWriter
-                && is_concurrency_mode_unsupported(&error) =>
+            if preferred != ConcurrencyMode::ExclusiveWriter &&
+                is_concurrency_mode_unsupported(&error) =>
         {
             ro_builder.set_concurrency_mode(ConcurrencyMode::ExclusiveWriter);
             ro_builder.open_read_only(path)
@@ -667,8 +852,8 @@ fn open_existing_redb(path: &Path) -> Result<Database, redb::Error> {
     let db = match builder.open(path) {
         Ok(db) => db,
         Err(error)
-            if preferred != ConcurrencyMode::ExclusiveWriter
-                && is_concurrency_mode_unsupported(&error) =>
+            if preferred != ConcurrencyMode::ExclusiveWriter &&
+                is_concurrency_mode_unsupported(&error) =>
         {
             warn!(
                 "Multi-writer redb mode unsupported for {}; falling back to ExclusiveWriter: {error}",
@@ -755,6 +940,7 @@ fn decode_entry(bytes: &[u8]) -> io::Result<HistoryEntry> {
     serde_json::from_slice(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+#[cold]
 fn redb_error_to_io(error: impl Into<redb::Error>) -> io::Error {
     match error.into() {
         redb::Error::Io(io_error) => io_error,
@@ -860,8 +1046,8 @@ mod tests {
             assert!(!entry.url.contains("token-only"));
         }
         assert!(recent.iter().any(|entry| {
-            entry.url == "https://cred.example/dashboard?tab=1"
-                && entry.title == "Updated Dashboard"
+            entry.url == "https://cred.example/dashboard?tab=1" &&
+                entry.title == "Updated Dashboard"
         }));
         assert!(
             recent
@@ -1102,5 +1288,36 @@ mod tests {
 
         // Corrupt on-disk file must remain untouched.
         assert_eq!(std::fs::read(&db_path).unwrap(), garbage);
+    }
+
+    #[test]
+    fn prunes_oldest_entries_when_cap_exceeded() {
+        let store = HistoryStore::open(None);
+        assert_eq!(MAX_HISTORY_ENTRIES, 20_000);
+        for i in 1..=7u64 {
+            store.record_visit_at_with_cap(
+                &format!("https://site-{i}.example"),
+                &format!("Site {i}"),
+                false,
+                i * 1_000,
+                5,
+            );
+        }
+        // Revisiting an existing URL updates timestamp without exceeding cap.
+        store.record_visit_at_with_cap("https://site-3.example", "Site 3", false, 9_000, 5);
+
+        let recent = store.recent(10);
+        assert_eq!(recent.len(), 5);
+        let urls: Vec<&str> = recent.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://site-3.example/",
+                "https://site-7.example/",
+                "https://site-6.example/",
+                "https://site-5.example/",
+                "https://site-4.example/",
+            ]
+        );
     }
 }

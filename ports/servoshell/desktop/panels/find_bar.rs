@@ -89,8 +89,8 @@ impl FindBar {
             ctx.memory(|memory| memory.top_modal_layer().is_none()) && !Popup::is_any_open(ctx);
         let can_handle_escape =
             no_modal_or_popup && (had_focus || ctx.memory(|memory| memory.focused().is_none()));
-        if can_handle_escape
-            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        if can_handle_escape &&
+            ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.close();
             actions.push(FindAction::Close);

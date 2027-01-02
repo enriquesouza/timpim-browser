@@ -8,7 +8,6 @@
 //! PDF 1.4 document using zlib (`FlateDecode`) compression via `flate2` —
 //! zero external C libraries or subprocesses.
 
-use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 
@@ -25,6 +24,88 @@ const MAX_PDF_PAGE_PT: f64 = 14_400.0;
 /// Upper bound on total pixels accepted for single-page PDF encoding (64 MP, ~192 MiB RGB)
 /// to prevent unbounded allocations and OOM aborts on extreme dimensions.
 const MAX_PDF_PIXELS: usize = 64 * 1024 * 1024;
+/// Number of pixels converted per L1-resident stack chunk before streaming into zlib.
+const STREAM_CHUNK_PIXELS: usize = 4096;
+
+/// Bit-exact branchless rounding division by 255 for `0 <= x <= 65025`:
+/// `((x + 128) + ((x + 128) >> 8)) >> 8 == (x + 127) / 255`.
+#[inline(always)]
+fn composite_channel_over_white(channel: u8, alpha: u8) -> u8 {
+    let a = u32::from(alpha);
+    let t = u32::from(channel) * a + 255 * (255 - a) + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+/// Stream-convert RGBA8 pixels into RGB8 over a white background and compress directly
+/// into zlib chunks without allocating a full-frame `rgb` buffer in RAM.
+fn zlib_compress_rgba_as_rgb(pixel_count: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    let rgb_capacity = pixel_count.checked_mul(3)?;
+    let initial_cap = (rgb_capacity / 8).clamp(256, 4 * 1024 * 1024);
+    let mut compressed_out = Vec::new();
+    compressed_out.try_reserve(initial_cap).ok()?;
+
+    let mut encoder = ZlibEncoder::new(compressed_out, Compression::fast());
+    let mut rgb_scratch = [255u8; STREAM_CHUNK_PIXELS * 3];
+
+    let max_rgba_bytes = pixel_count.saturating_mul(4);
+    let bounded_rgba = if rgba.len() > max_rgba_bytes {
+        &rgba[..max_rgba_bytes]
+    } else {
+        rgba
+    };
+    let valid_rgba_len = bounded_rgba.len() & !3;
+    let valid_rgba = &bounded_rgba[..valid_rgba_len];
+    let valid_pixels = valid_rgba_len / 4;
+
+    for rgba_block in valid_rgba.chunks(STREAM_CHUNK_PIXELS * 4) {
+        let block_pixels = rgba_block.len() / 4;
+        let dst_slice = &mut rgb_scratch[..block_pixels * 3];
+
+        // Opaque fast-path: 99.9% of browser screenshots have alpha == 255 everywhere.
+        // Checking alpha in a separate tight loop auto-vectorizes to NEON `uminv`, and
+        // the branch-free 4->3 byte copy auto-vectorizes to NEON `ld4`/`st3`.
+        let all_opaque = rgba_block.chunks_exact(4).all(|px| px[3] == 255);
+        if all_opaque {
+            for (src, dst) in rgba_block
+                .chunks_exact(4)
+                .zip(dst_slice.chunks_exact_mut(3))
+            {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+            }
+        } else {
+            for (src, dst) in rgba_block
+                .chunks_exact(4)
+                .zip(dst_slice.chunks_exact_mut(3))
+            {
+                let a = src[3];
+                dst[0] = composite_channel_over_white(src[0], a);
+                dst[1] = composite_channel_over_white(src[1], a);
+                dst[2] = composite_channel_over_white(src[2], a);
+            }
+        }
+
+        if encoder.write_all(dst_slice).is_err() {
+            return None;
+        }
+    }
+
+    // Pad any missing trailing pixels (if caller passed a truncated slice) with opaque white.
+    let mut missing_pixels = pixel_count.saturating_sub(valid_pixels);
+    if missing_pixels > 0 {
+        rgb_scratch.fill(255);
+        while missing_pixels > 0 {
+            let chunk = missing_pixels.min(STREAM_CHUNK_PIXELS);
+            if encoder.write_all(&rgb_scratch[..chunk * 3]).is_err() {
+                return None;
+            }
+            missing_pixels -= chunk;
+        }
+    }
+
+    encoder.finish().ok()
+}
 
 /// Encode an RGBA8 bitmap into a valid single-page PDF 1.4 document with a
 /// `/FlateDecode` `/DeviceRGB` image XObject.
@@ -44,36 +125,11 @@ pub fn encode_rgba_as_pdf(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     if pixel_count > MAX_PDF_PIXELS {
         return encode_blank_pdf();
     }
-    let Some(rgb_capacity) = pixel_count.checked_mul(3) else {
+
+    let Some(compressed) = zlib_compress_rgba_as_rgb(pixel_count, rgba) else {
         return encode_blank_pdf();
     };
 
-    let mut rgb = Vec::new();
-    if rgb.try_reserve_exact(rgb_capacity).is_err() {
-        return encode_blank_pdf();
-    }
-    for idx in 0..pixel_count {
-        let base = idx.saturating_mul(4);
-        if let Some(px) = rgba.get(base..base + 4) {
-            let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
-            if a == 255 {
-                rgb.push(r);
-                rgb.push(g);
-                rgb.push(b);
-            } else {
-                let alpha = u16::from(a);
-                let inv = 255u16 - alpha;
-                rgb.push(((u16::from(r) * alpha + 255 * inv + 127) / 255) as u8);
-                rgb.push(((u16::from(g) * alpha + 255 * inv + 127) / 255) as u8);
-                rgb.push(((u16::from(b) * alpha + 255 * inv + 127) / 255) as u8);
-            }
-        } else {
-            // Pad missing pixels with opaque white.
-            rgb.extend_from_slice(&[255, 255, 255]);
-        }
-    }
-
-    let compressed = zlib_compress(&rgb);
     let mut page_w = LETTER_WIDTH_PT;
     let mut page_h = (LETTER_WIDTH_PT * (height as f64) / (width as f64)).max(1.0);
     let max_dim = page_w.max(page_h);
@@ -82,7 +138,17 @@ pub fn encode_rgba_as_pdf(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
         page_w = (page_w * scale).max(1.0);
         page_h = (page_h * scale).max(1.0);
     }
-    let content_stream = format!("q\n{page_w:.2} 0 0 {page_h:.2} 0 0 cm\n/Im0 Do\nQ\n");
+
+    let mut content_stream = [0u8; 96];
+    let content_len = {
+        let mut cursor = &mut content_stream[..];
+        let _ = write!(
+            cursor,
+            "q\n{page_w:.2} 0 0 {page_h:.2} 0 0 cm\n/Im0 Do\nQ\n"
+        );
+        let remaining = cursor.len();
+        content_stream.len() - remaining
+    };
 
     let mut pdf = Vec::new();
     if pdf
@@ -94,67 +160,67 @@ pub fn encode_rgba_as_pdf(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     // PDF 1.4 header + recommended 4-byte binary comment (PDF 1.4 §3.4.1).
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
-    let mut offsets = Vec::with_capacity(5);
+    let mut offsets = [0usize; 5];
 
     // 1: Catalog
-    offsets.push(pdf.len());
+    offsets[0] = pdf.len();
     pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
 
     // 2: Pages
-    offsets.push(pdf.len());
+    offsets[1] = pdf.len();
     pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
 
     // 3: Page
-    offsets.push(pdf.len());
-    let page_obj = format!(
+    offsets[2] = pdf.len();
+    let _ = write!(
+        &mut pdf,
         "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.2} {page_h:.2}] \
          /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
     );
-    pdf.extend_from_slice(page_obj.as_bytes());
 
     // 4: Image XObject
-    offsets.push(pdf.len());
-    let image_header = format!(
+    offsets[3] = pdf.len();
+    let _ = write!(
+        &mut pdf,
         "4 0 obj\n<< /Type /XObject /Subtype /Image /Width {width} /Height {height} \
          /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
         compressed.len()
     );
-    pdf.extend_from_slice(image_header.as_bytes());
     pdf.extend_from_slice(&compressed);
+    drop(compressed);
     pdf.extend_from_slice(b"\nendstream\nendobj\n");
 
     // 5: Page Content Stream
-    offsets.push(pdf.len());
-    let content_obj = format!(
-        "5 0 obj\n<< /Length {} >>\nstream\n{content_stream}endstream\nendobj\n",
-        content_stream.len()
-    );
-    pdf.extend_from_slice(content_obj.as_bytes());
+    offsets[4] = pdf.len();
+    let _ = write!(&mut pdf, "5 0 obj\n<< /Length {content_len} >>\nstream\n");
+    pdf.extend_from_slice(&content_stream[..content_len]);
+    pdf.extend_from_slice(b"endstream\nendobj\n");
 
     write_xref_and_trailer(&mut pdf, &offsets);
     pdf
 }
 
+#[cold]
 fn encode_blank_pdf() -> Vec<u8> {
     let mut pdf = Vec::with_capacity(512);
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
-    let mut offsets = Vec::with_capacity(4);
+    let mut offsets = [0usize; 4];
 
-    offsets.push(pdf.len());
+    offsets[0] = pdf.len();
     pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
 
-    offsets.push(pdf.len());
+    offsets[1] = pdf.len();
     pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
 
-    offsets.push(pdf.len());
-    let page_obj = format!(
+    offsets[2] = pdf.len();
+    let _ = write!(
+        &mut pdf,
         "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {LETTER_WIDTH_PT:.2} {LETTER_HEIGHT_PT:.2}] \
          /Contents 4 0 R >>\nendobj\n"
     );
-    pdf.extend_from_slice(page_obj.as_bytes());
 
-    offsets.push(pdf.len());
+    offsets[3] = pdf.len();
     pdf.extend_from_slice(b"4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n");
 
     write_xref_and_trailer(&mut pdf, &offsets);
@@ -164,26 +230,16 @@ fn encode_blank_pdf() -> Vec<u8> {
 fn write_xref_and_trailer(pdf: &mut Vec<u8>, offsets: &[usize]) {
     let xref_offset = pdf.len();
     let total_objects = offsets.len() + 1;
-    let mut tail = String::with_capacity(128 + offsets.len() * 24);
-    let _ = writeln!(&mut tail, "xref");
-    let _ = writeln!(&mut tail, "0 {total_objects}");
+    let _ = writeln!(pdf, "xref\n0 {total_objects}");
     // PDF 1.4 §3.4.3 requires exact 20-byte xref entries (`nnnnnnnnnn ggggg n \n`).
-    tail.push_str("0000000000 65535 f \n");
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
     for &offset in offsets {
-        let _ = write!(&mut tail, "{offset:010} 00000 n \n");
+        let _ = write!(pdf, "{offset:010} 00000 n \n");
     }
-    let _ = writeln!(&mut tail, "trailer");
-    let _ = writeln!(&mut tail, "<< /Size {total_objects} /Root 1 0 R >>");
-    let _ = writeln!(&mut tail, "startxref");
-    let _ = writeln!(&mut tail, "{xref_offset}");
-    tail.push_str("%%EOF\n");
-    pdf.extend_from_slice(tail.as_bytes());
-}
-
-fn zlib_compress(bytes: &[u8]) -> Vec<u8> {
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-    let _ = encoder.write_all(bytes);
-    encoder.finish().unwrap_or_default()
+    let _ = write!(
+        pdf,
+        "trailer\n<< /Size {total_objects} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+    );
 }
 
 /// Build a safe default `.pdf` filename from an optional page title and URL.
@@ -194,32 +250,34 @@ pub fn suggested_pdf_filename(title: Option<&str>, url: Option<&Url>) -> String 
         .or_else(|| url.and_then(|u| u.host_str()))
         .unwrap_or("page");
 
-    let mut stem: String = candidate
-        .chars()
-        .map(|ch| {
-            if ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    stem = stem.trim().trim_matches('.').to_owned();
-    if stem.is_empty() {
-        stem = "page".to_owned();
-    }
-    if stem.len() > 80 {
-        let mut end = 80;
-        while end > 0 && !stem.is_char_boundary(end) {
-            end -= 1;
+    let mut out = String::with_capacity(candidate.len().min(80) + 4);
+    for ch in candidate.chars() {
+        let mapped = if ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.') {
+            ch
+        } else {
+            '_'
+        };
+        if out.is_empty() && (mapped.is_whitespace() || mapped == '.') {
+            continue;
         }
-        stem.truncate(end);
+        if out.len() + mapped.len_utf8() > 80 {
+            break;
+        }
+        out.push(mapped);
     }
-    if stem.to_ascii_lowercase().ends_with(".pdf") {
-        stem
-    } else {
-        format!("{stem}.pdf")
+    let trimmed_len = out
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+        .len();
+    out.truncate(trimmed_len);
+    if out.is_empty() {
+        out.push_str("page");
     }
+    let has_pdf_ext =
+        out.len() >= 4 && out.as_bytes()[out.len() - 4..].eq_ignore_ascii_case(b".pdf");
+    if !has_pdf_ext {
+        out.push_str(".pdf");
+    }
+    out
 }
 
 /// Prompt the user with a native Save dialog (`rfd`) and write `pdf_bytes` to
@@ -328,14 +386,14 @@ mod tests {
         let stream_start = obj4_bytes
             .windows(stream_marker.len())
             .position(|w| w == stream_marker)
-            .expect("stream start")
-            + stream_marker.len();
+            .expect("stream start") +
+            stream_marker.len();
         let endstream_marker = b"\nendstream";
         let stream_end = obj4_bytes[stream_start..]
             .windows(endstream_marker.len())
             .position(|w| w == endstream_marker)
-            .expect("endstream")
-            + stream_start;
+            .expect("endstream") +
+            stream_start;
 
         let mut decoder = ZlibDecoder::new(&obj4_bytes[stream_start..stream_end]);
         let mut decoded_rgb = Vec::new();

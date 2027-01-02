@@ -4,12 +4,12 @@
 
 //! Shared state and methods for desktop and EGL implementations.
 
+use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use image::{DynamicImage, ImageFormat, RgbaImage};
 ))]
 use libc::c_char;
 use log::{error, info, warn};
+use rustc_hash::{FxHashMap, FxHashSet};
 #[cfg(all(
     feature = "gamepad",
     not(any(target_os = "android", target_env = "ohos"))
@@ -132,7 +133,7 @@ pub struct WebViewCollection {
     /// List of top-level browsing contexts.
     /// Modified by EmbedderMsg::WebViewOpened and EmbedderMsg::WebViewClosed,
     /// and we exit if it ever becomes empty.
-    webviews: HashMap<WebViewId, WebView>,
+    webviews: FxHashMap<WebViewId, WebView>,
 
     /// The order in which the webviews were created.
     pub(crate) creation_order: Vec<WebViewId>,
@@ -147,7 +148,7 @@ pub struct WebViewCollection {
     /// When each hidden [`WebView`] was hidden. A [`WebView`] that has been hidden for at
     /// least [`WEBVIEW_DISCARD_DELAY`] is a candidate for being discarded, which frees its
     /// memory while keeping its session history intact.
-    hidden_since: HashMap<WebViewId, Instant>,
+    hidden_since: FxHashMap<WebViewId, Instant>,
 }
 
 impl WebViewCollection {
@@ -164,10 +165,30 @@ impl WebViewCollection {
         self.hidden_since.remove(&id);
         let removed_webview = self.webviews.remove(&id);
 
+        if self.webviews.is_empty() {
+            self.webviews.shrink_to_fit();
+            self.creation_order.shrink_to_fit();
+            self.hidden_since.shrink_to_fit();
+        } else {
+            if self.webviews.capacity() > 32 && self.webviews.len() * 4 < self.webviews.capacity() {
+                self.webviews.shrink_to_fit();
+            }
+            if self.creation_order.capacity() > 32 &&
+                self.creation_order.len() * 4 < self.creation_order.capacity()
+            {
+                self.creation_order.shrink_to_fit();
+            }
+            if self.hidden_since.capacity() > 32 &&
+                self.hidden_since.len() * 4 < self.hidden_since.capacity()
+            {
+                self.hidden_since.shrink_to_fit();
+            }
+        }
+
         if self.active_webview_id == Some(id) {
             self.active_webview_id = None;
-            if let Some(newest) = self.creation_order.last() {
-                self.activate_webview(*newest);
+            if let Some(&newest) = self.creation_order.last() {
+                self.activate_webview(newest);
             }
         }
 
@@ -204,9 +225,27 @@ impl WebViewCollection {
         self.webviews.values()
     }
 
+    /// Returns the number of webviews in the collection.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.webviews.len()
+    }
+
     /// Returns true if the collection contains no webviews.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.webviews.is_empty()
+    }
+
+    /// Removes all webviews and releases backing collection capacity.
+    pub fn clear(&mut self) {
+        self.webviews.clear();
+        self.webviews.shrink_to_fit();
+        self.creation_order.clear();
+        self.creation_order.shrink_to_fit();
+        self.hidden_since.clear();
+        self.hidden_since.shrink_to_fit();
+        self.active_webview_id = None;
     }
 
     pub(crate) fn activate_webview(&mut self, id_to_activate: WebViewId) {
@@ -214,29 +253,32 @@ impl WebViewCollection {
 
         self.active_webview_id = Some(id_to_activate);
         self.hidden_since.remove(&id_to_activate);
-        // Clone the identifiers to avoid borrowing `self` while updating `hidden_since`
-        // in the loop below.
-        let webview_ids: Vec<WebViewId> = self.creation_order.clone();
-        for webview_id in webview_ids {
-            let Some(webview) = self.webviews.get(&webview_id).cloned() else {
+        let Self {
+            webviews,
+            creation_order,
+            has_system_focus,
+            hidden_since,
+            ..
+        } = self;
+        let has_focus = *has_system_focus;
+        for &webview_id in creation_order.iter() {
+            let Some(webview) = webviews.get(&webview_id) else {
                 continue;
             };
             if id_to_activate == webview_id {
-                if self.has_system_focus {
+                if has_focus {
                     webview.set_focused(true);
                 }
                 webview.show();
             } else {
-                if self.has_system_focus {
+                if has_focus {
                     webview.set_focused(false);
                 }
                 webview.hide();
                 // Track when this WebView was hidden, so that it can be discarded once it
                 // has been hidden for [`WEBVIEW_DISCARD_DELAY`]. Already hidden WebViews
                 // keep their original timestamp.
-                self.hidden_since
-                    .entry(webview_id)
-                    .or_insert_with(Instant::now);
+                hidden_since.entry(webview_id).or_insert_with(Instant::now);
             }
         }
     }
@@ -257,6 +299,22 @@ impl WebViewCollection {
             .into_iter()
             .filter_map(|webview_id| self.webviews.get(&webview_id).cloned())
             .collect()
+    }
+
+    /// Immediately removes all currently tracked hidden [`WebView`]s (regardless of how long
+    /// they have been hidden) so they can be discarded on an OS memory-pressure warning.
+    pub(crate) fn take_all_hidden_webviews(&mut self) -> Vec<WebView> {
+        let active_id = self.active_webview_id;
+        let mut hidden = Vec::with_capacity(self.hidden_since.len());
+        for (webview_id, _) in self.hidden_since.drain() {
+            if Some(webview_id) != active_id &&
+                let Some(webview) = self.webviews.get(&webview_id)
+            {
+                hidden.push(webview.clone());
+            }
+        }
+        self.hidden_since.shrink_to_fit();
+        hidden
     }
 
     /// The earliest instant at which one of the hidden [`WebView`]s will be discarded, if
@@ -391,10 +449,10 @@ pub(crate) struct RunningAppState {
     /// are shown in the GUI or not processed at all in headless mode.
     pub(crate) webdriver_embedder_controls: WebDriverEmbedderControls,
 
-    /// A [`HashMap`] of pending WebDriver events. It is the WebDriver embedder's responsibility
+    /// A [`FxHashMap`] of pending WebDriver events. It is the WebDriver embedder's responsibility
     /// to inform the WebDriver server when the event has been fully handled. This map is used
     /// to report back to WebDriver when that happens.
-    pub(crate) pending_webdriver_events: RefCell<HashMap<InputEventId, (WebViewId, Sender<()>)>>,
+    pub(crate) pending_webdriver_events: RefCell<FxHashMap<InputEventId, (WebViewId, Sender<()>)>>,
 
     /// A [`Receiver`] for receiving commands from a running WebDriver server, if WebDriver
     /// was enabled.
@@ -440,12 +498,12 @@ pub(crate) struct RunningAppState {
 
     /// Origins whose pages called `navigator.credentials.preventSilentAccess()` in normal
     /// windows; silent credential requests from them are answered with no credential.
-    silent_credential_access_prevented: RefCell<HashSet<String>>,
+    silent_credential_access_prevented: RefCell<FxHashSet<String>>,
 
     /// Origins whose pages called `navigator.credentials.preventSilentAccess()` in private
     /// windows; kept strictly isolated from normal browsing and purged when the last private
     /// window closes.
-    private_silent_credential_access_prevented: RefCell<HashSet<String>>,
+    private_silent_credential_access_prevented: RefCell<FxHashSet<String>>,
 
     /// Whether the `about:passwords` manager window is open.
     pub(crate) password_manager_open: Cell<bool>,
@@ -534,6 +592,11 @@ pub(crate) struct RunningAppState {
     settings_panel_open: Cell<bool>,
     extensions_panel_open: Cell<bool>,
 
+    /// Monotonic UI cache invalidation counters bumped on bookmark/history/extension mutations.
+    bookmarks_generation: Cell<u64>,
+    history_generation: Cell<u64>,
+    extensions_generation: Cell<u64>,
+
     /// Pending mediated password credential request waiting for user account selection.
     pending_credential_chooser: RefCell<Option<PendingCredentialChooser>>,
 
@@ -607,8 +670,8 @@ impl RunningAppState {
             default_preferences.media_hardware_video_decoding_enabled;
         browser_settings.rust_media_player = default_preferences.media_rust_player_enabled;
 
-        if let Some(dir) = config_dir
-            && let Err(error) = servo::adblock::load_user_rules_from_dir(dir)
+        if let Some(dir) = config_dir &&
+            let Err(error) = servo::adblock::load_user_rules_from_dir(dir)
         {
             warn!("Could not load user adblock rules: {error}");
         }
@@ -630,9 +693,9 @@ impl RunningAppState {
         };
 
         #[cfg(target_os = "macos")]
-        let default_browser_cached = !servoshell_preferences.headless
-            && !cfg!(test)
-            && crate::platform::macos::url_handler::is_default_http_browser();
+        let default_browser_cached = !servoshell_preferences.headless &&
+            !cfg!(test) &&
+            crate::platform::macos::url_handler::is_default_http_browser();
         #[cfg(not(target_os = "macos"))]
         let default_browser_cached = false;
 
@@ -690,9 +753,19 @@ impl RunningAppState {
             history_panel_open: Cell::new(false),
             settings_panel_open: Cell::new(false),
             extensions_panel_open: Cell::new(false),
+            bookmarks_generation: Cell::new(1),
+            history_generation: Cell::new(1),
+            extensions_generation: Cell::new(1),
             pending_credential_chooser: RefCell::new(None),
             accessibility_active: Cell::new(false),
         }
+    }
+
+    /// Returns a [`WebViewDelegate`] holding a [`Weak`] reference to `self`, breaking the
+    /// `RunningAppState -> ServoShellWindow -> WebViewCollection -> WebView -> RunningAppState`
+    /// strong reference cycle so `Servo` and all threads drop cleanly on exit.
+    pub(crate) fn webview_delegate(self: &Rc<Self>) -> Rc<dyn WebViewDelegate> {
+        Rc::new(WeakRunningAppStateDelegate(Rc::downgrade(self)))
     }
 
     pub(crate) fn open_window(
@@ -742,9 +815,9 @@ impl RunningAppState {
 
         // If another window had focus before and this new window is gaining it, then
         // ensure that the old window is explicitly unfocused.
-        if let Some(previously_focused_window) = &*focused_window
-            && !Rc::ptr_eq(previously_focused_window, &window)
-            && has_focus
+        if let Some(previously_focused_window) = &*focused_window &&
+            !Rc::ptr_eq(previously_focused_window, &window) &&
+            has_focus
         {
             previously_focused_window
                 .webview_collection_mut()
@@ -753,9 +826,9 @@ impl RunningAppState {
 
         window.webview_collection_mut().set_focused(has_focus);
 
-        if let Some(previously_focused_window) = &*focused_window
-            && Rc::ptr_eq(previously_focused_window, &window)
-            && !has_focus
+        if let Some(previously_focused_window) = &*focused_window &&
+            Rc::ptr_eq(previously_focused_window, &window) &&
+            !has_focus
         {
             *focused_window = None;
         } else if has_focus {
@@ -794,7 +867,9 @@ impl RunningAppState {
     }
 
     pub(crate) fn schedule_exit(&self) {
+        updater::shutdown();
         self.persist_session_if_non_empty();
+        crate::flush_perfetto_trace();
         // When explicitly required to shutdown, unset webdriver port
         // which allows normal shutdown.
         // Note that when not explicitly required to shutdown, we still keep Servo alive
@@ -1004,6 +1079,9 @@ impl RunningAppState {
             self.biometric_reveal_generation
                 .set(self.biometric_reveal_generation.get().wrapping_add(1));
             self.revealed_password.borrow_mut().take();
+            let mut entries = self.password_manager_entries.borrow_mut();
+            entries.clear();
+            entries.shrink_to_fit();
         }
         self.mark_all_windows_needs_update();
     }
@@ -1098,9 +1176,9 @@ impl RunningAppState {
         let Some((generation, origin, username, approved)) = pending else {
             return;
         };
-        if !approved
-            || !self.password_manager_open.get()
-            || generation != self.biometric_reveal_generation.get()
+        if !approved ||
+            !self.password_manager_open.get() ||
+            generation != self.biometric_reveal_generation.get()
         {
             return;
         }
@@ -1232,6 +1310,7 @@ impl RunningAppState {
     fn close_empty_windows(&self) {
         let mut move_focus = false;
         let mut closed_window_ids: Vec<ServoShellWindowId> = Vec::new();
+        let mut closed_webview_ids: Vec<WebViewId> = Vec::new();
         let mut closed_private_window = false;
         self.windows.borrow_mut().retain(|window| {
             if !self.exit_scheduled.get() && !window.should_close() {
@@ -1239,12 +1318,14 @@ impl RunningAppState {
             }
 
             closed_window_ids.push(window.id());
+            closed_webview_ids.extend(window.webview_ids());
+            window.clear_all_webviews();
             if window.is_private() {
                 closed_private_window = true;
             }
 
-            if let Some(focused_window) = self.focused_window()
-                && Rc::ptr_eq(window, &focused_window)
+            if let Some(focused_window) = self.focused_window() &&
+                Rc::ptr_eq(window, &focused_window)
             {
                 *self.focused_window.borrow_mut() = None;
                 move_focus = !focused_window.platform_window().platform_manages_focus();
@@ -1252,13 +1333,18 @@ impl RunningAppState {
             false
         });
 
+        for webview_id in closed_webview_ids {
+            self.cleanup_webdriver_state_for_webview(webview_id);
+        }
+
+        let any_window_closed = !closed_window_ids.is_empty();
         for closed_id in closed_window_ids {
             if self
                 .pending_credential_chooser
                 .borrow()
                 .as_ref()
-                .is_some_and(|pending| pending.window_id == closed_id)
-                && let Some(pending) = self.pending_credential_chooser.borrow_mut().take()
+                .is_some_and(|pending| pending.window_id == closed_id) &&
+                let Some(pending) = self.pending_credential_chooser.borrow_mut().take()
             {
                 pending.request.answer(None);
             }
@@ -1272,8 +1358,8 @@ impl RunningAppState {
             }
         }
 
-        if closed_private_window
-            && !self
+        if closed_private_window &&
+            !self
                 .windows
                 .borrow()
                 .iter()
@@ -1282,10 +1368,14 @@ impl RunningAppState {
             self.purge_private_session_state();
         }
 
+        if any_window_closed {
+            self.schedule_allocator_purge();
+        }
+
         // If the platform doesn't manage focus, then focus the most recently opened
         // window.
-        if move_focus
-            && let Some(newly_focused_window) = self
+        if move_focus &&
+            let Some(newly_focused_window) = self
                 .windows()
                 .iter()
                 .rev()
@@ -1309,9 +1399,128 @@ impl RunningAppState {
         }
         *self.private_download_manager.borrow_mut() = DownloadManager::in_memory();
         self.private_downloads_dirty.store(false, Ordering::Release);
-        self.private_silent_credential_access_prevented
-            .borrow_mut()
-            .clear();
+        let mut prevented = self.private_silent_credential_access_prevented.borrow_mut();
+        prevented.clear();
+        prevented.shrink_to_fit();
+    }
+
+    fn cleanup_webdriver_state_for_webview(&self, webview_id: WebViewId) {
+        {
+            let mut senders = self.webdriver_senders.borrow_mut();
+            senders.load_status_senders.remove(&webview_id);
+            if senders.load_status_senders.is_empty() {
+                senders.load_status_senders.shrink_to_fit();
+            }
+        }
+        self.webdriver_embedder_controls
+            .dismiss_for_webview(webview_id);
+        {
+            let mut pending = self.pending_webdriver_events.borrow_mut();
+            pending.retain(|_, (pending_webview_id, _)| *pending_webview_id != webview_id);
+            if pending.is_empty() {
+                pending.shrink_to_fit();
+            }
+        }
+    }
+
+    /// Reclaim allocator pages immediately and schedule follow-up purges as async script/layout
+    /// pipelines finish tearing down.
+    pub(crate) fn schedule_allocator_purge(&self) {
+        let _ = servo_allocator::purge_freed_pages();
+        let purge_due = Instant::now() + PURGE_AFTER_DISCARD_DELAY;
+        self.purge_after_discard.set(Some(purge_due));
+        self.purge_attempts_left.set(3);
+    }
+
+    /// Clean up WebDriver/embedder bookkeeping for a closed [`WebView`] and return freed pages
+    /// to the OS.
+    pub(crate) fn cleanup_closed_webview(&self, webview_id: WebViewId) {
+        self.cleanup_webdriver_state_for_webview(webview_id);
+        self.schedule_allocator_purge();
+    }
+
+    /// Earliest instant at which either an allocator purge or a hidden-tab discard is due.
+    pub(crate) fn next_discard_or_purge_deadline(&self) -> Option<Instant> {
+        let mut next_deadline = self.purge_after_discard.get();
+        if pref!(webview_discard_on_hide) {
+            for window in self.windows.borrow().iter() {
+                if let Some(deadline) = window.webview_collection().next_discard_deadline() {
+                    next_deadline = Some(next_deadline.map_or(deadline, |d| d.min(deadline)));
+                }
+            }
+        }
+        next_deadline
+    }
+
+    /// Respond to an OS memory-pressure warning by discarding all hidden tabs, clearing HTTP
+    /// caches and idle UI caches, and purging freed allocator pages back to the OS.
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn handle_memory_warning(&self) {
+        let windows: Vec<_> = self.windows.borrow().iter().cloned().collect();
+        for window in windows {
+            let hidden_webviews = window.webview_collection_mut().take_all_hidden_webviews();
+            for webview in hidden_webviews {
+                info!(
+                    "Discarding hidden WebView {:?} due to system memory warning",
+                    webview.id()
+                );
+                webview.discard();
+            }
+        }
+        if !self.password_manager_open.get() {
+            let mut entries = self.password_manager_entries.borrow_mut();
+            entries.clear();
+            entries.shrink_to_fit();
+        }
+        self.servo.network_manager().clear_cache();
+        self.schedule_allocator_purge();
+    }
+
+    /// Deterministically tear down windows, WebViews, caches, and background workers on process
+    /// exit for both `AppState::Running` and `AppState::Teardown`.
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn teardown_for_exit(&self, store_http_cache: bool) {
+        updater::shutdown();
+        self.persist_session_if_non_empty();
+        self.servoshell_preferences.webdriver_port.set(None);
+        self.exit_scheduled.set(true);
+
+        if store_http_cache {
+            self.servo.network_manager().store_http_cache_to_disk();
+        }
+
+        if let Some(pending) = self.pending_credential_chooser.borrow_mut().take() {
+            pending.request.answer(None);
+        }
+        self.pending_password_save.borrow_mut().take();
+        self.revealed_password.borrow_mut().take();
+        {
+            let mut entries = self.password_manager_entries.borrow_mut();
+            entries.clear();
+            entries.shrink_to_fit();
+        }
+        {
+            let mut pending = self.pending_webdriver_events.borrow_mut();
+            pending.clear();
+            pending.shrink_to_fit();
+        }
+        self.webdriver_embedder_controls.clear();
+        {
+            let mut senders = self.webdriver_senders.borrow_mut();
+            senders.load_status_senders.clear();
+            senders.load_status_senders.shrink_to_fit();
+            senders.script_evaluation_interrupt_sender = None;
+        }
+
+        self.purge_private_session_state();
+        *self.focused_window.borrow_mut() = None;
+        let drained_windows: Vec<_> = self.windows.borrow_mut().drain(..).collect();
+        for window in drained_windows {
+            window.clear_all_webviews();
+        }
+
+        crate::browser::downloads::shutdown();
+        crate::flush_perfetto_trace();
     }
 
     /// Discards every [`WebView`] that has been hidden for at least [`WEBVIEW_DISCARD_DELAY`],
@@ -1445,6 +1654,44 @@ impl RunningAppState {
         self.browser_settings.borrow().clone()
     }
 
+    #[inline]
+    pub(crate) fn browser_settings_ref(&self) -> Ref<'_, BrowserSettings> {
+        self.browser_settings.borrow()
+    }
+
+    #[inline]
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn bookmarks_generation(&self) -> u64 {
+        self.bookmarks_generation.get()
+    }
+
+    #[inline]
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn history_generation(&self) -> u64 {
+        self.history_generation.get()
+    }
+
+    #[inline]
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn extensions_generation(&self) -> u64 {
+        self.extensions_generation.get()
+    }
+
+    fn bump_bookmarks_generation(&self) {
+        self.bookmarks_generation
+            .set(self.bookmarks_generation.get().wrapping_add(1));
+    }
+
+    fn bump_history_generation(&self) {
+        self.history_generation
+            .set(self.history_generation.get().wrapping_add(1));
+    }
+
+    fn bump_extensions_generation(&self) {
+        self.extensions_generation
+            .set(self.extensions_generation.get().wrapping_add(1));
+    }
+
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
     pub(crate) fn update_status(&self) -> UpdateStatus {
         self.update_status
@@ -1456,6 +1703,12 @@ impl RunningAppState {
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
     pub(crate) fn extensions_snapshot(&self) -> Vec<InstalledExtension> {
         self.extension_manager.borrow().list().to_vec()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn with_extensions<R>(&self, f: impl FnOnce(&[InstalledExtension]) -> R) -> R {
+        let mgr = self.extension_manager.borrow();
+        f(mgr.list())
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
@@ -1507,8 +1760,8 @@ impl RunningAppState {
 
     pub(crate) fn resolve_omnibox_url(&self, input: &str) -> Url {
         let trimmed = input.trim();
-        if trimmed.starts_with('/')
-            && let Ok(url) = Url::from_file_path(trimmed)
+        if trimmed.starts_with('/') &&
+            let Ok(url) = Url::from_file_path(trimmed)
         {
             return url;
         }
@@ -1557,6 +1810,7 @@ impl RunningAppState {
         } else if let Err(error) = self.bookmark_store.add(url, title, None) {
             warn!("Could not add bookmark for {url:?}: {error}");
         }
+        self.bump_bookmarks_generation();
         self.mark_all_windows_needs_update();
     }
 
@@ -1564,6 +1818,7 @@ impl RunningAppState {
         if let Err(error) = self.bookmark_store.add(url, title, None) {
             warn!("Could not add bookmark for {url:?}: {error}");
         }
+        self.bump_bookmarks_generation();
         self.mark_all_windows_needs_update();
     }
 
@@ -1571,6 +1826,7 @@ impl RunningAppState {
         if let Err(error) = self.bookmark_store.remove(url) {
             warn!("Could not remove bookmark for {url:?}: {error}");
         }
+        self.bump_bookmarks_generation();
         self.mark_all_windows_needs_update();
     }
 
@@ -1578,6 +1834,7 @@ impl RunningAppState {
         if let Err(error) = self.bookmark_store.rename(url, new_title) {
             warn!("Could not rename bookmark for {url:?}: {error}");
         }
+        self.bump_bookmarks_generation();
         self.mark_all_windows_needs_update();
     }
 
@@ -1585,6 +1842,7 @@ impl RunningAppState {
         if let Err(error) = self.bookmark_store.move_to_folder(url, folder) {
             warn!("Could not move bookmark for {url:?}: {error}");
         }
+        self.bump_bookmarks_generation();
         self.mark_all_windows_needs_update();
     }
 
@@ -1631,6 +1889,7 @@ impl RunningAppState {
         if let Err(error) = self.history_store.delete_url(url) {
             warn!("Could not delete history entry {url:?}: {error}");
         }
+        self.bump_history_generation();
         self.mark_all_windows_needs_update();
     }
 
@@ -1638,6 +1897,7 @@ impl RunningAppState {
         if let Err(error) = self.history_store.clear_since(since_ms) {
             warn!("Could not clear history since {since_ms}: {error}");
         }
+        self.bump_history_generation();
         self.mark_all_windows_needs_update();
     }
 
@@ -1645,6 +1905,7 @@ impl RunningAppState {
         if let Err(error) = self.history_store.clear_all() {
             warn!("Could not clear all history: {error}");
         }
+        self.bump_history_generation();
         self.mark_all_windows_needs_update();
     }
 
@@ -1685,10 +1946,10 @@ impl RunningAppState {
     }
 
     pub(crate) fn persist_session_if_non_empty(&self) {
-        if self.restoring_session.get()
-            || self.servoshell_preferences.headless
-            || self.servoshell_preferences.webdriver_port.get().is_some()
-            || self.servoshell_preferences.config_dir.is_none()
+        if self.restoring_session.get() ||
+            self.servoshell_preferences.headless ||
+            self.servoshell_preferences.webdriver_port.get().is_some() ||
+            self.servoshell_preferences.config_dir.is_none()
         {
             return;
         }
@@ -1939,8 +2200,8 @@ impl RunningAppState {
             self.set_accessibility_active(false);
         }
 
-        if let Some(config_dir) = self.servoshell_preferences.config_dir.as_deref()
-            && let Err(error) = settings.save(Some(config_dir))
+        if let Some(config_dir) = self.servoshell_preferences.config_dir.as_deref() &&
+            let Err(error) = settings.save(Some(config_dir))
         {
             warn!("Could not save browser settings: {error}");
         }
@@ -2006,8 +2267,9 @@ impl RunningAppState {
     }
 
     pub(crate) fn trigger_update_check(&self) {
-        if self.servoshell_preferences.headless
-            || self.servoshell_preferences.webdriver_port.get().is_some()
+        if self.servoshell_preferences.headless ||
+            self.servoshell_preferences.webdriver_port.get().is_some() ||
+            updater::is_shutting_down()
         {
             return;
         }
@@ -2026,33 +2288,23 @@ impl RunningAppState {
         let status_slot = self.update_status.clone();
         let dirty = self.update_status_dirty.clone();
         let waker = self.event_loop_waker.clone_box();
-        let spawn_result = std::thread::Builder::new()
-            .name("timpim-updater".to_owned())
-            .spawn(move || {
-                let result = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => {
-                        runtime.block_on(updater::check_for_updates(crate::TIMPIM_VERSION))
-                    },
-                    Err(error) => {
-                        UpdateStatus::Error(format!("Could not start updater runtime: {error}"))
-                    },
-                };
+        let spawned = crate::browser::downloads::spawn_background_future(async move {
+            let result = updater::check_for_updates(crate::TIMPIM_VERSION).await;
+            if !updater::is_shutting_down() {
                 *status_slot
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = result;
                 dirty.store(true, Ordering::Release);
                 waker.wake();
-            });
+            }
+        });
 
-        if let Err(error) = spawn_result {
+        if !spawned {
             *self
                 .update_status
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                UpdateStatus::Error(format!("Could not spawn updater thread: {error}"));
+                UpdateStatus::Error("Could not start background runtime for update check".into());
             self.mark_all_windows_needs_update();
         }
     }
@@ -2065,6 +2317,7 @@ impl RunningAppState {
         self.applied_extensions
             .borrow_mut()
             .sync(&self.extension_manager.borrow(), &self.user_content_manager);
+        self.bump_extensions_generation();
         self.mark_all_windows_needs_update();
     }
 
@@ -2103,8 +2356,8 @@ impl RunningAppState {
             let Some(picked_path) = picked else {
                 return;
             };
-            let install_path = if picked_path.file_name().and_then(|name| name.to_str())
-                == Some("manifest.json")
+            let install_path = if picked_path.file_name().and_then(|name| name.to_str()) ==
+                Some("manifest.json")
             {
                 picked_path
                     .parent()
@@ -2172,10 +2425,10 @@ impl RunningAppState {
 
         window.clear_find_highlights_if_different(Some(webview.id()));
 
-        let needs_rebuild = reset
-            || prev_webview != Some(webview.id())
-            || prev_query != effective_query
-            || prev_case != effective_case;
+        let needs_rebuild = reset ||
+            prev_webview != Some(webview.id()) ||
+            prev_query != effective_query ||
+            prev_case != effective_case;
 
         window.set_find_last_query(effective_query.clone(), effective_case);
         window.set_find_highlighted_webview(Some(webview.id()));
@@ -2376,8 +2629,8 @@ impl RunningAppState {
     }
 
     pub(crate) fn clear_find_in_page(&self, window: &Rc<ServoShellWindow>) {
-        if let Some(highlighted_id) = window.find_highlighted_webview()
-            && let Some(webview) = window.webview_by_id(highlighted_id)
+        if let Some(highlighted_id) = window.find_highlighted_webview() &&
+            let Some(webview) = window.webview_by_id(highlighted_id)
         {
             webview.evaluate_javascript(CLEAR_FIND_IN_PAGE_JS, |_| {});
         }
@@ -2456,10 +2709,17 @@ impl RunningAppState {
             window.update_and_request_repaint_if_necessary(self);
         }
 
-        // We clone here to avoid a double borrow. User interface commands can update the list of windows.
-        let windows: Vec<_> = self.windows.borrow().iter().cloned().collect();
-        for window in windows {
-            window.handle_interface_commands(self, create_platform_window);
+        // Only clone the window list when at least one window has queued interface commands.
+        if self
+            .windows
+            .borrow()
+            .iter()
+            .any(|window| window.has_pending_commands())
+        {
+            let windows: Vec<_> = self.windows.borrow().iter().cloned().collect();
+            for window in windows {
+                window.handle_interface_commands(self, create_platform_window);
+            }
         }
 
         if self.servoshell_preferences.exit_after_stable_image && self.achieved_stable_image.get() {
@@ -2477,17 +2737,17 @@ impl RunningAppState {
 
         // When no more windows are open, exit the application. Do not do this when
         // running WebDriver, which expects to keep running with no WebView open.
-        if self.servoshell_preferences.webdriver_port.get().is_none()
-            && self.windows.borrow().is_empty()
+        if self.servoshell_preferences.webdriver_port.get().is_none() &&
+            self.windows.borrow().is_empty()
         {
             self.schedule_exit()
         }
 
         // Wait for the check, so that `-x` does not cut it off.
         #[cfg(feature = "storage-sql-conformance")]
-        if self.exit_scheduled.get()
-            && let Some(check) = self.storage_sql_check.take()
-            && check.join().is_err()
+        if self.exit_scheduled.get() &&
+            let Some(check) = self.storage_sql_check.take() &&
+            check.join().is_err()
         {
             error!("The storage SQL conformance check panicked");
         }
@@ -2518,6 +2778,14 @@ impl RunningAppState {
 
     pub(crate) fn platform_window_for_webview(&self, webview: &WebView) -> Rc<dyn PlatformWindow> {
         self.window_for_webview(webview).platform_window()
+    }
+
+    fn maybe_platform_window_for_webview(
+        &self,
+        webview: &WebView,
+    ) -> Option<Rc<dyn PlatformWindow>> {
+        self.maybe_window_for_webview(webview)
+            .map(|window| window.platform_window())
     }
 
     /// If we are exiting after achieving a stable image or we want to save the display of the
@@ -2570,10 +2838,11 @@ impl RunningAppState {
     }
 
     pub(crate) fn remove_load_status_sender(&self, webview_id: WebViewId) {
-        self.webdriver_senders
-            .borrow_mut()
-            .load_status_senders
-            .remove(&webview_id);
+        let mut senders = self.webdriver_senders.borrow_mut();
+        senders.load_status_senders.remove(&webview_id);
+        if senders.load_status_senders.is_empty() {
+            senders.load_status_senders.shrink_to_fit();
+        }
     }
 
     fn set_script_command_interrupt_sender(
@@ -2642,8 +2911,9 @@ impl RunningAppState {
             return;
         };
 
-        self.platform_window_for_webview(&webview)
-            .dismiss_embedder_controls_for_webview(webview_id);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.dismiss_embedder_controls_for_webview(webview_id);
+        }
 
         info!("Loading URL in webview {}: {}", webview_id, url);
         webview.load(url);
@@ -2711,19 +2981,212 @@ impl RunningAppState {
     }
 }
 
+struct WeakRunningAppStateDelegate(Weak<RunningAppState>);
+
+impl WebViewDelegate for WeakRunningAppStateDelegate {
+    fn screen_geometry(&self, webview: WebView) -> Option<servo::ScreenGeometry> {
+        self.0.upgrade()?.screen_geometry(webview)
+    }
+
+    fn notify_status_text_changed(&self, webview: WebView, status: Option<String>) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_status_text_changed(webview, status);
+        }
+    }
+
+    fn notify_url_changed(&self, webview: WebView, url: Url) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_url_changed(webview, url);
+        }
+    }
+
+    fn notify_history_changed(&self, webview: WebView, entries: Vec<Url>, current: usize) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_history_changed(webview, entries, current);
+        }
+    }
+
+    fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_page_title_changed(webview, title);
+        }
+    }
+
+    fn request_download(&self, webview: WebView, request: DownloadRequest) {
+        if let Some(state) = self.0.upgrade() {
+            state.request_download(webview, request);
+        }
+    }
+
+    fn request_move_to(&self, webview: WebView, new_position: DeviceIntPoint) {
+        if let Some(state) = self.0.upgrade() {
+            state.request_move_to(webview, new_position);
+        }
+    }
+
+    fn request_resize_to(&self, webview: WebView, requested_outer_size: DeviceIntSize) {
+        if let Some(state) = self.0.upgrade() {
+            state.request_resize_to(webview, requested_outer_size);
+        }
+    }
+
+    fn request_authentication(
+        &self,
+        webview: WebView,
+        authentication_request: AuthenticationRequest,
+    ) {
+        if let Some(state) = self.0.upgrade() {
+            state.request_authentication(webview, authentication_request);
+        }
+    }
+
+    fn request_create_new(&self, parent_webview: WebView, request: CreateNewWebViewRequest) {
+        if let Some(state) = self.0.upgrade() {
+            state.request_create_new(parent_webview, request);
+        }
+    }
+
+    fn notify_closed(&self, webview: WebView) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_closed(webview);
+        }
+    }
+
+    fn notify_input_event_handled(
+        &self,
+        webview: WebView,
+        id: InputEventId,
+        result: InputEventResult,
+    ) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_input_event_handled(webview, id, result);
+        }
+    }
+
+    fn notify_cursor_changed(&self, webview: WebView, cursor: Cursor) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_cursor_changed(webview, cursor);
+        }
+    }
+
+    fn notify_custom_cursors_removed(&self, webview: WebView, cursors: &[CursorId]) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_custom_cursors_removed(webview, cursors);
+        }
+    }
+
+    fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_load_status_changed(webview, status);
+        }
+    }
+
+    fn notify_login_form_submitted(&self, webview: WebView, submission: LoginFormSubmission) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_login_form_submitted(webview, submission);
+        }
+    }
+
+    fn request_password_credential(&self, webview: WebView, request: PasswordCredentialRequest) {
+        if let Some(state) = self.0.upgrade() {
+            state.request_password_credential(webview, request);
+        } else {
+            request.answer(None);
+        }
+    }
+
+    fn prevent_silent_credential_access(&self, webview: WebView, origin: String) {
+        if let Some(state) = self.0.upgrade() {
+            state.prevent_silent_credential_access(webview, origin);
+        }
+    }
+
+    fn notify_fullscreen_state_changed(&self, webview: WebView, fullscreen_state: bool) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_fullscreen_state_changed(webview, fullscreen_state);
+        }
+    }
+
+    fn show_bluetooth_device_dialog(
+        &self,
+        webview: WebView,
+        request: BluetoothDeviceSelectionRequest,
+    ) {
+        if let Some(state) = self.0.upgrade() {
+            state.show_bluetooth_device_dialog(webview, request);
+        }
+    }
+
+    fn request_permission(&self, webview: WebView, permission_request: PermissionRequest) {
+        if let Some(state) = self.0.upgrade() {
+            state.request_permission(webview, permission_request);
+        }
+    }
+
+    fn notify_new_frame_ready(&self, webview: WebView) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_new_frame_ready(webview);
+        }
+    }
+
+    fn show_embedder_control(&self, webview: WebView, embedder_control: EmbedderControl) {
+        if let Some(state) = self.0.upgrade() {
+            state.show_embedder_control(webview, embedder_control);
+        }
+    }
+
+    fn hide_embedder_control(&self, webview: WebView, embedder_control_id: EmbedderControlId) {
+        if let Some(state) = self.0.upgrade() {
+            state.hide_embedder_control(webview, embedder_control_id);
+        }
+    }
+
+    fn notify_favicon_changed(&self, webview: WebView) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_favicon_changed(webview);
+        }
+    }
+
+    fn notify_crashed(&self, webview: WebView, reason: String, backtrace: Option<String>) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_crashed(webview, reason, backtrace);
+        }
+    }
+
+    fn show_console_message(&self, webview: WebView, level: ConsoleLogLevel, message: String) {
+        if let Some(state) = self.0.upgrade() {
+            state.show_console_message(webview, level, message);
+        }
+    }
+
+    fn notify_accessibility_tree_update(
+        &self,
+        webview: WebView,
+        tree_update: accesskit::TreeUpdate,
+    ) {
+        if let Some(state) = self.0.upgrade() {
+            state.notify_accessibility_tree_update(webview, tree_update);
+        }
+    }
+}
+
 impl WebViewDelegate for RunningAppState {
     fn screen_geometry(&self, webview: WebView) -> Option<servo::ScreenGeometry> {
-        Some(self.platform_window_for_webview(&webview).screen_geometry())
+        self.maybe_platform_window_for_webview(&webview)
+            .map(|platform_window| platform_window.screen_geometry())
     }
 
     fn notify_status_text_changed(&self, webview: WebView, _status: Option<String>) {
-        self.window_for_webview(&webview).set_needs_update();
+        if let Some(window) = self.maybe_window_for_webview(&webview) {
+            window.set_needs_update();
+        }
     }
 
     fn notify_url_changed(&self, webview: WebView, url: Url) {
         if !webview.is_private() {
             let title = webview.page_title().unwrap_or_default();
             self.history_store.record_visit(url.as_str(), &title, false);
+            self.bump_history_generation();
             self.persist_session_if_non_empty();
         }
         if let Some(window) = self.maybe_window_for_webview(&webview) {
@@ -2733,23 +3196,29 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn notify_history_changed(&self, webview: WebView, _entries: Vec<Url>, _current: usize) {
-        self.window_for_webview(&webview).set_needs_update();
+        if let Some(window) = self.maybe_window_for_webview(&webview) {
+            window.set_needs_update();
+        }
     }
 
     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
         if !webview.is_private() {
             if let (Some(url), Some(title)) = (webview.url(), title) {
                 self.history_store.update_title(url.as_str(), &title, false);
+                self.bump_history_generation();
             }
             self.persist_session_if_non_empty();
         }
-        let window = self.window_for_webview(&webview);
-        window.set_needs_update();
-        window.set_needs_repaint();
+        if let Some(window) = self.maybe_window_for_webview(&webview) {
+            window.set_needs_update();
+            window.set_needs_repaint();
+        }
     }
 
     fn request_download(&self, webview: WebView, request: DownloadRequest) {
-        let window = self.window_for_webview(&webview);
+        let Some(window) = self.maybe_window_for_webview(&webview) else {
+            return;
+        };
         let is_private = webview.is_private() || window.is_private();
         let tracked = self.start_download(request.url, request.suggested_filename, is_private);
         if tracked && !self.servoshell_preferences.headless {
@@ -2760,13 +3229,15 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn request_move_to(&self, webview: WebView, new_position: DeviceIntPoint) {
-        self.platform_window_for_webview(&webview)
-            .set_position(new_position);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.set_position(new_position);
+        }
     }
 
     fn request_resize_to(&self, webview: WebView, requested_outer_size: DeviceIntSize) {
-        self.platform_window_for_webview(&webview)
-            .request_resize(&webview, requested_outer_size);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.request_resize(&webview, requested_outer_size);
+        }
     }
 
     fn request_authentication(
@@ -2774,12 +3245,15 @@ impl WebViewDelegate for RunningAppState {
         webview: WebView,
         authentication_request: AuthenticationRequest,
     ) {
-        self.platform_window_for_webview(&webview)
-            .show_http_authentication_dialog(webview.id(), authentication_request);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.show_http_authentication_dialog(webview.id(), authentication_request);
+        }
     }
 
     fn request_create_new(&self, parent_webview: WebView, request: CreateNewWebViewRequest) {
-        let window = self.window_for_webview(&parent_webview);
+        let Some(window) = self.maybe_window_for_webview(&parent_webview) else {
+            return;
+        };
         let is_private = parent_webview.is_private() || window.is_private();
 
         // When WebDriver wants to open a new WebView, do this in a new window. Normally, servoshell
@@ -2835,14 +3309,13 @@ impl WebViewDelegate for RunningAppState {
 
     fn notify_closed(&self, webview: WebView) {
         let webview_id = webview.id();
-        self.pending_webdriver_events
-            .borrow_mut()
-            .retain(|_, (pending_webview_id, _)| *pending_webview_id != webview_id);
-        let window = self.window_for_webview(&webview);
-        if window.webview_by_id(webview_id).is_some() {
-            self.record_closed_tab_from_webview(window.is_private(), &webview);
+        if let Some(window) = self.maybe_window_for_webview(&webview) {
+            if window.webview_by_id(webview_id).is_some() {
+                self.record_closed_tab_from_webview(window.is_private(), &webview);
+            }
+            window.close_webview(webview_id);
         }
-        window.close_webview(webview_id);
+        self.cleanup_closed_webview(webview_id);
         self.persist_session_if_non_empty();
     }
 
@@ -2852,24 +3325,33 @@ impl WebViewDelegate for RunningAppState {
         id: InputEventId,
         result: InputEventResult,
     ) {
-        self.platform_window_for_webview(&webview)
-            .notify_input_event_handled(&webview, id, result);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.notify_input_event_handled(&webview, id, result);
+        }
 
-        self.pending_webdriver_events.borrow_mut().remove(&id);
+        let mut pending = self.pending_webdriver_events.borrow_mut();
+        pending.remove(&id);
+        if pending.is_empty() && pending.capacity() > 32 {
+            pending.shrink_to_fit();
+        }
     }
 
     fn notify_cursor_changed(&self, webview: WebView, cursor: Cursor) {
-        self.platform_window_for_webview(&webview)
-            .set_cursor(cursor);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.set_cursor(cursor);
+        }
     }
 
     fn notify_custom_cursors_removed(&self, webview: WebView, cursors: &[CursorId]) {
-        self.platform_window_for_webview(&webview)
-            .clear_custom_cursors(cursors);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.clear_custom_cursors(cursors);
+        }
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
-        self.window_for_webview(&webview).set_needs_update();
+        if let Some(window) = self.maybe_window_for_webview(&webview) {
+            window.set_needs_update();
+        }
 
         if matches!(status, LoadStatus::Complete) {
             self.maybe_autofill_passwords(&webview);
@@ -2885,7 +3367,9 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn notify_login_form_submitted(&self, webview: WebView, submission: LoginFormSubmission) {
-        let window = self.window_for_webview(&webview);
+        let Some(window) = self.maybe_window_for_webview(&webview) else {
+            return;
+        };
         if webview.is_private() || window.is_private() {
             return;
         }
@@ -2899,9 +3383,9 @@ impl WebViewDelegate for RunningAppState {
             .borrow_mut()
             .replace((window.id(), submission))
             .map(|(owner_id, _)| owner_id);
-        if let Some(prev_id) = previous_window_id
-            && prev_id != window.id()
-            && let Some(prev_window) = self.window(prev_id)
+        if let Some(prev_id) = previous_window_id &&
+            prev_id != window.id() &&
+            let Some(prev_window) = self.window(prev_id)
         {
             prev_window.set_needs_update();
             prev_window.set_needs_repaint();
@@ -2915,6 +3399,10 @@ impl WebViewDelegate for RunningAppState {
             request.answer(None);
             return;
         }
+        let Some(window) = self.maybe_window_for_webview(&webview) else {
+            request.answer(None);
+            return;
+        };
 
         let origin = request.origin().to_owned();
         let metas = self
@@ -2925,7 +3413,6 @@ impl WebViewDelegate for RunningAppState {
             return;
         }
 
-        let window = self.window_for_webview(&webview);
         let is_private = webview.is_private() || window.is_private();
         let silent_blocked = self.is_silent_access_blocked(&origin, is_private);
         let can_answer_silently = !is_private && !silent_blocked && metas.len() == 1;
@@ -2962,9 +3449,9 @@ impl WebViewDelegate for RunningAppState {
                     });
                 request.answer(credential);
             },
-            CredentialMediationRequirement::Optional
-            | CredentialMediationRequirement::Required
-            | CredentialMediationRequirement::Conditional => {
+            CredentialMediationRequirement::Optional |
+            CredentialMediationRequirement::Required |
+            CredentialMediationRequirement::Conditional => {
                 if self.servoshell_preferences.headless {
                     request.answer(None);
                     return;
@@ -2980,8 +3467,8 @@ impl WebViewDelegate for RunningAppState {
                 );
                 if let Some(previous) = previous {
                     previous.request.answer(None);
-                    if previous.window_id != window.id()
-                        && let Some(prev_window) = self.window(previous.window_id)
+                    if previous.window_id != window.id() &&
+                        let Some(prev_window) = self.window(previous.window_id)
                     {
                         prev_window.set_needs_update();
                         prev_window.set_needs_repaint();
@@ -2994,9 +3481,8 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn prevent_silent_credential_access(&self, webview: WebView, origin: String) {
-        let is_private = webview.is_private()
-            || self
-                .maybe_window_for_webview(&webview)
+        let is_private = webview.is_private() ||
+            self.maybe_window_for_webview(&webview)
                 .is_some_and(|window| window.is_private());
         if is_private {
             self.private_silent_credential_access_prevented
@@ -3017,8 +3503,9 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn notify_fullscreen_state_changed(&self, webview: WebView, fullscreen_state: bool) {
-        self.platform_window_for_webview(&webview)
-            .set_fullscreen(fullscreen_state);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.set_fullscreen(fullscreen_state);
+        }
     }
 
     fn show_bluetooth_device_dialog(
@@ -3026,17 +3513,21 @@ impl WebViewDelegate for RunningAppState {
         webview: WebView,
         request: BluetoothDeviceSelectionRequest,
     ) {
-        self.platform_window_for_webview(&webview)
-            .show_bluetooth_device_dialog(webview.id(), request);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.show_bluetooth_device_dialog(webview.id(), request);
+        }
     }
 
     fn request_permission(&self, webview: WebView, permission_request: PermissionRequest) {
-        self.platform_window_for_webview(&webview)
-            .show_permission_dialog(webview.id(), permission_request);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.show_permission_dialog(webview.id(), permission_request);
+        }
     }
 
     fn notify_new_frame_ready(&self, webview: WebView) {
-        self.window_for_webview(&webview).set_needs_repaint();
+        if let Some(window) = self.maybe_window_for_webview(&webview) {
+            window.set_needs_repaint();
+        }
     }
 
     fn show_embedder_control(&self, webview: WebView, embedder_control: EmbedderControl) {
@@ -3063,8 +3554,9 @@ impl WebViewDelegate for RunningAppState {
             return;
         }
 
-        self.window_for_webview(&webview)
-            .show_embedder_control(webview, embedder_control);
+        if let Some(window) = self.maybe_window_for_webview(&webview) {
+            window.show_embedder_control(webview, embedder_control);
+        }
     }
 
     fn hide_embedder_control(&self, webview: WebView, embedder_control_id: EmbedderControlId) {
@@ -3074,23 +3566,27 @@ impl WebViewDelegate for RunningAppState {
             return;
         }
 
-        self.window_for_webview(&webview)
-            .hide_embedder_control(webview, embedder_control_id);
+        if let Some(window) = self.maybe_window_for_webview(&webview) {
+            window.hide_embedder_control(webview, embedder_control_id);
+        }
     }
 
     fn notify_favicon_changed(&self, webview: WebView) {
-        self.window_for_webview(&webview)
-            .notify_favicon_changed(webview);
+        if let Some(window) = self.maybe_window_for_webview(&webview) {
+            window.notify_favicon_changed(webview);
+        }
     }
 
     fn notify_crashed(&self, webview: WebView, reason: String, backtrace: Option<String>) {
-        self.platform_window_for_webview(&webview)
-            .notify_crashed(webview, reason, backtrace);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.notify_crashed(webview, reason, backtrace);
+        }
     }
 
     fn show_console_message(&self, webview: WebView, level: ConsoleLogLevel, message: String) {
-        self.platform_window_for_webview(&webview)
-            .show_console_message(level, &message);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.show_console_message(level, &message);
+        }
     }
 
     fn notify_accessibility_tree_update(
@@ -3098,8 +3594,9 @@ impl WebViewDelegate for RunningAppState {
         webview: WebView,
         tree_update: accesskit::TreeUpdate,
     ) {
-        self.platform_window_for_webview(&webview)
-            .notify_accessibility_tree_update(webview, tree_update);
+        if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
+            platform_window.notify_accessibility_tree_update(webview, tree_update);
+        }
     }
 }
 
@@ -3172,6 +3669,10 @@ fn save_data_url_download(url: Url, suggested_filename: Option<String>, download
                 warn!("Could not write data: URL download: {error}");
             },
         }
+        drop(bytes);
+        if spawn_bg {
+            let _ = servo_allocator::purge_freed_pages();
+        }
     };
 
     if spawn_bg {
@@ -3212,14 +3713,15 @@ fn decode_data_url(url: &Url) -> Option<(String, Vec<u8>)> {
 
     let bytes = if is_base64 {
         let max_encoded = MAX_DATA_URL_DOWNLOAD_BYTES.saturating_mul(4) / 3 + 16;
-        let unescaped = percent_decode_bytes(payload.as_bytes(), max_encoded)?;
+        let unescaped = percent_decode_cow(payload.as_bytes(), max_encoded)?;
         decode_base64_forgiving(&unescaped, MAX_DATA_URL_DOWNLOAD_BYTES)?
     } else {
-        percent_decode_bytes(payload.as_bytes(), MAX_DATA_URL_DOWNLOAD_BYTES)?
+        percent_decode_cow(payload.as_bytes(), MAX_DATA_URL_DOWNLOAD_BYTES)?.into_owned()
     };
     Some((mime_essence, bytes))
 }
 
+#[inline]
 fn decode_hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -3229,9 +3731,17 @@ fn decode_hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_bytes(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+fn percent_decode_cow(input: &[u8], max_bytes: usize) -> Option<Cow<'_, [u8]>> {
+    let Some(first_pct) = input.iter().position(|&b| b == b'%') else {
+        return (input.len() <= max_bytes).then_some(Cow::Borrowed(input));
+    };
+    if first_pct > max_bytes {
+        return None;
+    }
     let mut out = Vec::new();
-    let mut i = 0;
+    out.try_reserve(input.len().min(max_bytes)).ok()?;
+    out.extend_from_slice(&input[..first_pct]);
+    let mut i = first_pct;
     while i < input.len() {
         let byte = if input[i] == b'%' && i + 2 < input.len() {
             if let (Some(hi), Some(lo)) = (
@@ -3255,75 +3765,123 @@ fn percent_decode_bytes(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
         }
         out.push(byte);
     }
-    Some(out)
+    Some(Cow::Owned(out))
 }
 
 fn decode_base64_forgiving(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    let mut filtered = Vec::new();
-    for &b in input {
-        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
-            continue;
+    const INVALID: u8 = 0xFF;
+    const WS: u8 = 0xFE;
+    const PAD: u8 = 0xFD;
+    const LUT: [u8; 256] = {
+        let mut table = [INVALID; 256];
+        let mut c = b'A';
+        while c <= b'Z' {
+            table[c as usize] = c - b'A';
+            c += 1;
         }
-        if (filtered.len() / 4).saturating_mul(3) > max_bytes.saturating_add(3) {
-            return None;
+        c = b'a';
+        while c <= b'z' {
+            table[c as usize] = c - b'a' + 26;
+            c += 1;
         }
-        filtered.push(b);
-    }
-    if filtered.len().is_multiple_of(4) {
-        if filtered.ends_with(b"==") {
-            filtered.truncate(filtered.len() - 2);
-        } else if filtered.ends_with(b"=") {
-            filtered.truncate(filtered.len() - 1);
+        c = b'0';
+        while c <= b'9' {
+            table[c as usize] = c - b'0' + 52;
+            c += 1;
         }
-    }
-    if filtered.len() % 4 == 1 {
-        return None;
-    }
-
-    let decoded_len = (filtered.len() / 4).saturating_mul(3)
-        + match filtered.len() % 4 {
-            0 => 0,
-            2 => 1,
-            3 => 2,
-            _ => return None,
-        };
-    if decoded_len > max_bytes {
-        return None;
-    }
-
-    let mut out = Vec::new();
-    out.try_reserve_exact(decoded_len).ok()?;
-
-    let val = |b: u8| -> Option<u32> {
-        match b {
-            b'A'..=b'Z' => Some(u32::from(b - b'A')),
-            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
-            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
+        table[b'+' as usize] = 62;
+        table[b'/' as usize] = 63;
+        table[b'=' as usize] = PAD;
+        table[b' ' as usize] = WS;
+        table[b'\t' as usize] = WS;
+        table[b'\n' as usize] = WS;
+        table[b'\r' as usize] = WS;
+        table[0x0C] = WS;
+        table
     };
 
-    let mut chunks = filtered.chunks_exact(4);
-    for chunk in &mut chunks {
-        let v = (val(chunk[0])? << 18)
-            | (val(chunk[1])? << 12)
-            | (val(chunk[2])? << 6)
-            | val(chunk[3])?;
-        out.push(((v >> 16) & 0xFF) as u8);
-        out.push(((v >> 8) & 0xFF) as u8);
-        out.push((v & 0xFF) as u8);
+    let approx_out = (input.len() / 4).saturating_mul(3).min(max_bytes);
+    let mut out = Vec::new();
+    out.try_reserve(approx_out).ok()?;
+
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad_count = 0usize;
+
+    for &b in input {
+        let code = LUT[b as usize];
+        if code == WS {
+            continue;
+        }
+        if code == INVALID {
+            return None;
+        }
+        if code == PAD {
+            pad_count += 1;
+            if qlen + pad_count == 4 {
+                if qlen < 2 {
+                    return None;
+                }
+                if pad_count == 2 {
+                    if out.len() >= max_bytes {
+                        return None;
+                    }
+                    let v = (u32::from(quad[0]) << 18) | (u32::from(quad[1]) << 12);
+                    out.push(((v >> 16) & 0xFF) as u8);
+                } else if pad_count == 1 {
+                    if out.len().saturating_add(2) > max_bytes {
+                        return None;
+                    }
+                    let v = (u32::from(quad[0]) << 18) |
+                        (u32::from(quad[1]) << 12) |
+                        (u32::from(quad[2]) << 6);
+                    out.push(((v >> 16) & 0xFF) as u8);
+                    out.push(((v >> 8) & 0xFF) as u8);
+                } else {
+                    return None;
+                }
+                qlen = 0;
+            }
+            continue;
+        }
+        if pad_count > 0 {
+            return None;
+        }
+        quad[qlen] = code;
+        qlen += 1;
+        if qlen == 4 {
+            if out.len().saturating_add(3) > max_bytes {
+                return None;
+            }
+            let v = (u32::from(quad[0]) << 18) |
+                (u32::from(quad[1]) << 12) |
+                (u32::from(quad[2]) << 6) |
+                u32::from(quad[3]);
+            out.push(((v >> 16) & 0xFF) as u8);
+            out.push(((v >> 8) & 0xFF) as u8);
+            out.push((v & 0xFF) as u8);
+            qlen = 0;
+        }
     }
-    let rem = chunks.remainder();
-    match rem.len() {
+
+    if pad_count > 0 && qlen != 0 {
+        return None;
+    }
+    match qlen {
         0 => {},
         2 => {
-            let v = (val(rem[0])? << 18) | (val(rem[1])? << 12);
+            if out.len() >= max_bytes {
+                return None;
+            }
+            let v = (u32::from(quad[0]) << 18) | (u32::from(quad[1]) << 12);
             out.push(((v >> 16) & 0xFF) as u8);
         },
         3 => {
-            let v = (val(rem[0])? << 18) | (val(rem[1])? << 12) | (val(rem[2])? << 6);
+            if out.len().saturating_add(2) > max_bytes {
+                return None;
+            }
+            let v =
+                (u32::from(quad[0]) << 18) | (u32::from(quad[1]) << 12) | (u32::from(quad[2]) << 6);
             out.push(((v >> 16) & 0xFF) as u8);
             out.push(((v >> 8) & 0xFF) as u8);
         },

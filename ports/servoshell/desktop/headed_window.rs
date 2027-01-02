@@ -8,7 +8,6 @@
 #![deny(clippy::unwrap_used)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -18,6 +17,7 @@ use euclid::{Angle, Length, Point2D, Rect, Rotation3D, Scale, Size2D, UnknownUni
 use keyboard_types::ShortcutMatcher;
 use log::{debug, error, info};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
+use rustc_hash::FxHashMap;
 use servo::webxr::Quitter;
 use servo::{
     AuthenticationRequest, BluetoothDeviceSelectionRequest, Cursor, CursorId,
@@ -65,6 +65,40 @@ use crate::window::{
 pub(crate) const INITIAL_WINDOW_TITLE: &str = servo::prefs::PRODUCT_NAME;
 
 pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+
+const MAX_PENDING_KEYBOARD_EVENTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FallbackShortcut {
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Reload,
+}
+
+fn classify_fallback_shortcut(keyboard_event: &KeyboardEvent) -> Option<FallbackShortcut> {
+    if keyboard_event.event.state != KeyState::Down {
+        return None;
+    }
+    let modifiers = keyboard_event.event.modifiers &
+        (Modifiers::SHIFT | Modifiers::CONTROL | Modifiers::ALT | Modifiers::META);
+    match &keyboard_event.event.key {
+        Key::Character(ch) => match ch.as_str() {
+            "=" if modifiers == CMD_OR_CONTROL => Some(FallbackShortcut::ZoomIn),
+            "+" if modifiers == CMD_OR_CONTROL ||
+                modifiers == (CMD_OR_CONTROL | Modifiers::SHIFT) =>
+            {
+                Some(FallbackShortcut::ZoomIn)
+            },
+            "-" if modifiers == CMD_OR_CONTROL => Some(FallbackShortcut::ZoomOut),
+            "0" if modifiers == CMD_OR_CONTROL => Some(FallbackShortcut::ZoomReset),
+            "r" | "R" if modifiers == CMD_OR_CONTROL => Some(FallbackShortcut::Reload),
+            _ => None,
+        },
+        Key::Named(NamedKey::F5) if modifiers.is_empty() => Some(FallbackShortcut::Reload),
+        _ => None,
+    }
+}
 
 pub(crate) struct TooltipTimer {
     sender: Option<Sender<Option<Instant>>>,
@@ -159,10 +193,10 @@ pub struct HeadedWindow {
     /// A helper that simulates touch events when the `--simulate-touch-events` flag
     /// is enabled.
     touch_event_simulator: Option<TouchEventSimulator>,
-    /// Keyboard events that have been sent to Servo that have still not been handled yet.
-    /// When these are handled, they will optionally be used to trigger keybindings that
-    /// are overridable by web content.
-    pending_keyboard_events: RefCell<HashMap<InputEventId, KeyboardEvent>>,
+    /// Fallback keyboard shortcuts sent to Servo that have not been handled yet.
+    /// Only `KeyState::Down` events matching overridable browser shortcuts are stored,
+    /// tagged with [`WebViewId`] and capped at [`MAX_PENDING_KEYBOARD_EVENTS`].
+    pending_keyboard_events: RefCell<FxHashMap<InputEventId, (WebViewId, FallbackShortcut)>>,
     // Keep this as the last field of the struct to ensure that the rendering context is
     // dropped first.
     // (https://github.com/servo/servo/issues/36711)
@@ -171,10 +205,12 @@ pub struct HeadedWindow {
     /// is not supported very many platforms.
     last_title: RefCell<String>,
     /// The current set of open dialogs.
-    dialogs: RefCell<HashMap<WebViewId, Vec<Dialog>>>,
-    /// The [`EmbedderControlId`] of the currently showing [`InputMethod`] interfaces,
-    /// if one is showing.
-    visible_input_method: Cell<Option<EmbedderControlId>>,
+    dialogs: RefCell<FxHashMap<WebViewId, Vec<Dialog>>>,
+    /// The [`WebViewId`] and [`EmbedderControlId`] of the currently showing [`InputMethod`]
+    /// interface, if one is showing.
+    visible_input_method: Cell<Option<(WebViewId, EmbedderControlId)>>,
+    /// Whether the window is currently occluded according to `WindowEvent::Occluded`.
+    occluded: Cell<bool>,
     /// The position of the mouse cursor after the most recent `MouseMove` event.
     last_mouse_position: Cell<Option<Point2D<f32, DeviceIndependentPixel>>>,
     tooltip_timer: TooltipTimer,
@@ -305,6 +341,7 @@ impl HeadedWindow {
             last_title: RefCell::new(String::from(INITIAL_WINDOW_TITLE)),
             dialogs: Default::default(),
             visible_input_method: Default::default(),
+            occluded: Cell::new(false),
             last_mouse_position: Default::default(),
             tooltip_timer,
             current_cursor: Default::default(),
@@ -374,8 +411,8 @@ impl HeadedWindow {
             // For the url case, we can only set the winit cursor with the event loop.
             Cursor::Image(custom_cursor) => {
                 // If the cursor matches the current cached custom cursor, use that.
-                if let Some(cached_custom_cursor) = &*self.current_custom_cursor.borrow()
-                    && cached_custom_cursor.id == custom_cursor.id()
+                if let Some(cached_custom_cursor) = &*self.current_custom_cursor.borrow() &&
+                    cached_custom_cursor.id == custom_cursor.id()
                 {
                     return self.set_winit_window_cursor(cached_custom_cursor.cursor.clone());
                 }
@@ -437,10 +474,18 @@ impl HeadedWindow {
             xr_window_pose.handle_xr_translation(&keyboard_event);
         }
 
-        let id = webview.notify_input_event(InputEvent::Keyboard(keyboard_event.clone()));
-        self.pending_keyboard_events
-            .borrow_mut()
-            .insert(id, keyboard_event);
+        let fallback_shortcut = classify_fallback_shortcut(&keyboard_event);
+        let webview_id = webview.id();
+        let id = webview.notify_input_event(InputEvent::Keyboard(keyboard_event));
+        if let Some(shortcut) = fallback_shortcut {
+            let mut pending = self.pending_keyboard_events.borrow_mut();
+            if pending.len() >= MAX_PENDING_KEYBOARD_EVENTS &&
+                let Some(&stale_id) = pending.keys().next()
+            {
+                pending.remove(&stale_id);
+            }
+            pending.insert(id, (webview_id, shortcut));
+        }
     }
 
     /// Helper function to handle a click
@@ -594,19 +639,24 @@ impl HeadedWindow {
             .shortcut(CMD_OR_CONTROL, '8', || window.activate_webview_by_index(7))
             // Cmd/Ctrl 9 is a bit different in that it focuses the last tab instead of the 9th
             .shortcut(CMD_OR_CONTROL, '9', || {
-                let len = window.webviews().len();
+                let len = window.webview_count();
                 if len > 0 {
                     window.activate_webview_by_index(len - 1)
                 }
             })
             .shortcut(Modifiers::CONTROL, Key::Named(NamedKey::PageDown), || {
-                if let Some(index) = window.get_active_webview_index() {
-                    window.activate_webview_by_index((index + 1) % window.webviews().len())
+                let len = window.webview_count();
+                if len > 0 &&
+                    let Some(index) = window.get_active_webview_index()
+                {
+                    window.activate_webview_by_index((index + 1) % len);
                 }
             })
             .shortcut(Modifiers::CONTROL, Key::Named(NamedKey::PageUp), || {
-                if let Some(index) = window.get_active_webview_index() {
-                    let len = window.webviews().len();
+                let len = window.webview_count();
+                if len > 0 &&
+                    let Some(index) = window.get_active_webview_index()
+                {
                     window.activate_webview_by_index((index + len - 1) % len);
                 }
             })
@@ -707,8 +757,14 @@ impl HeadedWindow {
         }
     }
 
-    fn show_ime(&self, control_id: EmbedderControlId, input_method: InputMethodControl) {
-        self.visible_input_method.set(Some(control_id));
+    fn show_ime(
+        &self,
+        webview_id: WebViewId,
+        control_id: EmbedderControlId,
+        input_method: InputMethodControl,
+    ) {
+        self.visible_input_method
+            .set(Some((webview_id, control_id)));
 
         let position = input_method.position().to_f32();
         let toolbar_height = (self.toolbar_height() * self.hidpi_scale_factor()).0;
@@ -727,11 +783,13 @@ impl HeadedWindow {
         let Some(active_webview) = window.active_webview() else {
             return;
         };
+        let active_id = active_webview.id();
         let mut dialogs = self.dialogs.borrow_mut();
-        let Some(dialogs) = dialogs.get_mut(&active_webview.id()) else {
+        let Some(webview_dialogs) = dialogs.get_mut(&active_id) else {
             return;
         };
-        if dialogs.is_empty() {
+        if webview_dialogs.is_empty() {
+            dialogs.remove(&active_id);
             return;
         }
 
@@ -739,7 +797,10 @@ impl HeadedWindow {
         // cursor too, when all dialogs close. In general, we need a better cursor
         // management strategy.
         self.set_cursor(Cursor::default());
-        dialogs.retain_mut(callback);
+        webview_dialogs.retain_mut(&mut callback);
+        if webview_dialogs.is_empty() {
+            dialogs.remove(&active_id);
+        }
     }
 
     fn add_dialog(&self, webview_id: WebViewId, dialog: Dialog) {
@@ -752,17 +813,23 @@ impl HeadedWindow {
 
     fn remove_dialog(&self, webview_id: WebViewId, embedder_control_id: EmbedderControlId) {
         let mut dialogs = self.dialogs.borrow_mut();
-        if let Some(dialogs) = dialogs.get_mut(&webview_id) {
-            dialogs.retain(|dialog| dialog.embedder_control_id() != Some(embedder_control_id));
+        if let Some(webview_dialogs) = dialogs.get_mut(&webview_id) {
+            webview_dialogs
+                .retain(|dialog| dialog.embedder_control_id() != Some(embedder_control_id));
+            if webview_dialogs.is_empty() {
+                dialogs.remove(&webview_id);
+            }
         }
-        dialogs.retain(|_, dialogs| !dialogs.is_empty());
+        if dialogs.is_empty() {
+            dialogs.shrink_to_fit();
+        }
     }
 
     fn has_active_dialog_for_webview(&self, webview_id: WebViewId) -> bool {
-        // First lazily clean up any empty dialog vectors.
-        let mut dialogs = self.dialogs.borrow_mut();
-        dialogs.retain(|_, dialogs| !dialogs.is_empty());
-        dialogs.contains_key(&webview_id)
+        self.dialogs
+            .borrow()
+            .get(&webview_id)
+            .is_some_and(|dialogs| !dialogs.is_empty())
     }
 
     fn toolbar_height(&self) -> Length<f32, DeviceIndependentPixel> {
@@ -776,11 +843,15 @@ impl HeadedWindow {
         window: Rc<ServoShellWindow>,
         event: WindowEvent,
     ) {
+        if let WindowEvent::Occluded(occluded) = event {
+            self.occluded.set(occluded);
+        }
+
         // Handle resize events first, so that any subsequent redrawing draws onto a buffer of the
         // correct size.
         let mut resized = false;
-        if let WindowEvent::Resized(new_inner_size) = event
-            && self.inner_size.get() != new_inner_size
+        if let WindowEvent::Resized(new_inner_size) = event &&
+            self.inner_size.get() != new_inner_size
         {
             self.inner_size.set(new_inner_size);
             self.window_rendering_context.resize(new_inner_size);
@@ -1082,15 +1153,22 @@ impl HeadedWindow {
         window_id: winit::window::WindowId,
         event: &WindowEvent,
     ) -> bool {
-        let Some(xr_window) = &*self.xr_window.borrow() else {
-            return false;
-        };
-        if xr_window.winit_window.id() != window_id {
+        let matches_xr_window = self
+            .xr_window
+            .borrow()
+            .as_ref()
+            .is_some_and(|xr_window| xr_window.winit_window.id() == window_id);
+        if !matches_xr_window {
             return false;
         }
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => {
-                xr_window.close();
+                if let Some(xr_window) = self.xr_window.borrow_mut().take() {
+                    xr_window.close();
+                }
+                let mut poses = self.xr_window_poses.borrow_mut();
+                poses.clear();
+                poses.shrink_to_fit();
                 true
             },
             // This could be extended to support basic input while in a GlWindow WebXR session,
@@ -1185,8 +1263,8 @@ impl PlatformWindow for HeadedWindow {
         let new_outer_size =
             new_outer_size.clamp(MIN_WINDOW_INNER_SIZE + decoration_size, screen_size * 2);
 
-        if outer_size.width == new_outer_size.width as u32
-            && outer_size.height == new_outer_size.height as u32
+        if outer_size.width == new_outer_size.width as u32 &&
+            outer_size.height == new_outer_size.height as u32
         {
             return Some(new_outer_size);
         }
@@ -1329,33 +1407,35 @@ impl PlatformWindow for HeadedWindow {
         id: InputEventId,
         result: InputEventResult,
     ) {
-        let Some(keyboard_event) = self.pending_keyboard_events.borrow_mut().remove(&id) else {
+        let shortcut = {
+            let mut pending = self.pending_keyboard_events.borrow_mut();
+            let removed = pending.remove(&id);
+            if pending.is_empty() && pending.capacity() > MAX_PENDING_KEYBOARD_EVENTS {
+                pending.shrink_to_fit();
+            }
+            removed
+        };
+        let Some((expected_webview_id, shortcut)) = shortcut else {
             return;
         };
-        if result.intersects(InputEventResult::DefaultPrevented | InputEventResult::Consumed) {
+        if expected_webview_id != webview.id() ||
+            result.intersects(InputEventResult::DefaultPrevented | InputEventResult::Consumed)
+        {
             return;
         }
 
-        ShortcutMatcher::from_event(keyboard_event.event)
-            .shortcut(CMD_OR_CONTROL, '=', || {
+        match shortcut {
+            FallbackShortcut::ZoomIn => {
                 webview.set_page_zoom((webview.page_zoom() + 0.1).clamp(0.25, 3.0));
-            })
-            .shortcut(CMD_OR_CONTROL, '+', || {
-                webview.set_page_zoom((webview.page_zoom() + 0.1).clamp(0.25, 3.0));
-            })
-            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, '+', || {
-                webview.set_page_zoom((webview.page_zoom() + 0.1).clamp(0.25, 3.0));
-            })
-            .shortcut(CMD_OR_CONTROL, '-', || {
+            },
+            FallbackShortcut::ZoomOut => {
                 webview.set_page_zoom((webview.page_zoom() - 0.1).clamp(0.25, 3.0));
-            })
-            .shortcut(CMD_OR_CONTROL, '0', || {
+            },
+            FallbackShortcut::ZoomReset => {
                 webview.set_page_zoom(1.0);
-            })
-            .shortcut(CMD_OR_CONTROL, 'R', || webview.reload())
-            .shortcut(Modifiers::empty(), Key::Named(NamedKey::F5), || {
-                webview.reload()
-            });
+            },
+            FallbackShortcut::Reload => webview.reload(),
+        }
     }
 
     fn has_platform_focus(&self) -> bool {
@@ -1372,7 +1452,7 @@ impl PlatformWindow for HeadedWindow {
                 self.add_dialog(webview_id, Dialog::new_color_picker_dialog(color_picker));
             },
             EmbedderControl::InputMethod(input_method_control) => {
-                self.show_ime(control_id, input_method_control);
+                self.show_ime(webview_id, control_id, input_method_control);
             },
             EmbedderControl::FilePicker(file_picker) => {
                 let waker = RepaintEventLoopWaker::new(self.event_loop_proxy.clone(), self.id());
@@ -1382,7 +1462,10 @@ impl PlatformWindow for HeadedWindow {
                 );
             },
             EmbedderControl::SimpleDialog(simple_dialog) => {
-                self.add_dialog(webview_id, Dialog::new_simple_dialog(simple_dialog));
+                self.add_dialog(
+                    webview_id,
+                    Dialog::new_simple_dialog(control_id, simple_dialog),
+                );
             },
             EmbedderControl::ContextMenu(prompt) => {
                 self.add_dialog(webview_id, Dialog::new_context_menu(prompt));
@@ -1400,7 +1483,7 @@ impl PlatformWindow for HeadedWindow {
         if self.gui.borrow_mut().hide_tooltip(embedder_control_id) {
             self.tooltip_timer.cancel();
         }
-        if self.visible_input_method.get() == Some(embedder_control_id) {
+        if self.visible_input_method.get() == Some((webview_id, embedder_control_id)) {
             self.visible_input_method.set(None);
             self.winit_window.set_ime_allowed(false);
             return;
@@ -1435,14 +1518,35 @@ impl PlatformWindow for HeadedWindow {
     }
 
     fn dismiss_embedder_controls_for_webview(&self, webview_id: WebViewId) {
-        self.dialogs.borrow_mut().remove(&webview_id);
-        if self
-            .gui
-            .borrow_mut()
-            .dismiss_tooltips_for_webview(webview_id)
         {
+            let mut dialogs = self.dialogs.borrow_mut();
+            dialogs.remove(&webview_id);
+            if dialogs.is_empty() {
+                dialogs.shrink_to_fit();
+            }
+        }
+        {
+            let mut pending_keys = self.pending_keyboard_events.borrow_mut();
+            pending_keys.retain(|_, (id, _)| *id != webview_id);
+            if pending_keys.is_empty() {
+                pending_keys.shrink_to_fit();
+            }
+        }
+        if self
+            .visible_input_method
+            .get()
+            .is_some_and(|(ime_webview_id, _)| ime_webview_id == webview_id)
+        {
+            self.visible_input_method.set(None);
+            self.winit_window.set_ime_allowed(false);
+        }
+        if self.gui.borrow_mut().dismiss_for_webview(webview_id) {
             self.tooltip_timer.cancel();
         }
+    }
+
+    fn notify_crashed(&self, webview: WebView, _reason: String, _backtrace: Option<String>) {
+        self.dismiss_embedder_controls_for_webview(webview.id());
     }
 
     fn show_console_message(&self, level: servo::ConsoleLogLevel, message: &str) {
@@ -1455,9 +1559,11 @@ impl PlatformWindow for HeadedWindow {
         _webview: WebView,
         tree_update: accesskit::TreeUpdate,
     ) {
+        let occluded_or_minimized =
+            self.occluded.get() || self.winit_window.is_minimized().unwrap_or(false);
         self.gui
             .borrow_mut()
-            .notify_accessibility_tree_update(tree_update);
+            .notify_accessibility_tree_update(tree_update, occluded_or_minimized);
     }
 }
 

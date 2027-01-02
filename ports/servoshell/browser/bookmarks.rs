@@ -11,7 +11,7 @@
 //! database and atomically renamed into place while leaving `favorites.json`
 //! untouched on disk.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -20,9 +20,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{error, warn};
 use redb::{
-    ConcurrencyMode, Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError,
-    TableDefinition,
+    ConcurrencyMode, Database, DatabaseError, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, StorageError, TableDefinition,
 };
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -32,8 +33,8 @@ const REDB_FILE_NAME: &str = "bookmarks.redb";
 const MIGRATING_FILE_NAME: &str = "bookmarks.redb.migrating";
 /// Legacy favorites JSON file (`Vec<String>` of URLs) read once during migration.
 const LEGACY_FAVORITES_FILE_NAME: &str = "favorites.json";
-/// Bounded cache cap (4 MiB) so the store does not claim redb's 1 GiB default.
-const CACHE_SIZE: usize = 4 * 1024 * 1024;
+/// Bounded cache cap (2 MiB) so the store never claims redb's 1 GiB default.
+const CACHE_SIZE: usize = 2 * 1024 * 1024;
 
 static MIGRATING_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -310,18 +311,46 @@ impl BookmarkStore {
 
         let query_lower = trimmed.to_lowercase();
         let tokens: Vec<&str> = query_lower.split_whitespace().collect();
+        let query_ascii = query_lower.is_ascii();
 
         let mut scored: Vec<(u8, BookmarkEntry)> = entries
             .into_iter()
             .filter_map(|entry| {
+                if query_ascii &&
+                    entry.title.is_ascii() &&
+                    entry.url.is_ascii() &&
+                    entry.folder.is_ascii()
+                {
+                    let all_match = tokens.iter().all(|&token| {
+                        ascii_contains_ignore_case(&entry.title, token) ||
+                            ascii_contains_ignore_case(&entry.url, token) ||
+                            ascii_contains_ignore_case(&entry.folder, token)
+                    });
+                    if !all_match {
+                        return None;
+                    }
+                    let rank = if ascii_starts_with_ignore_case(&entry.title, &query_lower) {
+                        0
+                    } else if ascii_contains_ignore_case(&entry.title, &query_lower) {
+                        1
+                    } else if ascii_contains_ignore_case(&entry.url, &query_lower) {
+                        2
+                    } else if ascii_contains_ignore_case(&entry.folder, &query_lower) {
+                        3
+                    } else {
+                        4
+                    };
+                    return Some((rank, entry));
+                }
+
                 let title_lower = entry.title.to_lowercase();
                 let url_lower = entry.url.to_lowercase();
                 let folder_lower = entry.folder.to_lowercase();
 
                 let all_match = tokens.iter().all(|&token| {
-                    title_lower.contains(token)
-                        || url_lower.contains(token)
-                        || folder_lower.contains(token)
+                    title_lower.contains(token) ||
+                        url_lower.contains(token) ||
+                        folder_lower.contains(token)
                 });
                 if !all_match {
                     return None;
@@ -353,8 +382,18 @@ impl BookmarkStore {
 
     /// Return the sorted, deduplicated list of folders containing at least one bookmark.
     pub fn folders(&self) -> Vec<String> {
+        let Some(db) = self.db.as_ref() else {
+            return Vec::new();
+        };
+        let entries = match read_all_entries(db) {
+            Ok(entries) => entries,
+            Err(error) => {
+                error!("Could not read bookmarks: {error}");
+                return Vec::new();
+            },
+        };
         let mut folders = BTreeSet::new();
-        for entry in self.entries() {
+        for entry in entries {
             if !entry.folder.is_empty() {
                 folders.insert(entry.folder);
             }
@@ -366,6 +405,7 @@ impl BookmarkStore {
     /// (`NETSCAPE-Bookmark-file-1`) for browser interoperability.
     pub fn export_html(&self) -> String {
         let entries = self.entries();
+        let entry_count = entries.len();
         let mut by_folder: BTreeMap<String, Vec<BookmarkEntry>> = BTreeMap::new();
         for entry in entries {
             let folder = if entry.folder.is_empty() {
@@ -376,7 +416,7 @@ impl BookmarkStore {
             by_folder.entry(folder).or_default().push(entry);
         }
 
-        let mut html = String::with_capacity(512);
+        let mut html = String::with_capacity(256 + entry_count * 128);
         html.push_str("<!DOCTYPE NETSCAPE-Bookmark-file-1>\n");
         html.push_str("<!-- This is an automatically generated file.\n");
         html.push_str("     It will be read and overwritten.\n");
@@ -415,6 +455,16 @@ impl BookmarkStore {
                 .open_table(BOOKMARKS_TABLE)
                 .map_err(redb_error_to_io)?;
             let mut meta = write_txn.open_table(META_TABLE).map_err(redb_error_to_io)?;
+            let mut next_id = meta
+                .get(META_NEXT_ID)
+                .map_err(redb_error_to_io)?
+                .map(|g| g.value())
+                .unwrap_or(1);
+            let mut next_position = meta
+                .get(META_NEXT_POSITION)
+                .map_err(redb_error_to_io)?
+                .map(|g| g.value())
+                .unwrap_or(0);
             let mut count = 0usize;
 
             for (raw_url, raw_title) in entries {
@@ -429,8 +479,10 @@ impl BookmarkStore {
                 {
                     continue;
                 }
-                let id = next_counter(&mut meta, META_NEXT_ID, 1)?;
-                let position = next_counter(&mut meta, META_NEXT_POSITION, 0)?;
+                let id = next_id;
+                let position = next_position;
+                next_id = next_id.saturating_add(1);
+                next_position = next_position.saturating_add(1);
                 let entry = BookmarkEntry {
                     id,
                     url: normalized_url.clone(),
@@ -444,6 +496,12 @@ impl BookmarkStore {
                     .insert(normalized_url.as_str(), encoded.as_slice())
                     .map_err(redb_error_to_io)?;
                 count += 1;
+            }
+            if count > 0 {
+                meta.insert(META_NEXT_ID, next_id)
+                    .map_err(redb_error_to_io)?;
+                meta.insert(META_NEXT_POSITION, next_position)
+                    .map_err(redb_error_to_io)?;
             }
             count
         };
@@ -482,6 +540,7 @@ fn open_or_create_on_disk(config_dir: &Path) -> Result<Database, redb::Error> {
     }
 }
 
+#[cold]
 fn open_in_memory() -> Result<Database, redb::Error> {
     let mut builder = Database::builder();
     builder.set_cache_size(CACHE_SIZE);
@@ -519,8 +578,8 @@ fn create_new_redb(path: &Path) -> Result<Database, redb::Error> {
     let db = match builder.create(path) {
         Ok(db) => db,
         Err(error)
-            if preferred != ConcurrencyMode::ExclusiveWriter
-                && is_concurrency_mode_unsupported(&error) =>
+            if preferred != ConcurrencyMode::ExclusiveWriter &&
+                is_concurrency_mode_unsupported(&error) =>
         {
             warn!(
                 "Multi-writer redb mode unsupported for {}; falling back to ExclusiveWriter: {error}",
@@ -548,8 +607,8 @@ fn open_existing_redb(path: &Path) -> Result<Database, redb::Error> {
     ro_builder.set_check_integrity_on_open(true);
     let ro_result = match ro_builder.open_read_only(path) {
         Err(error)
-            if preferred != ConcurrencyMode::ExclusiveWriter
-                && is_concurrency_mode_unsupported(&error) =>
+            if preferred != ConcurrencyMode::ExclusiveWriter &&
+                is_concurrency_mode_unsupported(&error) =>
         {
             ro_builder.set_concurrency_mode(ConcurrencyMode::ExclusiveWriter);
             ro_builder.open_read_only(path)
@@ -572,8 +631,8 @@ fn open_existing_redb(path: &Path) -> Result<Database, redb::Error> {
     let db = match builder.open(path) {
         Ok(db) => db,
         Err(error)
-            if preferred != ConcurrencyMode::ExclusiveWriter
-                && is_concurrency_mode_unsupported(&error) =>
+            if preferred != ConcurrencyMode::ExclusiveWriter &&
+                is_concurrency_mode_unsupported(&error) =>
         {
             warn!(
                 "Multi-writer redb mode unsupported for {}; falling back to ExclusiveWriter: {error}",
@@ -704,7 +763,7 @@ fn read_legacy_favorites(path: &Path) -> io::Result<Vec<String>> {
         },
     };
 
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut normalized = Vec::with_capacity(raw_urls.len());
     for raw_url in raw_urls {
         match normalize_url(&raw_url) {
@@ -727,7 +786,8 @@ fn read_legacy_favorites(path: &Path) -> io::Result<Vec<String>> {
 fn read_all_entries(db: &Database) -> Result<Vec<BookmarkEntry>, redb::Error> {
     let read_txn = db.begin_read()?;
     let table = read_txn.open_table(BOOKMARKS_TABLE)?;
-    let mut entries = Vec::new();
+    let cap = usize::try_from(table.len().unwrap_or(0)).unwrap_or(0);
+    let mut entries = Vec::with_capacity(cap);
     for row in table.iter()? {
         let (key, value) = row?;
         match serde_json::from_slice::<BookmarkEntry>(value.value()) {
@@ -763,41 +823,73 @@ fn write_html_folder(
     is_toolbar_folder: bool,
     entries: &[BookmarkEntry],
 ) {
-    let escaped_folder = escape_html(folder_name);
     if is_toolbar_folder {
-        let _ = writeln!(
-            html,
-            "    <DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">{escaped_folder}</H3>"
-        );
+        html.push_str("    <DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">");
     } else {
-        let _ = writeln!(html, "    <DT><H3>{escaped_folder}</H3>");
+        html.push_str("    <DT><H3>");
     }
-    html.push_str("    <DL><p>\n");
+    push_escaped_html(html, folder_name);
+    html.push_str("</H3>\n    <DL><p>\n");
     for entry in entries {
-        let escaped_url = escape_html(&entry.url);
-        let escaped_title = escape_html(&entry.title);
         let add_date_secs = entry.created_at_ms / 1000;
-        let _ = writeln!(
-            html,
-            "        <DT><A HREF=\"{escaped_url}\" ADD_DATE=\"{add_date_secs}\">{escaped_title}</A>"
-        );
+        html.push_str("        <DT><A HREF=\"");
+        push_escaped_html(html, &entry.url);
+        let _ = write!(html, "\" ADD_DATE=\"{add_date_secs}\">");
+        push_escaped_html(html, &entry.title);
+        html.push_str("</A>\n");
     }
     html.push_str("    </DL><p>\n");
 }
 
-fn escape_html(input: &str) -> String {
-    let mut escaped = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            _ => escaped.push(ch),
+fn push_escaped_html(out: &mut String, input: &str) {
+    let bytes = input.as_bytes();
+    let mut last = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let replacement = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if idx > last {
+            out.push_str(&input[last..idx]);
+        }
+        out.push_str(replacement);
+        last = idx + 1;
+    }
+    if last < input.len() {
+        out.push_str(&input[last..]);
+    }
+}
+
+#[inline]
+fn ascii_starts_with_ignore_case(haystack: &str, prefix_lower: &str) -> bool {
+    haystack.len() >= prefix_lower.len() &&
+        haystack.as_bytes()[..prefix_lower.len()].eq_ignore_ascii_case(prefix_lower.as_bytes())
+}
+
+#[inline]
+fn ascii_contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last_start = hay.len() - needle.len();
+    for i in 0..=last_start {
+        if hay[i].to_ascii_lowercase() == first &&
+            hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
         }
     }
-    escaped
+    false
 }
 
 fn has_usable_file(path: &Path) -> bool {
@@ -829,8 +921,8 @@ fn normalize_title(title: &str, normalized_url: &str) -> String {
 }
 
 fn fallback_title_for_url(url: &str) -> String {
-    if let Ok(parsed) = Url::parse(url)
-        && let Some(host) = parsed.host_str()
+    if let Ok(parsed) = Url::parse(url) &&
+        let Some(host) = parsed.host_str()
     {
         let path = parsed.path();
         if path.is_empty() || path == "/" {
@@ -849,6 +941,7 @@ fn decode_entry(bytes: &[u8]) -> io::Result<BookmarkEntry> {
     serde_json::from_slice(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+#[cold]
 fn redb_error_to_io(error: impl Into<redb::Error>) -> io::Error {
     match error.into() {
         redb::Error::Io(io_error) => io_error,

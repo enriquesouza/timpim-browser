@@ -12,8 +12,8 @@ use egui::{
 };
 
 use super::{
-    BadgeTone, accent_color, danger_color, extract_domain, format_bytes, section_frame,
-    status_badge, truncate_with_ellipsis,
+    BadgeTone, accent_color, contains_ignore_case, danger_color, extract_domain, format_bytes,
+    section_frame, status_badge, truncate_with_ellipsis,
 };
 
 /// Status of a download item displayed in [`DownloadsPanel`].
@@ -106,6 +106,11 @@ pub fn download_toolbar_badge(ui: &mut Ui, active_count: usize) -> Response {
     } else {
         "Ctrl+Shift+J"
     };
+    let idle_tooltip = if cfg!(target_os = "macos") {
+        "Downloads (⌘⇧J)"
+    } else {
+        "Downloads (Ctrl+Shift+J)"
+    };
 
     let response = if active_count == 0 {
         ui.add(
@@ -113,7 +118,7 @@ pub fn download_toolbar_badge(ui: &mut Ui, active_count: usize) -> Response {
                 .frame(false)
                 .min_size(Vec2::new(20.0, 20.0)),
         )
-        .on_hover_text(format!("Downloads ({shortcut})"))
+        .on_hover_text(idle_tooltip)
     } else {
         let count_text = if active_count > 99 {
             "↓ 99+".to_owned()
@@ -132,9 +137,11 @@ pub fn download_toolbar_badge(ui: &mut Ui, active_count: usize) -> Response {
                 .corner_radius(CornerRadius::same(10))
                 .min_size(Vec2::new(34.0, 20.0)),
         )
-        .on_hover_text(format!(
-            "{active_count} download(s) em andamento — abrir Downloads ({shortcut})"
-        ))
+        .on_hover_ui(|ui| {
+            ui.label(format!(
+                "{active_count} download(s) em andamento — abrir Downloads ({shortcut})"
+            ));
+        })
     };
 
     response.widget_info(|| {
@@ -229,8 +236,8 @@ impl DownloadsPanel {
                         if needle.is_empty() {
                             return true;
                         }
-                        entry.filename.to_lowercase().contains(&needle)
-                            || entry.url.to_lowercase().contains(&needle)
+                        contains_ignore_case(&entry.filename, &needle) ||
+                            contains_ignore_case(&entry.url, &needle)
                     })
                     .collect();
 

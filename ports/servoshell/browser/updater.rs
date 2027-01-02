@@ -10,7 +10,11 @@
 //! response bodies, and `User-Agent: timpim/<version>`.
 
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::io::{self, Read};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Empty, Limited};
@@ -20,6 +24,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 use url::Url;
 
 /// Default GitHub Releases API endpoint for `timpim`.
@@ -32,8 +37,29 @@ pub const UPDATE_URL_ENV: &str = "TIMPIM_UPDATE_URL";
 /// Maximum wall-clock duration allowed for a complete update check request.
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum UTF-8 byte length retained in memory for parsed `release_notes`.
+pub const MAX_RELEASE_NOTES_BYTES: usize = 16 * 1024;
+
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 3;
+
+static UPDATER_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static UPDATER_CANCEL_NOTIFY: OnceLock<Notify> = OnceLock::new();
+
+fn updater_cancel_notify() -> &'static Notify {
+    UPDATER_CANCEL_NOTIFY.get_or_init(Notify::new)
+}
+
+/// Signal any in-flight background update check to abort immediately on process exit.
+pub fn shutdown() {
+    UPDATER_SHUTDOWN.store(true, AtomicOrdering::Release);
+    updater_cancel_notify().notify_waiters();
+}
+
+/// Returns `true` after [`shutdown`] has been called during process teardown.
+pub fn is_shutting_down() -> bool {
+    UPDATER_SHUTDOWN.load(AtomicOrdering::Acquire)
+}
 
 /// Status of an update check for `timpim`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -131,8 +157,8 @@ pub fn parse_semver(input: &str) -> Option<SemVer> {
     // Strip build metadata (`+...`) after validating it is non-empty if present.
     let without_build = match without_v.split_once('+') {
         Some((before, build)) => {
-            if build.is_empty()
-                || build.split('.').any(|part| {
+            if build.is_empty() ||
+                build.split('.').any(|part| {
                     part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 })
             {
@@ -162,8 +188,8 @@ pub fn parse_semver(input: &str) -> Option<SemVer> {
             return None;
         }
         for ident in pre.split('.') {
-            if ident.is_empty()
-                || !ident
+            if ident.is_empty() ||
+                !ident
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             {
@@ -231,11 +257,33 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> bool {
     };
 
     let actual_digest = Sha256::digest(bytes);
-    let actual_bytes: &[u8] = actual_digest.as_ref();
+    constant_time_eq_32(actual_digest.as_ref(), &expected_bytes)
+}
+
+/// Stream-verify a reader (e.g. a 200 MiB `.dmg`/`.AppImage` file) against `expected_hex`
+/// in 64 KiB stack chunks without buffering the artifact in RAM.
+pub fn verify_sha256_reader<R: Read>(mut reader: R, expected_hex: &str) -> io::Result<bool> {
+    let Some(expected_bytes) = decode_sha256_hex(expected_hex) else {
+        return Ok(false);
+    };
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_digest = hasher.finalize();
+    Ok(constant_time_eq_32(actual_digest.as_ref(), &expected_bytes))
+}
+
+fn constant_time_eq_32(actual_bytes: &[u8], expected_bytes: &[u8; 32]) -> bool {
     if actual_bytes.len() != expected_bytes.len() {
         return false;
     }
-
     let mut diff = 0u8;
     for (&a, &b) in actual_bytes.iter().zip(expected_bytes.iter()) {
         diff |= a ^ b;
@@ -359,11 +407,11 @@ fn parse_github_release_for_platform(
     target_os: &str,
     target_arch: &str,
 ) -> UpdateStatus {
-    if parse_semver(current_version).is_none() {
+    let Some(current_semver) = parse_semver(current_version) else {
         return UpdateStatus::Error(format!(
             "current version '{current_version}' is not valid SemVer"
         ));
-    }
+    };
 
     let release: GitHubRelease = match serde_json::from_str(json) {
         Ok(parsed) => parsed,
@@ -376,14 +424,14 @@ fn parse_github_release_for_platform(
         };
     }
 
-    if parse_semver(&release.tag_name).is_none() {
+    let Some(latest_semver) = parse_semver(&release.tag_name) else {
         return UpdateStatus::Error(format!(
             "release tag '{}' is not valid SemVer",
             release.tag_name
         ));
-    }
+    };
 
-    if !is_newer_version(current_version, &release.tag_name) {
+    if latest_semver <= current_semver {
         return UpdateStatus::UpToDate {
             current: current_version.to_owned(),
         };
@@ -401,7 +449,7 @@ fn parse_github_release_for_platform(
         },
     };
 
-    let release_notes = release.body.unwrap_or_default();
+    let mut release_notes = release.body.unwrap_or_default();
     let sha256 = selected_asset
         .and_then(|asset| asset.digest.as_deref())
         .and_then(normalize_sha256_hex)
@@ -412,6 +460,8 @@ fn parse_github_release_for_platform(
                 &release.assets,
             )
         });
+
+    truncate_release_notes_in_place(&mut release_notes);
 
     let normalized_version = release
         .tag_name
@@ -427,6 +477,18 @@ fn parse_github_release_for_platform(
     }
 }
 
+fn truncate_release_notes_in_place(notes: &mut String) {
+    if notes.len() <= MAX_RELEASE_NOTES_BYTES {
+        return;
+    }
+    let mut end = MAX_RELEASE_NOTES_BYTES;
+    while end > 0 && !notes.is_char_boundary(end) {
+        end -= 1;
+    }
+    notes.truncate(end);
+    notes.shrink_to_fit();
+}
+
 fn select_platform_asset<'a>(
     assets: &'a [GitHubAsset],
     target_os: &str,
@@ -440,20 +502,20 @@ fn select_platform_asset<'a>(
             continue;
         }
 
-        let mentions_macos = lower.contains("macos")
-            || lower.contains("darwin")
-            || lower.contains("osx")
-            || lower.ends_with(".dmg")
-            || lower.ends_with(".pkg");
-        let mentions_linux = lower.contains("linux")
-            || lower.ends_with(".appimage")
-            || lower.ends_with(".deb")
-            || lower.ends_with(".rpm");
-        let mentions_windows = lower.contains("windows")
-            || lower.contains("win64")
-            || lower.contains("win32")
-            || lower.ends_with(".msi")
-            || lower.ends_with(".exe");
+        let mentions_macos = lower.contains("macos") ||
+            lower.contains("darwin") ||
+            lower.contains("osx") ||
+            lower.ends_with(".dmg") ||
+            lower.ends_with(".pkg");
+        let mentions_linux = lower.contains("linux") ||
+            lower.ends_with(".appimage") ||
+            lower.ends_with(".deb") ||
+            lower.ends_with(".rpm");
+        let mentions_windows = lower.contains("windows") ||
+            lower.contains("win64") ||
+            lower.contains("win32") ||
+            lower.ends_with(".msi") ||
+            lower.ends_with(".exe");
 
         let os_match = match target_os {
             "macos" => mentions_macos && !mentions_linux && !mentions_windows,
@@ -469,13 +531,13 @@ fn select_platform_asset<'a>(
         let mentions_arm64 = lower.contains("arm64") || lower.contains("aarch64");
         let mentions_x86_64 =
             lower.contains("x86_64") || lower.contains("amd64") || lower.contains("x64");
-        let mentions_other_arch = lower.contains("i686")
-            || lower.contains("i386")
-            || lower.contains("armv7")
-            || lower.contains("riscv64")
-            || lower.contains("ppc64")
-            || lower.contains("s390x")
-            || (!mentions_x86_64 && lower.contains("x86"));
+        let mentions_other_arch = lower.contains("i686") ||
+            lower.contains("i386") ||
+            lower.contains("armv7") ||
+            lower.contains("riscv64") ||
+            lower.contains("ppc64") ||
+            lower.contains("s390x") ||
+            (!mentions_x86_64 && lower.contains("x86"));
         let is_universal = lower.contains("universal");
 
         let (arch_match, conflicting_arch) = match target_arch {
@@ -508,12 +570,12 @@ fn select_platform_asset<'a>(
 }
 
 fn is_auxiliary_asset(lower_name: &str) -> bool {
-    lower_name.ends_with(".sha256")
-        || lower_name.ends_with(".sha256sum")
-        || lower_name.ends_with(".sig")
-        || lower_name.ends_with(".asc")
-        || lower_name.contains("sha256sum")
-        || lower_name.contains("checksums")
+    lower_name.ends_with(".sha256") ||
+        lower_name.ends_with(".sha256sum") ||
+        lower_name.ends_with(".sig") ||
+        lower_name.ends_with(".asc") ||
+        lower_name.contains("sha256sum") ||
+        lower_name.contains("checksums")
 }
 
 fn normalize_sha256_hex(raw: &str) -> Option<String> {
@@ -535,8 +597,8 @@ fn extract_sha256_from_notes(
     if let Some(name) = asset_name {
         let lower_name = name.to_ascii_lowercase();
         for line in notes.lines() {
-            if line.to_ascii_lowercase().contains(&lower_name)
-                && let Some(hex) = find_sha256_token_in_line(line)
+            if line.to_ascii_lowercase().contains(&lower_name) &&
+                let Some(hex) = find_sha256_token_in_line(line)
             {
                 return Some(hex);
             }
@@ -567,8 +629,8 @@ fn extract_sha256_from_notes(
         {
             continue;
         }
-        if (lower.contains("sha256") || lower.contains("sha-256"))
-            && let Some(hex) = find_sha256_token_in_line(line)
+        if (lower.contains("sha256") || lower.contains("sha-256")) &&
+            let Some(hex) = find_sha256_token_in_line(line)
         {
             match &candidate {
                 None => candidate = Some(hex),
@@ -624,13 +686,56 @@ fn format_user_agent(current_version: &str) -> Result<String, String> {
     ))
 }
 
+async fn race_shutdown<F, T>(fut: F) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    if is_shutting_down() {
+        return None;
+    }
+    let notify = updater_cancel_notify();
+    let mut fut = pin!(fut);
+    let mut notified = pin!(notify.notified());
+    let _ = notified.as_mut().enable();
+    if is_shutting_down() {
+        return None;
+    }
+    std::future::poll_fn(|cx| {
+        if is_shutting_down() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(value) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+        if notified.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 async fn check_for_updates_url(initial_url: Url, current_version: &str) -> UpdateStatus {
     let user_agent = match format_user_agent(current_version) {
         Ok(ua) => ua,
         Err(error) => return UpdateStatus::Error(error),
     };
-    match tokio::time::timeout(UPDATE_TIMEOUT, fetch_release_json(initial_url, &user_agent)).await {
-        Ok(Ok(body)) => parse_github_release(&body, current_version),
+    let Some(timed) = race_shutdown(tokio::time::timeout(
+        UPDATE_TIMEOUT,
+        fetch_release_json_bytes(initial_url, &user_agent),
+    ))
+    .await
+    else {
+        return UpdateStatus::Error("update check cancelled for shutdown".to_owned());
+    };
+
+    match timed {
+        Ok(Ok(bytes)) => match std::str::from_utf8(&bytes) {
+            Ok(body) => parse_github_release(body, current_version),
+            Err(error) => {
+                UpdateStatus::Error(format!("update response was not valid UTF-8: {error}"))
+            },
+        },
         Ok(Err(error)) => UpdateStatus::Error(error),
         Err(_) => UpdateStatus::Error(format!(
             "update check timed out after {}s",
@@ -639,7 +744,7 @@ async fn check_for_updates_url(initial_url: Url, current_version: &str) -> Updat
     }
 }
 
-async fn fetch_release_json(mut current_url: Url, user_agent: &str) -> Result<String, String> {
+async fn fetch_release_json_bytes(mut current_url: Url, user_agent: &str) -> Result<Bytes, String> {
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
@@ -702,9 +807,7 @@ async fn fetch_release_json(mut current_url: Url, user_agent: &str) -> Result<St
             .collect()
             .await
             .map_err(|error| format!("failed to read update response body: {error}"))?;
-        let bytes = collected.to_bytes();
-        return String::from_utf8(bytes.to_vec())
-            .map_err(|error| format!("update response was not valid UTF-8: {error}"));
+        return Ok(collected.to_bytes());
     }
 
     Err(format!(
@@ -1078,5 +1181,38 @@ mod tests {
             fut.poll(&mut cx),
             Poll::Ready(UpdateStatus::Error(_))
         ));
+    }
+
+    #[test]
+    fn release_notes_are_truncated_to_16_kib_after_sha256_extraction() {
+        let sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        let huge_notes = format!("{}é\nSHA256: `{sha}`", "a".repeat(40_000));
+        let payload = serde_json::json!({
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/enriquesouza/timpim/releases/tag/v0.3.0",
+            "body": huge_notes,
+            "assets": [{
+                "name": "timpim-0.3.0-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/enriquesouza/timpim/releases/download/v0.3.0/timpim-0.3.0-macos-arm64.dmg"
+            }]
+        })
+        .to_string();
+
+        let status = parse_github_release_for_platform(&payload, "0.2.0", "macos", "aarch64");
+        match status {
+            UpdateStatus::Available {
+                release_notes,
+                sha256,
+                ..
+            } => {
+                assert!(release_notes.len() <= MAX_RELEASE_NOTES_BYTES);
+                assert_eq!(sha256.as_deref(), Some(sha));
+            },
+            other => panic!("expected Available, got {other:?}"),
+        }
+
+        let abc_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_sha256_reader(&b"abc"[..], abc_sha).unwrap());
+        assert!(!verify_sha256_reader(&b"abd"[..], abc_sha).unwrap());
     }
 }

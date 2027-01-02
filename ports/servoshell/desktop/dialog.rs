@@ -32,9 +32,18 @@ pub enum Dialog {
         waker: Waker,
         maybe_picker: Option<FilePicker>,
     },
-    Alert(Option<AlertDialog>),
-    Confirm(Option<ConfirmDialog>),
-    Prompt(Option<PromptDialog>),
+    Alert {
+        id: EmbedderControlId,
+        dialog: Option<AlertDialog>,
+    },
+    Confirm {
+        id: EmbedderControlId,
+        dialog: Option<ConfirmDialog>,
+    },
+    Prompt {
+        id: EmbedderControlId,
+        dialog: Option<PromptDialog>,
+    },
     Authentication {
         username: String,
         password: String,
@@ -109,11 +118,20 @@ impl Dialog {
         }
     }
 
-    pub fn new_simple_dialog(dialog: SimpleDialog) -> Self {
+    pub fn new_simple_dialog(id: EmbedderControlId, dialog: SimpleDialog) -> Self {
         match dialog {
-            SimpleDialog::Alert(alert_dialog) => Self::Alert(Some(alert_dialog)),
-            SimpleDialog::Confirm(confirm_dialog) => Self::Confirm(Some(confirm_dialog)),
-            SimpleDialog::Prompt(prompt_dialog) => Self::Prompt(Some(prompt_dialog)),
+            SimpleDialog::Alert(alert_dialog) => Self::Alert {
+                id,
+                dialog: Some(alert_dialog),
+            },
+            SimpleDialog::Confirm(confirm_dialog) => Self::Confirm {
+                id,
+                dialog: Some(confirm_dialog),
+            },
+            SimpleDialog::Prompt(prompt_dialog) => Self::Prompt {
+                id,
+                dialog: Some(prompt_dialog),
+            },
         }
     }
 
@@ -212,7 +230,10 @@ impl Dialog {
                 }
                 matches!(action, DialogAction::Continue)
             },
-            Dialog::Alert(maybe_alert_dialog) => {
+            Dialog::Alert {
+                dialog: maybe_alert_dialog,
+                ..
+            } => {
                 let Some(alert_dialog) = maybe_alert_dialog else {
                     return false;
                 };
@@ -224,8 +245,8 @@ impl Dialog {
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Close").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Close").clicked() ||
+                                ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 is_open = false;
                             }
@@ -238,7 +259,10 @@ impl Dialog {
                 }
                 is_open
             },
-            Dialog::Confirm(maybe_confirm_dialog) => {
+            Dialog::Confirm {
+                dialog: maybe_confirm_dialog,
+                ..
+            } => {
                 let Some(confirm_dialog) = maybe_confirm_dialog else {
                     return false;
                 };
@@ -250,13 +274,13 @@ impl Dialog {
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Ok").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            if ui.button("Ok").clicked() ||
+                                ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 dialog_action = DialogAction::Submit;
                             }
-                            if ui.button("Cancel").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Cancel").clicked() ||
+                                ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 dialog_action = DialogAction::Dismiss;
                             }
@@ -280,7 +304,10 @@ impl Dialog {
                     DialogAction::Continue => true,
                 }
             },
-            Dialog::Prompt(maybe_prompt_dialog) => {
+            Dialog::Prompt {
+                dialog: maybe_prompt_dialog,
+                ..
+            } => {
                 let Some(prompt_dialog) = maybe_prompt_dialog else {
                     return false;
                 };
@@ -293,14 +320,14 @@ impl Dialog {
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Ok").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            if ui.button("Ok").clicked() ||
+                                ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 prompt_dialog.set_current_value(&prompt_text);
                                 dialog_action = DialogAction::Submit;
                             }
-                            if ui.button("Cancel").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Cancel").clicked() ||
+                                ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 dialog_action = DialogAction::Dismiss;
                             }
@@ -362,16 +389,16 @@ impl Dialog {
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Sign in").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            if ui.button("Sign in").clicked() ||
+                                ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 let request =
                                     request.take().expect("non-None until dialog is closed");
                                 request.authenticate(username.clone(), password.clone());
                                 is_open = false;
                             }
-                            if ui.button("Cancel").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Cancel").clicked() ||
+                                ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 is_open = false;
                             }
@@ -389,16 +416,16 @@ impl Dialog {
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Allow").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            if ui.button("Allow").clicked() ||
+                                ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 let request =
                                     request.take().expect("non-None until dialog is closed");
                                 request.allow();
                                 is_open = false;
                             }
-                            if ui.button("Deny").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Deny").clicked() ||
+                                ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 let request =
                                     request.take().expect("non-None until dialog is closed");
@@ -452,9 +479,9 @@ impl Dialog {
                             let has_selected_device = request.as_ref().is_some_and(|request| {
                                 request.devices().get(*selected_device_index).is_some()
                             });
-                            if ui.add_enabled(has_selected_device, ok_button).clicked()
-                                || (has_selected_device
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            if ui.add_enabled(has_selected_device, ok_button).clicked() ||
+                                (has_selected_device &&
+                                    ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
                                 let request =
                                     request.take().expect("non-None until dialog is closed");
@@ -464,8 +491,8 @@ impl Dialog {
                                 }
                                 is_open = false;
                             }
-                            if ui.button("Cancel").clicked()
-                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Cancel").clicked() ||
+                                ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 let request =
                                     request.take().expect("non-None until dialog is closed");
@@ -606,8 +633,8 @@ impl Dialog {
 
                         ui.add_space(10.);
 
-                        if ui.button("Dismiss").clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        if ui.button("Dismiss").clicked() ||
+                            ui.input(|i| i.key_pressed(egui::Key::Escape))
                         {
                             ui.close();
                             prompt.select(None);
@@ -663,8 +690,8 @@ impl Dialog {
                                         ui.close();
                                     }
 
-                                    if *action == ContextMenuAction::OpenLinkInNewWebView
-                                        && let Some(link_url) = element_info.link_url.as_ref()
+                                    if *action == ContextMenuAction::OpenLinkInNewWebView &&
+                                        let Some(link_url) = element_info.link_url.as_ref()
                                     {
                                         emitted_link_private = true;
                                         if context_menu_button(
@@ -682,8 +709,8 @@ impl Dialog {
                                         }
                                     }
 
-                                    if *action == ContextMenuAction::CopyLink
-                                        && let Some(link_url) = element_info.link_url.as_ref()
+                                    if *action == ContextMenuAction::CopyLink &&
+                                        let Some(link_url) = element_info.link_url.as_ref()
                                     {
                                         emitted_link_save = true;
                                         if context_menu_button(ui, "Save Link As...", true)
@@ -698,8 +725,8 @@ impl Dialog {
                                         }
                                     }
 
-                                    if *action == ContextMenuAction::CopyImageLink
-                                        && let Some(image_url) = element_info.image_url.as_ref()
+                                    if *action == ContextMenuAction::CopyImageLink &&
+                                        let Some(image_url) = element_info.image_url.as_ref()
                                     {
                                         emitted_image_save = true;
                                         if context_menu_button(ui, "Save Image As...", true)
@@ -722,15 +749,15 @@ impl Dialog {
 
                         // Ensure link/image embedder actions appear even if the native item list
                         // omits the corresponding anchor/image action.
-                        let has_unemitted_link = element_info.link_url.is_some()
-                            && (!emitted_link_private || !emitted_link_save);
+                        let has_unemitted_link = element_info.link_url.is_some() &&
+                            (!emitted_link_private || !emitted_link_save);
                         let has_unemitted_image =
                             element_info.image_url.is_some() && !emitted_image_save;
                         if has_unemitted_link || has_unemitted_image {
                             ui.separator();
                             if let Some(link_url) = element_info.link_url.as_ref() {
-                                if !emitted_link_private
-                                    && context_menu_button(ui, "Open Link in Private Window", true)
+                                if !emitted_link_private &&
+                                    context_menu_button(ui, "Open Link in Private Window", true)
                                         .clicked()
                                 {
                                     selected_command =
@@ -739,8 +766,8 @@ impl Dialog {
                                         ));
                                     ui.close();
                                 }
-                                if !emitted_link_save
-                                    && context_menu_button(ui, "Save Link As...", true).clicked()
+                                if !emitted_link_save &&
+                                    context_menu_button(ui, "Save Link As...", true).clicked()
                                 {
                                     selected_command = Some(UserInterfaceCommand::StartDownload {
                                         url: link_url.clone(),
@@ -749,9 +776,9 @@ impl Dialog {
                                     ui.close();
                                 }
                             }
-                            if let Some(image_url) = element_info.image_url.as_ref()
-                                && !emitted_image_save
-                                && context_menu_button(ui, "Save Image As...", true).clicked()
+                            if let Some(image_url) = element_info.image_url.as_ref() &&
+                                !emitted_image_save &&
+                                context_menu_button(ui, "Save Image As...", true).clicked()
                             {
                                 selected_command = Some(UserInterfaceCommand::StartDownload {
                                     url: image_url.clone(),
@@ -778,8 +805,8 @@ impl Dialog {
                     },
                 );
 
-                if let Some(action) = selected_action
-                    && let Some(context_menu) = menu.take()
+                if let Some(action) = selected_action &&
+                    let Some(context_menu) = menu.take()
                 {
                     context_menu.select(action);
                     return false;
@@ -801,14 +828,18 @@ impl Dialog {
 
     pub(crate) fn embedder_control_id(&self) -> Option<EmbedderControlId> {
         match self {
+            Dialog::File { maybe_picker, .. } => maybe_picker.as_ref().map(FilePicker::id),
+            Dialog::Alert { id, dialog } => dialog.as_ref().map(|_| *id),
+            Dialog::Confirm { id, dialog } => dialog.as_ref().map(|_| *id),
+            Dialog::Prompt { id, dialog } => dialog.as_ref().map(|_| *id),
             Dialog::SelectElement { maybe_prompt, .. } => {
-                maybe_prompt.as_ref().map(|element| element.id())
+                maybe_prompt.as_ref().map(SelectElement::id)
             },
-            Dialog::ColorPicker { maybe_prompt, .. } => {
-                maybe_prompt.as_ref().map(|element| element.id())
-            },
-            Dialog::ContextMenu { menu, .. } => menu.as_ref().map(|menu| menu.id()),
-            _ => None,
+            Dialog::ColorPicker { maybe_prompt, .. } => maybe_prompt.as_ref().map(ColorPicker::id),
+            Dialog::ContextMenu { menu, .. } => menu.as_ref().map(ContextMenu::id),
+            Dialog::Authentication { .. } |
+            Dialog::Permission { .. } |
+            Dialog::SelectDevice { .. } => None,
         }
     }
 

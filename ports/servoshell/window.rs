@@ -201,8 +201,8 @@ impl ServoShellWindow {
     }
 
     pub(crate) fn clear_find_highlights_if_different(&self, target_webview_id: Option<WebViewId>) {
-        if let Some(highlighted_id) = self.find_highlighted_webview.get()
-            && Some(highlighted_id) != target_webview_id
+        if let Some(highlighted_id) = self.find_highlighted_webview.get() &&
+            Some(highlighted_id) != target_webview_id
         {
             if let Some(webview) = self.webview_by_id(highlighted_id) {
                 webview
@@ -266,7 +266,7 @@ impl ServoShellWindow {
             .hidpi_scale_factor(self.platform_window.hidpi_scale_factor())
             .user_content_manager(state.user_content_manager.clone())
             .is_private(self.is_private())
-            .delegate(state.clone());
+            .delegate(state.webview_delegate());
 
         #[cfg(all(
             feature = "gamepad",
@@ -284,7 +284,7 @@ impl ServoShellWindow {
 
         let webview = webview_builder.build();
         let default_zoom =
-            (state.browser_settings().default_zoom_percent as f32 / 100.0).clamp(0.25, 3.0);
+            (state.browser_settings_ref().default_zoom_percent as f32 / 100.0).clamp(0.25, 3.0);
         if (default_zoom - 1.0).abs() > f32::EPSILON {
             webview.set_page_zoom(default_zoom);
         }
@@ -358,6 +358,27 @@ impl ServoShellWindow {
             .collect()
     }
 
+    #[inline]
+    pub(crate) fn webview_count(&self) -> usize {
+        self.webview_collection.borrow().len()
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_commands(&self) -> bool {
+        !self.pending_commands.borrow().is_empty()
+    }
+
+    pub(crate) fn clear_all_webviews(&self) {
+        let ids: Vec<WebViewId> = self.webview_collection.borrow().creation_order.clone();
+        self.webview_collection.borrow_mut().clear();
+        self.pending_favicon_loads.borrow_mut().clear();
+        self.pending_commands.borrow_mut().clear();
+        for id in ids {
+            self.platform_window
+                .dismiss_embedder_controls_for_webview(id);
+        }
+    }
+
     pub(crate) fn webview_collection(&self) -> Ref<'_, WebViewCollection> {
         self.webview_collection.borrow()
     }
@@ -391,16 +412,17 @@ impl ServoShellWindow {
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
     pub(crate) fn get_active_webview_index(&self) -> Option<usize> {
-        let active_id = self.webview_collection.borrow().active_id()?;
-        self.webviews()
+        let collection = self.webview_collection.borrow();
+        let active_id = collection.active_id()?;
+        collection
+            .creation_order
             .iter()
-            .position(|webview| webview.0 == active_id)
+            .position(|&webview_id| webview_id == active_id)
     }
 
     pub(crate) fn update_and_request_repaint_if_necessary(&self, state: &RunningAppState) {
-        let updated_user_interface = self.needs_update.take()
-            && self
-                .platform_window
+        let updated_user_interface = self.needs_update.take() &&
+            self.platform_window
                 .update_user_interface_state(state, self);
 
         // Delegate handlers may have asked us to present or update painted WebView contents.
@@ -425,6 +447,10 @@ impl ServoShellWindow {
         if webview_collection.remove(webview_id).is_none() {
             return;
         }
+        drop(webview_collection);
+        self.pending_favicon_loads
+            .borrow_mut()
+            .retain(|&id| id != webview_id);
         self.platform_window
             .dismiss_embedder_controls_for_webview(webview_id);
 
@@ -433,8 +459,13 @@ impl ServoShellWindow {
     }
 
     pub(crate) fn notify_favicon_changed(&self, webview: WebView) {
-        self.pending_favicon_loads.borrow_mut().push(webview.id());
-        self.set_needs_repaint();
+        let id = webview.id();
+        let mut pending = self.pending_favicon_loads.borrow_mut();
+        if !pending.contains(&id) {
+            pending.push(id);
+            drop(pending);
+            self.set_needs_repaint();
+        }
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
@@ -576,6 +607,7 @@ impl ServoShellWindow {
                         state.record_closed_tab_from_webview(self.is_private(), &webview);
                     }
                     self.close_webview(id);
+                    state.cleanup_closed_webview(id);
                     state.persist_session_if_non_empty();
                 },
                 UserInterfaceCommand::NewWindow {
@@ -648,8 +680,8 @@ impl ServoShellWindow {
                     state.persist_session_if_non_empty();
                 },
                 UserInterfaceCommand::ToggleBookmarkCurrent => {
-                    if let Some(webview) = self.active_webview()
-                        && let Some(url) = webview.url()
+                    if let Some(webview) = self.active_webview() &&
+                        let Some(url) = webview.url()
                     {
                         let title = webview.page_title().unwrap_or_default();
                         state.toggle_bookmark(url.as_str(), &title);
@@ -791,6 +823,7 @@ impl ServoShellWindow {
                         active_webview.page_title().as_deref(),
                         active_webview.url().as_ref(),
                     );
+                    let weak_state = Rc::downgrade(state);
                     active_webview.take_screenshot(None, move |result| {
                         let image = match result {
                             Ok(image) => image,
@@ -804,10 +837,19 @@ impl ServoShellWindow {
                             image.height(),
                             image.as_raw(),
                         );
+                        // Release the 24–192 MiB RGBA screenshot buffer before blocking on the
+                        // native Save dialog so peak RSS is not pinned while the modal is open.
+                        drop(image);
                         match crate::browser::print::save_pdf_with_dialog(&suggested, &pdf_bytes) {
                             Ok(Some(path)) => info!("Saved page PDF to {}", path.display()),
                             Ok(None) => {},
                             Err(error) => warn!("Could not save page PDF: {error}"),
+                        }
+                        drop(pdf_bytes);
+                        if let Some(state) = weak_state.upgrade() {
+                            state.schedule_allocator_purge();
+                        } else {
+                            let _ = servo_allocator::purge_freed_pages();
                         }
                     });
                 },
@@ -935,15 +977,25 @@ fn build_view_source_data_url(page_url: &str, raw_html: &str) -> Option<Url> {
 }
 
 fn escape_html(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(ch),
+    let mut last = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let replacement = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        if idx > last {
+            out.push_str(&input[last..idx]);
         }
+        out.push_str(replacement);
+        last = idx + 1;
+    }
+    if last < input.len() {
+        out.push_str(&input[last..]);
     }
     out
 }

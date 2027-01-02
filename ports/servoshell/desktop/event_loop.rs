@@ -4,9 +4,10 @@
 
 //! An event loop implementation that works in headless mode.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::Wake;
-use std::time;
+use std::time::Instant;
 
 use gilrs::Event;
 use log::warn;
@@ -42,8 +43,8 @@ impl From<egui_winit::accesskit_winit::Event> for AppEvent {
 /// the event loop requires a display server, which prevents running servoshell in a console.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum ServoShellEventLoop {
-    /// A real Winit windowing event loop.
-    Winit(EventLoop<AppEvent>),
+    /// A real Winit windowing event loop paired with an atomic wake-coalescing flag.
+    Winit(EventLoop<AppEvent>, Arc<AtomicBool>),
     /// A fake event loop which contains a signalling flag used to ensure
     /// that pending events get processed in a timely fashion, and a condition
     /// variable to allow waiting on that flag changing state.
@@ -52,7 +53,7 @@ pub(crate) enum ServoShellEventLoop {
 
 impl ServoShellEventLoop {
     pub(crate) fn headless() -> ServoShellEventLoop {
-        ServoShellEventLoop::Headless(Default::default())
+        ServoShellEventLoop::Headless(Arc::new(HeadlessEventLoop::new()))
     }
 
     pub(crate) fn headed() -> ServoShellEventLoop {
@@ -60,6 +61,7 @@ impl ServoShellEventLoop {
             WinitEventLoop::with_user_event()
                 .build()
                 .expect("Could not start winit event loop"),
+            Arc::new(AtomicBool::new(false)),
         )
     }
 }
@@ -67,15 +69,22 @@ impl ServoShellEventLoop {
 impl ServoShellEventLoop {
     pub(crate) fn event_loop_proxy(&self) -> Option<EventLoopProxy<AppEvent>> {
         match self {
-            ServoShellEventLoop::Winit(event_loop) => Some(event_loop.create_proxy()),
+            ServoShellEventLoop::Winit(event_loop, _) => Some(event_loop.create_proxy()),
+            ServoShellEventLoop::Headless(..) => None,
+        }
+    }
+
+    pub(crate) fn wake_pending_flag(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            ServoShellEventLoop::Winit(_, flag) => Some(flag.clone()),
             ServoShellEventLoop::Headless(..) => None,
         }
     }
 
     pub fn create_event_loop_waker(&self) -> Box<dyn EventLoopWaker> {
         match self {
-            ServoShellEventLoop::Winit(event_loop) => {
-                Box::new(HeadedEventLoopWaker::new(event_loop))
+            ServoShellEventLoop::Winit(event_loop, wake_pending) => {
+                Box::new(HeadedEventLoopWaker::new(event_loop, wake_pending.clone()))
             },
             ServoShellEventLoop::Headless(data) => Box::new(HeadlessEventLoopWaker(data.clone())),
         }
@@ -83,7 +92,7 @@ impl ServoShellEventLoop {
 
     pub fn run_app(self, app: &mut App) {
         match self {
-            ServoShellEventLoop::Winit(event_loop) => {
+            ServoShellEventLoop::Winit(event_loop, _) => {
                 event_loop
                     .run_app(app)
                     .expect("Failed while running events loop");
@@ -95,20 +104,27 @@ impl ServoShellEventLoop {
 
 #[derive(Clone)]
 struct HeadedEventLoopWaker {
-    proxy: Arc<Mutex<EventLoopProxy<AppEvent>>>,
+    proxy: EventLoopProxy<AppEvent>,
+    wake_pending: Arc<AtomicBool>,
 }
 
 impl HeadedEventLoopWaker {
-    fn new(event_loop: &EventLoop<AppEvent>) -> HeadedEventLoopWaker {
-        let proxy = Arc::new(Mutex::new(event_loop.create_proxy()));
-        HeadedEventLoopWaker { proxy }
+    fn new(event_loop: &EventLoop<AppEvent>, wake_pending: Arc<AtomicBool>) -> Self {
+        Self {
+            proxy: event_loop.create_proxy(),
+            wake_pending,
+        }
     }
 }
 
 impl EventLoopWaker for HeadedEventLoopWaker {
     fn wake(&self) {
-        // Kick the OS event loop awake.
-        if let Err(err) = self.proxy.lock().unwrap().send_event(AppEvent::Waker) {
+        // Coalesce concurrent background wakes so worker threads never contend on a global
+        // Mutex or flood the OS runloop queue with duplicate `AppEvent::Waker` messages.
+        if !self.wake_pending.swap(true, Ordering::AcqRel) &&
+            let Err(err) = self.proxy.send_event(AppEvent::Waker)
+        {
+            self.wake_pending.store(false, Ordering::Release);
             warn!("Failed to wake up event loop ({}).", err);
         }
     }
@@ -119,39 +135,63 @@ impl EventLoopWaker for HeadedEventLoopWaker {
 }
 
 /// The [`HeadlessEventLoop`] is used when running in headless mode. The event
-/// loop just loops over a condvar to simulate a real windowing system event loop.
-#[derive(Default)]
+/// loop blocks on a condvar (with zero busy-polling) to simulate a windowing event loop.
 pub(crate) struct HeadlessEventLoop {
-    guard: Arc<Mutex<bool>>,
+    guard: Mutex<bool>,
     condvar: Condvar,
 }
 
+impl Default for HeadlessEventLoop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HeadlessEventLoop {
+    fn new() -> Self {
+        Self {
+            guard: Mutex::new(true),
+            condvar: Condvar::new(),
+        }
+    }
+
     fn run_app(&self, app: &mut App) {
         app.init(None);
 
         loop {
-            self.sleep();
+            let next_deadline = app.next_discard_deadline();
+            self.sleep(next_deadline);
+            // Clear the signal flag BEFORE spinning Servo so any `wake()` arriving while
+            // `pump_servo_event_loop` is running re-arms `guard = true` and is never lost.
+            *self
+                .guard
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
             if !app.pump_servo_event_loop(None) {
                 break;
             }
-            *self.guard.lock().unwrap() = false;
         }
     }
 
-    fn sleep(&self) {
-        // To avoid sleeping when we should be processing events, do two things:
-        // * before sleeping, check whether our signalling flag has been set
-        // * wait on a condition variable with a maximum timeout, to allow
-        //   being woken up by any signals that occur while sleeping.
-        let guard = self.guard.lock().unwrap();
+    fn sleep(&self, next_deadline: Option<Instant>) {
+        let guard = self
+            .guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *guard {
             return;
         }
-        let _ = self
-            .condvar
-            .wait_timeout(guard, time::Duration::from_millis(5))
-            .unwrap();
+        match next_deadline {
+            Some(deadline) => {
+                let now = Instant::now();
+                if deadline > now {
+                    let _ = self.condvar.wait_timeout(guard, deadline - now);
+                }
+            },
+            None => {
+                let _ = self.condvar.wait(guard);
+            },
+        }
     }
 }
 
@@ -161,12 +201,15 @@ struct HeadlessEventLoopWaker(Arc<HeadlessEventLoop>);
 impl EventLoopWaker for HeadlessEventLoopWaker {
     fn wake(&self) {
         // Set the signalling flag and notify the condition variable.
-        // This ensures that any sleep operation is interrupted,
-        // and any non-sleeping operation will have a change to check
-        // the flag before going to sleep.
-        let mut flag = self.0.guard.lock().unwrap();
-        *flag = true;
-        self.0.condvar.notify_all();
+        let mut flag = self
+            .0
+            .guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*flag {
+            *flag = true;
+            self.0.condvar.notify_all();
+        }
     }
 
     fn clone_box(&self) -> Box<dyn EventLoopWaker> {

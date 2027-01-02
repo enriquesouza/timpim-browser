@@ -13,7 +13,10 @@ use egui::{
     TextStyle, Ui, Vec2, WidgetInfo, Window,
 };
 
-use super::{BadgeTone, extract_domain, section_frame, status_badge, truncate_with_ellipsis};
+use super::{
+    BadgeTone, contains_ignore_case, extract_domain, section_frame, status_badge,
+    truncate_with_ellipsis,
+};
 
 /// Height of the compact bookmarks strip rendered below the address bar.
 pub const BOOKMARKS_BAR_HEIGHT: f32 = 26.0;
@@ -32,16 +35,17 @@ pub struct BookmarkItem {
 
 impl BookmarkItem {
     /// Display label falling back to the URL host or full URL when title is empty.
-    pub fn display_title(&self) -> String {
+    #[inline]
+    pub fn display_title(&self) -> &str {
         let trimmed = self.title.trim();
         if !trimmed.is_empty() {
-            trimmed.to_owned()
+            trimmed
         } else {
             let domain = extract_domain(&self.url);
             if !domain.is_empty() {
                 domain
             } else {
-                self.url.clone()
+                &self.url
             }
         }
     }
@@ -98,45 +102,56 @@ impl BookmarksBar {
                     ui.spacing_mut().item_spacing.x = 4.0;
 
                     if bookmarks.is_empty() {
-                        let shortcut = if cfg!(target_os = "macos") {
-                            "⌘D"
+                        let empty_hint = if cfg!(target_os = "macos") {
+                            "★ Sem favoritos — pressione ⌘D para adicionar esta página"
                         } else {
-                            "Ctrl+D"
+                            "★ Sem favoritos — pressione Ctrl+D para adicionar esta página"
                         };
-                        ui.label(
-                            RichText::new(format!(
-                                "★ Sem favoritos — pressione {shortcut} para adicionar esta página"
-                            ))
-                            .small()
-                            .weak(),
-                        );
+                        ui.label(RichText::new(empty_hint).small().weak());
                         return;
                     }
 
                     let available_width = ui.available_width().max(0.0);
+                    let spacing = ui.spacing().item_spacing.x;
                     let font_id = TextStyle::Small.resolve(ui.style());
                     let text_color = ui.visuals().text_color();
 
-                    let item_widths: Vec<f32> = bookmarks
-                        .iter()
-                        .map(|item| {
-                            let label =
-                                truncate_with_ellipsis(&item.display_title(), BAR_ITEM_MAX_CHARS);
-                            let text_width = ui
-                                .painter()
-                                .layout_no_wrap(label, font_id.clone(), text_color)
-                                .size()
-                                .x;
-                            text_width + BAR_ITEM_PADDING_PX
-                        })
-                        .collect();
+                    // Stop measuring text layouts as soon as cumulative width exceeds
+                    // `available_width` so large bookmark collections stay O(visible).
+                    let mut item_widths = Vec::with_capacity(bookmarks.len().min(32));
+                    let mut running_width = 0.0_f32;
+                    for item in bookmarks {
+                        let label =
+                            truncate_with_ellipsis(item.display_title(), BAR_ITEM_MAX_CHARS);
+                        let width = ui
+                            .painter()
+                            .layout_no_wrap(label.into_owned(), font_id.clone(), text_color)
+                            .size()
+                            .x +
+                            BAR_ITEM_PADDING_PX;
+                        running_width += if item_widths.is_empty() {
+                            width
+                        } else {
+                            spacing + width
+                        };
+                        item_widths.push(width);
+                        if running_width > available_width {
+                            break;
+                        }
+                    }
 
-                    let visible_count = compute_visible_bookmark_count(
-                        &item_widths,
-                        available_width,
-                        ui.spacing().item_spacing.x,
-                        OVERFLOW_BUTTON_RESERVE_PX,
-                    );
+                    let visible_count = if item_widths.len() == bookmarks.len() &&
+                        running_width <= available_width
+                    {
+                        bookmarks.len()
+                    } else {
+                        compute_visible_bookmark_count(
+                            &item_widths,
+                            available_width,
+                            spacing,
+                            OVERFLOW_BUTTON_RESERVE_PX,
+                        )
+                    };
                     let (visible, overflow) = bookmarks.split_at(visible_count);
 
                     for item in visible {
@@ -144,6 +159,7 @@ impl BookmarksBar {
                     }
 
                     if !overflow.is_empty() {
+                        let overflow_len = overflow.len();
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (overflow_resp, _) = MenuButton::new(RichText::new("»").strong())
                                 .config(
@@ -163,11 +179,12 @@ impl BookmarksBar {
                                 });
                             overflow_resp.widget_info(|| {
                                 let mut info = WidgetInfo::new(Role::Button);
-                                info.label = Some(format!("Mais favoritos ({})", overflow.len()));
+                                info.label = Some(format!("Mais favoritos ({overflow_len})"));
                                 info
                             });
-                            overflow_resp
-                                .on_hover_text(format!("Mais {} favorito(s)", overflow.len()));
+                            overflow_resp.on_hover_ui(|ui| {
+                                ui.label(format!("Mais {overflow_len} favorito(s)"));
+                            });
                         });
                     }
                 });
@@ -189,14 +206,14 @@ impl BookmarksBar {
         actions: &mut Vec<BookmarkAction>,
     ) {
         let full_title = item.display_title();
-        let short_label = truncate_with_ellipsis(&full_title, BAR_ITEM_MAX_CHARS);
+        let short_label = truncate_with_ellipsis(full_title, BAR_ITEM_MAX_CHARS);
         let button = Button::new(RichText::new(short_label).small())
             .frame(false)
             .corner_radius(CornerRadius::same(4))
             .min_size(Vec2::new(0.0, 20.0));
 
         let response = ui.add(button).on_hover_ui(|ui| {
-            ui.label(RichText::new(&full_title).strong());
+            ui.label(RichText::new(full_title).strong());
             ui.label(RichText::new(&item.url).small().weak());
         });
 
@@ -222,7 +239,7 @@ impl BookmarksBar {
                 ui.close();
             }
             if ui.button("Renomear").clicked() {
-                self.renaming = Some((item.url.clone(), full_title.clone()));
+                self.renaming = Some((item.url.clone(), full_title.to_owned()));
                 self.rename_focus_requested = true;
                 ui.close();
             }
@@ -243,12 +260,12 @@ impl BookmarksBar {
         actions: &mut Vec<BookmarkAction>,
     ) {
         let full_title = item.display_title();
-        let short_label = truncate_with_ellipsis(&full_title, 34);
+        let short_label = truncate_with_ellipsis(full_title, 34);
         let button = Button::new(short_label)
             .frame(false)
             .min_size(Vec2::new(200.0, 22.0));
         let response = ui.add(button).on_hover_ui(|ui| {
-            ui.label(RichText::new(&full_title).strong());
+            ui.label(RichText::new(full_title).strong());
             ui.label(RichText::new(&item.url).small().weak());
         });
 
@@ -276,7 +293,7 @@ impl BookmarksBar {
                 ui.close();
             }
             if ui.button("Renomear").clicked() {
-                self.renaming = Some((item.url.clone(), full_title.clone()));
+                self.renaming = Some((item.url.clone(), full_title.to_owned()));
                 self.rename_focus_requested = true;
                 ui.close();
             }
@@ -397,8 +414,8 @@ impl BookmarksManagerWindow {
         }
 
         let folders = collect_distinct_folders(bookmarks);
-        if let Some(selected) = &self.selected_folder
-            && !folders.iter().any(|folder| folder == selected)
+        if let Some(selected) = &self.selected_folder &&
+            !folders.iter().any(|folder| folder == selected)
         {
             self.selected_folder = None;
         }
@@ -450,11 +467,13 @@ impl BookmarksManagerWindow {
                             current_page.is_some_and(|(url, _)| !url.trim().is_empty());
                         let add_button = ui
                             .add_enabled(can_add_current, Button::new("★ Adicionar página atual"))
-                            .on_hover_text(
-                                current_page
-                                    .map(|(url, _)| url.to_owned())
-                                    .unwrap_or_else(|| "Nenhuma página ativa".to_owned()),
-                            );
+                            .on_hover_ui(|ui| {
+                                ui.label(
+                                    current_page
+                                        .map(|(url, _)| url)
+                                        .unwrap_or("Nenhuma página ativa"),
+                                );
+                            });
                         if add_button.clicked() {
                             actions.push(BookmarkAction::AddCurrentPage {
                                 folder: self.selected_folder.clone(),
@@ -714,7 +733,7 @@ impl BookmarksManagerWindow {
                     }
 
                     if ui.small_button("Renomear").clicked() {
-                        self.editing = Some((item.url.clone(), full_title.clone()));
+                        self.editing = Some((item.url.clone(), full_title.to_owned()));
                         self.moving_folder = None;
                         self.edit_focus_requested = true;
                     }
@@ -802,17 +821,17 @@ pub(crate) fn filter_bookmarks<'a>(
     bookmarks
         .iter()
         .filter(|item| {
-            if let Some(folder) = folder_filter
-                && item.folder.trim() != folder
+            if let Some(folder) = folder_filter &&
+                item.folder.trim() != folder
             {
                 return false;
             }
             if needle.is_empty() {
                 return true;
             }
-            item.title.to_lowercase().contains(&needle)
-                || item.url.to_lowercase().contains(&needle)
-                || item.folder.to_lowercase().contains(&needle)
+            contains_ignore_case(&item.title, &needle) ||
+                contains_ignore_case(&item.url, &needle) ||
+                contains_ignore_case(&item.folder, &needle)
         })
         .collect()
 }

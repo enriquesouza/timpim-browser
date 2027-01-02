@@ -3,10 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use log::warn;
+use rustc_hash::FxHashMap;
 use servo::{
     EmbedderControl, EmbedderControlId, NewWindowTypeHint, SimpleDialog, WebDriverCommandMsg,
     WebDriverUserPrompt, WebDriverUserPromptAction, WebViewId,
@@ -18,7 +18,7 @@ use crate::window::{PlatformWindow, TopLevelWebViewCreationRequest};
 
 #[derive(Default)]
 pub(crate) struct WebDriverEmbedderControls {
-    embedder_controls: RefCell<HashMap<WebViewId, Vec<EmbedderControl>>>,
+    embedder_controls: RefCell<FxHashMap<WebViewId, Vec<EmbedderControl>>>,
 }
 
 impl WebDriverEmbedderControls {
@@ -44,6 +44,23 @@ impl WebDriverEmbedderControls {
             controls.retain(|control| control.id() != embedder_control_id);
         }
         embedder_controls.retain(|_, controls| !controls.is_empty());
+        if embedder_controls.is_empty() && embedder_controls.capacity() > 16 {
+            embedder_controls.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn dismiss_for_webview(&self, webview_id: WebViewId) {
+        let mut embedder_controls = self.embedder_controls.borrow_mut();
+        embedder_controls.remove(&webview_id);
+        if embedder_controls.is_empty() && embedder_controls.capacity() > 16 {
+            embedder_controls.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut embedder_controls = self.embedder_controls.borrow_mut();
+        embedder_controls.clear();
+        embedder_controls.shrink_to_fit();
     }
 
     pub(crate) fn current_active_dialog_webdriver_type(
@@ -194,6 +211,7 @@ impl RunningAppState {
                         continue;
                     };
                     self.window_for_webview(&webview).close_webview(webview_id);
+                    self.cleanup_closed_webview(webview_id);
                     if let Err(error) = response_sender.send(()) {
                         warn!("Failed to send response of CloseWebView: {error}");
                     }

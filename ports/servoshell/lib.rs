@@ -36,7 +36,67 @@ pub mod platform {
     pub mod macos;
 
     #[cfg(not(target_os = "macos"))]
-    pub fn deinit(_clean_shutdown: bool) {}
+    pub fn deinit(_clean_shutdown: bool) {
+        crate::browser::updater::shutdown();
+        crate::browser::downloads::shutdown();
+        crate::flush_perfetto_trace();
+    }
+}
+
+#[cfg(feature = "tracing-perfetto")]
+type PerfettoTraceWriter = std::sync::Arc<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>;
+
+#[cfg(feature = "tracing-perfetto")]
+static PERFETTO_TRACE_WRITER: std::sync::OnceLock<PerfettoTraceWriter> = std::sync::OnceLock::new();
+
+#[cfg(feature = "tracing-perfetto")]
+fn open_perfetto_trace_writer() -> Option<PerfettoTraceWriter> {
+    const PERFETTO_BUFFER_BYTES: usize = 256 * 1024;
+    let pid = std::process::id();
+    let primary_path = std::env::var_os("SERVO_PERFETTO_TRACE_PATH")
+        .filter(|val| !val.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(format!("servo-{pid}.pftrace")));
+
+    let file = match std::fs::File::create(&primary_path) {
+        Ok(file) => file,
+        Err(primary_err) => {
+            let fallback_path = std::env::temp_dir().join(format!("timpim-{pid}.pftrace"));
+            log::warn!(
+                "Could not create Perfetto trace at {} ({primary_err}); falling back to {}",
+                primary_path.display(),
+                fallback_path.display()
+            );
+            match std::fs::File::create(&fallback_path) {
+                Ok(file) => file,
+                Err(fallback_err) => {
+                    log::warn!(
+                        "Could not create fallback Perfetto trace at {} ({fallback_err}); \
+                         disabling Perfetto file output",
+                        fallback_path.display()
+                    );
+                    return None;
+                },
+            }
+        },
+    };
+
+    let writer = std::sync::Arc::new(std::sync::Mutex::new(std::io::BufWriter::with_capacity(
+        PERFETTO_BUFFER_BYTES,
+        file,
+    )));
+    let _ = PERFETTO_TRACE_WRITER.set(writer.clone());
+    Some(writer)
+}
+
+pub(crate) fn flush_perfetto_trace() {
+    #[cfg(feature = "tracing-perfetto")]
+    if let Some(writer) = PERFETTO_TRACE_WRITER.get() &&
+        let Ok(mut guard) = writer.lock()
+    {
+        use std::io::Write as _;
+        let _ = guard.flush();
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
@@ -64,12 +124,13 @@ pub fn init_tracing(filter_directives: Option<&str>) {
 
         #[cfg(feature = "tracing-perfetto")]
         let subscriber = {
-            // Set up a PerfettoLayer for performance tracing.
-            // The servo.pftrace file can be uploaded to https://ui.perfetto.dev for analysis.
-            let file = std::fs::File::create("servo.pftrace").unwrap();
-            let perfetto_layer = tracing_perfetto::PerfettoLayer::new(std::sync::Mutex::new(file))
-                .with_filter_by_marker(|field_name| field_name == "servo_profiling")
-                .with_debug_annotations(true);
+            // Set up a buffered PerfettoLayer for performance tracing without unbuffered
+            // write(2) storms or read-only Finder CWD panics.
+            let perfetto_layer = open_perfetto_trace_writer().map(|writer| {
+                tracing_perfetto::PerfettoLayer::new(writer)
+                    .with_filter_by_marker(|field_name| field_name == "servo_profiling")
+                    .with_debug_annotations(true)
+            });
             subscriber.with(perfetto_layer)
         };
 

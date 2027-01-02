@@ -6,6 +6,8 @@
 
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use std::{env, fs};
 
@@ -44,6 +46,7 @@ pub struct App {
     preferences: Preferences,
     servoshell_preferences: ServoShellPreferences,
     waker: Box<dyn EventLoopWaker>,
+    wake_pending: Option<Arc<AtomicBool>>,
     event_loop_proxy: Option<EventLoopProxy<AppEvent>>,
     initial_url: ServoUrl,
     pending_open_urls: Vec<Url>,
@@ -61,7 +64,7 @@ impl App {
     ) -> Self {
         let initial_url = get_default_url(
             servo_shell_preferences.url.as_deref(),
-            env::current_dir().unwrap(),
+            env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
             |path| fs::metadata(path).is_ok(),
             &servo_shell_preferences,
         );
@@ -72,6 +75,7 @@ impl App {
             preferences,
             servoshell_preferences: servo_shell_preferences,
             waker: event_loop.create_event_loop_waker(),
+            wake_pending: event_loop.wake_pending_flag(),
             event_loop_proxy: event_loop.event_loop_proxy(),
             initial_url,
             pending_open_urls: Vec::new(),
@@ -90,8 +94,8 @@ impl App {
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut cold_start_urls = std::mem::take(&mut self.pending_open_urls);
         #[cfg(target_os = "macos")]
-        if active_event_loop.is_some()
-            && let Some(proxy) = self.event_loop_proxy.clone()
+        if active_event_loop.is_some() &&
+            let Some(proxy) = self.event_loop_proxy.clone()
         {
             let macos_urls = crate::platform::macos::url_handler::set_url_callback_and_drain(
                 std::sync::Arc::new(move |url| {
@@ -151,9 +155,9 @@ impl App {
                 .map(Rc::new),
         ));
 
-        let interactive_desktop = !self.servoshell_preferences.headless
-            && self.servoshell_preferences.webdriver_port.get().is_none()
-            && !self.servoshell_preferences.exit_after_stable_image;
+        let interactive_desktop = !self.servoshell_preferences.headless &&
+            self.servoshell_preferences.webdriver_port.get().is_none() &&
+            !self.servoshell_preferences.exit_after_stable_image;
 
         if !cold_start_urls.is_empty() {
             let mut urls_iter = cold_start_urls.into_iter();
@@ -294,7 +298,17 @@ impl App {
         )
     }
 
+    pub(crate) fn next_discard_deadline(&self) -> Option<Instant> {
+        let AppState::Running(state) = &self.state else {
+            return None;
+        };
+        state.next_discard_or_purge_deadline()
+    }
+
     pub fn pump_servo_event_loop(&mut self, active_event_loop: Option<&ActiveEventLoop>) -> bool {
+        if let Some(flag) = &self.wake_pending {
+            flag.store(false, Ordering::Release);
+        }
         let AppState::Running(state) = &self.state else {
             return false;
         };
@@ -302,8 +316,8 @@ impl App {
         // Discard hidden WebViews whose timeout has elapsed. This runs here as well as in
         // `about_to_wait`, so that headless mode (which does not dispatch winit callbacks)
         // discards hidden WebViews too.
-        if let Some(deadline) = state.maybe_discard_hidden_webviews()
-            && let Some(event_loop) = active_event_loop
+        if let Some(deadline) = state.maybe_discard_hidden_webviews() &&
+            let Some(event_loop) = active_event_loop
         {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         }
@@ -341,8 +355,8 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         };
 
-        if let Some(window) = state.window(ServoShellWindowId::from(u64::from(window_id)))
-            && let Some(headed_window) = window.platform_window().as_headed_window()
+        if let Some(window) = state.window(ServoShellWindowId::from(u64::from(window_id))) &&
+            let Some(headed_window) = window.platform_window().as_headed_window()
         {
             headed_window.handle_winit_window_event(
                 state.clone(),
@@ -353,8 +367,8 @@ impl ApplicationHandler<AppEvent> for App {
         } else {
             #[cfg(feature = "webxr")]
             for window in state.windows().iter() {
-                if let Some(headed) = window.platform_window().as_headed_window()
-                    && headed.handle_xr_window_event(window_id, &window_event)
+                if let Some(headed) = window.platform_window().as_headed_window() &&
+                    headed.handle_xr_window_event(window_id, &window_event)
                 {
                     break;
                 }
@@ -364,11 +378,15 @@ impl ApplicationHandler<AppEvent> for App {
         if !self.pump_servo_event_loop(event_loop.into()) {
             event_loop.exit();
         }
-        // Block until the window gets an event
-        event_loop.set_control_flow(ControlFlow::Wait);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, app_event: AppEvent) {
+        if matches!(app_event, AppEvent::Waker) &&
+            let Some(flag) = &self.wake_pending
+        {
+            flag.store(false, Ordering::Release);
+        }
+
         let state = match &self.state {
             AppState::Running(state) => state.clone(),
             AppState::Initializing => {
@@ -384,8 +402,8 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Waker => (),
             AppEvent::Accessibility(ref event) => {
                 if let Some(window) =
-                    state.window(ServoShellWindowId::from(u64::from(event.window_id)))
-                    && let Some(headed_window) = window.platform_window().as_headed_window()
+                    state.window(ServoShellWindowId::from(u64::from(event.window_id))) &&
+                    let Some(headed_window) = window.platform_window().as_headed_window()
                 {
                     headed_window.handle_winit_app_event(state.clone(), app_event);
                 }
@@ -409,9 +427,14 @@ impl ApplicationHandler<AppEvent> for App {
         if !self.pump_servo_event_loop(event_loop.into()) {
             event_loop.exit();
         }
+    }
 
-        // Block until the window gets an event
-        event_loop.set_control_flow(ControlFlow::Wait);
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        if let AppState::Running(state) | AppState::Teardown(state) = &self.state {
+            state.handle_memory_warning();
+        } else {
+            let _ = servo_allocator::purge_freed_pages();
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -431,19 +454,17 @@ impl ApplicationHandler<AppEvent> for App {
         #[cfg(target_os = "macos")]
         crate::platform::macos::url_handler::set_url_callback(None);
 
-        match &self.state {
-            AppState::Running(state) => {
-                state.persist_session_if_non_empty();
+        let previous_state = std::mem::replace(&mut self.state, AppState::ShuttingDown);
+        match previous_state {
+            AppState::Running(state) | AppState::Teardown(state) => {
+                state.teardown_for_exit(self.preferences.network_http_disk_cache_enabled);
             },
-            AppState::Teardown(state) => {
-                state.persist_session_if_non_empty();
-                if self.preferences.network_http_disk_cache_enabled {
-                    state.servo.network_manager().store_http_cache_to_disk();
-                }
+            AppState::Initializing | AppState::ShuttingDown => {
+                crate::browser::updater::shutdown();
+                crate::browser::downloads::shutdown();
+                crate::flush_perfetto_trace();
             },
-            AppState::Initializing | AppState::ShuttingDown => {},
         }
-        self.state = AppState::ShuttingDown;
     }
 }
 

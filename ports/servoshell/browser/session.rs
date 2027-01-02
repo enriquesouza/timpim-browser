@@ -31,6 +31,12 @@ pub const SESSION_SCHEMA_VERSION: u32 = 1;
 /// Maximum number of recently closed tabs kept for undo-close (`Cmd+Shift+T`).
 pub const MAX_CLOSED_TABS: usize = 50;
 
+/// Maximum UTF-8 byte length persisted or retained in RAM for a tab title.
+pub const MAX_SAVED_TITLE_BYTES: usize = 512;
+
+/// Maximum UTF-8 byte length persisted or retained in RAM for a tab URL.
+pub const MAX_SAVED_URL_BYTES: usize = 8 * 1024;
+
 const SESSION_FILENAME: &str = "session.json";
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -133,7 +139,7 @@ impl SessionStore {
         Self {
             path,
             snapshot,
-            closed_tabs: VecDeque::with_capacity(MAX_CLOSED_TABS),
+            closed_tabs: VecDeque::new(),
         }
     }
 
@@ -151,7 +157,7 @@ impl SessionStore {
         };
 
         if let Some(ref session_path) = self.path {
-            let bytes = serde_json::to_vec_pretty(&next_snapshot)
+            let bytes = serde_json::to_vec(&next_snapshot)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             atomic_write(session_path, &bytes)?;
         }
@@ -195,24 +201,31 @@ impl SessionStore {
     /// `javascript:`, etc.) are silently ignored. When the buffer is at
     /// [`MAX_CLOSED_TABS`], the oldest entry is evicted.
     pub fn record_closed_tab(&mut self, url: &str, title: &str, is_private: bool) {
-        if is_private || !is_persistable_url(url) {
+        if is_private {
             return;
         }
+        let Some(bounded_url) = sanitize_and_bound_url(url) else {
+            return;
+        };
 
         if self.closed_tabs.len() >= MAX_CLOSED_TABS {
             self.closed_tabs.pop_front();
         }
 
         self.closed_tabs.push_back(ClosedTab {
-            url: url.trim().to_owned(),
-            title: title.to_owned(),
+            url: bounded_url.to_owned(),
+            title: truncate_utf8_bytes(title, MAX_SAVED_TITLE_BYTES).to_owned(),
             closed_at_ms: now_unix_ms(),
         });
     }
 
     /// Pop the most recently closed tab (LIFO order for `Cmd+Shift+T`).
     pub fn pop_closed_tab(&mut self) -> Option<ClosedTab> {
-        self.closed_tabs.pop_back()
+        let popped = self.closed_tabs.pop_back();
+        if self.closed_tabs.is_empty() && self.closed_tabs.capacity() > 16 {
+            self.closed_tabs.shrink_to_fit();
+        }
+        popped
     }
 
     /// Return how many closed tabs are currently held in the undo-close stack.
@@ -225,6 +238,7 @@ impl SessionStore {
     pub fn clear_session(&mut self) -> io::Result<()> {
         self.snapshot = SessionSnapshot::default();
         self.closed_tabs.clear();
+        self.closed_tabs.shrink_to_fit();
 
         if let Some(ref session_path) = self.path {
             match fs::remove_file(session_path) {
@@ -248,7 +262,7 @@ impl SessionStore {
 /// and invalid URLs.
 pub fn is_persistable_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_ascii_control()) {
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) {
         return false;
     }
 
@@ -267,6 +281,32 @@ pub fn is_persistable_url(url: &str) -> bool {
     }
 }
 
+#[inline]
+pub(crate) fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+fn sanitize_and_bound_url(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    let bounded = truncate_utf8_bytes(trimmed, MAX_SAVED_URL_BYTES);
+    is_persistable_url(bounded).then_some(bounded)
+}
+
+fn truncate_string_in_place(value: &mut String, max_bytes: usize) {
+    if value.len() > max_bytes {
+        let len = truncate_utf8_bytes(value, max_bytes).len();
+        value.truncate(len);
+        value.shrink_to_fit();
+    }
+}
+
 fn sanitize_windows(windows: Vec<SavedWindow>) -> Vec<SavedWindow> {
     windows.into_iter().filter_map(sanitize_window).collect()
 }
@@ -277,10 +317,13 @@ fn sanitize_window(window: SavedWindow) -> Option<SavedWindow> {
     let mut kept_before_active = 0usize;
 
     for (old_index, mut tab) in window.tabs.into_iter().enumerate() {
-        if !is_persistable_url(&tab.url) {
+        let Some(bounded_url) = sanitize_and_bound_url(&tab.url) else {
             continue;
+        };
+        if bounded_url.len() != tab.url.len() {
+            tab.url = bounded_url.to_owned();
         }
-        tab.url = tab.url.trim().to_owned();
+        truncate_string_in_place(&mut tab.title, MAX_SAVED_TITLE_BYTES);
 
         if old_index == window.active_tab_index {
             exact_active = Some(filtered_tabs.len());
@@ -320,13 +363,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
 
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(SESSION_FILENAME);
     let pid = std::process::id();
+    let mut ensured_parent = false;
 
     let (tmp_path, mut file) = loop {
         let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -341,6 +384,10 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         match options.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !ensured_parent => {
+                fs::create_dir_all(parent)?;
+                ensured_parent = true;
+            },
             Err(error) => return Err(error),
         }
     };
@@ -725,5 +772,40 @@ mod tests {
 
         atomic_write(&target, br#"{"ok":true}"#).expect("atomic write should skip stale temp");
         assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn truncates_oversized_titles_and_urls_and_writes_compact_json() {
+        let dir = TestDir::new("truncate-bounds");
+        let mut store = SessionStore::load(Some(dir.path()));
+
+        let huge_title = "é".repeat(1000); // 2000 UTF-8 bytes
+        let huge_url = format!("https://example.com/{}", "a".repeat(20_000));
+
+        store.record_closed_tab(&huge_url, &huge_title, false);
+        let closed = store.pop_closed_tab().expect("closed tab recorded");
+        assert!(closed.title.len() <= MAX_SAVED_TITLE_BYTES);
+        assert!(closed.url.len() <= MAX_SAVED_URL_BYTES);
+
+        store
+            .save_windows(vec![SavedWindow {
+                tabs: vec![SavedTab {
+                    url: huge_url,
+                    title: huge_title,
+                    pinned: false,
+                }],
+                active_tab_index: 0,
+                width: None,
+                height: None,
+            }])
+            .expect("save bounded session");
+
+        let raw = fs::read_to_string(dir.path().join(SESSION_FILENAME)).unwrap();
+        assert!(!raw.contains('\n'), "session.json should use compact JSON");
+
+        let reloaded = SessionStore::load(Some(dir.path()));
+        let tab = &reloaded.restore_windows()[0].tabs[0];
+        assert!(tab.title.len() <= MAX_SAVED_TITLE_BYTES);
+        assert!(tab.url.len() <= MAX_SAVED_URL_BYTES);
     }
 }

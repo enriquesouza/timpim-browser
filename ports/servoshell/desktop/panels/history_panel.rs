@@ -10,8 +10,8 @@ use egui::{
 };
 
 use super::{
-    BadgeTone, danger_color, extract_domain, format_timestamp_short, now_unix_ms, section_frame,
-    status_badge, truncate_with_ellipsis,
+    BadgeTone, contains_ignore_case, danger_color, extract_domain, format_timestamp_short,
+    now_unix_ms, section_frame, status_badge, truncate_with_ellipsis,
 };
 
 const MS_PER_HOUR: u64 = 3_600_000;
@@ -27,16 +27,17 @@ pub struct HistoryItem {
 }
 
 impl HistoryItem {
-    pub fn display_title(&self) -> String {
+    #[inline]
+    pub fn display_title(&self) -> &str {
         let trimmed = self.title.trim();
         if !trimmed.is_empty() {
-            trimmed.to_owned()
+            trimmed
         } else {
             let domain = extract_domain(&self.url);
             if !domain.is_empty() {
                 domain
             } else {
-                self.url.clone()
+                &self.url
             }
         }
     }
@@ -428,8 +429,7 @@ pub(crate) fn filter_and_group_history<'a>(
             if needle.is_empty() {
                 return true;
             }
-            entry.title.to_lowercase().contains(&needle)
-                || entry.url.to_lowercase().contains(&needle)
+            contains_ignore_case(&entry.title, &needle) || contains_ignore_case(&entry.url, &needle)
         })
         .collect();
 

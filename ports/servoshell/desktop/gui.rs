@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
 #[cfg(any(
     target_os = "windows",
     target_os = "linux",
@@ -47,6 +47,7 @@ use euclid::{Length, Point2D, Rect, Scale, Size2D};
     target_os = "macos"
 ))]
 use log::info;
+use rustc_hash::{FxHashMap, FxHashSet};
 use servo::{
     DeviceIndependentPixel, DevicePixel, EmbedderControlId, Image, LoadStatus,
     OffscreenRenderingContext, PixelFormat, RenderingContext, TooltipControl, WebView, WebViewId,
@@ -70,11 +71,13 @@ use crate::desktop::panels::{
     ExtensionKindView, ExtensionsPanel, FindAction, FindBar, HistoryAction, HistoryItem,
     HistoryPanel, OmniboxAction, OmniboxDropdown, OmniboxSuggestionItem, PanelAction,
     SearchEngineChoice, SettingsAction, SettingsPanel, SettingsTab, SettingsViewModel,
-    StartupBehaviorChoice, SuggestionKind, UpdateStateView,
+    StartupBehaviorChoice, SuggestionKind, UpdateStateView, truncate_with_ellipsis,
 };
 use crate::desktop::webview_widget::WebViewWidget;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
 use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
+
+const MAX_PENDING_ACCESSKIT_UPDATES: usize = 64;
 
 pub struct ActiveTooltip {
     id: EmbedderControlId,
@@ -112,12 +115,12 @@ pub struct Gui {
     /// Handle to the GPU texture of the favicon.
     ///
     /// These need to be cached across egui draw calls.
-    favicon_textures: HashMap<WebViewId, (egui::TextureHandle, egui::load::SizedTexture)>,
+    favicon_textures: FxHashMap<WebViewId, (egui::TextureHandle, egui::load::SizedTexture)>,
 
     /// A record of accessibility tree ids that correspond to extant WebViews and have already been
     /// sent to AccessKit. This is used to avoid focusing a grafted tree before it has been sent.
     /// Pruned at the end of each GUI update.
-    sent_webview_accesskit_trees: HashSet<accesskit::TreeId>,
+    sent_webview_accesskit_trees: FxHashSet<accesskit::TreeId>,
 
     /// AccessKit tree updates pending to be sent during the next call to [`Self::update`].
     /// This allows us to ensure that graft nodes are sent before the subtrees they graft.
@@ -138,18 +141,17 @@ pub struct Gui {
     extensions_panel: ExtensionsPanel,
     omnibox: OmniboxDropdown,
 
+    /// Generation-keyed UI view-model caches so 60–120 FPS redraws never open `redb` read
+    /// transactions or clone extension descriptors unless underlying state actually mutated.
+    cached_bookmarks: (u64, Vec<BookmarkItem>),
+    cached_is_bookmarked: (u64, String, bool),
+    cached_omnibox: (u64, u64, String, SearchEngine, Vec<OmniboxSuggestionItem>),
+    cached_history: (u64, Vec<HistoryItem>),
+    cached_extensions: (u64, Vec<ExtensionItem>),
+
     /// Set by keyboard shortcuts (e.g. `Cmd+L`) while the webview had focus so the address bar
     /// grabs focus and selects its contents on the next UI pass.
     location_focus_requested: bool,
-}
-
-fn truncate_with_ellipsis(input: &str, max_length: usize) -> String {
-    if input.chars().count() > max_length {
-        let truncated: String = input.chars().take(max_length.saturating_sub(1)).collect();
-        format!("{}…", truncated)
-    } else {
-        input.to_string()
-    }
 }
 
 #[cfg(any(
@@ -182,8 +184,8 @@ fn load_cjk_fonts(font_candidates: &[(&str, &str)]) -> FontDefinitions {
         }
     }
 
-    if !loaded_font_names.is_empty()
-        && let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional)
+    if !loaded_font_names.is_empty() &&
+        let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional)
     {
         proportional.append(&mut loaded_font_names);
     }
@@ -342,6 +344,11 @@ impl Gui {
             settings_panel: SettingsPanel::new(),
             extensions_panel: ExtensionsPanel::new(),
             omnibox: OmniboxDropdown::new(),
+            cached_bookmarks: (0, Vec::new()),
+            cached_is_bookmarked: (0, String::new(), false),
+            cached_omnibox: (0, 0, String::new(), SearchEngine::default(), Vec::new()),
+            cached_history: (0, Vec::new()),
+            cached_extensions: (0, Vec::new()),
             location_focus_requested: false,
         }
     }
@@ -428,18 +435,28 @@ impl Gui {
     fn browser_tab(
         ui: &mut egui::Ui,
         window: &ServoShellWindow,
-        webview: WebView,
+        webview: &WebView,
+        active_id: Option<WebViewId>,
         favicon_texture: Option<egui::load::SizedTexture>,
     ) {
-        let label = match (webview.page_title(), webview.url()) {
-            (Some(title), _) if !title.is_empty() => title,
-            (_, Some(url)) => url.to_string(),
-            _ => "New Tab".into(),
+        let webview_id = webview.id();
+        let title_opt = webview.page_title().filter(|title| !title.is_empty());
+        let url_opt = if title_opt.is_none() {
+            webview.url()
+        } else {
+            None
+        };
+        let label: Cow<'_, str> = if let Some(ref title) = title_opt {
+            Cow::Borrowed(title.as_str())
+        } else if let Some(ref url) = url_opt {
+            Cow::Borrowed(url.as_str())
+        } else {
+            Cow::Borrowed("New Tab")
         };
 
         let inactive_bg_color = ui.visuals().window_fill;
         let active_bg_color = ui.visuals().widgets.active.weak_bg_fill;
-        let active = window.active_webview().map(|webview| webview.id()) == Some(webview.id());
+        let active = active_id == Some(webview_id);
 
         // Setup a tab frame that will contain the favicon, title and close button
         let mut tab_frame = egui::Frame::NONE.corner_radius(4).begin(ui);
@@ -475,9 +492,12 @@ impl Gui {
             let tab = tab_frame
                 .content_ui
                 // No frame: its interact rect is taller than the tab, so only the tab frame is filled.
-                .add(Button::selectable(active, truncate_with_ellipsis(&label, 20)).frame(false))
+                .add(
+                    Button::selectable(active, truncate_with_ellipsis(label.as_ref(), 20))
+                        .frame(false),
+                )
                 .on_hover_ui(|ui| {
-                    ui.label(&label);
+                    ui.label(label.as_ref());
                 });
 
             let close_button = tab_frame
@@ -489,10 +509,9 @@ impl Gui {
                 info
             });
             if close_button.clicked() || close_button.middle_clicked() || tab.middle_clicked() {
-                window
-                    .queue_user_interface_command(UserInterfaceCommand::CloseWebView(webview.id()));
+                window.queue_user_interface_command(UserInterfaceCommand::CloseWebView(webview_id));
             } else if !active && tab.clicked() {
-                window.activate_webview(webview.id());
+                window.activate_webview(webview_id);
             }
         }
 
@@ -531,6 +550,11 @@ impl Gui {
             settings_panel,
             extensions_panel,
             omnibox,
+            cached_bookmarks,
+            cached_is_bookmarked,
+            cached_omnibox,
+            cached_history,
+            cached_extensions,
             location_focus_requested,
             ..
         } = self;
@@ -539,16 +563,17 @@ impl Gui {
         context.run(winit_window, |ctx| {
             load_pending_favicons(ctx, window, favicon_textures);
 
-            let current_settings = state.browser_settings();
+            let current_settings_ref = state.browser_settings_ref();
+            let current_settings: &BrowserSettings = &current_settings_ref;
+            let bookmarks_gen = state.bookmarks_generation();
+            let history_gen = state.history_generation();
             let is_private = window.is_private();
             let active_webview_for_chrome = window.active_webview();
             let active_url = active_webview_for_chrome
                 .as_ref()
                 .and_then(|webview| webview.url());
-            let active_url_str = active_url.as_ref().map(Url::to_string);
-            let active_host = active_url
-                .as_ref()
-                .and_then(|url| url.host_str().map(str::to_owned));
+            let active_url_str = active_url.as_ref().map(Url::as_str);
+            let active_host = active_url.as_ref().and_then(Url::host_str);
 
             // Keep FindBar open state synchronized with this window before shortcut checks.
             let find_bar_should_be_open = window.is_find_bar_open();
@@ -698,10 +723,8 @@ impl Gui {
             }
 
             let mut pending_panel_actions: Vec<PanelAction> = Vec::new();
-            let mut cached_bookmarks: Option<Vec<BookmarkItem>> = None;
             let mut location_rect: Option<egui::Rect> = None;
             let mut location_has_focus = false;
-            let mut omnibox_items: Option<Vec<OmniboxSuggestionItem>> = None;
 
             // TODO: While in fullscreen add some way to mitigate the increased phishing risk
             // when not displaying the URL bar: https://github.com/servo/servo/issues/32443
@@ -819,7 +842,7 @@ impl Gui {
                                                 render_toolbar_menu(
                                                     ui,
                                                     window,
-                                                    &current_settings,
+                                                    current_settings,
                                                     active_webview_for_chrome
                                                         .as_ref()
                                                         .map(|wv| wv.page_zoom())
@@ -870,7 +893,6 @@ impl Gui {
                                     // Adblock shield button (🛡 N)
                                     let total_blocked = state.adblock_total_blocked();
                                     let host_blocked = active_host
-                                        .as_deref()
                                         .map(|host| state.adblock_blocked_for_host(host))
                                         .unwrap_or(0);
                                     let displayed_blocked = if host_blocked > 0 {
@@ -904,7 +926,7 @@ impl Gui {
                                                 "Bloqueador pausado"
                                             };
                                             ui.label(RichText::new(status).strong());
-                                            if let Some(host) = active_host.as_deref() {
+                                            if let Some(host) = active_host {
                                                 ui.label(format!(
                                                     "{host}: {host_blocked} bloqueado(s)"
                                                 ));
@@ -952,7 +974,7 @@ impl Gui {
                                             );
                                             ui.close();
                                         }
-                                        if let Some(host) = active_host.as_deref() &&
+                                        if let Some(host) = active_host &&
                                             ui.button(format!("Alternar bloqueio em {host}"))
                                                 .clicked()
                                         {
@@ -994,9 +1016,11 @@ impl Gui {
                                                 .corner_radius(CornerRadius::same(10))
                                                 .min_size(Vec2::new(40.0, 20.0)),
                                             )
-                                            .on_hover_text(format!(
-                                                "Zoom da página ({zoom_percent}%) — clique para redefinir para 100% ({reset_shortcut})"
-                                            ));
+                                            .on_hover_ui(|ui| {
+                                                ui.label(format!(
+                                                    "Zoom da página ({zoom_percent}%) — clique para redefinir para 100% ({reset_shortcut})"
+                                                ));
+                                            });
                                         zoom_pill.widget_info(|| {
                                             let mut info = WidgetInfo::new(Role::Button);
                                             info.label =
@@ -1011,13 +1035,31 @@ impl Gui {
                                     }
 
                                     // Star bookmark button (★ / ☆)
-                                    let is_bookmarked = active_url_str
-                                        .as_deref()
-                                        .is_some_and(|url| state.is_url_bookmarked(url));
-                                    let star_shortcut = if cfg!(target_os = "macos") {
-                                        "⌘D"
+                                    let is_bookmarked = match active_url_str {
+                                        Some(url) => {
+                                            if cached_is_bookmarked.0 != bookmarks_gen
+                                                || cached_is_bookmarked.1 != url
+                                            {
+                                                cached_is_bookmarked.0 = bookmarks_gen;
+                                                cached_is_bookmarked.1.clear();
+                                                cached_is_bookmarked.1.push_str(url);
+                                                cached_is_bookmarked.2 =
+                                                    state.is_url_bookmarked(url);
+                                            }
+                                            cached_is_bookmarked.2
+                                        },
+                                        None => false,
+                                    };
+                                    let star_tooltip = if is_bookmarked {
+                                        if cfg!(target_os = "macos") {
+                                            "Remover favorito (⌘D)"
+                                        } else {
+                                            "Remover favorito (Ctrl+D)"
+                                        }
+                                    } else if cfg!(target_os = "macos") {
+                                        "Adicionar página aos favoritos (⌘D)"
                                     } else {
-                                        "Ctrl+D"
+                                        "Adicionar página aos favoritos (Ctrl+D)"
                                     };
                                     let star_text = if is_bookmarked {
                                         let gold = if ui.visuals().dark_mode {
@@ -1036,11 +1078,7 @@ impl Gui {
                                                 .frame(false)
                                                 .min_size(Vec2::new(20.0, 20.0)),
                                         )
-                                        .on_hover_text(if is_bookmarked {
-                                            format!("Remover favorito ({star_shortcut})")
-                                        } else {
-                                            format!("Adicionar página aos favoritos ({star_shortcut})")
-                                        });
+                                        .on_hover_text(star_tooltip);
                                     star_button.widget_info(|| {
                                         let mut info = WidgetInfo::new(Role::Button);
                                         info.label = Some(if is_bookmarked {
@@ -1072,22 +1110,24 @@ impl Gui {
 
                                     let mut handled_omnibox_submit = false;
                                     if omnibox.open && location_had_focus {
-                                        let suggestions = build_omnibox_items(
+                                        let suggestions = refresh_cached_omnibox_items(
+                                            cached_omnibox,
                                             state,
+                                            bookmarks_gen,
+                                            history_gen,
                                             location,
                                             &current_settings.search_engine,
                                         );
                                         if let Some(action) = omnibox.handle_keyboard(
                                             ui.ctx(),
                                             location_had_focus,
-                                            &suggestions,
+                                            suggestions,
                                         ) {
                                             if matches!(action, OmniboxAction::Select { .. }) {
                                                 handled_omnibox_submit = true;
                                             }
                                             pending_panel_actions.push(action.into());
                                         }
-                                        omnibox_items = Some(suggestions);
                                     }
 
                                     let location_field = ui.add_sized(
@@ -1114,11 +1154,14 @@ impl Gui {
                                     if location_field.changed() {
                                         *location_dirty = true;
                                         omnibox.open();
-                                        omnibox_items = Some(build_omnibox_items(
+                                        let _ = refresh_cached_omnibox_items(
+                                            cached_omnibox,
                                             state,
+                                            bookmarks_gen,
+                                            history_gen,
                                             location,
                                             &current_settings.search_engine,
-                                        ));
+                                        );
                                     }
 
                                     // Handle address bar focus shortcut (Cmd+L / Alt+D).
@@ -1214,13 +1257,7 @@ impl Gui {
                 // Collapsible Bookmarks Bar directly under the main toolbar.
                 let mut top_chrome_max_y = 0.0_f32;
                 if current_settings.show_bookmarks_bar {
-                    let items = cached_bookmarks.get_or_insert_with(|| {
-                        state
-                            .bookmarks_snapshot()
-                            .into_iter()
-                            .map(bookmark_entry_to_item)
-                            .collect()
-                    });
+                    let items = refresh_cached_bookmarks(cached_bookmarks, state, bookmarks_gen);
                     let bar_output = bookmarks_bar.show(ctx, items);
                     top_chrome_max_y = top_chrome_max_y.max(bar_output.response.rect.max.y);
                     pending_panel_actions
@@ -1240,12 +1277,19 @@ impl Gui {
                                 ui.available_size(),
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    for (id, webview) in window.webviews().into_iter() {
+                                    let active_id = window.webview_collection().active_id();
+                                    for (id, webview) in window.webviews() {
                                         let favicon = favicon_textures
                                             .get(&id)
                                             .map(|(_, favicon)| favicon)
                                             .copied();
-                                        Self::browser_tab(ui, window, webview, favicon);
+                                        Self::browser_tab(
+                                            ui,
+                                            window,
+                                            &webview,
+                                            active_id,
+                                            favicon,
+                                        );
                                     }
 
                                     let new_tab_button = ui.add(Gui::toolbar_button("+"));
@@ -1294,9 +1338,14 @@ impl Gui {
 
             // Render Omnibox dropdown floating beneath the location TextEdit.
             if omnibox.open && let Some(anchor_rect) = location_rect {
-                let suggestions = omnibox_items.get_or_insert_with(|| {
-                    build_omnibox_items(state, location, &current_settings.search_engine)
-                });
+                let suggestions = refresh_cached_omnibox_items(
+                    cached_omnibox,
+                    state,
+                    bookmarks_gen,
+                    history_gen,
+                    location,
+                    &current_settings.search_engine,
+                );
                 let actions = omnibox.show(ctx, anchor_rect, location_has_focus, suggestions);
                 pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
             }
@@ -1313,35 +1362,37 @@ impl Gui {
             // about:settings, about:extensions).
             let mut bookmarks_manager_open = state.is_bookmarks_manager_open();
             if bookmarks_manager_open {
-                let items = cached_bookmarks.get_or_insert_with(|| {
-                    state
-                        .bookmarks_snapshot()
-                        .into_iter()
-                        .map(bookmark_entry_to_item)
-                        .collect()
-                });
-                let current_page_owned = active_webview_for_chrome.as_ref().and_then(|webview| {
-                    webview
-                        .url()
-                        .map(|url| (url.to_string(), webview.page_title().unwrap_or_default()))
-                });
-                let current_page = current_page_owned
+                let items = refresh_cached_bookmarks(cached_bookmarks, state, bookmarks_gen);
+                let current_page_title = active_webview_for_chrome
                     .as_ref()
-                    .map(|(url, title)| (url.as_str(), title.as_str()));
+                    .and_then(|webview| webview.page_title());
+                let current_page = active_url_str
+                    .map(|url| (url, current_page_title.as_deref().unwrap_or_default()));
                 let actions =
                     bookmarks_manager.show(ctx, &mut bookmarks_manager_open, items, current_page);
                 pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
+            } else if !current_settings.show_bookmarks_bar && !cached_bookmarks.1.is_empty() {
+                cached_bookmarks.0 = 0;
+                cached_bookmarks.1.clear();
+                cached_bookmarks.1.shrink_to_fit();
             }
 
             let mut history_open = state.is_history_panel_open();
             if history_open {
-                let entries: Vec<HistoryItem> = state
-                    .history_recent(500)
-                    .into_iter()
-                    .map(history_entry_to_item)
-                    .collect();
-                let actions = history_panel.show(ctx, &mut history_open, &entries);
+                if cached_history.0 != history_gen {
+                    cached_history.0 = history_gen;
+                    cached_history.1 = state
+                        .history_recent(500)
+                        .into_iter()
+                        .map(history_entry_to_item)
+                        .collect();
+                }
+                let actions = history_panel.show(ctx, &mut history_open, &cached_history.1);
                 pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
+            } else if !cached_history.1.is_empty() {
+                cached_history.0 = 0;
+                cached_history.1.clear();
+                cached_history.1.shrink_to_fit();
             }
 
             let mut downloads_open = window.is_downloads_panel_open();
@@ -1357,27 +1408,33 @@ impl Gui {
 
             let mut settings_open = state.is_settings_panel_open();
             if settings_open {
-                let view_model = build_settings_view_model(state, &current_settings);
+                let view_model = build_settings_view_model(state, current_settings);
                 let actions = settings_panel.show(ctx, &mut settings_open, &view_model);
                 pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
             }
 
             let mut extensions_open = state.is_extensions_panel_open();
             if extensions_open {
-                let items: Vec<ExtensionItem> = state
-                    .extensions_snapshot()
-                    .into_iter()
-                    .map(installed_extension_to_item)
-                    .collect();
-                let actions = extensions_panel.show(ctx, &mut extensions_open, &items);
+                let extensions_gen = state.extensions_generation();
+                if cached_extensions.0 != extensions_gen {
+                    cached_extensions.0 = extensions_gen;
+                    cached_extensions.1 = state.with_extensions(|list| {
+                        list.iter().map(installed_extension_ref_to_item).collect()
+                    });
+                }
+                let actions = extensions_panel.show(ctx, &mut extensions_open, &cached_extensions.1);
                 pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
+            } else if !cached_extensions.1.is_empty() {
+                cached_extensions.0 = 0;
+                cached_extensions.1.clear();
+                cached_extensions.1.shrink_to_fit();
             }
 
+            drop(current_settings_ref);
             dispatch_panel_actions(
                 pending_panel_actions,
                 state,
                 window,
-                &current_settings,
                 location,
                 location_dirty,
                 find_bar,
@@ -1503,14 +1560,22 @@ impl Gui {
             adapter.update_if_active(|| tree_update);
             self.sent_webview_accesskit_trees.insert(tree_id);
         }
+        if self.pending_accesskit_updates.capacity() > MAX_PENDING_ACCESSKIT_UPDATES {
+            self.pending_accesskit_updates.shrink_to_fit();
+        }
 
         // Prune any AccessKit tree ids which don't correspond to extant WebViews.
-        self.sent_webview_accesskit_trees.retain(|tree_id| {
-            window
-                .webview_collection()
-                .values()
-                .any(|webview| webview.accesskit_tree_id() == Some(*tree_id))
-        });
+        if !self.sent_webview_accesskit_trees.is_empty() {
+            let collection = window.webview_collection();
+            self.sent_webview_accesskit_trees.retain(|tree_id| {
+                collection
+                    .values()
+                    .any(|webview| webview.accesskit_tree_id() == Some(*tree_id))
+            });
+            if self.sent_webview_accesskit_trees.is_empty() {
+                self.sent_webview_accesskit_trees.shrink_to_fit();
+            }
+        }
     }
 
     /// Paint the GUI, as of the last update.
@@ -1533,16 +1598,15 @@ impl Gui {
             return false;
         }
 
-        let current_url_string = window
-            .active_webview()
-            .and_then(|webview| Some(webview.url()?.to_string()));
-        match current_url_string {
-            Some(location) if location != self.location => {
-                self.location = location;
-                true
-            },
-            _ => false,
+        let Some(current_url) = window.active_webview().and_then(|webview| webview.url()) else {
+            return false;
+        };
+        if current_url.as_str() == self.location {
+            return false;
         }
+        self.location.clear();
+        self.location.push_str(current_url.as_str());
+        true
     }
 
     fn update_load_status(&mut self, window: &ServoShellWindow) -> bool {
@@ -1616,6 +1680,14 @@ impl Gui {
         false
     }
 
+    /// Release GPU favicon textures and active tooltips associated with a closed/crashed WebView.
+    pub(crate) fn dismiss_for_webview(&mut self, webview_id: WebViewId) -> bool {
+        if self.favicon_textures.remove(&webview_id).is_some() && self.favicon_textures.is_empty() {
+            self.favicon_textures.shrink_to_fit();
+        }
+        self.dismiss_tooltips_for_webview(webview_id)
+    }
+
     fn update_can_go_back_and_forward(&mut self, window: &ServoShellWindow) -> bool {
         let (can_go_back, can_go_forward) = window
             .active_webview()
@@ -1633,10 +1705,10 @@ impl Gui {
         //       because logical OR would short-circuit if any of the functions return true.
         //       We want to ensure that all functions are called. The "bitwise OR" operator
         //       does not short-circuit.
-        self.update_load_status(window)
-            | self.update_location_in_toolbar(window)
-            | self.update_status_text(window)
-            | self.update_can_go_back_and_forward(window)
+        self.update_load_status(window) |
+            self.update_location_in_toolbar(window) |
+            self.update_status_text(window) |
+            self.update_can_go_back_and_forward(window)
     }
 
     /// Returns true if a redraw is required after handling the provided event.
@@ -1657,6 +1729,10 @@ impl Gui {
             },
             egui_winit::accesskit_winit::WindowEvent::AccessibilityDeactivated => {
                 self.context.egui_ctx.disable_accesskit();
+                self.pending_accesskit_updates.clear();
+                self.pending_accesskit_updates.shrink_to_fit();
+                self.sent_webview_accesskit_trees.clear();
+                self.sent_webview_accesskit_trees.shrink_to_fit();
                 false
             },
         }
@@ -1666,7 +1742,47 @@ impl Gui {
         self.context.egui_ctx.set_zoom_factor(factor);
     }
 
-    pub(crate) fn notify_accessibility_tree_update(&mut self, tree_update: accesskit::TreeUpdate) {
+    pub(crate) fn notify_accessibility_tree_update(
+        &mut self,
+        tree_update: accesskit::TreeUpdate,
+        occluded_or_minimized: bool,
+    ) {
+        let tree_id = tree_update.tree_id;
+        // A full tree update (`tree.is_some()`) replaces any earlier queued updates for `tree_id`.
+        if tree_update.tree.is_some() {
+            self.pending_accesskit_updates
+                .retain(|queued| queued.tree_id != tree_id);
+        }
+
+        // Once a WebView's graft node has been sent, updates while the window is occluded or
+        // minimized (when the OS pauses `RedrawRequested`) can be delivered immediately instead
+        // of accumulating unboundedly in RAM.
+        if (occluded_or_minimized ||
+            self.pending_accesskit_updates.len() >= MAX_PENDING_ACCESSKIT_UPDATES) &&
+            self.sent_webview_accesskit_trees.contains(&tree_id) &&
+            let Some(adapter) = self.context.egui_winit.accesskit.as_mut()
+        {
+            let mut idx = 0;
+            while idx < self.pending_accesskit_updates.len() {
+                if self.pending_accesskit_updates[idx].tree_id == tree_id {
+                    let earlier = self.pending_accesskit_updates.remove(idx);
+                    adapter.update_if_active(|| earlier);
+                } else {
+                    idx += 1;
+                }
+            }
+            if self.pending_accesskit_updates.is_empty() &&
+                self.pending_accesskit_updates.capacity() > MAX_PENDING_ACCESSKIT_UPDATES
+            {
+                self.pending_accesskit_updates.shrink_to_fit();
+            }
+            adapter.update_if_active(|| tree_update);
+            return;
+        }
+
+        if self.pending_accesskit_updates.len() >= MAX_PENDING_ACCESSKIT_UPDATES {
+            self.pending_accesskit_updates.remove(0);
+        }
         self.pending_accesskit_updates.push(tree_update);
     }
 }
@@ -1674,30 +1790,33 @@ impl Gui {
 fn embedder_image_to_egui_image(image: &Image) -> egui::ColorImage {
     let width = image.width as usize;
     let height = image.height as usize;
+    let pixel_count = width.saturating_mul(height);
 
     match image.format {
         PixelFormat::K8 => egui::ColorImage::from_gray([width, height], image.data()),
         PixelFormat::KA8 => {
-            // Convert to rgba
-            let (chunks, _) = image.data().as_chunks::<2>();
-            let data: Vec<u8> = chunks
-                .iter()
-                .flat_map(|pixel| [pixel[0], pixel[0], pixel[0], pixel[1]])
-                .collect();
-            egui::ColorImage::from_rgba_unmultiplied([width, height], &data)
+            let mut pixels = Vec::with_capacity(pixel_count);
+            for chunk in image.data().chunks_exact(2).take(pixel_count) {
+                pixels.push(Color32::from_rgba_unmultiplied(
+                    chunk[0], chunk[0], chunk[0], chunk[1],
+                ));
+            }
+            pixels.resize(pixel_count, Color32::TRANSPARENT);
+            egui::ColorImage::new([width, height], pixels)
         },
         PixelFormat::RGB8 => egui::ColorImage::from_rgb([width, height], image.data()),
         PixelFormat::RGBA8 => {
             egui::ColorImage::from_rgba_unmultiplied([width, height], image.data())
         },
         PixelFormat::BGRA8 => {
-            // Convert from BGRA to RGBA
-            let (chunks, _) = image.data().as_chunks::<4>();
-            let data: Vec<u8> = chunks
-                .iter()
-                .flat_map(|chunk| [chunk[2], chunk[1], chunk[0], chunk[3]])
-                .collect();
-            egui::ColorImage::from_rgba_unmultiplied([width, height], &data)
+            let mut pixels = Vec::with_capacity(pixel_count);
+            for chunk in image.data().chunks_exact(4).take(pixel_count) {
+                pixels.push(Color32::from_rgba_unmultiplied(
+                    chunk[2], chunk[1], chunk[0], chunk[3],
+                ));
+            }
+            pixels.resize(pixel_count, Color32::TRANSPARENT);
+            egui::ColorImage::new([width, height], pixels)
         },
     }
 }
@@ -1706,14 +1825,19 @@ fn embedder_image_to_egui_image(image: &Image) -> egui::ColorImage {
 fn load_pending_favicons(
     ctx: &egui::Context,
     window: &ServoShellWindow,
-    texture_cache: &mut HashMap<WebViewId, (egui::TextureHandle, egui::load::SizedTexture)>,
+    texture_cache: &mut FxHashMap<WebViewId, (egui::TextureHandle, egui::load::SizedTexture)>,
 ) {
     for id in window.take_pending_favicon_loads() {
         let Some(webview) = window.webview_by_id(id) else {
+            if texture_cache.remove(&id).is_some() && texture_cache.is_empty() {
+                texture_cache.shrink_to_fit();
+            }
             continue;
         };
         let Some(favicon) = webview.favicon() else {
-            texture_cache.remove(&id);
+            if texture_cache.remove(&id).is_some() && texture_cache.is_empty() {
+                texture_cache.shrink_to_fit();
+            }
             continue;
         };
 
@@ -1737,9 +1861,9 @@ fn handle_egui_chrome_shortcuts(
 ) {
     let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
 
-    if find_bar.open
-        && !find_bar.query.is_empty()
-        && ctx.input_mut(|i| i.consume_key(cmd_shift, Key::G))
+    if find_bar.open &&
+        !find_bar.query.is_empty() &&
+        ctx.input_mut(|i| i.consume_key(cmd_shift, Key::G))
     {
         window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
             query: find_bar.query.clone(),
@@ -1747,9 +1871,9 @@ fn handle_egui_chrome_shortcuts(
             backwards: true,
             reset: false,
         });
-    } else if find_bar.open
-        && !find_bar.query.is_empty()
-        && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::G))
+    } else if find_bar.open &&
+        !find_bar.query.is_empty() &&
+        ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::G))
     {
         window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
             query: find_bar.query.clone(),
@@ -1918,6 +2042,45 @@ fn render_toolbar_menu(
     }
 }
 
+fn refresh_cached_bookmarks<'a>(
+    cache: &'a mut (u64, Vec<BookmarkItem>),
+    state: &RunningAppState,
+    bookmarks_gen: u64,
+) -> &'a [BookmarkItem] {
+    if cache.0 != bookmarks_gen {
+        cache.0 = bookmarks_gen;
+        cache.1 = state
+            .bookmarks_snapshot()
+            .into_iter()
+            .map(bookmark_entry_to_item)
+            .collect();
+    }
+    &cache.1
+}
+
+fn refresh_cached_omnibox_items<'a>(
+    cache: &'a mut (u64, u64, String, SearchEngine, Vec<OmniboxSuggestionItem>),
+    state: &RunningAppState,
+    bookmarks_gen: u64,
+    history_gen: u64,
+    query: &str,
+    search_engine: &SearchEngine,
+) -> &'a [OmniboxSuggestionItem] {
+    if cache.0 != bookmarks_gen ||
+        cache.1 != history_gen ||
+        cache.2 != query ||
+        &cache.3 != search_engine
+    {
+        cache.0 = bookmarks_gen;
+        cache.1 = history_gen;
+        cache.2.clear();
+        cache.2.push_str(query);
+        cache.3 = search_engine.clone();
+        cache.4 = build_omnibox_items(state, query, search_engine);
+    }
+    &cache.4
+}
+
 fn build_omnibox_items(
     state: &RunningAppState,
     query: &str,
@@ -1939,10 +2102,10 @@ fn build_omnibox_items(
         .collect();
 
     let trimmed = query.trim();
-    if !trimmed.is_empty()
-        && !trimmed.contains("://")
-        && !trimmed.starts_with("about:")
-        && !trimmed.starts_with("servo:")
+    if !trimmed.is_empty() &&
+        !trimmed.contains("://") &&
+        !trimmed.starts_with("about:") &&
+        !trimmed.starts_with("servo:")
     {
         if items.len() >= panels::omnibox::MAX_OMNIBOX_SUGGESTIONS {
             items.truncate(panels::omnibox::MAX_OMNIBOX_SUGGESTIONS - 1);
@@ -1995,7 +2158,7 @@ fn download_item_to_entry(item: DownloadItem) -> DownloadEntry {
     }
 }
 
-fn installed_extension_to_item(ext: InstalledExtension) -> ExtensionItem {
+fn installed_extension_ref_to_item(ext: &InstalledExtension) -> ExtensionItem {
     let kind = match ext.kind {
         ExtensionKind::WebExtensionMv3 => ExtensionKindView::WebExtensionMv3,
         ExtensionKind::UserScript => ExtensionKindView::UserScript,
@@ -2007,14 +2170,14 @@ fn installed_extension_to_item(ext: InstalledExtension) -> ExtensionItem {
         .sum::<usize>()
         .max(ext.content_scripts.len());
     ExtensionItem {
-        id: ext.id,
-        name: ext.name,
-        version: ext.version,
-        description: ext.description,
+        id: ext.id.clone(),
+        name: ext.name.clone(),
+        version: ext.version.clone(),
+        description: ext.description.clone(),
         kind,
         enabled: ext.enabled,
         script_count,
-        permissions: ext.permissions,
+        permissions: ext.permissions.clone(),
     }
 }
 
@@ -2074,7 +2237,6 @@ fn dispatch_panel_actions(
     actions: Vec<PanelAction>,
     state: &RunningAppState,
     window: &ServoShellWindow,
-    current_settings: &BrowserSettings,
     location: &mut String,
     location_dirty: &mut bool,
     find_bar: &FindBar,
@@ -2083,8 +2245,7 @@ fn dispatch_panel_actions(
         return;
     }
 
-    let mut updated_settings = current_settings.clone();
-    let mut settings_modified = false;
+    let mut updated_settings: Option<BrowserSettings> = None;
 
     for action in actions {
         match action {
@@ -2103,8 +2264,8 @@ fn dispatch_panel_actions(
                     }
                 },
                 BookmarkAction::AddCurrentPage { folder } => {
-                    if let Some(webview) = window.active_webview()
-                        && let Some(url) = webview.url()
+                    if let Some(webview) = window.active_webview() &&
+                        let Some(url) = webview.url()
                     {
                         let url_str = url.to_string();
                         let title = webview
@@ -2115,8 +2276,8 @@ fn dispatch_panel_actions(
                             url: url_str.clone(),
                             title,
                         });
-                        if let Some(folder) = folder
-                            && !folder.trim().is_empty()
+                        if let Some(folder) = folder &&
+                            !folder.trim().is_empty()
                         {
                             window.queue_user_interface_command(
                                 UserInterfaceCommand::BookmarkMoveToFolder {
@@ -2265,7 +2426,8 @@ fn dispatch_panel_actions(
                     window.queue_user_interface_command(UserInterfaceCommand::SetAsDefaultBrowser);
                 },
                 SettingsAction::SetSearchEngine(choice) => {
-                    updated_settings.search_engine = match choice {
+                    let settings = updated_settings.get_or_insert_with(|| state.browser_settings());
+                    settings.search_engine = match choice {
                         SearchEngineChoice::Google => SearchEngine::Google,
                         SearchEngineChoice::DuckDuckGo => SearchEngine::DuckDuckGo,
                         SearchEngineChoice::Kagi => SearchEngine::Kagi,
@@ -2273,31 +2435,34 @@ fn dispatch_panel_actions(
                         SearchEngineChoice::Perplexity => SearchEngine::Perplexity,
                         SearchEngineChoice::Custom(template) => SearchEngine::Custom(template),
                     };
-                    settings_modified = true;
                 },
                 SettingsAction::SetStartupBehavior(choice) => {
-                    updated_settings.startup_behavior = match choice {
+                    let settings = updated_settings.get_or_insert_with(|| state.browser_settings());
+                    settings.startup_behavior = match choice {
                         StartupBehaviorChoice::RestoreSession => StartupBehavior::RestoreSession,
                         StartupBehaviorChoice::HomePage => StartupBehavior::HomePage,
                         StartupBehaviorChoice::NewTab => StartupBehavior::BlankPage,
                     };
-                    settings_modified = true;
                 },
                 SettingsAction::SetHomePage(home_page) => {
-                    updated_settings.home_page = home_page;
-                    settings_modified = true;
+                    updated_settings
+                        .get_or_insert_with(|| state.browser_settings())
+                        .home_page = home_page;
                 },
                 SettingsAction::SetShowBookmarksBar(show) => {
-                    updated_settings.show_bookmarks_bar = show;
-                    settings_modified = true;
+                    updated_settings
+                        .get_or_insert_with(|| state.browser_settings())
+                        .show_bookmarks_bar = show;
                 },
                 SettingsAction::SetDefaultZoomPercent(percent) => {
-                    updated_settings.default_zoom_percent = percent;
-                    settings_modified = true;
+                    updated_settings
+                        .get_or_insert_with(|| state.browser_settings())
+                        .default_zoom_percent = percent;
                 },
                 SettingsAction::SetAdblockEnabled(enabled) => {
-                    updated_settings.adblock_enabled = enabled;
-                    settings_modified = true;
+                    updated_settings
+                        .get_or_insert_with(|| state.browser_settings())
+                        .adblock_enabled = enabled;
                 },
                 SettingsAction::OpenPrivateWindow => {
                     window.queue_user_interface_command(UserInterfaceCommand::NewPrivateWindow);
@@ -2313,20 +2478,24 @@ fn dispatch_panel_actions(
                     ));
                 },
                 SettingsAction::SetHardwareVideoDecode(enabled) => {
-                    updated_settings.hardware_video_decode = enabled;
-                    settings_modified = true;
+                    updated_settings
+                        .get_or_insert_with(|| state.browser_settings())
+                        .hardware_video_decode = enabled;
                 },
                 SettingsAction::SetRustMediaPlayer(enabled) => {
-                    updated_settings.rust_media_player = enabled;
-                    settings_modified = true;
+                    updated_settings
+                        .get_or_insert_with(|| state.browser_settings())
+                        .rust_media_player = enabled;
                 },
                 SettingsAction::SetAccessibilityEnabled(enabled) => {
-                    updated_settings.accessibility_enabled = enabled;
-                    settings_modified = true;
+                    updated_settings
+                        .get_or_insert_with(|| state.browser_settings())
+                        .accessibility_enabled = enabled;
                 },
                 SettingsAction::SetAutoCheckUpdates(enabled) => {
-                    updated_settings.auto_check_updates = enabled;
-                    settings_modified = true;
+                    updated_settings
+                        .get_or_insert_with(|| state.browser_settings())
+                        .auto_check_updates = enabled;
                 },
                 SettingsAction::CheckForUpdates => {
                     window.queue_user_interface_command(UserInterfaceCommand::CheckForUpdates);
@@ -2391,7 +2560,7 @@ fn dispatch_panel_actions(
         }
     }
 
-    if settings_modified {
+    if let Some(updated_settings) = updated_settings {
         window.queue_user_interface_command(UserInterfaceCommand::ApplySettings(updated_settings));
     }
 }

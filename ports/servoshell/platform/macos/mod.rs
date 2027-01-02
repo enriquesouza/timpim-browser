@@ -15,10 +15,12 @@ use mach2::traps::current_task;
 use mach2::vm::mach_vm_deallocate;
 
 pub fn deinit(clean_shutdown: bool) {
-    // Stop the CoreLocation run loop and download worker runtime before the thread-count check
-    // below, which otherwise waits forever for them to exit.
+    // Stop the CoreLocation run loop, cancel any in-flight update check, tear down the shared
+    // download worker runtime, and flush Perfetto traces before the thread-count check below.
     crate::geolocation::shutdown();
+    crate::browser::updater::shutdown();
     crate::browser::downloads::shutdown();
+    crate::flush_perfetto_trace();
     url_handler::uninstall_url_event_handler();
 
     // An unfortunate hack to make sure the linker's dead code stripping doesn't strip our
@@ -39,6 +41,7 @@ pub fn deinit(clean_shutdown: bool) {
         );
         if clean_shutdown {
             log::debug!("Waiting until all threads have shutdown");
+            let mut ticks: u32 = 0;
             loop {
                 let Some(thread_count) = count_running_threads() else {
                     log::error!("Could not get thread count during shutdown. Exiting immediately.");
@@ -48,8 +51,11 @@ pub fn deinit(clean_shutdown: bool) {
                 if thread_count == 1 {
                     break;
                 }
-                thread::sleep(Duration::from_millis(1000));
-                log::debug!("{thread_count} threads are still running.");
+                thread::sleep(Duration::from_millis(50));
+                ticks = ticks.wrapping_add(1);
+                if ticks.is_multiple_of(20) {
+                    log::debug!("{thread_count} threads are still running.");
+                }
             }
         }
     } else {

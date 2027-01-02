@@ -258,8 +258,8 @@ impl SettingsPanel {
             self.home_page_draft = view.home_page.clone();
             self.last_synced_home_page = view.home_page.clone();
         }
-        if let SearchEngineChoice::Custom(url) = &view.search_engine
-            && (!self.initialized || url != &self.last_synced_custom_search)
+        if let SearchEngineChoice::Custom(url) = &view.search_engine &&
+            (!self.initialized || url != &self.last_synced_custom_search)
         {
             self.custom_search_draft = url.clone();
             self.last_synced_custom_search = url.clone();
@@ -358,8 +358,8 @@ impl SettingsPanel {
                         .clicked();
                     let enter_pressed =
                         resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if (apply_clicked || enter_pressed)
-                        && !self.custom_search_draft.trim().is_empty()
+                    if (apply_clicked || enter_pressed) &&
+                        !self.custom_search_draft.trim().is_empty()
                     {
                         let trimmed = self.custom_search_draft.trim().to_owned();
                         self.last_synced_custom_search = trimmed.clone();

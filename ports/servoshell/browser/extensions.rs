@@ -18,16 +18,16 @@
 //!   `chrome.runtime`, `chrome.storage.local`, `browser`, and `GM_*` shims.
 
 use std::collections::BTreeMap;
-use std::fmt;
-use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{fmt, fs};
 
 use log::warn;
+use serde::Serialize;
 use serde_json::{Map, Value};
-use servo::user_contents::UserStyleSheet;
+use servo::user_contents::{UserScriptId, UserStyleSheet, UserStyleSheetId};
 use servo::{UserContentManager, UserScript};
 use url::{Host, Url};
 
@@ -81,12 +81,96 @@ impl From<MatchPatternError> for io::Error {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum SchemeMatcher {
     /// Matches `http` and `https` only, per the MDN WebExtensions specification.
     HttpOrHttps,
-    /// Matches an exact permitted lowercase scheme (`http`, `https`, `ws`, `wss`, `ftp`, `file`).
+    Http,
+    Https,
+    Ws,
+    Wss,
+    Ftp,
+    File,
+}
+
+impl SchemeMatcher {
+    #[inline]
+    fn matches(self, scheme: &str) -> bool {
+        match self {
+            Self::HttpOrHttps => {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            },
+            Self::Http => scheme.eq_ignore_ascii_case("http"),
+            Self::Https => scheme.eq_ignore_ascii_case("https"),
+            Self::Ws => scheme.eq_ignore_ascii_case("ws"),
+            Self::Wss => scheme.eq_ignore_ascii_case("wss"),
+            Self::Ftp => scheme.eq_ignore_ascii_case("ftp"),
+            Self::File => scheme.eq_ignore_ascii_case("file"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathMatcher {
+    /// `/*` — matches every hierarchical URL path in O(1) without allocating query strings.
+    Any,
+    /// Literal path without any `*` wildcards.
     Exact(String),
+    /// Single trailing `*` (`prefix*`) without internal `*`.
+    Prefix(String),
+    /// General wildcard pattern with collapsed `*` runs.
+    Wildcard(String),
+}
+
+impl PathMatcher {
+    fn compile(path_str: &str) -> Self {
+        let normalized = collapse_consecutive_stars(path_str);
+        if normalized == "/*" {
+            return Self::Any;
+        }
+        match normalized.find('*') {
+            None => Self::Exact(normalized),
+            Some(star_idx) if star_idx + 1 == normalized.len() => {
+                Self::Prefix(normalized[..star_idx].to_owned())
+            },
+            Some(_) => Self::Wildcard(normalized),
+        }
+    }
+
+    #[inline]
+    fn matches_url(&self, url: &Url) -> bool {
+        let path = url.path();
+        let query = url.query();
+        match self {
+            Self::Any => path.starts_with('/'),
+            Self::Exact(expected) => match query {
+                None => path == expected,
+                Some(q) => {
+                    expected.len() == path.len() + 1 + q.len() &&
+                        expected.starts_with(path) &&
+                        expected.as_bytes()[path.len()] == b'?' &&
+                        expected.ends_with(q)
+                },
+            },
+            Self::Prefix(prefix) => match query {
+                None => path.starts_with(prefix),
+                Some(q) => {
+                    let total_len = path.len() + 1 + q.len();
+                    if prefix.len() > total_len {
+                        false
+                    } else if prefix.len() <= path.len() {
+                        path.starts_with(prefix)
+                    } else {
+                        prefix.starts_with(path) &&
+                            prefix.as_bytes()[path.len()] == b'?' &&
+                            q.starts_with(&prefix[path.len() + 1..])
+                    }
+                },
+            },
+            Self::Wildcard(pattern) => wildcard_match_path_and_query(pattern, path, query),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +191,7 @@ enum CompiledMatchPattern {
     Explicit {
         scheme: SchemeMatcher,
         host: HostMatcher,
-        path: String,
+        path: PathMatcher,
     },
 }
 
@@ -150,13 +234,20 @@ impl MatchPattern {
         let scheme_str = &trimmed[..scheme_sep];
         let rest = &trimmed[scheme_sep + 3..];
 
-        let scheme_lower = scheme_str.to_ascii_lowercase();
-        let (scheme, is_file_scheme) = if scheme_lower == "*" {
+        let (scheme, is_file_scheme) = if scheme_str == "*" {
             (SchemeMatcher::HttpOrHttps, false)
-        } else if scheme_lower == "file" {
-            (SchemeMatcher::Exact(scheme_lower), true)
-        } else if HOST_REQUIRED_SCHEMES.contains(&scheme_lower.as_str()) {
-            (SchemeMatcher::Exact(scheme_lower), false)
+        } else if scheme_str.eq_ignore_ascii_case("http") {
+            (SchemeMatcher::Http, false)
+        } else if scheme_str.eq_ignore_ascii_case("https") {
+            (SchemeMatcher::Https, false)
+        } else if scheme_str.eq_ignore_ascii_case("ws") {
+            (SchemeMatcher::Ws, false)
+        } else if scheme_str.eq_ignore_ascii_case("wss") {
+            (SchemeMatcher::Wss, false)
+        } else if scheme_str.eq_ignore_ascii_case("ftp") {
+            (SchemeMatcher::Ftp, false)
+        } else if scheme_str.eq_ignore_ascii_case("file") {
+            (SchemeMatcher::File, true)
         } else {
             return Err(MatchPatternError::new(
                 pattern,
@@ -186,15 +277,11 @@ impl MatchPattern {
             parse_host_matcher(pattern, host_str)?
         };
 
-        let normalized_path = collapse_consecutive_stars(path_str);
+        let path = PathMatcher::compile(path_str);
 
         Ok(Self {
             raw: trimmed.to_owned(),
-            compiled: CompiledMatchPattern::Explicit {
-                scheme,
-                host,
-                path: normalized_path,
-            },
+            compiled: CompiledMatchPattern::Explicit { scheme, host, path },
         })
     }
 
@@ -221,15 +308,9 @@ impl MatchPattern {
             CompiledMatchPattern::Explicit {
                 scheme: scheme_matcher,
                 host: host_matcher,
-                path: path_pattern,
+                path: path_matcher,
             } => {
-                let scheme_ok = match scheme_matcher {
-                    SchemeMatcher::HttpOrHttps => {
-                        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-                    },
-                    SchemeMatcher::Exact(expected) => scheme.eq_ignore_ascii_case(expected),
-                };
-                if !scheme_ok {
+                if !scheme_matcher.matches(scheme) {
                     return false;
                 }
 
@@ -244,17 +325,7 @@ impl MatchPattern {
                     return false;
                 }
 
-                match url.query() {
-                    Some(query) => {
-                        let mut path_and_query =
-                            String::with_capacity(url.path().len() + 1 + query.len());
-                        path_and_query.push_str(url.path());
-                        path_and_query.push('?');
-                        path_and_query.push_str(query);
-                        wildcard_match(path_pattern, &path_and_query)
-                    },
-                    None => wildcard_match(path_pattern, url.path()),
-                }
+                path_matcher.matches_url(url)
             },
         }
     }
@@ -279,10 +350,10 @@ fn parse_host_matcher(pattern: &str, host: &str) -> Result<HostMatcher, MatchPat
         validate_domain_literal(pattern, domain)?;
         let normalized = match Host::parse(domain) {
             Ok(Host::Domain(normalized))
-                if !normalized.is_empty()
-                    && !normalized.starts_with('.')
-                    && !normalized.ends_with('.')
-                    && !normalized.contains("..") =>
+                if !normalized.is_empty() &&
+                    !normalized.starts_with('.') &&
+                    !normalized.ends_with('.') &&
+                    !normalized.contains("..") =>
             {
                 normalized
             },
@@ -311,9 +382,9 @@ fn parse_host_matcher(pattern: &str, host: &str) -> Result<HostMatcher, MatchPat
 
     // Allow bracketed IPv6 literals such as `[::1]`.
     if host.starts_with('[') || host.ends_with(']') {
-        if !host.starts_with('[')
-            || !host.ends_with(']')
-            || host.bytes().any(|b| b.is_ascii_whitespace() || b == b'/')
+        if !host.starts_with('[') ||
+            !host.ends_with(']') ||
+            host.bytes().any(|b| b.is_ascii_whitespace() || b == b'/')
         {
             return Err(MatchPatternError::new(pattern, "invalid IPv6 host literal"));
         }
@@ -326,10 +397,10 @@ fn parse_host_matcher(pattern: &str, host: &str) -> Result<HostMatcher, MatchPat
     validate_domain_literal(pattern, host)?;
     match Host::parse(host) {
         Ok(Host::Domain(normalized))
-            if !normalized.is_empty()
-                && !normalized.starts_with('.')
-                && !normalized.ends_with('.')
-                && !normalized.contains("..") =>
+            if !normalized.is_empty() &&
+                !normalized.starts_with('.') &&
+                !normalized.ends_with('.') &&
+                !normalized.contains("..") =>
         {
             Ok(HostMatcher::Exact(normalized))
         },
@@ -361,9 +432,9 @@ fn validate_domain_literal(pattern: &str, domain: &str) -> Result<(), MatchPatte
         ));
     }
     if domain.bytes().any(|b| {
-        b.is_ascii_whitespace()
-            || b.is_ascii_control()
-            || matches!(b, b'/' | b'?' | b'#' | b'@' | b'[' | b']' | b'%')
+        b.is_ascii_whitespace() ||
+            b.is_ascii_control() ||
+            matches!(b, b'/' | b'?' | b'#' | b'@' | b'[' | b']' | b'%')
     }) {
         return Err(MatchPatternError::new(
             pattern,
@@ -373,6 +444,7 @@ fn validate_domain_literal(pattern: &str, domain: &str) -> Result<(), MatchPatte
     Ok(())
 }
 
+#[inline]
 fn host_matches_subdomain(url_host: &str, domain: &str) -> bool {
     if url_host.eq_ignore_ascii_case(domain) {
         return true;
@@ -401,7 +473,57 @@ fn collapse_consecutive_stars(input: &str) -> String {
     out
 }
 
+/// Linear-space, backtracking-safe wildcard matcher over `(path, optional ?query)` with zero
+/// heap allocation even when `query` is present.
+#[inline]
+fn wildcard_match_path_and_query(pattern: &str, path: &str, query: Option<&str>) -> bool {
+    let Some(q) = query else {
+        return wildcard_match(pattern, path);
+    };
+    let p = pattern.as_bytes();
+    let path_bytes = path.as_bytes();
+    let query_bytes = q.as_bytes();
+    let total_len = path_bytes.len() + 1 + query_bytes.len();
+    let byte_at = |idx: usize| -> u8 {
+        if idx < path_bytes.len() {
+            path_bytes[idx]
+        } else if idx == path_bytes.len() {
+            b'?'
+        } else {
+            query_bytes[idx - path_bytes.len() - 1]
+        }
+    };
+
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < total_len {
+        if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == byte_at(ti) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+
+    pi == p.len()
+}
+
 /// Linear-space, backtracking-safe wildcard matcher where `*` matches zero or more characters.
+#[inline]
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p = pattern.as_bytes();
     let t = text.as_bytes();
@@ -666,8 +788,8 @@ impl UserScriptMetadata {
                 },
                 "run-at" if meta.run_at.is_none() => meta.run_at = Some(value.to_owned()),
                 "grant" => {
-                    if !value.eq_ignore_ascii_case("none")
-                        && !meta.grants.iter().any(|existing| existing == value)
+                    if !value.eq_ignore_ascii_case("none") &&
+                        !meta.grants.iter().any(|existing| existing == value)
                     {
                         meta.grants.push(value.to_owned());
                     }
@@ -717,8 +839,8 @@ fn convert_userscript_glob_to_match_pattern(raw: &str) -> Option<String> {
     }
 
     // Normalize classic `http*://...` scheme globs and scheme-less `*.domain/path` globs.
-    let candidate = if trimmed.as_bytes().len() >= 8
-        && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"http*://")
+    let candidate = if trimmed.as_bytes().len() >= 8 &&
+        trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"http*://")
     {
         // Safe: the leading 8 bytes matched ASCII `http*://`, so byte index 8 is a UTF-8 boundary.
         format!("*://{}", &trimmed[8..])
@@ -785,17 +907,22 @@ impl LoadedContentScript {
         let Ok(parsed) = Url::parse(url) else {
             return false;
         };
+        self.matches_parsed_url(&parsed)
+    }
+
+    #[inline]
+    pub fn matches_parsed_url(&self, parsed: &Url) -> bool {
         let included = self
             .matches
             .iter()
-            .any(|pattern| pattern.matches_url(&parsed));
+            .any(|pattern| pattern.matches_url(parsed));
         if !included {
             return false;
         }
         !self
             .exclude_matches
             .iter()
-            .any(|pattern| pattern.matches_url(&parsed))
+            .any(|pattern| pattern.matches_url(parsed))
     }
 }
 
@@ -867,7 +994,10 @@ impl ExtensionManager {
 
     /// Look up an installed extension by ID.
     pub fn get(&self, id: &str) -> Option<&InstalledExtension> {
-        self.extensions.iter().find(|ext| ext.id == id)
+        self.extensions
+            .binary_search_by(|ext| ext.id.as_str().cmp(id))
+            .ok()
+            .map(|idx| &self.extensions[idx])
     }
 
     /// Re-read `<config_dir>/extensions-state.json` and rescan `<config_dir>/extensions/`.
@@ -880,17 +1010,22 @@ impl ExtensionManager {
         self.extensions.clear();
 
         let Some(extensions_dir) = self.extensions_dir.as_deref() else {
+            self.extensions.shrink_to_fit();
             return;
         };
 
         let read_dir = match fs::read_dir(extensions_dir) {
             Ok(rd) => rd,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.extensions.shrink_to_fit();
+                return;
+            },
             Err(error) => {
                 warn!(
                     "Could not read extensions directory {}: {error}",
                     extensions_dir.display()
                 );
+                self.extensions.shrink_to_fit();
                 return;
             },
         };
@@ -946,6 +1081,16 @@ impl ExtensionManager {
                     ),
                 }
             }
+        }
+
+        // Prune stale IDs in `enabled_state` that are no longer installed on disk.
+        self.enabled_state.retain(|id, _| {
+            self.extensions
+                .binary_search_by(|ext| ext.id.cmp(id))
+                .is_ok()
+        });
+        if self.extensions.is_empty() {
+            self.extensions.shrink_to_fit();
         }
     }
 
@@ -1023,13 +1168,14 @@ impl ExtensionManager {
                 ));
             }
 
-            // Validate manifest, patterns, and every referenced JS/CSS path BEFORE copying.
+            // Validate manifest, patterns, and every referenced JS/CSS path BEFORE copying,
+            // passing `enabled = false` so we do not buffer up to 50 MiB of source twice.
             let dir_name = canon_src
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("extension");
             let base_id = sanitize_directory_id(dir_name);
-            let _ = load_mv3_extension(&base_id, &canon_src, true)?;
+            let _ = load_mv3_extension(&base_id, &canon_src, false)?;
 
             let target_id = allocate_unique_directory_id(&extensions_dir, &base_id);
             let dest_dir = extensions_dir.join(&target_id);
@@ -1079,7 +1225,10 @@ impl ExtensionManager {
     pub fn uninstall(&mut self, id: &str) -> io::Result<bool> {
         validate_extension_id(id)?;
 
-        let Some(index) = self.extensions.iter().position(|ext| ext.id == id) else {
+        let Ok(index) = self
+            .extensions
+            .binary_search_by(|ext| ext.id.as_str().cmp(id))
+        else {
             return Ok(false);
         };
 
@@ -1109,6 +1258,9 @@ impl ExtensionManager {
         }
 
         self.extensions.remove(index);
+        if self.extensions.is_empty() {
+            self.extensions.shrink_to_fit();
+        }
         self.enabled_state.remove(id);
         if self.state_path.is_some() {
             self.save_state()?;
@@ -1120,18 +1272,28 @@ impl ExtensionManager {
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> io::Result<bool> {
         validate_extension_id(id)?;
 
-        let Some(index) = self.extensions.iter().position(|ext| ext.id == id) else {
+        let Ok(index) = self
+            .extensions
+            .binary_search_by(|ext| ext.id.as_str().cmp(id))
+        else {
             return Ok(false);
         };
 
         let prev_ext_enabled = self.extensions[index].enabled;
+        if enabled && !prev_ext_enabled {
+            populate_extension_sources(&mut self.extensions[index])?;
+        }
+
         let prev_state_entry = self.enabled_state.insert(id.to_owned(), enabled);
         self.extensions[index].enabled = enabled;
 
-        if self.state_path.is_some()
-            && let Err(error) = self.save_state()
+        if self.state_path.is_some() &&
+            let Err(error) = self.save_state()
         {
             self.extensions[index].enabled = prev_ext_enabled;
+            if !prev_ext_enabled {
+                drop_extension_sources(&mut self.extensions[index]);
+            }
             match prev_state_entry {
                 Some(old) => {
                     self.enabled_state.insert(id.to_owned(), old);
@@ -1141,6 +1303,11 @@ impl ExtensionManager {
                 },
             }
             return Err(error);
+        }
+
+        if !enabled {
+            // Immediately release all raw JS/CSS source buffers for disabled extensions.
+            drop_extension_sources(&mut self.extensions[index]);
         }
 
         Ok(true)
@@ -1197,13 +1364,16 @@ impl ExtensionManager {
 
     /// Build Servo [`UserScript`]s filtered in Rust to only those matching `url`.
     pub fn build_userscripts_for_url(&self, url: &str) -> Vec<UserScript> {
+        let Ok(parsed) = Url::parse(url) else {
+            return Vec::new();
+        };
         let mut scripts = Vec::new();
         for ext in &self.extensions {
             if !ext.enabled {
                 continue;
             }
             for rule in &ext.content_scripts {
-                if !Self::rule_has_injectable_content(rule) || !rule.matches_url(url) {
+                if !Self::rule_has_injectable_content(rule) || !rule.matches_parsed_url(&parsed) {
                     continue;
                 }
                 scripts.push(Self::build_rule_userscript(ext, rule));
@@ -1232,13 +1402,16 @@ impl ExtensionManager {
 
     /// Collect raw CSS stylesheets from enabled extensions whose patterns match `url`.
     pub fn build_stylesheets_for_url(&self, url: &str) -> Vec<String> {
+        let Ok(parsed) = Url::parse(url) else {
+            return Vec::new();
+        };
         let mut stylesheets = Vec::new();
         for ext in &self.extensions {
             if !ext.enabled {
                 continue;
             }
             for rule in &ext.content_scripts {
-                if !rule.matches_url(url) {
+                if !rule.matches_parsed_url(&parsed) {
                     continue;
                 }
                 for asset in &rule.css {
@@ -1280,30 +1453,66 @@ impl ExtensionManager {
             )
         })?;
 
-        let mut ext_map = Map::new();
-        for (id, enabled) in &self.enabled_state {
-            ext_map.insert(id.clone(), Value::Bool(*enabled));
+        #[derive(Serialize)]
+        struct StateFile<'a> {
+            version: u64,
+            enabled: &'a BTreeMap<String, bool>,
         }
 
-        let mut root = Map::new();
-        root.insert(
-            "version".to_owned(),
-            Value::Number(serde_json::Number::from(1u64)),
-        );
-        root.insert("enabled".to_owned(), Value::Object(ext_map));
-
-        let json = serde_json::to_string_pretty(&Value::Object(root)).map_err(io::Error::other)?;
-        write_atomic_bytes(state_path, json.as_bytes())
+        let payload = StateFile {
+            version: 1,
+            enabled: &self.enabled_state,
+        };
+        let bytes = serde_json::to_vec(&payload).map_err(io::Error::other)?;
+        write_atomic_bytes(state_path, &bytes)
     }
 }
 
-/// Tracks [`UserScript`] and [`UserStyleSheet`] handles currently registered in Servo's
-/// [`UserContentManager`] so extensions can be enabled, disabled, installed, or uninstalled
-/// cleanly at runtime.
+/// Tracks 4-byte [`UserScriptId`] and [`UserStyleSheetId`] handles currently registered in
+/// Servo's [`UserContentManager`] without retaining duplicate multi-megabyte wrapped JS/CSS
+/// script strings in the UI process.
 #[derive(Default)]
 pub struct AppliedExtensionContent {
-    scripts: Vec<Rc<UserScript>>,
-    stylesheets: Vec<Rc<UserStyleSheet>>,
+    script_ids: Vec<UserScriptId>,
+    stylesheet_ids: Vec<UserStyleSheetId>,
+}
+
+#[derive(Serialize)]
+struct UserScriptRemoveStub {
+    id: UserScriptId,
+    script: &'static str,
+    source_file: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct UserStyleSheetRemoveStub {
+    id: UserStyleSheetId,
+    source: &'static str,
+    url: &'static str,
+}
+
+fn empty_userscript_for_removal(id: UserScriptId) -> Option<Rc<UserScript>> {
+    let bytes = serde_json::to_vec(&UserScriptRemoveStub {
+        id,
+        script: "",
+        source_file: None,
+    })
+    .ok()?;
+    serde_json::from_slice::<UserScript>(&bytes)
+        .ok()
+        .map(Rc::new)
+}
+
+fn empty_stylesheet_for_removal(id: UserStyleSheetId) -> Option<Rc<UserStyleSheet>> {
+    let bytes = serde_json::to_vec(&UserStyleSheetRemoveStub {
+        id,
+        source: "",
+        url: "about:blank",
+    })
+    .ok()?;
+    serde_json::from_slice::<UserStyleSheet>(&bytes)
+        .ok()
+        .map(Rc::new)
 }
 
 impl AppliedExtensionContent {
@@ -1312,40 +1521,78 @@ impl AppliedExtensionContent {
     }
 
     /// Replace all previously registered extension scripts and stylesheets with the current
-    /// enabled set from `manager`.
+    /// enabled set from `manager`, immediately dropping the wrapped JS/CSS `String`s after
+    /// sending them to the Constellation.
     pub fn sync(&mut self, manager: &ExtensionManager, user_content_manager: &UserContentManager) {
         self.clear(user_content_manager);
 
         for script in manager.build_userscripts() {
-            let rc = Rc::new(script);
-            user_content_manager.add_script(rc.clone());
-            self.scripts.push(rc);
+            let id = script.id();
+            user_content_manager.add_script(Rc::new(script));
+            self.script_ids.push(id);
         }
 
         for stylesheet in manager.build_user_stylesheets() {
-            let rc = Rc::new(stylesheet);
-            user_content_manager.add_stylesheet(rc.clone());
-            self.stylesheets.push(rc);
+            let id = stylesheet.id();
+            user_content_manager.add_stylesheet(Rc::new(stylesheet));
+            self.stylesheet_ids.push(id);
         }
     }
 
     /// Remove all tracked extension scripts and stylesheets from `user_content_manager`.
     pub fn clear(&mut self, user_content_manager: &UserContentManager) {
-        for script in self.scripts.drain(..) {
-            user_content_manager.remove_script(script);
+        for id in self.script_ids.drain(..) {
+            if let Some(stub) = empty_userscript_for_removal(id) {
+                user_content_manager.remove_script(stub);
+            }
         }
-        for stylesheet in self.stylesheets.drain(..) {
-            user_content_manager.remove_stylesheet(stylesheet);
+        if self.script_ids.capacity() > 16 {
+            self.script_ids.shrink_to_fit();
+        }
+        for id in self.stylesheet_ids.drain(..) {
+            if let Some(stub) = empty_stylesheet_for_removal(id) {
+                user_content_manager.remove_stylesheet(stub);
+            }
+        }
+        if self.stylesheet_ids.capacity() > 16 {
+            self.stylesheet_ids.shrink_to_fit();
         }
     }
 
     pub fn script_count(&self) -> usize {
-        self.scripts.len()
+        self.script_ids.len()
     }
 
     pub fn stylesheet_count(&self) -> usize {
-        self.stylesheets.len()
+        self.stylesheet_ids.len()
     }
+}
+
+fn drop_extension_sources(ext: &mut InstalledExtension) {
+    for rule in &mut ext.content_scripts {
+        for asset in &mut rule.js {
+            asset.source = String::new();
+        }
+        for asset in &mut rule.css {
+            asset.source = String::new();
+        }
+    }
+}
+
+fn populate_extension_sources(ext: &mut InstalledExtension) -> io::Result<()> {
+    for rule in &mut ext.content_scripts {
+        for asset in &mut rule.js {
+            if asset.source.is_empty() {
+                asset.source = read_file_to_string_capped(&asset.path, MAX_ASSET_BYTES)?;
+            }
+        }
+        for asset in &mut rule.css {
+            if asset.source.is_empty() {
+                asset.source = read_file_to_string_capped(&asset.path, MAX_ASSET_BYTES)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn load_mv3_extension(id: &str, root_dir: &Path, enabled: bool) -> io::Result<InstalledExtension> {
@@ -1368,7 +1615,12 @@ fn load_mv3_extension(id: &str, root_dir: &Path, enabled: bool) -> io::Result<In
         let mut js_assets = Vec::with_capacity(rule.js.len());
         for rel in &rule.js {
             let resolved = resolve_safe_extension_asset(&canon_root, rel)?;
-            let source = read_file_to_string_capped(&resolved, MAX_ASSET_BYTES)?;
+            let source = if enabled {
+                read_file_to_string_capped(&resolved, MAX_ASSET_BYTES)?
+            } else {
+                validate_utf8_file_capped(&resolved, MAX_ASSET_BYTES)?;
+                String::new()
+            };
             js_assets.push(LoadedScriptAsset {
                 path: resolved,
                 source,
@@ -1378,7 +1630,12 @@ fn load_mv3_extension(id: &str, root_dir: &Path, enabled: bool) -> io::Result<In
         let mut css_assets = Vec::with_capacity(rule.css.len());
         for rel in &rule.css {
             let resolved = resolve_safe_extension_asset(&canon_root, rel)?;
-            let source = read_file_to_string_capped(&resolved, MAX_ASSET_BYTES)?;
+            let source = if enabled {
+                read_file_to_string_capped(&resolved, MAX_ASSET_BYTES)?
+            } else {
+                validate_utf8_file_capped(&resolved, MAX_ASSET_BYTES)?;
+                String::new()
+            };
             css_assets.push(LoadedScriptAsset {
                 path: resolved,
                 source,
@@ -1414,7 +1671,12 @@ fn load_userscript_extension(
     enabled: bool,
 ) -> io::Result<InstalledExtension> {
     let source = read_file_to_string_capped(script_path, MAX_ASSET_BYTES)?;
-    let parsed = parse_userscript_content(id, script_path, &source)?;
+    let mut parsed = parse_userscript_content(id, script_path, &source)?;
+    if !enabled {
+        for asset in &mut parsed.rule.js {
+            asset.source = String::new();
+        }
+    }
     Ok(InstalledExtension {
         id: id.to_owned(),
         name: parsed.name,
@@ -1564,7 +1826,8 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
     };
     let manifest_js = js_json_literal(&manifest_val);
 
-    let mut asset_invocations = String::new();
+    let total_js_bytes: usize = rule.js.iter().map(|a| a.source.len() + 384).sum();
+    let mut asset_invocations = String::with_capacity(total_js_bytes);
     for asset in &rule.js {
         let cleaned = asset
             .source
@@ -1891,10 +2154,23 @@ fn wrap_content_script_js(ext: &InstalledExtension, rule: &LoadedContentScript) 
 
 fn js_json_literal(value: &Value) -> String {
     let encoded = serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned());
-    encoded
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-        .replace("</", "<\\/")
+    if !encoded.contains(['\u{2028}', '\u{2029}']) && !encoded.contains("</") {
+        return encoded;
+    }
+    let mut out = String::with_capacity(encoded.len() + 16);
+    let mut chars = encoded.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            '<' if chars.peek() == Some(&'/') => {
+                let _ = chars.next();
+                out.push_str("<\\/");
+            },
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Resolve a relative script/CSS path from `manifest.json` strictly inside `canon_root`.
@@ -1902,10 +2178,10 @@ fn js_json_literal(value: &Value) -> String {
 /// Rejects absolute paths, `..` traversal, Windows drive prefixes/backslashes, NUL bytes,
 /// and symlinks whose target escapes `canon_root`.
 fn resolve_safe_extension_asset(canon_root: &Path, relative_path: &str) -> io::Result<PathBuf> {
-    if relative_path.is_empty()
-        || relative_path.contains('\0')
-        || relative_path.contains('\\')
-        || relative_path.starts_with('/')
+    if relative_path.is_empty() ||
+        relative_path.contains('\0') ||
+        relative_path.contains('\\') ||
+        relative_path.starts_with('/')
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2027,12 +2303,12 @@ fn copy_dir_secure(
 }
 
 fn validate_single_path_component(name: &str) -> io::Result<()> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
+    if name.is_empty() ||
+        name == "." ||
+        name == ".." ||
+        name.contains('/') ||
+        name.contains('\\') ||
+        name.contains('\0')
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2112,8 +2388,8 @@ fn allocate_unique_userscript_id(extensions_dir: &Path, base_id: &str) -> String
 
 fn has_userscript_suffix(name: &str) -> bool {
     let suffix = USERSCRIPT_SUFFIX.as_bytes();
-    name.len() > suffix.len()
-        && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    name.len() > suffix.len() &&
+        name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 fn strip_userscript_suffix(name: &str) -> &str {
@@ -2123,6 +2399,11 @@ fn strip_userscript_suffix(name: &str) -> &str {
     } else {
         name
     }
+}
+
+fn validate_utf8_file_capped(path: &Path, max_bytes: u64) -> io::Result<()> {
+    let _ = read_file_to_string_capped(path, max_bytes)?;
+    Ok(())
 }
 
 fn read_file_to_string_capped(path: &Path, max_bytes: u64) -> io::Result<String> {
@@ -2196,8 +2477,8 @@ fn load_state_file(path: &Path) -> BTreeMap<String, bool> {
         .and_then(Value::as_object)
         .unwrap_or(root);
     for (id, value) in map {
-        if let Some(enabled) = value.as_bool()
-            && validate_extension_id(id).is_ok()
+        if let Some(enabled) = value.as_bool() &&
+            validate_extension_id(id).is_ok()
         {
             state.insert(id.clone(), enabled);
         }
@@ -2206,8 +2487,8 @@ fn load_state_file(path: &Path) -> BTreeMap<String, bool> {
 }
 
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+    if let Some(parent) = path.parent() &&
+        !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
@@ -2708,17 +2989,37 @@ mod tests {
         assert_eq!(stylesheets.len(), 1);
         assert!(stylesheets[0].contains("background: #111"));
 
-        // Disable the MV3 extension and verify immediate effect + persistence across reload.
+        // Disable the MV3 extension and verify immediate effect + persistence across reload,
+        // AND verify disabled extensions retain 0 bytes of raw JS/CSS source in RAM!
         assert!(manager.set_enabled("dark-docs", false).unwrap());
+        for rule in &manager.get("dark-docs").unwrap().content_scripts {
+            assert!(rule.js.iter().all(|a| a.source.is_empty()));
+            assert!(rule.css.iter().all(|a| a.source.is_empty()));
+        }
         assert_eq!(manager.build_userscripts().len(), 1);
         assert!(manager.build_stylesheets().is_empty());
 
-        let reloaded = ExtensionManager::open(&config_dir);
+        let mut reloaded = ExtensionManager::open(&config_dir);
         assert_eq!(reloaded.list().len(), 2);
         assert!(!reloaded.get("dark-docs").unwrap().enabled);
+        for rule in &reloaded.get("dark-docs").unwrap().content_scripts {
+            assert!(rule.js.iter().all(|a| a.source.is_empty()));
+            assert!(rule.css.iter().all(|a| a.source.is_empty()));
+        }
         assert!(reloaded.get("helper.user.js").unwrap().enabled);
         assert_eq!(reloaded.build_userscripts().len(), 1);
         assert!(reloaded.build_stylesheets().is_empty());
+
+        // Re-enabling reloads JS/CSS sources lazily from disk.
+        assert!(reloaded.set_enabled("dark-docs", true).unwrap());
+        assert_eq!(reloaded.build_userscripts().len(), 2);
+        assert_eq!(reloaded.build_stylesheets().len(), 1);
+
+        // Verify ID-only removal stub preserves exact UserScriptId with 0-byte script body.
+        let sample = &reloaded.build_userscripts()[0];
+        let stub = empty_userscript_for_removal(sample.id()).expect("valid removal stub");
+        assert_eq!(stub.id(), sample.id());
+        assert!(stub.script().is_empty());
 
         // Uninstall both and verify disk cleanup.
         assert!(manager.uninstall("dark-docs").unwrap());

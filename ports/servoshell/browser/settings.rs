@@ -5,7 +5,6 @@
 //! Fork (timpim): pure-Rust browser settings, search engines, and omnibox URL
 //! resolution persisted atomically to `<config_dir>/settings.json`.
 
-use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -70,6 +69,10 @@ impl SearchEngine {
     /// Build a search URL for `query` using pure-Rust RFC 3986 percent-encoding.
     pub fn search_url(&self, query: &str) -> String {
         let encoded = percent_encode_query(query.trim());
+        self.search_url_with_encoded(&encoded)
+    }
+
+    fn search_url_with_encoded(&self, encoded: &str) -> String {
         match self {
             SearchEngine::Google => format!("https://www.google.com/search?q={encoded}"),
             SearchEngine::DuckDuckGo => format!("https://duckduckgo.com/?q={encoded}"),
@@ -79,15 +82,15 @@ impl SearchEngine {
             SearchEngine::Custom(template) => {
                 let template = template.trim();
                 if template.is_empty() {
-                    return SearchEngine::DuckDuckGo.search_url(query);
+                    return format!("https://duckduckgo.com/?q={encoded}");
                 }
                 let candidate = if template.contains("%s") {
-                    template.replace("%s", &encoded)
+                    template.replace("%s", encoded)
                 } else if template.contains("{query}") {
-                    template.replace("{query}", &encoded)
-                } else if template.ends_with('=')
-                    || template.ends_with('?')
-                    || template.ends_with('&')
+                    template.replace("{query}", encoded)
+                } else if template.ends_with('=') ||
+                    template.ends_with('?') ||
+                    template.ends_with('&')
                 {
                     format!("{template}{encoded}")
                 } else if template.contains('?') {
@@ -95,13 +98,13 @@ impl SearchEngine {
                 } else {
                     format!("{template}?q={encoded}")
                 };
-                if let Ok(parsed) = Url::parse(&candidate)
-                    && matches!(parsed.scheme(), "https" | "http")
-                    && parsed.has_host()
+                if let Ok(parsed) = Url::parse(&candidate) &&
+                    matches!(parsed.scheme(), "https" | "http") &&
+                    parsed.has_host()
                 {
                     candidate
                 } else {
-                    SearchEngine::DuckDuckGo.search_url(query)
+                    format!("https://duckduckgo.com/?q={encoded}")
                 }
             },
         }
@@ -143,8 +146,8 @@ impl SearchEngine {
         // Fall back to the configured search engine; reject unsafe or invalid
         // custom templates so omnibox searches always yield a valid HTTP(S) URL.
         let candidate = self.search_url(trimmed);
-        if let Ok(url) = Url::parse(&candidate)
-            && matches!(url.scheme(), "https" | "http")
+        if let Ok(url) = Url::parse(&candidate) &&
+            matches!(url.scheme(), "https" | "http")
         {
             return url;
         }
@@ -293,10 +296,10 @@ fn sanitize_home_page(raw: &str) -> String {
             "file" => return trimmed.to_owned(),
             "about" => {
                 let target = parsed.path().trim_matches('/');
-                if parsed.query().is_none()
-                    && parsed.fragment().is_none()
-                    && (target.eq_ignore_ascii_case("blank")
-                        || target.eq_ignore_ascii_case("newtab"))
+                if parsed.query().is_none() &&
+                    parsed.fragment().is_none() &&
+                    (target.eq_ignore_ascii_case("blank") ||
+                        target.eq_ignore_ascii_case("newtab"))
                 {
                     return format!("about:{}", target.to_ascii_lowercase());
                 }
@@ -310,6 +313,7 @@ fn sanitize_home_page(raw: &str) -> String {
 /// Percent-encode a search query component according to RFC 3986 unreserved
 /// characters (`ALPHA / DIGIT / "-" / "." / "_" / "~"`).
 pub fn percent_encode_query(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         if matches!(
@@ -318,7 +322,9 @@ pub fn percent_encode_query(input: &str) -> String {
         ) {
             out.push(byte as char);
         } else {
-            let _ = write!(&mut out, "%{byte:02X}");
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
         }
     }
     out
@@ -340,24 +346,19 @@ fn default_downloads_dir() -> Option<PathBuf> {
 
 fn try_parse_explicit_scheme(input: &str) -> Option<Url> {
     let (scheme, rest) = input.split_once(':')?;
-    if scheme.is_empty()
-        || !scheme
+    if scheme.is_empty() ||
+        !scheme
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     {
         return None;
     }
 
-    let scheme_lower = scheme.to_ascii_lowercase();
-    let is_hierarchical = matches!(
-        scheme_lower.as_str(),
-        "http" | "https" | "file" | "ftp" | "ws" | "wss" | "servo" | "resource"
-    );
-    let is_opaque = matches!(
-        scheme_lower.as_str(),
-        "about" | "data" | "blob" | "mailto" | "view-source" | "javascript"
-    );
-
+    let is_hierarchical = [
+        "http", "https", "file", "ftp", "ws", "wss", "servo", "resource",
+    ]
+    .iter()
+    .any(|candidate| scheme.eq_ignore_ascii_case(candidate));
     if is_hierarchical {
         if !rest.starts_with("//") {
             return None;
@@ -365,6 +366,16 @@ fn try_parse_explicit_scheme(input: &str) -> Option<Url> {
         return Url::parse(input).ok();
     }
 
+    let is_opaque = [
+        "about",
+        "data",
+        "blob",
+        "mailto",
+        "view-source",
+        "javascript",
+    ]
+    .iter()
+    .any(|candidate| scheme.eq_ignore_ascii_case(candidate));
     if is_opaque {
         return Url::parse(input).ok();
     }
@@ -467,12 +478,9 @@ fn looks_like_domain(host: &str) -> bool {
         return false;
     }
 
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-
-    for label in &labels {
+    let mut label_count = 0usize;
+    let mut tld = "";
+    for label in host.split('.') {
         if label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-') {
             return false;
         }
@@ -481,18 +489,19 @@ fn looks_like_domain(host: &str) -> bool {
         }) {
             return false;
         }
+        label_count += 1;
+        tld = label;
+    }
+    if label_count < 2 || tld.len() < 2 {
+        return false;
     }
 
     // Require an alphabetic, punycode (`xn--...`), or Unicode TLD so decimals
     // like `3.14` and version strings like `v1.2.3` route to search instead.
-    let tld = *labels.last().expect("at least 2 labels");
-    if tld.len() < 2 {
-        return false;
-    }
     let is_ascii_alpha_tld = tld.bytes().all(|b| b.is_ascii_alphabetic());
-    let is_punycode_tld = tld.len() >= 5
-        && tld.to_ascii_lowercase().starts_with("xn--")
-        && tld.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let is_punycode_tld = tld.len() >= 5 &&
+        tld.as_bytes()[..4].eq_ignore_ascii_case(b"xn--") &&
+        tld.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     let is_unicode_alpha_tld = !tld.is_ascii() && tld.chars().all(|ch| ch.is_alphabetic());
 
     is_ascii_alpha_tld || is_punycode_tld || is_unicode_alpha_tld

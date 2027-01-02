@@ -16,6 +16,7 @@ pub mod history_panel;
 pub mod omnibox;
 pub mod settings_panel;
 
+use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use egui::{
@@ -278,25 +279,41 @@ pub(crate) fn toggle_switch(ui: &mut Ui, on: &mut bool, accessible_label: &str) 
 }
 
 /// Truncate a string by Unicode scalar values, appending `…` when it exceeds `max_chars`.
-pub(crate) fn truncate_with_ellipsis(input: &str, max_chars: usize) -> String {
+///
+/// Borrows `input` with zero allocation whenever it already fits within `max_chars`.
+pub(crate) fn truncate_with_ellipsis(input: &str, max_chars: usize) -> Cow<'_, str> {
     if max_chars == 0 {
-        return String::new();
+        return Cow::Borrowed("");
     }
-    if input.chars().count() > max_chars {
-        let truncated: String = input.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{truncated}…")
-    } else {
-        input.to_owned()
+    if input.len() <= max_chars {
+        return Cow::Borrowed(input);
     }
+    let mut iter = input.char_indices();
+    let keep = max_chars - 1;
+    let mut cut_byte = 0;
+    for _ in 0..keep {
+        let Some((idx, ch)) = iter.next() else {
+            return Cow::Borrowed(input);
+        };
+        cut_byte = idx + ch.len_utf8();
+    }
+    if iter.next().is_none() || iter.next().is_none() {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(cut_byte + '…'.len_utf8());
+    out.push_str(&input[..cut_byte]);
+    out.push('…');
+    Cow::Owned(out)
 }
 
-/// Extract a clean, human-readable host/domain label from a URL string without external crates.
-pub(crate) fn extract_domain(url: &str) -> String {
+/// Extract a clean, human-readable host/domain slice from a URL string without heap allocation.
+#[inline]
+pub(crate) fn extract_domain(url: &str) -> &str {
     let trimmed = url.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return "";
     }
-    if let Some(rest) = trimmed.split_once("://").map(|(_, rest)| rest) {
+    if let Some((_, rest)) = trimmed.split_once("://") {
         let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
         let host_port = authority
             .rsplit_once('@')
@@ -304,10 +321,27 @@ pub(crate) fn extract_domain(url: &str) -> String {
             .unwrap_or(authority);
         let cleaned = host_port.strip_prefix("www.").unwrap_or(host_port);
         if !cleaned.is_empty() {
-            return cleaned.to_owned();
+            return cleaned;
         }
     }
-    trimmed.to_owned()
+    trimmed
+}
+
+/// Case-insensitive substring check where `needle_lower` is already lowercased.
+/// Uses a zero-allocation byte window scan when both strings are ASCII.
+#[inline]
+pub(crate) fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        return h
+            .windows(n.len())
+            .any(|window| window.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 /// Format a byte count into a clean human-readable string (`B`, `KB`, `MB`, `GB`).
