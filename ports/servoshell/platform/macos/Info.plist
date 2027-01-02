@@ -2,22 +2,91 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>pt_BR</string>
 	<key>CFBundleExecutable</key>
 	<string>servoshell</string>
 	<key>CFBundleGetInfoString</key>
-	<string>timpim</string>
+	<string>timpim 0.2.0 — um navegador construído sobre o motor Servo</string>
 	<key>CFBundleIconFile</key>
-	<string>timpim.icns</string>
+	<string>timpim</string>
 	<key>CFBundleIdentifier</key>
 	<string>app.timpim.browser</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
 	<string>timpim</string>
+	<key>CFBundleDisplayName</key>
+	<string>timpim</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>0.2.0</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>HTML Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.html</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>PDF Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.adobe.pdf</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>SVG Image</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.svg-image</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>Web site</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>http</string>
+				<string>https</string>
+			</array>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+	</array>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.web-browsers</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSPrincipalClass</key>
@@ -25,16 +94,12 @@
 	<key>NSQuitAlwaysKeepsWindows</key>
 	<false/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>timpim needs Bluetooth access to support the Web Bluetooth API</string>
-	<key>NSCameraUsageDescription</key>
-	<string>timpim needs camera access to support websites that use the getUserMedia API</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>timpim needs microphone access to support websites that use the getUserMedia API</string>
+	<string>O timpim precisa de Bluetooth para dar suporte a sites que usam a Web Bluetooth API.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>timpim needs your location to support websites that use the Geolocation API</string>
-	<key>CFBundleSupportedPlatforms</key>
-    <array>
-        <string>MacOSX</string>
-    </array>
+	<string>O timpim precisa da sua localização para dar suporte a sites que usam a Geolocation API.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>O timpim precisa da câmera para dar suporte a sites que usam a API getUserMedia.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>O timpim precisa do microfone para dar suporte a sites que usam a API getUserMedia.</string>
 </dict>
 </plist>

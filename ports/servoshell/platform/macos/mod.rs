@@ -5,6 +5,8 @@
 use std::time::Duration;
 use std::{ptr, thread};
 
+pub mod url_handler;
+
 use mach2::kern_return::KERN_SUCCESS;
 use mach2::mach_port::mach_port_deallocate;
 use mach2::mach_types::{thread_act_array_t, thread_act_t};
@@ -16,6 +18,7 @@ pub fn deinit(clean_shutdown: bool) {
     // Stop the CoreLocation run loop before the thread-count check below, which otherwise waits
     // forever for it to exit.
     crate::geolocation::shutdown();
+    url_handler::uninstall_url_event_handler();
 
     // An unfortunate hack to make sure the linker's dead code stripping doesn't strip our
     // `Info.plist`.
@@ -83,4 +86,4 @@ fn count_running_threads() -> Option<u32> {
 
 #[unsafe(link_section = "__TEXT,__info_plist")]
 #[unsafe(no_mangle)]
-pub static INFO_PLIST: [u8; 1456] = *include_bytes!("Info.plist");
+pub static INFO_PLIST: [u8; 3126] = *include_bytes!("Info.plist");
