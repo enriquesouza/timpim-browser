@@ -44,10 +44,14 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "doubleclick.net",
     "googlesyndication.com",
     "googleadservices.com",
+    "googletagservices.com",
     "adservice.google.com",
+    "adservice.google.com.br",
     "google-analytics.com",
     "analytics.google.com",
     "googletagmanager.com",
+    "googleoptimize.com",
+    "app-measurement.com",
     "adtrafficquality.google",
     "fundingchoicesmessages.google.com",
     "imasdk.googleapis.com",
@@ -58,6 +62,7 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "taboola.com",
     "taboolasyndication.com",
     "outbrain.com",
+    "outbrainimg.com",
     "mgid.com",
     "revcontent.com",
     "nativo.com",
@@ -75,8 +80,12 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "adnxs.com",
     "appnexus.com",
     "amazon-adsystem.com",
+    "assoc-amazon.com",
+    "advertising.amazon.com",
+    "sizmek.com",
     "ads.yahoo.com",
     "adroll.com",
+    "nextroll.com",
     "bidswitch.net",
     "casalemedia.com",
     "indexww.com",
@@ -104,6 +113,7 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "atdmt.com",
     "bidr.io",
     "bidtellect.com",
+    "btloader.com",
     "btrll.com",
     "buysellads.com",
     "carbonads.com",
@@ -145,6 +155,7 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "smartadserver.com",
     "sonobi.com",
     "sovrn.com",
+    "spotx.tv",
     "spotxchange.com",
     "springserve.com",
     "stickyadstv.com",
@@ -165,6 +176,7 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "propellerads.com",
     "exoclick.com",
     // Audience measurement, DMPs, identity graphs & ad verification
+    "2o7.net",
     "scorecardresearch.com",
     "quantserve.com",
     "quantcount.com",
@@ -173,6 +185,8 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "moatads.com",
     "omtrdc.net",
     "adobedtm.com",
+    "tiqcdn.com",
+    "tealiumiq.com",
     "everesttech.net",
     "tapad.com",
     "adsafeprotected.com",
@@ -203,26 +217,45 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "tru.am",
     // Social ad pixels & beacons (non-essential for logins/content)
     "ads-twitter.com",
+    "ads-api.twitter.com",
     "analytics.twitter.com",
+    "ads.x.com",
+    "ads-api.x.com",
+    "analytics.x.com",
     "ads.linkedin.com",
     "snap.licdn.com",
     "ads.pinterest.com",
     "ct.pinterest.com",
+    "log.pinterest.com",
+    "trk.pinterest.com",
     "ads.reddit.com",
+    "alb.reddit.com",
     "events.reddit.com",
     "events.redditmedia.com",
     "ads.tiktok.com",
     "analytics.tiktok.com",
+    "analytics-sg.tiktok.com",
+    "business-api.tiktok.com",
+    "log.tiktokv.com",
+    "mon.tiktokv.com",
     "tr.snapchat.com",
     "bat.bing.com",
+    "bat.bing.net",
+    "ads.microsoft.com",
+    "c.bing.com",
+    "c.msn.com",
+    "a.quora.com",
+    "q.quora.com",
     "addthis.com",
     "sharethis.com",
     // Session replay, heatmaps, product analytics, mobile attribution & telemetry
     "hotjar.com",
     "hotjar.io",
+    "contentsquare.net",
     "clarity.ms",
     "branch.io",
     "appsflyer.com",
+    "appsflyersdk.com",
     "adjust.com",
     "kochava.com",
     "singular.net",
@@ -230,12 +263,20 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "mxpnl.com",
     "segment.io",
     "cdn.segment.com",
+    "api.segment.com",
+    "events.segment.com",
     "amplitude.com",
+    "braze.com",
+    "braze.eu",
+    "appboycdn.com",
     "fullstory.com",
     "mouseflow.com",
     "crazyegg.com",
     "inspectlet.com",
+    "logrocket.com",
     "logrocket.io",
+    "lr-ingest.io",
+    "lr-in.com",
     "luckyorange.com",
     "luckyorange.net",
     "smartlook.com",
@@ -243,7 +284,15 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "quantummetric.com",
     "newrelic.com",
     "nr-data.net",
+    "sentry.io",
+    "browser.sentry-cdn.com",
+    "js.sentry-cdn.com",
     "browser-intake-datadoghq.com",
+    "browser-intake-datadoghq.eu",
+    "datadoghq-browser-agent.com",
+    "notify.bugsnag.com",
+    "sessions.bugsnag.com",
+    "cloudflareinsights.com",
     "chartbeat.com",
     "chartbeat.net",
     "parsely.com",
@@ -253,21 +302,35 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "clevertap.com",
     "cquotient.com",
     "fpjs.io",
+    "fpcdn.io",
     "go-mpulse.net",
     "hs-analytics.net",
     "hsadspixel.net",
+    "track.hubspot.com",
     "marketo.net",
     "mktoresp.com",
+    "mparticle.com",
+    "rudderlabs.com",
+    "logx.optimizely.com",
     "pendo.io",
     "pingdom.net",
     "pixel.wp.com",
     "stats.wp.com",
     "statcounter.com",
     "mc.yandex.ru",
+    "mc.yandex.com",
+    "mc.yandex.by",
+    "mc.yandex.kz",
+    "mc.yandex.com.tr",
+    "metrica.yandex.ru",
+    "metrica.yandex.com",
+    "an.yandex.ru",
+    "yandexadexchange.net",
     "yadro.ru",
     "analytics.yahoo.com",
     "udc.yahoo.com",
     "vortex.data.microsoft.com",
+    "browser.events.data.microsoft.com",
     "webtrends.com",
     "wt-eu02.net",
     // Brazilian / LATAM ad & DMP networks
@@ -284,7 +347,7 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
 struct ThirdPartyTrackerRule {
     domain: &'static str,
     exempt_initiator_domains: &'static [&'static str],
-    only_pixel_paths: bool,
+    path_matcher: Option<fn(&str) -> bool>,
 }
 
 const META_EXEMPT_DOMAINS: &[&str] = &[
@@ -294,25 +357,39 @@ const META_EXEMPT_DOMAINS: &[&str] = &[
     "instagram.com",
     "messenger.com",
     "meta.com",
+    "threads.com",
+    "threads.net",
     "whatsapp.com",
     "whatsapp.net",
 ];
+
+const SNAPCHAT_EXEMPT_DOMAINS: &[&str] = &["snapchat.com", "snap.com"];
 
 const THIRD_PARTY_ONLY_TRACKERS: &[ThirdPartyTrackerRule] = &[
     ThirdPartyTrackerRule {
         domain: "connect.facebook.net",
         exempt_initiator_domains: META_EXEMPT_DOMAINS,
-        only_pixel_paths: true,
+        path_matcher: Some(is_meta_pixel_path),
     },
     ThirdPartyTrackerRule {
         domain: "pixel.facebook.com",
         exempt_initiator_domains: META_EXEMPT_DOMAINS,
-        only_pixel_paths: false,
+        path_matcher: None,
     },
     ThirdPartyTrackerRule {
         domain: "an.facebook.com",
         exempt_initiator_domains: META_EXEMPT_DOMAINS,
-        only_pixel_paths: false,
+        path_matcher: None,
+    },
+    ThirdPartyTrackerRule {
+        domain: "facebook.com",
+        exempt_initiator_domains: META_EXEMPT_DOMAINS,
+        path_matcher: Some(is_meta_pixel_path),
+    },
+    ThirdPartyTrackerRule {
+        domain: "sc-static.net",
+        exempt_initiator_domains: SNAPCHAT_EXEMPT_DOMAINS,
+        path_matcher: Some(is_snapchat_pixel_path),
     },
 ];
 
@@ -486,7 +563,7 @@ impl AdblockEngine {
             return true;
         }
 
-        // 7. Third-party-only tracker rules (e.g. `connect.facebook.net` pixels).
+        // 7. Third-party-only tracker rules (e.g. Meta & Snapchat pixels).
         for rule in THIRD_PARTY_ONLY_TRACKERS {
             if host_matches_domain(&req_host, rule.domain) {
                 let is_exempt = norm_initiator.as_deref().is_some_and(|init_host| {
@@ -497,7 +574,9 @@ impl AdblockEngine {
                 if is_exempt {
                     return false;
                 }
-                return !rule.only_pixel_paths || is_meta_pixel_path(request_url.path());
+                return rule
+                    .path_matcher
+                    .is_none_or(|matcher| matcher(request_url.path()));
             }
         }
 
@@ -983,7 +1062,7 @@ fn is_first_party_host(req_host: &str, init_host: &str) -> bool {
     registrable_domain(req_host) == registrable_domain(init_host)
 }
 
-fn is_local_url(url: &Url) -> bool {
+pub(crate) fn is_local_url(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
         Some(url::Host::Ipv6(ip)) => {
@@ -1045,8 +1124,14 @@ fn is_meta_pixel_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("/fbevents")
         || lower.contains("/signals/")
+        || lower.contains("/privacy_sandbox/pixel/")
         || lower == "/tr"
         || lower.starts_with("/tr/")
+}
+
+fn is_snapchat_pixel_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("/scevent")
 }
 
 fn is_supported_abp_option(option: &str) -> bool {
@@ -1609,5 +1694,176 @@ mod tests {
         assert_eq!(engine.blocked_for_host("news.example.com"), 0);
         assert_eq!(engine.blocked_for_host("blog.example.org"), 1);
         assert_eq!(engine.total_blocked(), 3);
+    }
+
+    #[test]
+    fn curated_blocklist_entries_are_normalized_and_unique() {
+        let mut seen = FxHashSet::default();
+        for &domain in BUILTIN_BLOCKED_DOMAINS {
+            assert_eq!(
+                validate_domain_rule(domain).as_deref(),
+                Some(domain),
+                "built-in domain must be normalized and valid: {domain}"
+            );
+            assert!(
+                seen.insert(domain),
+                "duplicate domain in BUILTIN_BLOCKED_DOMAINS: {domain}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_major_ad_and_tracker_networks() {
+        let engine = AdblockEngine::new();
+
+        for tracker_url in [
+            // Google Ads / DoubleClick / GPT / Measurement
+            "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+            "https://www.googletagservices.com/tag/js/gpt.js",
+            "https://adservice.google.com.br/adsid/integrator.js",
+            "https://app-measurement.com/a",
+            // Meta Pixel / Conversions (third-party)
+            "https://connect.facebook.net/en_US/fbevents.js",
+            "https://pixel.facebook.com/tr?id=123",
+            "https://an.facebook.com/v1/ad",
+            "https://www.facebook.com/tr?id=123456&ev=PageView",
+            "https://www.facebook.com/tr/?id=123456&ev=Lead",
+            "https://www.facebook.com/privacy_sandbox/pixel/register/trigger/?id=123456",
+            // Content recommendation & programmatic ads
+            "https://cdn.taboola.com/libtrc/pub/loader.js",
+            "https://widgets.outbrain.com/outbrain.js",
+            "https://images.outbrainimg.com/transform/v3/eyJ.jpg",
+            "https://static.criteo.net/js/ld/ld.js",
+            "https://c.amazon-adsystem.com/aax2/apstag.js",
+            "https://z-na.assoc-amazon.com/widgets/q",
+            "https://advertising.amazon.com/pixel",
+            // Social pixels (TikTok, LinkedIn, X/Twitter, Snapchat, Reddit, Pinterest, Bing)
+            "https://analytics.tiktok.com/i18n/pixel/events.js",
+            "https://analytics-sg.tiktok.com/api/v2/pixel",
+            "https://business-api.tiktok.com/open_api/v1.3/pixel/track/",
+            "https://snap.licdn.com/li.lms-analytics/insight.min.js",
+            "https://px.ads.linkedin.com/collect/",
+            "https://static.ads-twitter.com/uwt.js",
+            "https://analytics.x.com/i/adsct",
+            "https://ads.x.com/pixel",
+            "https://tr.snapchat.com/p",
+            "https://sc-static.net/scevent.min.js",
+            "https://alb.reddit.com/rp.gif",
+            "https://bat.bing.com/bat.js",
+            "https://bat.bing.net/action/0",
+            // Analytics, session replay, telemetry & attribution
+            "https://static.hotjar.com/c/hotjar-123.js",
+            "https://t.contentsquare.net/uxa/abc.js",
+            "https://api-js.mixpanel.com/track/",
+            "https://api2.amplitude.com/2/httpapi",
+            "https://api.segment.io/v1/t",
+            "https://cdn.segment.com/analytics.js/v1/key/analytics.min.js",
+            "https://api.segment.com/v1/p",
+            "https://o12345.ingest.sentry.io/api/1/envelope/",
+            "https://o12345.ingest.us.sentry.io/api/1/envelope/",
+            "https://o12345.ingest.de.sentry.io/api/1/envelope/",
+            "https://browser.sentry-cdn.com/8.0.0/bundle.min.js",
+            "https://www.clarity.ms/tag/abc",
+            "https://mc.yandex.ru/metrika/tag.js",
+            "https://mc.yandex.com/metrika/tag.js",
+            "https://metrica.yandex.com/watch/12345",
+            "https://an.yandex.ru/system/context.js",
+            "https://sdk.iad-01.braze.com/api/v3/data/",
+            "https://sdk.fra-01.braze.eu/api/v3/data/",
+            "https://js.appboycdn.com/web-sdk/5.0/braze.min.js",
+            "https://websdk.appsflyer.com/st",
+            "https://wa.appsflyersdk.com/events",
+            "https://r.lr-ingest.io/i",
+            "https://static.cloudflareinsights.com/beacon.min.js",
+            "https://tags.tiqcdn.com/utag/org/main/prod/utag.js",
+        ] {
+            assert!(
+                engine.should_block(&url(tracker_url), Some("news.example.com"), false),
+                "expected tracker URL to be blocked: {tracker_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_auth_login_media_turnstile_github_and_first_party_apps() {
+        let engine = AdblockEngine::new();
+
+        for safe_third_party_url in [
+            // Google Sign-In, OAuth, Fonts, Maps, reCAPTCHA
+            "https://accounts.google.com/gsi/client",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "https://apis.google.com/js/platform.js",
+            "https://fonts.googleapis.com/css2?family=Inter",
+            "https://fonts.gstatic.com/s/inter/v18/font.woff2",
+            "https://www.google.com/recaptcha/api.js",
+            "https://maps.googleapis.com/maps/api/js",
+            // YouTube video & embeds
+            "https://www.youtube.com/iframe_api",
+            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+            "https://r3---sn-abc123.googlevideo.com/videoplayback?id=1",
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+            // WhatsApp
+            "https://web.whatsapp.com/app.js",
+            "https://static.whatsapp.net/rsrc.php/v3/y.js",
+            "https://media.whatsapp.net/v/t62",
+            // Facebook Login SDK & OAuth (non-pixel paths)
+            "https://connect.facebook.net/en_US/sdk.js",
+            "https://www.facebook.com/v18.0/dialog/oauth",
+            "https://www.facebook.com/x/oauth/status",
+            "https://graph.facebook.com/v18.0/me",
+            // Stripe & Cloudflare Turnstile / CDN
+            "https://js.stripe.com/v3/",
+            "https://checkout.stripe.com/c/pay/cs_test",
+            "https://challenges.cloudflare.com/turnstile/v0/api.js",
+            "https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.0.0/purify.min.js",
+            // GitHub auth, API & static assets
+            "https://github.com/login/oauth/authorize",
+            "https://api.github.com/repos/servo/servo",
+            "https://github.githubassets.com/assets/app.js",
+            "https://avatars.githubusercontent.com/u/1?v=4",
+            // Sentry web UI CDN (distinct from browser/js SDK loaders)
+            "https://s1.sentry-cdn.com/_static/dist/sentry/app.js",
+            // Non-pixel Snapchat static asset
+            "https://sc-static.net/assets/web-app.js",
+        ] {
+            assert!(
+                !engine.should_block(&url(safe_third_party_url), Some("shop.example.com"), false),
+                "essential auth/login/media/CDN URL must remain unblocked: {safe_third_party_url}"
+            );
+        }
+
+        // First-party / sister-domain traffic stays unblocked on its own apps
+        for (request, initiator) in [
+            (
+                "https://www.facebook.com/tr?id=123456&ev=PageView",
+                "www.facebook.com",
+            ),
+            (
+                "https://www.facebook.com/tr?id=123456&ev=PageView",
+                "web.whatsapp.com",
+            ),
+            (
+                "https://www.facebook.com/tr?id=123456&ev=PageView",
+                "www.threads.net",
+            ),
+            ("https://sc-static.net/scevent.min.js", "www.snapchat.com"),
+            (
+                "https://o12345.ingest.sentry.io/api/1/envelope/",
+                "myorg.sentry.io",
+            ),
+            (
+                "https://sdk.iad-01.braze.com/api/v3/data/",
+                "dashboard.braze.com",
+            ),
+            (
+                "https://sdk.fra-01.braze.eu/api/v3/data/",
+                "dashboard.braze.eu",
+            ),
+        ] {
+            assert!(
+                !engine.should_block(&url(request), Some(initiator), false),
+                "first-party / sister-domain request must remain unblocked: {request} on {initiator}"
+            );
+        }
     }
 }

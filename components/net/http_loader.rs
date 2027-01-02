@@ -368,6 +368,36 @@ fn chromium_ua_platform(user_agent: &str) -> Option<&'static str> {
         .map(|(_, platform)| *platform)
 }
 
+/// Fork (timpim): send W3C Global Privacy Control (`Sec-GPC: 1`) on outgoing
+/// public HTTP(S) requests when `network_adblock_enabled` is enabled.
+///
+/// Matches DuckDuckGo/Brave/Firefox privacy defaults without overwriting any
+/// caller-provided `Sec-GPC` header, without triggering CORS preflights
+/// (applied in `http_network_or_cache_fetch` after CORS preflight checks), and
+/// without altering localhost/loopback dev-server or local unit-test traffic.
+fn apply_global_privacy_control_header(headers: &mut HeaderMap, url: &ServoUrl) {
+    apply_global_privacy_control_header_with_enabled(headers, url, pref!(network_adblock_enabled));
+}
+
+fn apply_global_privacy_control_header_with_enabled(
+    headers: &mut HeaderMap,
+    url: &ServoUrl,
+    enabled: bool,
+) {
+    if !enabled {
+        return;
+    }
+    if !matches!(url.scheme(), "http" | "https") || adblock::is_local_url(url.as_url()) {
+        return;
+    }
+    if !headers.contains_key("sec-gpc") {
+        headers.insert(
+            HeaderName::from_static("sec-gpc"),
+            HeaderValue::from_static("1"),
+        );
+    }
+}
+
 /// <https://w3c.github.io/webappsec-referrer-policy/#referrer-policy-state-no-referrer-when-downgrade>
 fn no_referrer_when_downgrade(referrer_url: ServoUrl, current_url: ServoUrl) -> Option<ServoUrl> {
     // Step 1
@@ -1830,6 +1860,10 @@ async fn http_network_or_cache_fetch(
     );
 
     let current_url = http_request.current_url();
+
+    // Fork (timpim): advertise W3C Global Privacy Control (`Sec-GPC: 1`) on
+    // outgoing public HTTP(S) requests when adblock/privacy protection is enabled.
+    apply_global_privacy_control_header(&mut http_request.headers, &current_url);
 
     // Step 8.21: If includeCredentials is true, then:
     // TODO some of this step can't be implemented yet
@@ -3408,5 +3442,92 @@ fn set_requests_referrer_policy_on_redirect(request: &mut Request, response: &Re
     // Step 2: If policy is not the empty string, then set request’s referrer policy to policy.
     if referrer_policy != ReferrerPolicy::EmptyString {
         request.referrer_policy = referrer_policy;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn servo_url(raw: &str) -> ServoUrl {
+        ServoUrl::parse(raw).expect("valid test ServoUrl")
+    }
+
+    #[test]
+    fn sec_gpc_added_for_public_http_and_https_when_enabled() {
+        for raw_url in [
+            "https://example.com/",
+            "http://example.com/article",
+            "https://web-platform.test:8443/gpc/support/getGPC.py?gpc=true",
+        ] {
+            let mut headers = HeaderMap::new();
+            apply_global_privacy_control_header_with_enabled(
+                &mut headers,
+                &servo_url(raw_url),
+                true,
+            );
+            assert_eq!(
+                headers.get("sec-gpc").and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "expected Sec-GPC: 1 for {raw_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn sec_gpc_not_added_when_disabled() {
+        let mut headers = HeaderMap::new();
+        apply_global_privacy_control_header_with_enabled(
+            &mut headers,
+            &servo_url("https://example.com/"),
+            false,
+        );
+        assert!(!headers.contains_key("sec-gpc"));
+    }
+
+    #[test]
+    fn sec_gpc_does_not_overwrite_existing_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("sec-gpc"),
+            HeaderValue::from_static("0"),
+        );
+
+        apply_global_privacy_control_header_with_enabled(
+            &mut headers,
+            &servo_url("https://example.com/"),
+            true,
+        );
+
+        let values: Vec<&str> = headers
+            .get_all("sec-gpc")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(values, vec!["0"]);
+    }
+
+    #[test]
+    fn sec_gpc_skipped_for_local_and_non_http_urls() {
+        for raw_url in [
+            "http://localhost:8080/",
+            "https://sub.localhost:8443/",
+            "http://127.0.0.1:8000/",
+            "http://[::1]:9000/",
+            "wss://example.com/socket",
+            "about:blank",
+            "file:///tmp/index.html",
+        ] {
+            let mut headers = HeaderMap::new();
+            apply_global_privacy_control_header_with_enabled(
+                &mut headers,
+                &servo_url(raw_url),
+                true,
+            );
+            assert!(
+                !headers.contains_key("sec-gpc"),
+                "Sec-GPC must not be injected for {raw_url}"
+            );
+        }
     }
 }

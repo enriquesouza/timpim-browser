@@ -17,9 +17,8 @@ path = "lib.rs"
 default = []
 # Fork (timpim) spike: drive the controller skeleton in
 # `str0m_controller.rs` with the real sans-IO str0m stack. Off by
-# default; the default build keeps the dependency (and its crypto
-# backend choice) out of the tree until the integration compile pins
-# the exact str0m release and crypto feature (no openssl if avoidable).
+# default; uses pure-Rust `rust-crypto` (no `aws-lc-rs` C crypto,
+# no `examples` / `rouille` dev server).
 str0m = ["dep:str0m"]
 
 [dependencies]
@@ -27,7 +26,7 @@ log = { workspace = true }
 servo-config = { workspace = true }
 servo-media-streams = { workspace = true }
 servo-media-webrtc = { workspace = true }
-str0m = { version = "0.24", optional = true }
+str0m = { version = "0.24", default-features = false, features = ["rust-crypto"], optional = true }
 
 [lints]
 workspace = true
