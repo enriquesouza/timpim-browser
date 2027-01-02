@@ -2744,6 +2744,8 @@ where
                 for event_loop in self.iter_event_loops() {
                     let _ = event_loop.send(ScriptThreadMessage::TriggerGarbageCollection);
                 }
+                self.public_storage_threads.trim_memory();
+                self.private_storage_threads.trim_memory();
             },
             ScriptToConstellationMessage::AcquireWakeLock(type_) => match type_ {
                 WakeLockType::Screen => {
@@ -4621,6 +4623,20 @@ where
 
         // Step 5. Remove traversable from the user agent's top-level traversable set.
         if let Some(mut webview) = self.webviews.remove(&webview_id) {
+            self.public_storage_threads
+                .remove_webstorage_webview(webview_id);
+            self.private_storage_threads
+                .remove_webstorage_webview(webview_id);
+            self.public_storage_threads.trim_memory();
+            self.private_storage_threads.trim_memory();
+            let painter_id = PainterId::from(webview_id);
+            if !self
+                .webviews
+                .keys()
+                .any(|&id| PainterId::from(id) == painter_id)
+            {
+                self.system_font_service.painter_removed(painter_id);
+            }
             // Any queued history traversal requests are never going to finish at this point,
             // so notify the embedder that they are now finished.
             if let Some(ongoing_request) = webview.ongoing_history_traversal_request {

@@ -1472,7 +1472,7 @@ impl RunningAppState {
             entries.clear();
             entries.shrink_to_fit();
         }
-        self.servo.network_manager().clear_cache();
+        self.servo.notify_memory_pressure();
         self.schedule_allocator_purge();
     }
 

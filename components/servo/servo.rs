@@ -1387,6 +1387,9 @@ impl Servo {
     /// (jemalloc arenas/tcache and Apple system malloc zones) to the OS.
     pub fn notify_memory_pressure(&self) {
         self.0.network_manager.borrow().clear_cache();
+        if let Ok(paint) = self.0.paint.try_borrow() {
+            paint.notify_memory_pressure();
+        }
         self.0.clean_up_destroyed_webview_handles();
         if let Ok(mut scratch) = self.0.paint_messages_scratch.try_borrow_mut() {
             scratch.shrink_to_fit();
