@@ -4,11 +4,6 @@
 
 #![deny(unsafe_code)]
 
-// Link-time provider for `fontsan`/OTS's `extern "C" uncompress()` symbol via
-// the workspace-unified `libz-rs-sys 0.6` (`export-symbols`), eliminating C
-// `libz-sys` without pulling `fontsan`'s older `libz-rs-sys 0.5`.
-extern crate libz_rs_sys;
-
 mod font;
 mod font_context;
 pub mod font_feature_values;

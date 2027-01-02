@@ -57,6 +57,7 @@ use crate::dom::bindings::conversions::root_from_handlevalue;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::TrustedPromise;
+use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
@@ -201,7 +202,6 @@ struct PendingModuleFetch {
 pub(crate) struct ServiceWorkerGlobalScope {
     workerglobalscope: WorkerGlobalScope,
 
-    #[no_trace]
     worker_type: WorkerType,
 
     #[no_trace]
@@ -211,10 +211,8 @@ pub(crate) struct ServiceWorkerGlobalScope {
     #[ignore_malloc_size_of = "Pending service worker module fetch"]
     pending_module_fetch: RefCell<Option<PendingModuleFetch>>,
 
-    #[no_trace]
     module_evaluation_pending: Cell<bool>,
 
-    #[no_trace]
     module_evaluation_reported: Cell<bool>,
 
     #[no_trace]
@@ -1503,7 +1501,6 @@ impl PendingFetchResponse {
 struct FetchEventResolveHandler {
     #[no_trace]
     mediator: RefCell<Option<CustomResponseMediator>>,
-    #[no_trace]
     #[ignore_malloc_size_of = "TrustedPromise"]
     handled: RefCell<Option<TrustedPromise>>,
 }
@@ -1584,7 +1581,6 @@ impl Callback for FetchEventResolveHandler {
 struct FetchEventRejectHandler {
     #[no_trace]
     mediator: CustomResponseMediator,
-    #[no_trace]
     #[ignore_malloc_size_of = "TrustedPromise"]
     handled: RefCell<Option<TrustedPromise>>,
 }

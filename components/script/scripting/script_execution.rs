@@ -531,7 +531,6 @@ struct ModuleEvaluationHandler {
     #[no_trace]
     #[ignore_malloc_size_of = "Module evaluation callback"]
     callback: Rc<RefCell<Option<ModuleEvaluationCallback>>>,
-    #[no_trace]
     rejected: bool,
 }
 

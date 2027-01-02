@@ -1180,7 +1180,7 @@ pub(crate) fn fetch_inline_module_script_with_destination(
     // Keep another root in the asynchronous completion closure. It remains
     // alive until on_complete returns, even if the caller drops its root.
     let callback_script = Rc::new(RootedTraceableBox::new(Rc::clone(&*script)));
-    let on_complete = move |cx, module_tree| {
+    let on_complete = move |cx: &mut JSContext, module_tree: Option<Rc<ModuleTree>>| {
         let _keep_alive = callback_script.clone();
         on_complete(cx, module_tree);
     };

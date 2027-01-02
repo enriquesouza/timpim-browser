@@ -99,7 +99,7 @@ env_filter = "0.1.4"
 env_logger = "0.11"
 euclid = "0.22"
 fft-convolver = "0.4"
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 font-types = "0.12"
 fontconfig_sys = { package = "yeslogic-fontconfig-sys", version = "6" }
 fontsan = { version = "0.8", default-features = false, features = ["wuff"] }

@@ -185,7 +185,6 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "moatads.com",
     "omtrdc.net",
     "adobedtm.com",
-    "tiqcdn.com",
     "tealiumiq.com",
     "everesttech.net",
     "tapad.com",
@@ -268,7 +267,6 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "amplitude.com",
     "braze.com",
     "braze.eu",
-    "appboycdn.com",
     "fullstory.com",
     "mouseflow.com",
     "crazyegg.com",
@@ -285,8 +283,6 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "newrelic.com",
     "nr-data.net",
     "sentry.io",
-    "browser.sentry-cdn.com",
-    "js.sentry-cdn.com",
     "browser-intake-datadoghq.com",
     "browser-intake-datadoghq.eu",
     "datadoghq-browser-agent.com",
@@ -365,6 +361,8 @@ const META_EXEMPT_DOMAINS: &[&str] = &[
 
 const SNAPCHAT_EXEMPT_DOMAINS: &[&str] = &["snapchat.com", "snap.com"];
 
+const BRAZE_EXEMPT_DOMAINS: &[&str] = &["braze.com", "braze.eu"];
+
 const THIRD_PARTY_ONLY_TRACKERS: &[ThirdPartyTrackerRule] = &[
     ThirdPartyTrackerRule {
         domain: "connect.facebook.net",
@@ -390,6 +388,11 @@ const THIRD_PARTY_ONLY_TRACKERS: &[ThirdPartyTrackerRule] = &[
         domain: "sc-static.net",
         exempt_initiator_domains: SNAPCHAT_EXEMPT_DOMAINS,
         path_matcher: Some(is_snapchat_pixel_path),
+    },
+    ThirdPartyTrackerRule {
+        domain: "appboycdn.com",
+        exempt_initiator_domains: BRAZE_EXEMPT_DOMAINS,
+        path_matcher: None,
     },
 ];
 
@@ -563,7 +566,7 @@ impl AdblockEngine {
             return true;
         }
 
-        // 7. Third-party-only tracker rules (e.g. Meta & Snapchat pixels).
+        // 7. Third-party-only tracker rules (e.g. Meta, Snapchat & Braze CDN).
         for rule in THIRD_PARTY_ONLY_TRACKERS {
             if host_matches_domain(&req_host, rule.domain) {
                 let is_exempt = norm_initiator.as_deref().is_some_and(|init_host| {
@@ -1762,7 +1765,6 @@ mod tests {
             "https://o12345.ingest.sentry.io/api/1/envelope/",
             "https://o12345.ingest.us.sentry.io/api/1/envelope/",
             "https://o12345.ingest.de.sentry.io/api/1/envelope/",
-            "https://browser.sentry-cdn.com/8.0.0/bundle.min.js",
             "https://www.clarity.ms/tag/abc",
             "https://mc.yandex.ru/metrika/tag.js",
             "https://mc.yandex.com/metrika/tag.js",
@@ -1775,7 +1777,7 @@ mod tests {
             "https://wa.appsflyersdk.com/events",
             "https://r.lr-ingest.io/i",
             "https://static.cloudflareinsights.com/beacon.min.js",
-            "https://tags.tiqcdn.com/utag/org/main/prod/utag.js",
+            "https://collect.tealiumiq.com/event",
         ] {
             assert!(
                 engine.should_block(&url(tracker_url), Some("news.example.com"), false),
@@ -1821,8 +1823,12 @@ mod tests {
             "https://api.github.com/repos/servo/servo",
             "https://github.githubassets.com/assets/app.js",
             "https://avatars.githubusercontent.com/u/1?v=4",
-            // Sentry web UI CDN (distinct from browser/js SDK loaders)
+            // Sentry SDK & web UI CDNs (ingest stays blocked on sentry.io)
             "https://s1.sentry-cdn.com/_static/dist/sentry/app.js",
+            "https://browser.sentry-cdn.com/8.0.0/bundle.min.js",
+            "https://js.sentry-cdn.com/abc123.min.js",
+            // Tealium iQ tag loader (collection stays blocked on tealiumiq.com)
+            "https://tags.tiqcdn.com/utag/org/main/prod/utag.js",
             // Non-pixel Snapchat static asset
             "https://sc-static.net/assets/web-app.js",
         ] {
@@ -1857,6 +1863,14 @@ mod tests {
             ),
             (
                 "https://sdk.fra-01.braze.eu/api/v3/data/",
+                "dashboard.braze.eu",
+            ),
+            (
+                "https://js.appboycdn.com/web-sdk/5.0/braze.min.js",
+                "dashboard.braze.com",
+            ),
+            (
+                "https://js.appboycdn.com/web-sdk/5.0/braze.min.js",
                 "dashboard.braze.eu",
             ),
         ] {
