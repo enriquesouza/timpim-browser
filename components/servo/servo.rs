@@ -125,7 +125,28 @@ use crate::webview_delegate::{
 };
 
 #[cfg(all(
+    feature = "media-rust",
     feature = "media-gstreamer",
+    not(any(target_os = "android", target_env = "ohos"))
+))]
+compile_error!("Enable either `media-rust` or `media-gstreamer`, not both.");
+
+#[cfg(all(
+    feature = "media-rust",
+    not(feature = "media-gstreamer"),
+    not(any(target_os = "android", target_env = "ohos"))
+))]
+mod media_platform {
+    use super::ServoMedia;
+
+    pub fn init() {
+        ServoMedia::init::<servo_media_rust::RustMediaBackend>();
+    }
+}
+
+#[cfg(all(
+    feature = "media-gstreamer",
+    not(feature = "media-rust"),
     not(any(target_os = "android", target_env = "ohos"))
 ))]
 mod media_platform {
@@ -186,7 +207,10 @@ mod media_platform {
 
 #[cfg(all(
     not(target_env = "ohos"),
-    not(all(feature = "media-gstreamer", not(target_os = "android")))
+    not(all(
+        any(feature = "media-gstreamer", feature = "media-rust"),
+        not(target_os = "android")
+    ))
 ))]
 mod media_platform {
     use super::ServoMedia;

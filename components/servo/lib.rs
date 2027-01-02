@@ -49,6 +49,7 @@ mod geoclue;
 mod geolocation_delegate;
 #[cfg(all(
     feature = "media-gstreamer",
+    not(feature = "media-rust"),
     not(any(target_os = "android", target_env = "ohos"))
 ))]
 mod gstreamer_plugins;

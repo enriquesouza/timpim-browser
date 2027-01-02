@@ -35,9 +35,9 @@ ProductName = "ServoShell"
 
 [features]
 # Don't add new features to `default` directly. Add to `default_base` instead.
-default = ["default_base", "media-gstreamer"]
+default = ["default_base", "media-rust"]
 # Feature groups:
-# Base default features, without GStreamer media support.
+# Base default features, without a media backend.
 default_base = [
     "bundled",
     "default_web_features",
@@ -68,6 +68,7 @@ js_backtrace = ["servo/js_backtrace"]
 js_jit = ["servo/js_jit"]
 max_log_level = ["log/release_max_level_info"]
 media-gstreamer = ["servo/media-gstreamer"]
+media-rust = ["servo/media-rust"]
 multiprocess = ["servo/multiprocess"]
 native-bluetooth = ["servo/native-bluetooth"]
 profilemozjs = ["servo/profilemozjs"]
