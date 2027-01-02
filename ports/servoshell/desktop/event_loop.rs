@@ -189,7 +189,7 @@ impl HeadlessEventLoop {
                 }
             },
             None => {
-                let _ = self.condvar.wait(guard);
+                drop(self.condvar.wait(guard));
             },
         }
     }
