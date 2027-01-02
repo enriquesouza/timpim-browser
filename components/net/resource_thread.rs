@@ -5,17 +5,20 @@
 //! A thread that takes a URL and streams back the binary data.
 
 use std::borrow::ToOwned;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
-use std::thread;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use cookie::Cookie;
+use crossbeam_channel::Select;
 use embedder_traits::GenericEmbedderProxy;
 use hyper_serde::Serde;
 use log::{debug, trace};
+use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::blob_url_store::{BlobTokenCommunicator, parse_blob_url};
 use net_traits::filemanager_thread::FileTokenCheck;
@@ -218,6 +221,11 @@ fn create_http_states(
         .unwrap_or_else(|_| CookieStorage::new(150));
 
     let override_manager = CertificateErrorOverrideManager::new();
+    let public_tls_config = create_tls_config(
+        ca_certificates.clone(),
+        ignore_certificate_errors,
+        override_manager.clone(),
+    );
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: RwLock::new(cookie_jar),
@@ -225,25 +233,19 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Public(cache_directory)),
-        client: create_http_client(create_tls_config(
-            ca_certificates.clone(),
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
-        client_local: create_http_client_with_local_access(
-            create_tls_config(
-                ca_certificates.clone(),
-                ignore_certificate_errors,
-                override_manager.clone(),
-            ),
-            true,
-        ),
+        client: create_http_client(public_tls_config.clone()),
+        client_local: create_http_client_with_local_access(public_tls_config, true),
         override_manager,
         embedder_proxy: embedder_proxy.clone(),
         is_private: false,
     };
 
     let override_manager = CertificateErrorOverrideManager::new();
+    let private_tls_config = create_tls_config(
+        ca_certificates,
+        ignore_certificate_errors,
+        override_manager.clone(),
+    );
     let private_http_state = HttpState {
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: RwLock::new(CookieStorage::new(150)),
@@ -251,19 +253,8 @@ fn create_http_states(
         cors_cache: RwLock::new(CorsCache::default()),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Private),
-        client: create_http_client(create_tls_config(
-            ca_certificates.clone(),
-            ignore_certificate_errors,
-            override_manager.clone(),
-        )),
-        client_local: create_http_client_with_local_access(
-            create_tls_config(
-                ca_certificates,
-                ignore_certificate_errors,
-                override_manager.clone(),
-            ),
-            true,
-        ),
+        client: create_http_client(private_tls_config.clone()),
+        client_local: create_http_client_with_local_access(private_tls_config, true),
         override_manager,
         embedder_proxy,
         is_private: true,
@@ -372,6 +363,12 @@ impl ResourceChannelManager {
         private_http_state: &Arc<HttpState>,
     ) {
         perform_memory_report(|ops| {
+            let preloaded_resources_size = self
+                .resource_manager
+                .preloaded_resources
+                .try_lock()
+                .map(|entries| entries.size_of(ops))
+                .unwrap_or(0);
             let mut reports = public_http_state.memory_reports("public", ops);
             reports.extend(private_http_state.memory_reports("private", ops));
             reports.extend(vec![
@@ -384,6 +381,11 @@ impl ResourceChannelManager {
                     path: path!["public-suffix-list"],
                     kind: ReportKind::ExplicitJemallocHeapSize,
                     size: public_suffix_list_size_of(ops),
+                },
+                Report {
+                    path: path!["preloaded-resources"],
+                    kind: ReportKind::ExplicitJemallocHeapSize,
+                    size: preloaded_resources_size,
                 },
             ]);
             msg.send(ProcessReports::new(reports));
@@ -407,6 +409,11 @@ impl ResourceChannelManager {
         // Clear away any cancellation listeners that are no longer valid.
         self.cancellation_listeners
             .retain(|_, listener| listener.strong_count() > 0);
+        if self.cancellation_listeners.capacity() > self.cancellation_listeners.len() * 2 &&
+            self.cancellation_listeners.capacity() > 64
+        {
+            self.cancellation_listeners.shrink_to_fit();
+        }
 
         let cancellation_listener = Arc::new(Default::default());
         self.cancellation_listeners
@@ -425,6 +432,11 @@ impl ResourceChannelManager {
     ) -> watch::Receiver<u64> {
         self.backpressure_channels
             .retain(|_, sender| !sender.is_closed());
+        if self.backpressure_channels.capacity() > self.backpressure_channels.len() * 2 &&
+            self.backpressure_channels.capacity() > 64
+        {
+            self.backpressure_channels.shrink_to_fit();
+        }
 
         let (sender, receiver) = watch::channel(initial);
         self.backpressure_channels.insert(request_id, sender);
@@ -497,11 +509,14 @@ impl ResourceChannelManager {
                 ),
             },
             CoreResourceMsg::Cancel(request_ids) => {
-                for cancellation_listener in request_ids
-                    .into_iter()
-                    .filter_map(|request_id| self.cancellation_listener(request_id))
-                {
-                    cancellation_listener.cancel();
+                for request_id in request_ids {
+                    if let Some(weak) = self.cancellation_listeners.get(&request_id) {
+                        if let Some(cancellation_listener) = weak.upgrade() {
+                            cancellation_listener.cancel();
+                        } else {
+                            self.cancellation_listeners.remove(&request_id);
+                        }
+                    }
                 }
             },
             CoreResourceMsg::SetResponseBackpressure(request_id, num_bytes) => {
@@ -690,8 +705,7 @@ impl ResourceChannelManager {
             CoreResourceMsg::NetworkMediator(mediator_chan, origin) => {
                 if !is_private {
                     self.resource_manager
-                        .sw_managers
-                        .insert(origin, mediator_chan);
+                        .register_sw_manager(origin, mediator_chan);
                 }
             },
             CoreResourceMsg::ListCookies(sender) => {
@@ -711,6 +725,11 @@ impl ResourceChannelManager {
                 let mut history_states = http_state.history_states.write();
                 for history_state in states_to_remove {
                     history_states.remove(&history_state);
+                }
+                if history_states.capacity() > history_states.len() * 2 &&
+                    history_states.capacity() > 64
+                {
+                    history_states.shrink_to_fit();
                 }
             },
             CoreResourceMsg::GetCacheEntries(sender) => {
@@ -781,7 +800,7 @@ impl Default for AuthCache {
     fn default() -> Self {
         Self {
             version: 1,
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
         }
     }
 }
@@ -789,7 +808,7 @@ impl Default for AuthCache {
 #[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct AuthCache {
     pub version: u32,
-    pub entries: HashMap<String, AuthCacheEntry>,
+    pub entries: FxHashMap<String, AuthCacheEntry>,
 }
 
 #[cfg(feature = "devtools")]
@@ -798,14 +817,126 @@ type DevtoolsMessage = devtools_traits::DevtoolsControlMsg;
 #[cfg(not(feature = "devtools"))]
 type DevtoolsMessage = ();
 
+/// Maximum number of unconsumed preload entries kept in `CoreResourceManager::preloaded_resources`.
+const MAX_PRELOADED_RESOURCES: usize = 64;
+/// Maximum lifetime of an unconsumed preload entry before eviction on the next preload insert.
+const PRELOAD_TTL: Duration = Duration::from_secs(30);
+
+struct SwManagerEntry {
+    id: u64,
+    proxy_tx: GenericSender<CustomResponseMediator>,
+}
+
+enum SwProxyControlMsg {
+    Register {
+        origin: ImmutableOrigin,
+        id: u64,
+        rx: crossbeam_channel::Receiver<
+            Result<CustomResponseMediator, servo_base::generic_channel::SendError>,
+        >,
+        real_tx: GenericSender<CustomResponseMediator>,
+    },
+}
+
+#[derive(Default)]
+struct SwForwarder {
+    control_tx: Option<crossbeam_channel::Sender<SwProxyControlMsg>>,
+    thread: Option<JoinHandle<()>>,
+    next_id: u64,
+}
+
+impl SwForwarder {
+    fn ensure_started(
+        &mut self,
+        sw_managers: &Arc<Mutex<FxHashMap<ImmutableOrigin, SwManagerEntry>>>,
+    ) -> Option<&crossbeam_channel::Sender<SwProxyControlMsg>> {
+        if self.control_tx.is_none() {
+            let (control_tx, control_rx) = crossbeam_channel::unbounded();
+            let sw_managers = sw_managers.clone();
+            let handle = thread::Builder::new()
+                .name("SWMediatorProxy".to_owned())
+                .spawn(move || {
+                    let mut active: Vec<(
+                        ImmutableOrigin,
+                        u64,
+                        crossbeam_channel::Receiver<
+                            Result<CustomResponseMediator, servo_base::generic_channel::SendError>,
+                        >,
+                        GenericSender<CustomResponseMediator>,
+                    )> = Vec::new();
+                    loop {
+                        let mut sel = Select::new();
+                        sel.recv(&control_rx);
+                        for (_, _, rx, _) in &active {
+                            sel.recv(rx);
+                        }
+                        let oper = sel.select();
+                        let idx = oper.index();
+                        if idx == 0 {
+                            match oper.recv(&control_rx) {
+                                Ok(SwProxyControlMsg::Register {
+                                    origin,
+                                    id,
+                                    rx,
+                                    real_tx,
+                                }) => {
+                                    if let Some(existing) =
+                                        active.iter_mut().find(|(o, _, _, _)| *o == origin)
+                                    {
+                                        *existing = (origin, id, rx, real_tx);
+                                    } else {
+                                        active.push((origin, id, rx, real_tx));
+                                    }
+                                },
+                                Err(_) => break,
+                            }
+                        } else {
+                            let entry_idx = idx - 1;
+                            let msg = oper.recv(&active[entry_idx].2);
+                            let remove_entry = match msg {
+                                Ok(Ok(mediator)) => active[entry_idx].3.send(mediator).is_err(),
+                                Ok(Err(_)) | Err(_) => true,
+                            };
+                            if remove_entry {
+                                let (origin, id, _, _) = active.swap_remove(entry_idx);
+                                let mut managers = sw_managers.lock();
+                                if managers.get(&origin).is_some_and(|e| e.id == id) {
+                                    managers.remove(&origin);
+                                    if managers.capacity() > managers.len() * 2 &&
+                                        managers.capacity() > 64
+                                    {
+                                        managers.shrink_to_fit();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                .ok()?;
+            self.control_tx = Some(control_tx);
+            self.thread = Some(handle);
+        }
+        self.control_tx.as_ref()
+    }
+
+    fn shutdown(&mut self) {
+        self.control_tx.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct CoreResourceManager {
     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
-    sw_managers: HashMap<ImmutableOrigin, GenericSender<CustomResponseMediator>>,
+    sw_managers: Arc<Mutex<FxHashMap<ImmutableOrigin, SwManagerEntry>>>,
+    sw_forwarder: SwForwarder,
     filemanager: FileManager,
     request_interceptor: RequestInterceptor,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     preloaded_resources: SharedPreloadedResources,
+    preload_timestamps: Mutex<VecDeque<(PreloadId, Instant)>>,
     /// <https://fetch.spec.whatwg.org/#concept-fetch-record>
     in_flight_keep_alive_records: SharedInflightKeepAliveRecords,
 }
@@ -822,12 +953,39 @@ impl CoreResourceManager {
         CoreResourceManager {
             devtools_sender,
             sw_managers: Default::default(),
+            sw_forwarder: SwForwarder::default(),
             filemanager: FileManager::new(embedder_proxy.clone(), blob_token_communicator),
             request_interceptor: RequestInterceptor::new(embedder_proxy),
             ca_certificates,
             ignore_certificate_errors,
             preloaded_resources: Default::default(),
+            preload_timestamps: Mutex::new(VecDeque::new()),
             in_flight_keep_alive_records: Default::default(),
+        }
+    }
+
+    fn register_sw_manager(
+        &mut self,
+        origin: ImmutableOrigin,
+        mediator_chan: GenericSender<CustomResponseMediator>,
+    ) {
+        let Some((proxy_tx, proxy_rx)) = generic_channel::channel::<CustomResponseMediator>()
+        else {
+            return;
+        };
+        let id = self.sw_forwarder.next_id;
+        self.sw_forwarder.next_id = self.sw_forwarder.next_id.saturating_add(1);
+        self.sw_managers
+            .lock()
+            .insert(origin.clone(), SwManagerEntry { id, proxy_tx });
+        let rx = proxy_rx.route_preserving_errors();
+        if let Some(control_tx) = self.sw_forwarder.ensure_started(&self.sw_managers) {
+            let _ = control_tx.send(SwProxyControlMsg::Register {
+                origin,
+                id,
+                rx,
+                real_tx: mediator_chan,
+            });
         }
     }
 
@@ -855,6 +1013,7 @@ impl CoreResourceManager {
 
     /// Exit the core resource manager.
     pub fn exit(&mut self) {
+        self.sw_forwarder.shutdown();
         debug!("Exited CoreResourceManager");
     }
 
@@ -931,12 +1090,43 @@ impl CoreResourceManager {
         let sw_mediator_sender = if is_private {
             None
         } else {
-            self.sw_managers.get(&url.origin()).cloned()
+            self.sw_managers
+                .lock()
+                .get(&url.origin())
+                .map(|entry| entry.proxy_tx.clone())
         };
         if let Some(ref preload_id) = request.preload_id {
+            let now = Instant::now();
             let mut preloaded_resources = self.preloaded_resources.lock().unwrap();
+            let mut timestamps = self.preload_timestamps.lock();
+            while let Some((oldest_id, inserted_at)) = timestamps.front() {
+                if !preloaded_resources.contains_key(oldest_id) ||
+                    now.duration_since(*inserted_at) >= PRELOAD_TTL
+                {
+                    let (expired_id, _) = timestamps.pop_front().unwrap();
+                    preloaded_resources.remove(&expired_id);
+                } else {
+                    break;
+                }
+            }
+            if preloaded_resources.len() >= MAX_PRELOADED_RESOURCES {
+                timestamps.retain(|(id, _)| preloaded_resources.contains_key(id));
+                while preloaded_resources.len() >= MAX_PRELOADED_RESOURCES {
+                    if let Some((oldest_id, _)) = timestamps.pop_front() {
+                        preloaded_resources.remove(&oldest_id);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if preloaded_resources.capacity() > MAX_PRELOADED_RESOURCES * 2 &&
+                preloaded_resources.len() <= MAX_PRELOADED_RESOURCES
+            {
+                preloaded_resources.shrink_to_fit();
+            }
             let entry = PreloadEntry::new(request.integrity_metadata.clone());
             preloaded_resources.insert(preload_id.clone(), entry);
+            timestamps.push_back((preload_id.clone(), now));
         }
 
         spawn_task(async move {

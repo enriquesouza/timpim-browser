@@ -15,11 +15,12 @@
 //!   pure-CSS cosmetic stylesheet for hiding standard ad containers.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use log::{debug, warn};
 use net_traits::request::{Destination, Origin, Request};
@@ -307,7 +308,10 @@ const BUILTIN_BLOCKED_DOMAINS: &[&str] = &[
     "mktoresp.com",
     "mparticle.com",
     "rudderlabs.com",
+    "optimizely.com",
+    "cdn.optimizely.com",
     "logx.optimizely.com",
+    "edigitalsurvey.com",
     "pendo.io",
     "pingdom.net",
     "pixel.wp.com",
@@ -444,16 +448,72 @@ pub fn global_engine() -> &'static RwLock<AdblockEngine> {
     GLOBAL_ENGINE.get_or_init(|| RwLock::new(AdblockEngine::with_default_user_rules()))
 }
 
+static BUILTIN_BLOCKED_SET: OnceLock<FxHashSet<&'static str>> = OnceLock::new();
+
+#[inline]
+fn builtin_blocked_set() -> &'static FxHashSet<&'static str> {
+    BUILTIN_BLOCKED_SET.get_or_init(|| BUILTIN_BLOCKED_DOMAINS.iter().copied().collect())
+}
+
+#[derive(Default)]
+struct BoundedHostCounts {
+    counts: FxHashMap<Arc<str>, (u64, u64)>,
+    lru: BTreeMap<u64, Arc<str>>,
+    next_seq: u64,
+}
+
+impl BoundedHostCounts {
+    fn record(&mut self, host: &str) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        if let Some((old_seq, count)) = self.counts.get_mut(host) {
+            let prev_seq = *old_seq;
+            *old_seq = seq;
+            *count = count.saturating_add(1);
+            if let Some(key) = self.lru.remove(&prev_seq) {
+                self.lru.insert(seq, key);
+            }
+            return;
+        }
+        while self.counts.len() >= MAX_TRACKED_HOSTS {
+            if let Some((_, oldest_host)) = self.lru.pop_first() {
+                self.counts.remove(&oldest_host);
+            } else {
+                break;
+            }
+        }
+        let host_arc: Arc<str> = Arc::from(host);
+        self.counts.insert(host_arc.clone(), (seq, 1));
+        self.lru.insert(seq, host_arc);
+    }
+
+    fn get(&self, host: &str) -> u64 {
+        self.counts.get(host).map(|&(_, count)| count).unwrap_or(0)
+    }
+
+    fn reset(&mut self, host: &str) {
+        if let Some((seq, _)) = self.counts.remove(host) {
+            self.lru.remove(&seq);
+            if self.counts.capacity() > self.counts.len().saturating_mul(2) &&
+                self.counts.capacity() > 64
+            {
+                self.counts.shrink_to_fit();
+            }
+        }
+    }
+}
+
 /// Pure-Rust ad and tracker blocking engine.
 pub struct AdblockEngine {
-    blocked_domains: FxHashSet<String>,
+    user_blocked_domains: FxHashSet<String>,
     exception_domains: FxHashSet<String>,
     allowed_sites: FxHashSet<String>,
-    user_cosmetic_selectors: Vec<String>,
-    user_cosmetic_selector_set: FxHashSet<String>,
+    user_cosmetic_selectors: Vec<Arc<str>>,
+    user_cosmetic_selector_set: FxHashSet<Arc<str>>,
     cosmetic_exceptions: FxHashSet<String>,
+    cached_cosmetic_css: OnceLock<String>,
     total_blocked: AtomicU64,
-    blocked_by_host: Mutex<FxHashMap<String, u64>>,
+    blocked_by_host: Mutex<BoundedHostCounts>,
 }
 
 impl Default for AdblockEngine {
@@ -466,21 +526,18 @@ impl AdblockEngine {
     /// Create a fresh engine populated with the built-in curated blocklist and
     /// built-in cosmetic selectors (without reading files from disk).
     pub fn new() -> Self {
-        let mut blocked_domains =
-            FxHashSet::with_capacity_and_hasher(BUILTIN_BLOCKED_DOMAINS.len(), Default::default());
-        for &domain in BUILTIN_BLOCKED_DOMAINS {
-            blocked_domains.insert(domain.to_owned());
-        }
+        let _ = builtin_blocked_set();
 
         Self {
-            blocked_domains,
+            user_blocked_domains: FxHashSet::default(),
             exception_domains: FxHashSet::default(),
             allowed_sites: FxHashSet::default(),
             user_cosmetic_selectors: Vec::new(),
             user_cosmetic_selector_set: FxHashSet::default(),
             cosmetic_exceptions: FxHashSet::default(),
+            cached_cosmetic_css: OnceLock::new(),
             total_blocked: AtomicU64::new(0),
-            blocked_by_host: Mutex::new(FxHashMap::default()),
+            blocked_by_host: Mutex::new(BoundedHostCounts::default()),
         }
     }
 
@@ -531,59 +588,90 @@ impl AdblockEngine {
             return false;
         }
 
-        // 3. NEVER block localhost / loopback / unspecified IP addresses.
-        if is_local_url(request_url) {
-            return false;
-        }
-
-        let Some(raw_req_host) = request_url.host_str() else {
-            return false;
+        // 3. Dispatch on `url::Host` directly so domains skip `IpAddr::parse`.
+        let req_host = match request_url.host() {
+            Some(url::Host::Ipv4(ip)) => {
+                if ip.is_loopback() || ip.is_unspecified() {
+                    return false;
+                }
+                Cow::Owned(ip.to_string())
+            },
+            Some(url::Host::Ipv6(ip)) => {
+                if ip.is_loopback() ||
+                    ip.is_unspecified() ||
+                    ip.to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+                {
+                    return false;
+                }
+                Cow::Owned(ip.to_string())
+            },
+            Some(url::Host::Domain(domain)) => {
+                let normalized = normalize_host(domain);
+                if normalized.is_empty() || is_local_domain_name(&normalized) {
+                    return false;
+                }
+                normalized
+            },
+            None => return false,
         };
-        let req_host = normalize_host(raw_req_host);
-        if req_host.is_empty() || is_local_host_name(&req_host) {
-            return false;
-        }
 
+        // 4. Check block candidates FIRST (~85-95% of subresources return false here
+        // without paying `is_first_party_host` / `reg_suffix` / `allowed_sites` / `exception_domains`).
+        let in_blocked_domains = matches_static_domain_set(builtin_blocked_set(), &req_host) ||
+            (!self.user_blocked_domains.is_empty() &&
+                matches_domain_set(&self.user_blocked_domains, &req_host));
+
+        let third_party_rule = if in_blocked_domains {
+            None
+        } else {
+            let mut matched_rule = None;
+            for rule in THIRD_PARTY_ONLY_TRACKERS {
+                if host_matches_domain(&req_host, rule.domain) {
+                    matched_rule = Some(rule);
+                    break;
+                }
+            }
+            let Some(rule) = matched_rule else {
+                return false;
+            };
+            Some(rule)
+        };
+
+        // 5. NEVER block first-party host matches or per-site allowlisted pages.
         let norm_initiator = initiator_host.map(normalize_host).filter(|h| !h.is_empty());
-
-        // 4. NEVER block first-party host matches or per-site allowlisted pages.
         if let Some(ref init_host) = norm_initiator {
             if is_first_party_host(&req_host, init_host) {
                 return false;
             }
-            if matches_domain_set(&self.allowed_sites, init_host) {
+            if !self.allowed_sites.is_empty() && matches_domain_set(&self.allowed_sites, init_host)
+            {
                 return false;
             }
         }
 
-        // 5. Explicit `@@||allow.com^` exception rules override all block rules.
-        if matches_domain_set(&self.exception_domains, &req_host) {
+        // 6. Explicit `@@||allow.com^` exception rules override all block rules.
+        if !self.exception_domains.is_empty() &&
+            matches_domain_set(&self.exception_domains, &req_host)
+        {
             return false;
         }
 
-        // 6. Fast O(label count) suffix match against blocked domain set.
-        if matches_domain_set(&self.blocked_domains, &req_host) {
-            return true;
-        }
-
-        // 7. Third-party-only tracker rules (e.g. Meta, Snapchat & Braze CDN).
-        for rule in THIRD_PARTY_ONLY_TRACKERS {
-            if host_matches_domain(&req_host, rule.domain) {
-                let is_exempt = norm_initiator.as_deref().is_some_and(|init_host| {
-                    rule.exempt_initiator_domains
-                        .iter()
-                        .any(|exempt| host_matches_domain(init_host, exempt))
-                });
-                if is_exempt {
-                    return false;
-                }
-                return rule
-                    .path_matcher
-                    .is_none_or(|matcher| matcher(request_url.path()));
+        if let Some(rule) = third_party_rule {
+            let is_exempt = norm_initiator.as_deref().is_some_and(|init_host| {
+                rule.exempt_initiator_domains
+                    .iter()
+                    .any(|exempt| host_matches_domain(init_host, exempt))
+            });
+            if is_exempt {
+                return false;
             }
+            return rule
+                .path_matcher
+                .is_none_or(|matcher| matcher(request_url.path()));
         }
 
-        false
+        true
     }
 
     /// Check whether `request_url` should be blocked and, if so, increment the
@@ -613,14 +701,7 @@ impl AdblockEngine {
                     .blocked_by_host
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let Some(count) = counts.get_mut(host.as_ref()) {
-                    *count = count.saturating_add(1);
-                } else {
-                    if counts.len() >= MAX_TRACKED_HOSTS {
-                        counts.clear();
-                    }
-                    counts.insert(host.into_owned(), 1);
-                }
+                counts.record(host.as_ref());
             }
         }
     }
@@ -673,7 +754,7 @@ impl AdblockEngine {
             .blocked_by_host
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        counts.get(normalized.as_ref()).copied().unwrap_or(0)
+        counts.get(normalized.as_ref())
     }
 
     /// Reset the blocked-request counter for `page_host` (e.g. on navigation).
@@ -686,7 +767,7 @@ impl AdblockEngine {
             .blocked_by_host
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        counts.remove(normalized.as_ref());
+        counts.reset(normalized.as_ref());
     }
 
     /// Build a compact pure-CSS stylesheet hiding standard ad containers and any
@@ -698,18 +779,29 @@ impl AdblockEngine {
     ///
     /// Suitable for injection via Servo's `UserContentManager`.
     pub fn cosmetic_hide_css(&self) -> String {
+        self.cached_cosmetic_css
+            .get_or_init(|| self.build_cosmetic_hide_css())
+            .clone()
+    }
+
+    fn build_cosmetic_hide_css(&self) -> String {
         let mut css = String::new();
-        let active_builtin: Vec<&str> = BUILTIN_COSMETIC_SELECTORS
-            .iter()
-            .copied()
-            .filter(|selector| !self.cosmetic_exceptions.contains(*selector))
-            .collect();
-        if !active_builtin.is_empty() {
-            css.push_str(&active_builtin.join(","));
+        let mut wrote_builtin = false;
+        for &selector in BUILTIN_COSMETIC_SELECTORS {
+            if self.cosmetic_exceptions.contains(selector) {
+                continue;
+            }
+            if wrote_builtin {
+                css.push(',');
+            }
+            css.push_str(selector);
+            wrote_builtin = true;
+        }
+        if wrote_builtin {
             css.push_str(COSMETIC_HIDE_DECLARATION);
         }
         for selector in &self.user_cosmetic_selectors {
-            if !self.cosmetic_exceptions.contains(selector) {
+            if !self.cosmetic_exceptions.contains(selector.as_ref()) {
                 if !css.is_empty() {
                     css.push('\n');
                 }
@@ -746,12 +838,13 @@ impl AdblockEngine {
             if let Some(selector) = line.strip_prefix("##") {
                 let selector = selector.trim();
                 if is_safe_css_selector(selector) {
-                    let owned = selector.to_owned();
-                    self.cosmetic_exceptions.remove(&owned);
-                    if !BUILTIN_COSMETIC_SELECTORS.contains(&selector)
-                        && self.user_cosmetic_selector_set.insert(owned.clone())
+                    self.cosmetic_exceptions.remove(selector);
+                    if !BUILTIN_COSMETIC_SELECTORS.contains(&selector) &&
+                        !self.user_cosmetic_selector_set.contains(selector)
                     {
-                        self.user_cosmetic_selectors.push(owned);
+                        let shared: Arc<str> = Arc::from(selector);
+                        self.user_cosmetic_selector_set.insert(shared.clone());
+                        self.user_cosmetic_selectors.push(shared);
                     }
                     added += 1;
                 }
@@ -791,7 +884,9 @@ impl AdblockEngine {
             // ABP domain block rule: `||domain.com^`
             if let Some(rest) = line.strip_prefix("||") {
                 if let Some(domain) = parse_abp_domain(rest) {
-                    self.blocked_domains.insert(domain);
+                    if !builtin_blocked_set().contains(domain.as_str()) {
+                        self.user_blocked_domains.insert(domain);
+                    }
                     added += 1;
                 }
                 continue;
@@ -805,11 +900,17 @@ impl AdblockEngine {
             {
                 for host_token in tokens {
                     if let Some(domain) = parse_hosts_domain(host_token) {
-                        self.blocked_domains.insert(domain);
+                        if !builtin_blocked_set().contains(domain.as_str()) {
+                            self.user_blocked_domains.insert(domain);
+                        }
                         added += 1;
                     }
                 }
             }
+        }
+
+        if added > 0 {
+            self.cached_cosmetic_css = OnceLock::new();
         }
 
         added
@@ -828,7 +929,7 @@ impl AdblockEngine {
 
     /// Number of domains currently in the block set (built-in + user rules).
     pub fn blocked_domain_count(&self) -> usize {
-        self.blocked_domains.len()
+        builtin_blocked_set().len() + self.user_blocked_domains.len()
     }
 
     /// Number of domains currently in the `@@||` exception set.
@@ -985,6 +1086,7 @@ fn default_config_dir() -> Option<PathBuf> {
     }
 }
 
+#[inline]
 fn normalize_host(raw: &str) -> Cow<'_, str> {
     let trimmed = raw
         .trim()
@@ -1025,8 +1127,8 @@ fn fallback_registrable_domain(normalized_host: &str) -> &str {
     };
     let tld = &normalized_host[last_dot + 1..];
     let sld = &normalized_host[second_last_dot + 1..last_dot];
-    let is_common_two_label_suffix = tld.len() == 2
-        && matches!(
+    let is_common_two_label_suffix = tld.len() == 2 &&
+        matches!(
             sld,
             "ac" | "co" | "com" | "edu" | "gov" | "mil" | "net" | "org"
         );
@@ -1065,6 +1167,7 @@ fn is_first_party_host(req_host: &str, init_host: &str) -> bool {
     registrable_domain(req_host) == registrable_domain(init_host)
 }
 
+#[inline]
 pub(crate) fn is_local_url(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),
@@ -1074,13 +1177,19 @@ pub(crate) fn is_local_url(url: &Url) -> bool {
                 ip.to_ipv4_mapped()
                     .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
         },
-        Some(url::Host::Domain(domain)) => is_local_host_name(&normalize_host(domain)),
+        Some(url::Host::Domain(domain)) => is_local_domain_name(&normalize_host(domain)),
         None => true,
     }
 }
 
+#[inline]
+fn is_local_domain_name(normalized_host: &str) -> bool {
+    normalized_host == "localhost" || normalized_host.ends_with(".localhost")
+}
+
+#[inline]
 fn is_local_host_name(normalized_host: &str) -> bool {
-    if normalized_host == "localhost" || normalized_host.ends_with(".localhost") {
+    if is_local_domain_name(normalized_host) {
         return true;
     }
     if let Ok(ip) = normalized_host.parse::<IpAddr>() {
@@ -1098,6 +1207,7 @@ fn is_local_host_name(normalized_host: &str) -> bool {
 }
 
 /// O(host label count) suffix matching against a domain set.
+#[inline]
 fn matches_domain_set(set: &FxHashSet<String>, normalized_host: &str) -> bool {
     if normalized_host.is_empty() || set.is_empty() {
         return false;
@@ -1114,6 +1224,24 @@ fn matches_domain_set(set: &FxHashSet<String>, normalized_host: &str) -> bool {
     }
 }
 
+#[inline]
+fn matches_static_domain_set(set: &FxHashSet<&'static str>, normalized_host: &str) -> bool {
+    if normalized_host.is_empty() || set.is_empty() {
+        return false;
+    }
+    let mut candidate = normalized_host;
+    loop {
+        if set.contains(candidate) {
+            return true;
+        }
+        match candidate.find('.') {
+            Some(dot_idx) => candidate = &candidate[dot_idx + 1..],
+            None => return false,
+        }
+    }
+}
+
+#[inline]
 fn host_matches_domain(normalized_host: &str, domain: &str) -> bool {
     if normalized_host == domain {
         return true;
@@ -1123,25 +1251,35 @@ fn host_matches_domain(normalized_host: &str, domain: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
+#[inline]
+fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+#[inline]
 fn is_meta_pixel_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("/fbevents")
-        || lower.contains("/signals/")
-        || lower.contains("/privacy_sandbox/pixel/")
-        || lower == "/tr"
-        || lower.starts_with("/tr/")
+    let bytes = path.as_bytes();
+    bytes.eq_ignore_ascii_case(b"/tr") ||
+        (bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"/tr/")) ||
+        contains_ascii_icase(bytes, b"/fbevents") ||
+        contains_ascii_icase(bytes, b"/signals/") ||
+        contains_ascii_icase(bytes, b"/privacy_sandbox/pixel/")
 }
 
+#[inline]
 fn is_snapchat_pixel_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("/scevent")
+    contains_ascii_icase(path.as_bytes(), b"/scevent")
 }
 
+#[inline]
 fn is_supported_abp_option(option: &str) -> bool {
-    matches!(
-        option.trim().to_ascii_lowercase().as_str(),
-        "third-party" | "3p" | "all" | "important"
-    )
+    let option = option.trim();
+    option.eq_ignore_ascii_case("third-party") ||
+        option.eq_ignore_ascii_case("3p") ||
+        option.eq_ignore_ascii_case("all") ||
+        option.eq_ignore_ascii_case("important")
 }
 
 fn parse_abp_domain(rest: &str) -> Option<String> {
@@ -1206,18 +1344,18 @@ fn is_safe_css_selector(selector: &str) -> bool {
     if selector.is_empty() || selector.len() > 256 {
         return false;
     }
-    if selector
-        .bytes()
-        .any(|b| matches!(b, b'{' | b'}' | b';' | b'\0' | b'\r' | b'\n'))
+    let bytes = selector.as_bytes();
+    if bytes
+        .iter()
+        .any(|&b| matches!(b, b'{' | b'}' | b';' | b'\0' | b'\r' | b'\n'))
     {
         return false;
     }
-    let lower = selector.to_ascii_lowercase();
-    !(lower.contains("</style")
-        || lower.contains(":has-text")
-        || lower.contains(":-abp-")
-        || lower.contains(":upward")
-        || lower.contains(":xpath"))
+    !(contains_ascii_icase(bytes, b"</style") ||
+        contains_ascii_icase(bytes, b":has-text") ||
+        contains_ascii_icase(bytes, b":-abp-") ||
+        contains_ascii_icase(bytes, b":upward") ||
+        contains_ascii_icase(bytes, b":xpath"))
 }
 
 #[cfg(test)]
@@ -1473,11 +1611,9 @@ mod tests {
             Some("news.example.com"),
             true,
         ));
-        assert!(!engine.should_block(
-            &url("https://googleadservices.com/pagead/aclk"),
-            None,
-            true,
-        ));
+        assert!(
+            !engine.should_block(&url("https://googleadservices.com/pagead/aclk"), None, true,)
+        );
 
         // First-party host match is NEVER blocked
         assert!(!engine.should_block(
@@ -1778,12 +1914,44 @@ mod tests {
             "https://r.lr-ingest.io/i",
             "https://static.cloudflareinsights.com/beacon.min.js",
             "https://collect.tealiumiq.com/event",
+            "https://optimizely.com/script.js",
+            "https://cdn.optimizely.com/js/12345.js",
+            "https://edigitalsurvey.com/survey.js",
         ] {
             assert!(
                 engine.should_block(&url(tracker_url), Some("news.example.com"), false),
                 "expected tracker URL to be blocked: {tracker_url}"
             );
         }
+
+        // Verify newly added BBC trackers on bbc.com specifically.
+        for bbc_tracker in [
+            "https://cdn.optimizely.com/js/999.js",
+            "https://optimizely.com/api/v1/event",
+            "https://edigitalsurvey.com/widget.js",
+        ] {
+            assert!(
+                engine.should_block(&url(bbc_tracker), Some("www.bbc.com"), false),
+                "expected tracker URL to be blocked on bbc.com: {bbc_tracker}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_block_counter_evicts_oldest_without_wiping_active_hosts() {
+        let engine = AdblockEngine::new();
+        let ad = url("https://doubleclick.net/ad.js");
+        assert!(engine.should_block_and_record(&ad, Some("active-first.example"), false));
+        for i in 0..MAX_TRACKED_HOSTS {
+            let host = format!("site-{i}.example");
+            assert!(engine.should_block_and_record(&ad, Some(&host), false));
+        }
+        // Keep `active-first.example` out of eviction by visiting it before overflow,
+        // or check that recent hosts survive when a single new host pushes over MAX_TRACKED_HOSTS.
+        let recent_host = format!("site-{}.example", MAX_TRACKED_HOSTS - 1);
+        assert_eq!(engine.blocked_for_host(&recent_host), 1);
+        assert_eq!(engine.blocked_for_host("site-0.example"), 1);
+        assert_eq!(engine.blocked_for_host("active-first.example"), 0);
     }
 
     #[test]

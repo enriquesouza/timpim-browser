@@ -19,7 +19,7 @@ use headers::{
 };
 use http::{HeaderMap, Method, StatusCode, header};
 use hyper_serde::Serde;
-use log::{debug, error, info};
+use log::{debug, error};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::http_status::HttpStatus;
@@ -27,17 +27,30 @@ use net_traits::request::{CacheMode, Request};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{CacheEntryDescriptor, Metadata, ResourceFetchTiming};
 use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
-use quick_cache::sync::{Cache, PlaceholderGuard};
-use quick_cache::{DefaultHashBuilder, Lifecycle, UnitWeighter};
+use quick_cache::sync::{Cache, EntryAction, EntryResult, PlaceholderGuard};
+use quick_cache::{Lifecycle, OptionsBuilder, Weighter};
+use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
 use servo_arc::Arc;
 use servo_config::pref;
 use servo_url::ServoUrl;
+use smallvec::SmallVec;
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
-use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 
 use crate::disk_cache::DiskCache;
 use crate::fetch::methods::{Data, DoneChannel};
+
+/// Byte budget for the public in-memory HTTP cache (96 MiB).
+const PUBLIC_HTTP_CACHE_MAX_BYTES: u64 = 96 * 1024 * 1024;
+/// Byte budget for the private in-memory HTTP cache (32 MiB).
+const PRIVATE_HTTP_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Fixed overhead charged per cached resource so empty/pending entries still participate in eviction.
+const HTTP_CACHE_ENTRY_OVERHEAD_BYTES: u64 = 512;
+/// Maximum number of `Vary`/partial/stale variants stored under a single `CacheKey`.
+const MAX_ENTRIES_PER_CACHE_KEY: usize = 8;
+/// Maximum total response body bytes stored under a single `CacheKey` across variants (8 MiB).
+const MAX_BYTES_PER_CACHE_KEY: u64 = 8 * 1024 * 1024;
 
 /// A duration in seconds.
 ///
@@ -173,9 +186,6 @@ impl CachedResource {
         if !self.vary_header_matches(&request.headers) {
             return false;
         }
-        if request.headers.typed_get::<Range>().is_some() {
-            return true;
-        }
 
         // From <https://httpwg.org/specs/rfc9111.html#incomplete.responses>
         // > A cache MAY complete a stored incomplete response by making a subsequent range
@@ -188,9 +198,28 @@ impl CachedResource {
         //
         // TODO: Combining partial content to fulfill a non-Range request
         // See <https://httpwg.org/specs/rfc9111.html#combining.responses>.
-        self.status
+        if self
+            .status
             .try_code()
             .is_some_and(|code| code != StatusCode::PARTIAL_CONTENT)
+        {
+            return true;
+        }
+
+        request.headers.typed_get::<Range>().is_some()
+    }
+
+    #[inline]
+    fn body_len(&self) -> u64 {
+        match *self.body.lock() {
+            ResponseBody::Done(ref body) | ResponseBody::Receiving(ref body) => body.len() as u64,
+            ResponseBody::Empty => 0,
+        }
+    }
+
+    #[inline]
+    fn is_receiving(&self) -> bool {
+        matches!(*self.body.lock(), ResponseBody::Receiving(_))
     }
 
     /// Whether the given request headers match the cached resource's request headers
@@ -205,6 +234,9 @@ impl CachedResource {
     /// > to be stored).
     fn vary_header_matches(&self, request_headers: &HeaderMap) -> bool {
         let cached_headers = self.metadata.headers.read();
+        if !cached_headers.contains_key(header::VARY) {
+            return true;
+        }
         let Some(vary_value) = cached_headers.typed_get::<Vary>() else {
             return true;
         };
@@ -269,15 +301,62 @@ pub(crate) struct CachedResponse {
     pub revalidation_guard: StdArc<AtomicBool>,
 }
 
-pub(crate) type CacheEntry = std::sync::Arc<TokioRwLock<Vec<CachedResource>>>;
+#[derive(Clone, Debug)]
+pub(crate) struct CacheEntry {
+    resources: StdArc<TokioRwLock<Vec<CachedResource>>>,
+    /// Cached weight snapshot committed to `quick_cache` so `Weighter::weight`
+    /// never fluctuates while entries are unlocked or streamed asynchronously.
+    cached_weight: u64,
+}
+
+impl CacheEntry {
+    fn new(resources: Vec<CachedResource>, cached_weight: u64) -> Self {
+        Self {
+            resources: StdArc::new(TokioRwLock::new(resources)),
+            cached_weight,
+        }
+    }
+
+    fn from_arc(resources: StdArc<TokioRwLock<Vec<CachedResource>>>, cached_weight: u64) -> Self {
+        Self {
+            resources,
+            cached_weight,
+        }
+    }
+
+    pub(crate) fn resources(&self) -> &StdArc<TokioRwLock<Vec<CachedResource>>> {
+        &self.resources
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct HttpByteWeighter;
+
+impl Weighter<CacheKey, CacheEntry> for HttpByteWeighter {
+    #[inline]
+    fn weight(&self, _key: &CacheKey, val: &CacheEntry) -> u64 {
+        val.cached_weight
+    }
+}
+
+fn compute_entry_weight(resources: &[CachedResource], unit_mode: bool) -> u64 {
+    if unit_mode {
+        return 1;
+    }
+    let body_bytes: u64 = resources.iter().map(CachedResource::body_len).sum();
+    HTTP_CACHE_ENTRY_OVERHEAD_BYTES
+        .saturating_mul(resources.len().max(1) as u64)
+        .saturating_add(body_bytes)
+}
+
 type QuickCache =
-    Cache<CacheKey, CacheEntry, UnitWeighter, DefaultHashBuilder, MemoryCacheLifecycle>;
+    Cache<CacheKey, CacheEntry, HttpByteWeighter, FxBuildHasher, MemoryCacheLifecycle>;
 type QuickCachePlaceholderGuard<'a> = PlaceholderGuard<
     'a,
     CacheKey,
     CacheEntry,
-    UnitWeighter,
-    DefaultHashBuilder,
+    HttpByteWeighter,
+    FxBuildHasher,
     MemoryCacheLifecycle,
 >;
 
@@ -290,15 +369,13 @@ pub enum HttpCacheAssignment {
     Private,
 }
 
-/// A simple memory cache.
-/// Elements will be evicted based on the cache heuristic. We weight elements
-/// by the number of entries per given url. We evict currently a whole url.
-/// The cache makes extensive use of `Arc::unwrap_or_clone or` and `Arc::into_inner`
-/// to modify the cached entries. This is ok because `CachedResource` are cheap to clone
+/// A memory cache bounded by response-body byte weight.
 pub struct HttpCache {
     /// cached responses.
     entries: QuickCache,
     disk_cache: Option<std::sync::Arc<DiskCache>>,
+    weight_capacity: u64,
+    unit_mode: bool,
 }
 
 impl std::fmt::Debug for HttpCache {
@@ -311,7 +388,13 @@ impl MallocSizeOf for HttpCache {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         self.entries
             .iter()
-            .map(|(_key, entry)| entry.blocking_read().size_of(ops))
+            .map(|(_key, entry)| {
+                entry
+                    .resources
+                    .try_read()
+                    .map(|guard| guard.size_of(ops))
+                    .unwrap_or(0)
+            })
             .sum::<usize>() +
             self.disk_cache
                 .as_ref()
@@ -323,9 +406,16 @@ impl MallocSizeOf for HttpCache {
 impl HttpCache {
     /// Create a new HttpCache with [`HttpCacheAssignment`]
     pub fn new(assignment: HttpCacheAssignment) -> Self {
-        let size = pref!(network_http_cache_size)
-            .try_into()
-            .expect("http_cache_size needs to fit into u64");
+        let configured_size = pref!(network_http_cache_size);
+        let unit_mode = configured_size <= 16;
+        let weight_capacity = if unit_mode {
+            configured_size
+        } else {
+            match &assignment {
+                HttpCacheAssignment::Public(_) => PUBLIC_HTTP_CACHE_MAX_BYTES,
+                HttpCacheAssignment::Private => PRIVATE_HTTP_CACHE_MAX_BYTES,
+            }
+        };
 
         let disk_cache = if pref!(network_http_disk_cache_enabled) &&
             let HttpCacheAssignment::Public(cache_directory) = assignment
@@ -335,17 +425,68 @@ impl HttpCache {
             None
         };
 
-        let memory_cache = Cache::with(
-            size,
-            size as u64,
-            UnitWeighter,
-            DefaultHashBuilder::default(),
+        Self::with_budget_and_disk(configured_size, weight_capacity, unit_mode, disk_cache)
+    }
+
+    fn with_budget_and_disk(
+        configured_size: u64,
+        weight_capacity: u64,
+        unit_mode: bool,
+        disk_cache: Option<StdArc<DiskCache>>,
+    ) -> Self {
+        let shards = if unit_mode { 1 } else { 4 };
+        let estimated_items_capacity = usize::try_from(configured_size).unwrap_or(5000).max(1);
+        let options = OptionsBuilder::new()
+            .shards(shards)
+            .estimated_items_capacity(estimated_items_capacity)
+            .weight_capacity(weight_capacity)
+            .build()
+            .expect("valid quick_cache options");
+
+        let memory_cache = Cache::with_options(
+            options,
+            HttpByteWeighter,
+            FxBuildHasher,
             MemoryCacheLifecycle::new(disk_cache.clone()),
         );
 
         Self {
             entries: memory_cache,
             disk_cache,
+            weight_capacity,
+            unit_mode,
+        }
+    }
+
+    /// Synchronize the weight tracked by `quick_cache` for `key` after its
+    /// underlying `Vec<CachedResource>` changed size (e.g. stream EOF or variant pruning).
+    fn sync_entry_weight(&self, key: &CacheKey, new_weight: u64) {
+        if !self.entries.contains_key(key) {
+            return;
+        }
+        let mut weight_grew = false;
+        let result = self.entries.entry(key, Some(Duration::ZERO), |_, entry| {
+            if entry.cached_weight != new_weight {
+                weight_grew = new_weight > entry.cached_weight;
+                entry.cached_weight = new_weight;
+                if !self.unit_mode &&
+                    self.weight_capacity > 0 &&
+                    new_weight > self.entries.shard_capacity().saturating_mul(95) / 100
+                {
+                    return EntryAction::Remove;
+                }
+            }
+            EntryAction::Retain(())
+        });
+        if let EntryResult::Removed(removed_key, removed_entry) = result {
+            if let Some(disk_cache) = &self.disk_cache {
+                let disk_cache = disk_cache.clone();
+                tokio::spawn(async move { disk_cache.store(removed_key, removed_entry).await });
+            }
+            return;
+        }
+        if weight_grew && self.weight_capacity > 0 {
+            self.entries.set_capacity(self.weight_capacity);
         }
     }
 
@@ -355,14 +496,17 @@ impl HttpCache {
         self.entries.len()
     }
 
+    #[cfg(test)]
+    fn weight(&self) -> u64 {
+        self.entries.weight()
+    }
+
     /// Saves removes all elements from the memory cache and stores them in the disk cache.
     pub async fn drain_to_disk(&self) {
         if let Some(disk_cache) = &self.disk_cache {
-            log::info!("Storing http cache to disk");
+            debug!("Storing http cache to disk");
             let entries: Vec<_> = self.entries.drain().collect();
-            for (key, entry) in entries {
-                disk_cache.store(key, entry).await;
-            }
+            disk_cache.store_batch(entries).await;
         }
     }
 
@@ -389,19 +533,26 @@ impl MemoryCacheLifecycle {
 impl Lifecycle<CacheKey, CacheEntry> for MemoryCacheLifecycle {
     type RequestState = ();
 
-    // Cached Resources that are not complete could get evicted which means they cannot fill their body.
-    // We allow unfinished resources to stay in the cache.
+    // Cached Resources that are actively receiving data could get evicted which means they cannot fill their body.
+    // We allow unfinished receiving resources to stay in the cache.
     fn is_pinned(&self, key: &CacheKey, val: &CacheEntry) -> bool {
         let pinned = val
+            .resources
             .try_read()
-            .map(|cached_resources| cached_resources.iter().any(|resource| !resource.is_done()))
+            .map(|cached_resources| {
+                cached_resources.iter().any(|resource| {
+                    resource.is_receiving() && !resource.aborted.load(Ordering::Acquire)
+                })
+            })
             .unwrap_or(true);
-        info!("Key {key:?} is pinned",);
+        if pinned {
+            debug!("Key {key:?} is pinned");
+        }
         pinned
     }
 
     fn on_evict(&self, _state: &mut Self::RequestState, key: CacheKey, value: CacheEntry) {
-        info!("Evicting {key:?} from memory cache");
+        debug!("Evicting {key:?} from memory cache");
         if let Some(disk_cache_data) = &self.disk_cache {
             let disk_cache_data = disk_cache_data.clone();
             tokio::spawn(async move { disk_cache_data.store(key, value).await });
@@ -753,61 +904,41 @@ fn handle_range_request(
         // see <https://tools.ietf.org/html/rfc7233#section-4.3>.
         // TODO: add support for complete and partial resources,
         // whose body is in the ResponseBody::Receiving state.
-        let body_len = match *complete_resource.body.lock() {
-            ResponseBody::Done(ref body) => body.len(),
-            _ => 0,
-        };
-        let bound = range_spec
-            .satisfiable_ranges(body_len.try_into().unwrap())
-            .next()
-            .unwrap();
-        match bound {
-            (Bound::Included(beginning), Bound::Included(end)) => {
-                if let ResponseBody::Done(ref body) = *complete_resource.body.lock() {
-                    if end == u64::MAX {
-                        // Prevent overflow on the addition below.
-                        return None;
-                    }
-                    let b = beginning as usize;
-                    let e = end as usize + 1;
-                    let requested = body.get(b..e);
-                    if let Some(bytes) = requested {
-                        let new_resource =
-                            create_resource_with_bytes_from_resource(bytes, complete_resource);
-                        let cached_headers = new_resource.metadata.headers.read();
-                        let cached_response = create_cached_response(
-                            request,
-                            &new_resource,
-                            &cached_headers,
-                            done_chan,
-                        );
-                        if let Some(cached_response) = cached_response {
-                            return Some(cached_response);
+        let bytes = match *complete_resource.body.lock() {
+            ResponseBody::Done(ref body) => {
+                let Some(bound) = range_spec
+                    .satisfiable_ranges(body.len().try_into().unwrap())
+                    .next()
+                else {
+                    return None;
+                };
+                match bound {
+                    (Bound::Included(beginning), Bound::Included(end)) => {
+                        if end == u64::MAX {
+                            // Prevent overflow on the addition below.
+                            return None;
                         }
-                    }
-                }
-            },
-            (Bound::Included(beginning), Bound::Unbounded) => {
-                if let ResponseBody::Done(ref body) = *complete_resource.body.lock() {
-                    let b = beginning as usize;
-                    let requested = body.get(b..);
-                    if let Some(bytes) = requested {
-                        let new_resource =
-                            create_resource_with_bytes_from_resource(bytes, complete_resource);
-                        let cached_headers = new_resource.metadata.headers.read();
-                        let cached_response = create_cached_response(
-                            request,
-                            &new_resource,
-                            &cached_headers,
-                            done_chan,
-                        );
-                        if let Some(cached_response) = cached_response {
-                            return Some(cached_response);
-                        }
-                    }
+                        let b = beginning as usize;
+                        let e = end as usize + 1;
+                        body.get(b..e).map(|s| s.to_owned())
+                    },
+                    (Bound::Included(beginning), Bound::Unbounded) => {
+                        let b = beginning as usize;
+                        body.get(b..).map(|s| s.to_owned())
+                    },
+                    _ => return None,
                 }
             },
             _ => return None,
+        };
+        if let Some(bytes) = bytes {
+            let new_resource = create_resource_with_bytes_from_resource(&bytes, complete_resource);
+            let cached_headers = new_resource.metadata.headers.read();
+            let cached_response =
+                create_cached_response(request, &new_resource, &cached_headers, done_chan);
+            if let Some(cached_response) = cached_response {
+                return Some(cached_response);
+            }
         }
     } else {
         for partial_resource in partial_cached_resources {
@@ -918,17 +1049,21 @@ pub(crate) fn construct_response(
         return None;
     }
 
-    let mut candidates: Vec<_> = cache_result
-        .iter()
-        .filter(|resource| resource.can_be_used_to_answer(request))
-        .collect();
-
-    // Support for range requests
-    if let Some(range_spec) = request.headers.typed_get::<Range>() {
+    // Support for range requests without allocating `candidates` when `Range` is absent.
+    if request.headers.contains_key(header::RANGE) &&
+        let Some(range_spec) = request.headers.typed_get::<Range>()
+    {
+        let candidates: SmallVec<[&CachedResource; 4]> = cache_result
+            .iter()
+            .filter(|resource| resource.can_be_used_to_answer(request))
+            .collect();
         return handle_range_request(request, candidates.as_slice(), &range_spec, done_chan);
     }
 
-    while let Some(cached_resource) = candidates.pop() {
+    for cached_resource in cache_result.iter().rev() {
+        if !cached_resource.can_be_used_to_answer(request) {
+            continue;
+        }
         // Returning a response that can be constructed
         // TODO: select the most appropriate one, using a known mechanism from a selecting header field,
         // or using the Date header to return the most recent one.
@@ -1000,9 +1135,6 @@ pub fn refresh(
         constructed_response.referrer = request.referrer.to_url().cloned();
         constructed_response.referrer_policy = request.referrer_policy;
         constructed_response
-            .status
-            .clone_from(&cached_resource.status);
-        constructed_response
             .url_list
             .clone_from(&cached_resource.url_list);
         Some(constructed_response)
@@ -1061,36 +1193,74 @@ impl HttpCache {
 
         // Ensure we only wake-up consumers of relevant resources,
         // ie we don't want to wake-up 200 awaiting consumers with a 206.
-        let lock = cached_resources.read().await;
-        let relevant_cached_resources = lock.iter().filter(|resource| {
-            if actual_response.is_network_error() {
-                return *resource.body.lock() == ResponseBody::Empty;
-            }
-            resource.status == actual_response.status
-        });
-
-        for cached_resource in relevant_cached_resources {
-            let mut awaiting_consumers = cached_resource.awaiting_body.lock();
-            if awaiting_consumers.is_empty() {
-                continue;
-            }
-            let to_send = if cached_resource.aborted.load(Ordering::Acquire) {
-                // In the case of an aborted fetch,
-                // wake-up all awaiting consumers.
-                // Each will then start a new network request.
-                // TODO: Wake-up only one consumer, and make it the producer on which others wait.
-                Data::Cancelled
-            } else {
-                match *cached_resource.body.lock() {
-                    ResponseBody::Done(_) | ResponseBody::Empty => Data::Done,
-                    ResponseBody::Receiving(_) => {
-                        continue;
-                    },
+        let new_weight = {
+            let lock = cached_resources.resources.read().await;
+            let relevant_cached_resources = lock.iter().filter(|resource| {
+                if actual_response.is_network_error() {
+                    return *resource.body.lock() == ResponseBody::Empty;
                 }
-            };
-            for done_sender in awaiting_consumers.drain(..) {
-                let _ = done_sender.send(to_send.clone());
+                resource.status == actual_response.status
+            });
+
+            for cached_resource in relevant_cached_resources {
+                let mut awaiting_consumers = cached_resource.awaiting_body.lock();
+                if awaiting_consumers.is_empty() {
+                    continue;
+                }
+                let to_send = if cached_resource.aborted.load(Ordering::Acquire) {
+                    // In the case of an aborted fetch,
+                    // wake-up all awaiting consumers.
+                    // Each will then start a new network request.
+                    // TODO: Wake-up only one consumer, and make it the producer on which others wait.
+                    Data::Cancelled
+                } else {
+                    match *cached_resource.body.lock() {
+                        ResponseBody::Done(_) | ResponseBody::Empty => Data::Done,
+                        ResponseBody::Receiving(_) => {
+                            continue;
+                        },
+                    }
+                };
+                for done_sender in awaiting_consumers.drain(..) {
+                    let _ = done_sender.send(to_send.clone());
+                }
             }
+
+            compute_entry_weight(&lock, self.unit_mode)
+        };
+        self.sync_entry_weight(&entry_key, new_weight);
+    }
+
+    /// Remove an oversized streaming resource from the cache and cancel any awaiting consumers
+    /// so its body is never retained past `network_max_content_length`.
+    pub(crate) async fn remove_oversized_resource(
+        &self,
+        key: &CacheKey,
+        body: &Arc<ParkingLotMutex<ResponseBody>>,
+    ) {
+        let Some(entry) = self.entries.get(key) else {
+            return;
+        };
+        let (should_remove_key, new_weight) = {
+            let mut resources = entry.resources.write().await;
+            for resource in resources.iter() {
+                if Arc::ptr_eq(&resource.body, body) {
+                    let mut awaiting = resource.awaiting_body.lock();
+                    for sender in awaiting.drain(..) {
+                        let _ = sender.send(Data::Cancelled);
+                    }
+                }
+            }
+            resources.retain(|resource| !Arc::ptr_eq(&resource.body, body));
+            (
+                resources.is_empty(),
+                compute_entry_weight(&resources, self.unit_mode),
+            )
+        };
+        if should_remove_key {
+            self.entries.remove(key);
+        } else {
+            self.sync_entry_weight(key, new_weight);
         }
     }
 
@@ -1123,7 +1293,7 @@ impl HttpCache {
         done_chan: &mut DoneChannel,
     ) -> Option<Response> {
         let entry = self.entries.get(&CacheKey::new(request))?;
-        let cached_resources = entry.read().await;
+        let cached_resources = entry.resources.read().await;
         construct_response(request, done_chan, cached_resources.as_slice())
             .map(|cached| cached.response)
     }
@@ -1137,7 +1307,7 @@ impl HttpCache {
         done_chan: &mut DoneChannel,
     ) -> Option<ValidationStatus> {
         let entry = self.entries.get(&CacheKey::new(request))?;
-        let cached_resources = entry.read().await;
+        let cached_resources = entry.resources.read().await;
         construct_response(request, done_chan, cached_resources.as_slice())
             .map(|cached| cached.validation_status)
     }
@@ -1162,8 +1332,45 @@ impl HttpCache {
 
     async fn invalidate_entry(&self, key: &CacheKey) {
         if let Some(entry) = self.entries.get(key) {
-            let mut guarded_resources = entry.write().await;
+            let mut guarded_resources = entry.resources.write().await;
             invalidate_cached_resources(guarded_resources.as_mut_slice());
+        }
+    }
+
+    /// Acquire a read-only cache view on HITs (allowing concurrent readers) or a
+    /// placeholder guard on MISSes.
+    #[servo_tracing::instrument(skip(self))]
+    pub(crate) async fn get_for_read_or_guard(
+        &self,
+        entry_key: CacheKey,
+    ) -> CachedResourcesReadOrGuard<'_> {
+        let guard_or_value = self.entries.get_value_or_guard_async(&entry_key).await;
+        if let Ok(value) = guard_or_value {
+            return CachedResourcesReadOrGuard::Value(value.resources.read_owned().await);
+        }
+        let guard = guard_or_value.unwrap_err();
+
+        if let Some(disk_cache) = &self.disk_cache {
+            if let Some(resources) = disk_cache.get(entry_key).await {
+                let weight = {
+                    let locked = resources.read().await;
+                    compute_entry_weight(&locked, self.unit_mode)
+                };
+                if guard
+                    .insert(CacheEntry::from_arc(resources.clone(), weight))
+                    .is_err()
+                {
+                    error!(
+                        "Cache guard is invalid. This should not happen. Cache will be in inconsistent state."
+                    );
+                }
+                let response = resources.read_owned().await;
+                CachedResourcesReadOrGuard::Value(response)
+            } else {
+                CachedResourcesReadOrGuard::Guard(guard)
+            }
+        } else {
+            CachedResourcesReadOrGuard::Guard(guard)
         }
     }
 
@@ -1173,35 +1380,124 @@ impl HttpCache {
     pub async fn get_or_guard(&self, entry_key: CacheKey) -> CachedResourcesOrGuard<'_> {
         let guard_or_value = self.entries.get_value_or_guard_async(&entry_key).await;
         if let Ok(value) = guard_or_value {
-            return CachedResourcesOrGuard::Value(value.write_owned().await);
+            return CachedResourcesOrGuard::Value(CachedEntryGuard {
+                guard: value.resources.write_owned().await,
+                cache: self,
+                key: entry_key,
+            });
         }
         let guard = guard_or_value.unwrap_err();
 
         if let Some(disk_cache) = &self.disk_cache {
-            if let Some(response) = disk_cache.get(entry_key).await {
-                if guard.insert(response.clone()).is_err() {
+            if let Some(resources) = disk_cache.get(entry_key.clone()).await {
+                let weight = {
+                    let locked = resources.read().await;
+                    compute_entry_weight(&locked, self.unit_mode)
+                };
+                if guard
+                    .insert(CacheEntry::from_arc(resources.clone(), weight))
+                    .is_err()
+                {
                     error!(
                         "Cache guard is invalid. This should not happen. Cache will be in inconsistent state."
                     );
                 }
-                let response = response.write_owned().await;
-                CachedResourcesOrGuard::Value(response)
+                let response = resources.write_owned().await;
+                CachedResourcesOrGuard::Value(CachedEntryGuard {
+                    guard: response,
+                    cache: self,
+                    key: entry_key,
+                })
             } else {
-                CachedResourcesOrGuard::Guard(guard)
+                CachedResourcesOrGuard::Guard(guard, self, entry_key)
             }
         } else {
-            CachedResourcesOrGuard::Guard(guard)
+            CachedResourcesOrGuard::Guard(guard, self, entry_key)
         }
     }
 }
 
-/// Returns an writeable entry into the cache or a guard for insertint an entry
+/// Read-only view or insertion guard returned by [`HttpCache::get_for_read_or_guard`].
+pub(crate) enum CachedResourcesReadOrGuard<'a> {
+    Value(OwnedRwLockReadGuard<Vec<CachedResource>>),
+    Guard(QuickCachePlaceholderGuard<'a>),
+}
+
+/// Write guard bound to a [`CacheKey`] in an [`HttpCache`].
+pub struct CachedEntryGuard<'a> {
+    guard: OwnedRwLockWriteGuard<Vec<CachedResource>>,
+    cache: &'a HttpCache,
+    key: CacheKey,
+}
+
+/// Returns a writeable entry into the cache or a guard for inserting an entry.
 /// The guard will block other queries to the cache entry in both cases.
 pub enum CachedResourcesOrGuard<'a> {
     /// The value of the resource in the cache.
-    Value(OwnedRwLockWriteGuard<Vec<CachedResource>>),
+    Value(CachedEntryGuard<'a>),
     /// A guard that blocks requests to the cache entry this guard is for.
-    Guard(QuickCachePlaceholderGuard<'a>),
+    Guard(QuickCachePlaceholderGuard<'a>, &'a HttpCache, CacheKey),
+}
+
+fn prune_cache_variants(
+    cached_resources: &mut Vec<CachedResource>,
+    request: &Request,
+    new_response: &Response,
+    unit_mode: bool,
+) {
+    // 1. Prune aborted entries and older complete entries superseded by this response
+    // (200 OK supersedes any matching Vary entry; matching non-200 supersedes matching Vary
+    // of the same status except 206 partial ranges with distinct ranges).
+    cached_resources.retain(|cached_resource| {
+        if cached_resource.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if !cached_resource.is_done() {
+            return true;
+        }
+        if !cached_resource.vary_header_matches(&request.headers) {
+            return true;
+        }
+        if new_response.status == StatusCode::OK {
+            return false;
+        }
+        if cached_resource.status == new_response.status &&
+            new_response.status != StatusCode::PARTIAL_CONTENT
+        {
+            return false;
+        }
+        true
+    });
+
+    // 2. Cap total variants and variant bytes per `CacheKey` by dropping oldest completed
+    // entries first so `Vary` permutations or `206` ranges cannot grow unboundedly.
+    let now = SystemTime::now();
+    while cached_resources.len() >= MAX_ENTRIES_PER_CACHE_KEY {
+        let expired_done_idx = cached_resources.iter().position(|r| {
+            r.is_done() &&
+                now.duration_since(r.last_validated)
+                    .is_ok_and(|age| ApproxDuration::from(age) >= r.expires)
+        });
+        let remove_idx =
+            expired_done_idx.or_else(|| cached_resources.iter().position(|r| r.is_done()));
+        if let Some(idx) = remove_idx {
+            cached_resources.remove(idx);
+        } else {
+            break;
+        }
+    }
+
+    if !unit_mode {
+        let mut total_body_bytes: u64 = cached_resources.iter().map(CachedResource::body_len).sum();
+        while total_body_bytes > MAX_BYTES_PER_CACHE_KEY {
+            if let Some(idx) = cached_resources.iter().position(|r| r.is_done()) {
+                let removed = cached_resources.remove(idx);
+                total_body_bytes = total_body_bytes.saturating_sub(removed.body_len());
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 impl<'a> CachedResourcesOrGuard<'a> {
@@ -1255,23 +1551,26 @@ impl<'a> CachedResourcesOrGuard<'a> {
         };
 
         match self {
-            CachedResourcesOrGuard::Value(mut cached_resources) => {
-                // Ensure that any existing complete response is replaced by the new
-                // complete response if the two responses match according to the fields
-                // named in the `Vary` header.
-                if response.status == StatusCode::OK {
-                    cached_resources.retain(|cached_resource| {
-                        cached_resource.status != StatusCode::OK ||
-                            !cached_resource.is_done() ||
-                            !cached_resource.vary_header_matches(&request.headers)
-                    });
-                }
-
-                cached_resources.push(entry_resource);
+            CachedResourcesOrGuard::Value(mut entry_guard) => {
+                prune_cache_variants(
+                    &mut entry_guard.guard,
+                    request,
+                    response,
+                    entry_guard.cache.unit_mode,
+                );
+                entry_guard.guard.push(entry_resource);
+                let new_weight =
+                    compute_entry_weight(&entry_guard.guard, entry_guard.cache.unit_mode);
+                let cache = entry_guard.cache;
+                let key = entry_guard.key;
+                drop(entry_guard.guard);
+                cache.sync_entry_weight(&key, new_weight);
             },
-            CachedResourcesOrGuard::Guard(placeholder_guard) => {
+            CachedResourcesOrGuard::Guard(placeholder_guard, cache, _key) => {
+                let resources = vec![entry_resource];
+                let weight = compute_entry_weight(&resources, cache.unit_mode);
                 if placeholder_guard
-                    .insert(std::sync::Arc::new(TokioRwLock::new(vec![entry_resource])))
+                    .insert(CacheEntry::new(resources, weight))
                     .is_err()
                 {
                     error!("Could not insert into cache");
@@ -1283,10 +1582,85 @@ impl<'a> CachedResourcesOrGuard<'a> {
     /// If the guard is a value, return it as a mut reference. If the guard is a guard, return None
     pub fn try_as_mut(&mut self) -> Option<&mut Vec<CachedResource>> {
         match self {
-            CachedResourcesOrGuard::Value(owned_rw_lock_write_guard) => {
-                Some(owned_rw_lock_write_guard.as_mut())
-            },
-            CachedResourcesOrGuard::Guard(_) => None,
+            CachedResourcesOrGuard::Value(entry_guard) => Some(entry_guard.guard.as_mut()),
+            CachedResourcesOrGuard::Guard(..) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use net_traits::ResourceTimingType;
+    use net_traits::blob_url_store::UrlWithBlobClaim;
+    use net_traits::request::{Referrer, RequestBuilder};
+
+    use super::*;
+
+    fn make_cacheable_response(url: &ServoUrl, body: Vec<u8>) -> Response {
+        let mut response = Response::new(
+            url.clone(),
+            ResourceFetchTiming::new(ResourceTimingType::Resource),
+        );
+        response.headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("max-age=3600"),
+        );
+        *response.body.lock() = ResponseBody::Done(body);
+        response
+    }
+
+    #[tokio::test]
+    async fn byte_budget_weighter_evicts_old_entries() {
+        let budget = 2 * 1024 * 1024;
+        let cache = HttpCache::with_budget_and_disk(5000, budget, false, None);
+
+        for i in 0..12 {
+            let url = ServoUrl::parse(&format!("https://example.com/asset-{i}.bin")).unwrap();
+            let req = RequestBuilder::new(
+                None,
+                UrlWithBlobClaim::new(url.clone(), None),
+                Referrer::NoReferrer,
+            )
+            .origin(url.origin())
+            .build();
+            let resp = make_cacheable_response(&url, vec![0xAB; 256 * 1024]);
+            cache.store(&req, &resp).await;
+        }
+
+        assert!(
+            cache.weight() <= budget,
+            "expected cache byte weight <= {budget}, got {}",
+            cache.weight()
+        );
+        assert!(cache.len() >= 1 && cache.len() < 12);
+    }
+
+    #[tokio::test]
+    async fn prunes_aborted_and_non_200_vary_variants() {
+        let cache = HttpCache::with_budget_and_disk(5000, 32 * 1024 * 1024, false, None);
+        let url = ServoUrl::parse("https://example.com/item").unwrap();
+        let req = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::new(url.clone(), None),
+            Referrer::NoReferrer,
+        )
+        .origin(url.origin())
+        .build();
+
+        let mut not_found = make_cacheable_response(&url, b"missing".to_vec());
+        not_found.status = StatusCode::NOT_FOUND.into();
+        cache.store(&req, &not_found).await;
+
+        let aborted = make_cacheable_response(&url, b"aborted".to_vec());
+        aborted.aborted.store(true, Ordering::Release);
+        cache.store(&req, &aborted).await;
+
+        let ok = make_cacheable_response(&url, b"ok".to_vec());
+        cache.store(&req, &ok).await;
+
+        let mut guard = cache.get_or_guard(CacheKey::new(&req)).await;
+        let entries = guard.try_as_mut().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, StatusCode::OK);
     }
 }

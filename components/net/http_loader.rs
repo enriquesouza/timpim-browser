@@ -2,11 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashSet;
-use std::iter::FromIterator;
+use std::borrow::Cow;
 use std::pin::Pin;
-use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc as StdArc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use async_recursion::async_recursion;
@@ -83,12 +82,11 @@ use tokio::sync::mpsc::{
     unbounded_channel,
 };
 use tokio::sync::oneshot;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 #[cfg(feature = "tracing")]
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::adblock;
 use crate::async_runtime::spawn_task;
 use crate::connector::{
     CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
@@ -114,12 +112,12 @@ use crate::fetch::methods::{
 };
 use crate::hsts::HstsList;
 use crate::http_cache::{
-    CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
+    CacheKey, CachedResourcesReadOrGuard, HttpCache, ValidationStatus, construct_response,
     invalidate_cached_resources, refresh,
 };
-use crate::local_network_access;
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
+use crate::{adblock, local_network_access};
 
 #[cfg(feature = "devtools")]
 type DevtoolsResponse = Option<devtools_traits::ChromeToDevtoolsControlMsg>;
@@ -250,6 +248,61 @@ fn set_default_accept_encoding(headers: &mut HeaderMap) {
     );
 }
 
+#[derive(Clone)]
+struct CachedUserAgentHeaders {
+    user_agent: UserAgent,
+    sec_ch_ua: Option<HeaderValue>,
+    sec_ch_ua_platform: Option<HeaderValue>,
+}
+
+static UA_HEADER_CACHE: OnceLock<RwLock<FxHashMap<String, CachedUserAgentHeaders>>> =
+    OnceLock::new();
+
+fn cached_user_agent_headers(user_agent: &str) -> CachedUserAgentHeaders {
+    let cache = UA_HEADER_CACHE.get_or_init(|| RwLock::new(FxHashMap::default()));
+    if let Some(entry) = cache.read().get(user_agent) {
+        return entry.clone();
+    }
+    let parsed_ua: UserAgent = user_agent.parse().unwrap();
+    let (sec_ch_ua, sec_ch_ua_platform) = compute_chromium_client_hints(user_agent);
+    let built = CachedUserAgentHeaders {
+        user_agent: parsed_ua,
+        sec_ch_ua,
+        sec_ch_ua_platform,
+    };
+    let mut write = cache.write();
+    if write.len() >= 16 {
+        write.clear();
+    }
+    write.insert(user_agent.to_owned(), built.clone());
+    built
+}
+
+fn compute_chromium_client_hints(user_agent: &str) -> (Option<HeaderValue>, Option<HeaderValue>) {
+    let Some((_, version)) = user_agent.split_once("Chrome/") else {
+        return (None, None);
+    };
+    let major_end = version
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(version.len());
+    if major_end == 0 {
+        return (None, None);
+    }
+    let major_version = &version[..major_end];
+    let Some(platform_header) = chromium_ua_platform_header(user_agent) else {
+        return (None, None);
+    };
+    let sec_ch_ua = format!(
+        "\"Chromium\";v=\"{major_version}\", \"Not:A-Brand\";v=\"24\", \
+         \"Google Chrome\";v=\"{major_version}\""
+    );
+    (
+        HeaderValue::from_str(&sec_ch_ua).ok(),
+        Some(platform_header),
+    )
+}
+
 /// Fork: make the outgoing header set look like a real browser's, without ever
 /// overriding explicit user/embedder headers (every injection below is guarded
 /// by a `contains_key` check on the target header).
@@ -266,7 +319,7 @@ fn set_default_accept_encoding(headers: &mut HeaderMap) {
 ///    a matching Chromium UA, are both tells).
 fn apply_browser_realistic_headers(
     headers: &mut HeaderMap,
-    user_agent: &str,
+    cached_ua: &CachedUserAgentHeaders,
     destination: Destination,
 ) {
     if !pref!(network_send_browser_realistic_headers) {
@@ -279,7 +332,7 @@ fn apply_browser_realistic_headers(
         destination,
         Destination::Document | Destination::Frame | Destination::IFrame
     ) {
-        add_chromium_client_hint_headers(headers, user_agent);
+        add_chromium_client_hint_headers(headers, cached_ua);
     }
 }
 
@@ -298,39 +351,19 @@ fn pair_accept_language_with_accept_encoding(headers: &mut HeaderMap) {
 }
 
 /// Derives Chrome-style client-hint headers (`sec-ch-ua`, `sec-ch-ua-mobile`,
-/// `sec-ch-ua-platform`) from the user-agent string for document navigations.
+/// `sec-ch-ua-platform`) from cached user-agent hints for document navigations.
 /// Skipped entirely when the UA does not look Chromium-based, and individual
 /// headers are never overridden when already present.
-fn add_chromium_client_hint_headers(headers: &mut HeaderMap, user_agent: &str) {
-    // All Chromium-based browsers (Chrome, Chromium, Edge, Brave, Opera, ...)
-    // include `Chrome/<major>` in their UA; Firefox and Servo do not. Note
-    // that this intentionally does not match iOS Chrome ("CriOS/"), which is
-    // WebKit-based.
-    let Some((_, version)) = user_agent.split_once("Chrome/") else {
+fn add_chromium_client_hint_headers(headers: &mut HeaderMap, cached_ua: &CachedUserAgentHeaders) {
+    let Some(ref sec_ch_ua) = cached_ua.sec_ch_ua else {
         return;
     };
-    let major_version: String = version
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect();
-    if major_version.is_empty() {
-        return;
-    }
-
-    let Some(platform) = chromium_ua_platform(user_agent) else {
+    let Some(ref sec_ch_ua_platform) = cached_ua.sec_ch_ua_platform else {
         return;
     };
 
-    // Chrome-style GREASE brand list, with the major version derived from the UA
-    // so the hints agree with `User-Agent`.
     if !headers.contains_key("sec-ch-ua") {
-        let sec_ch_ua = format!(
-            "\"Chromium\";v=\"{major_version}\", \"Not:A-Brand\";v=\"24\", \
-             \"Google Chrome\";v=\"{major_version}\""
-        );
-        if let Ok(value) = HeaderValue::from_str(&sec_ch_ua) {
-            headers.insert(HeaderName::from_static("sec-ch-ua"), value);
-        }
+        headers.insert(HeaderName::from_static("sec-ch-ua"), sec_ch_ua.clone());
     }
 
     if !headers.contains_key("sec-ch-ua-mobile") {
@@ -340,32 +373,33 @@ fn add_chromium_client_hint_headers(headers: &mut HeaderMap, user_agent: &str) {
         );
     }
 
-    if !headers.contains_key("sec-ch-ua-platform") &&
-        let Ok(value) = HeaderValue::from_str(&format!("\"{platform}\""))
-    {
-        headers.insert(HeaderName::from_static("sec-ch-ua-platform"), value);
+    if !headers.contains_key("sec-ch-ua-platform") {
+        headers.insert(
+            HeaderName::from_static("sec-ch-ua-platform"),
+            sec_ch_ua_platform.clone(),
+        );
     }
 }
 
-/// Maps platform markers in a Chromium-style user-agent string to the
-/// `sec-ch-ua-platform` value Chrome would send for it.
-fn chromium_ua_platform(user_agent: &str) -> Option<&'static str> {
+/// Maps platform markers in a Chromium-style user-agent string to static
+/// `sec-ch-ua-platform` header values Chrome would send for it.
+fn chromium_ua_platform_header(user_agent: &str) -> Option<HeaderValue> {
     // Order matters: Android and ChromeOS UAs also contain "Linux".
     const PLATFORM_MARKERS: &[(&str, &str)] = &[
-        ("Windows NT", "Windows"),
-        ("Android", "Android"),
-        ("CrOS", "Chrome OS"),
-        ("Mac OS X", "macOS"),
-        ("Macintosh", "macOS"),
-        ("iPhone", "iOS"),
-        ("iPad", "iOS"),
-        ("Linux", "Linux"),
+        ("Windows NT", "\"Windows\""),
+        ("Android", "\"Android\""),
+        ("CrOS", "\"Chrome OS\""),
+        ("Mac OS X", "\"macOS\""),
+        ("Macintosh", "\"macOS\""),
+        ("iPhone", "\"iOS\""),
+        ("iPad", "\"iOS\""),
+        ("Linux", "\"Linux\""),
     ];
 
     PLATFORM_MARKERS
         .iter()
         .find(|(marker, _)| user_agent.contains(marker))
-        .map(|(_, platform)| *platform)
+        .map(|(_, platform)| HeaderValue::from_static(platform))
 }
 
 /// Fork (timpim): send W3C Global Privacy Control (`Sec-GPC: 1`) on outgoing
@@ -379,6 +413,7 @@ fn apply_global_privacy_control_header(headers: &mut HeaderMap, url: &ServoUrl) 
     apply_global_privacy_control_header_with_enabled(headers, url, pref!(network_adblock_enabled));
 }
 
+#[inline]
 fn apply_global_privacy_control_header_with_enabled(
     headers: &mut HeaderMap,
     url: &ServoUrl,
@@ -542,13 +577,23 @@ fn set_cookies_from_headers(
     cookie_jar: &RwLock<CookieStorage>,
     is_third_party: bool,
 ) {
+    if !headers.contains_key(header::SET_COOKIE) {
+        return;
+    }
+    let mut cookie_jar = cookie_jar.write();
+    let source = CookieSource::HTTP;
+    if is_third_party && !cookie_jar.accept_third_party_cookies() {
+        return;
+    }
     for cookie in headers.get_all(header::SET_COOKIE) {
         let cookie_bytes = cookie.as_bytes();
         if !ServoCookie::is_valid_name_or_value(cookie_bytes) {
             continue;
         }
-        if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
-            set_cookie_for_url(cookie_jar, url, cookie_str, is_third_party);
+        if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) &&
+            let Some(cookie) = ServoCookie::from_cookie_string(cookie_str, url, source)
+        {
+            cookie_jar.push(cookie, url, source);
         }
     }
 }
@@ -577,7 +622,11 @@ fn build_tls_security_info(handshake: &TlsHandshakeInfo, hsts_enabled: bool) -> 
         kea_group_name: handshake.kea_group_name.map(ServoNamedGroup),
         signature_scheme_name: handshake.signature_scheme_name.clone(),
         alpn_protocol: handshake.alpn_protocol.clone(),
-        certificate_chain_der: handshake.certificate_chain_der.clone(),
+        certificate_chain_der: handshake
+            .certificate_chain_der
+            .iter()
+            .map(|der| der.to_vec())
+            .collect(),
         certificate_transparency: None,
         hsts: hsts_enabled,
         hpkp: false,
@@ -618,7 +667,7 @@ enum BodyChunk {
 enum BodyStream {
     /// A receiver that can be used in Body::wrap_stream,
     /// for streaming the request over the network.
-    Chunked(TokioReceiver<Result<Frame<Bytes>, hyper::Error>>),
+    Chunked(UnboundedReceiver<Result<Frame<Bytes>, hyper::Error>>),
     /// A body whose bytes are buffered
     /// and sent in one chunk over the network.
     Buffered(UnboundedReceiver<BodyChunk>),
@@ -627,8 +676,8 @@ enum BodyStream {
 /// The sink side of the body passed to hyper,
 /// used to enqueue chunks.
 enum BodySink {
-    /// A Tokio sender used to feed chunks to the network stream.
-    Chunked(TokioSender<Result<Frame<Bytes>, hyper::Error>>),
+    /// A sequential unbounded sender used to feed chunks to the network stream in FIFO order.
+    Chunked(UnboundedSender<Result<Frame<Bytes>, hyper::Error>>),
     /// A Crossbeam sender used to send chunks to the fetch worker,
     /// where they will be buffered
     /// in order to ensure they are not streamed them over the network.
@@ -639,12 +688,7 @@ impl BodySink {
     fn transmit_bytes(&self, bytes: GenericSharedMemory) {
         match self {
             BodySink::Chunked(sender) => {
-                let sender = sender.clone();
-                spawn_task(async move {
-                    let _ = sender
-                        .send(Ok(Frame::data(Bytes::copy_from_slice(&bytes))))
-                        .await;
-                });
+                let _ = sender.send(Ok(Frame::data(Bytes::copy_from_slice(&bytes))));
             },
             BodySink::Buffered(sender) => {
                 let _ = sender.send(BodyChunk::Chunk(bytes));
@@ -662,12 +706,14 @@ impl BodySink {
     }
 }
 
+#[cold]
 fn request_body_stream_closed_error(action: &str) -> NetworkError {
     NetworkError::Crash(format!(
         "Request body stream has already been closed while trying to {action}."
     ))
 }
 
+#[cold]
 fn log_request_body_stream_closed(action: &str, error: Option<&IpcError>) {
     match error {
         Some(error) => {
@@ -677,6 +723,7 @@ fn log_request_body_stream_closed(action: &str, error: Option<&IpcError>) {
     }
 }
 
+#[cold]
 fn log_fetch_terminated_send_failure(terminated_with_error: bool, context: &str) {
     warn!(
         "Failed to notify request-body stream termination state ({terminated_with_error}) while {context} because the receiver was already dropped."
@@ -712,15 +759,20 @@ async fn obtain_response(
     fetch_terminated: UnboundedSender<bool>,
 ) -> Result<(HyperResponse<Decoder>, DevtoolsResponse), NetworkError> {
     #[cfg(feature = "devtools")]
-    let (destination, pipeline_id, browsing_context_id) = {
+    let devtools_enabled = context.devtools_chan.is_some();
+    #[cfg(feature = "devtools")]
+    let (destination, pipeline_id, browsing_context_id) = if devtools_enabled {
         let request = &fetch_params.request;
-
         (
             request.destination,
             request.pipeline_id,
             request.target_webview_id.map(Into::into),
         )
+    } else {
+        (Destination::None, None, None)
     };
+    #[cfg(not(feature = "devtools"))]
+    let _ = request_id;
 
     let method = &fetch_params.request.method;
     let source_is_null = fetch_params
@@ -731,10 +783,10 @@ async fn obtain_response(
     let headers = &mut fetch_params.request.headers;
 
     #[cfg(feature = "devtools")]
-    let devtools_bytes = StdArc::new(Mutex::new(vec![]));
+    let devtools_bytes = devtools_enabled.then(|| StdArc::new(Mutex::new(Vec::new())));
 
     // https://url.spec.whatwg.org/#percent-encoded-bytes
-    let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
+    let encoded_url: Cow<'_, str> = utf8_percent_encode(url.as_str(), FRAGMENT).into();
 
     // TODO(#21261) connect_start: set if a persistent connection is *not* used and the last non-redirected
     // fetch passes the timing allow check
@@ -758,7 +810,6 @@ async fn obtain_response(
         .timing_info
         .set_attribute(ResourceAttribute::ConnectEnd(connect_end));
 
-    let host = url.host_str().unwrap_or("").to_owned();
     let override_manager = context.state.override_manager.clone();
     let is_secure_scheme = url.is_secure_scheme();
 
@@ -785,7 +836,7 @@ async fn obtain_response(
                     // TODO: this should not be set for HTTP/2(currently not supported?).
                     headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
 
-                    let (sender, receiver) = channel(1);
+                    let (sender, receiver) = unbounded_channel();
                     (BodySink::Chunked(sender), BodyStream::Chunked(receiver))
                 } else {
                     // Note: Hyper seems to already buffer bytes when the request appears not stream-able,
@@ -800,7 +851,7 @@ async fn obtain_response(
 
                 #[cfg(feature = "devtools")]
                 obtain_response_setup_router_callback(
-                    Some(devtools_bytes.clone()),
+                    devtools_bytes.clone(),
                     chunk_requester,
                     sink,
                     fetch_terminated,
@@ -816,7 +867,7 @@ async fn obtain_response(
 
                 let body = match stream {
                     BodyStream::Chunked(receiver) => {
-                        let stream = ReceiverStream::new(receiver);
+                        let stream = UnboundedReceiverStream::new(receiver);
                         BoxBody::new(http_body_util::StreamBody::new(stream))
                     },
                     BodyStream::Buffered(mut receiver) => {
@@ -828,7 +879,10 @@ async fn obtain_response(
                                     body.extend_from_slice(&bytes);
                                 },
                                 Some(BodyChunk::Done) => break,
-                                None => warn!("Failed to read all chunks from request body."),
+                                None => {
+                                    warn!("Failed to read all chunks from request body.");
+                                    return Err(NetworkError::ConnectionFailure);
+                                },
                             }
                         }
                         Full::new(body.into()).map_err(|_| unreachable!()).boxed()
@@ -836,13 +890,13 @@ async fn obtain_response(
                 };
                 HyperRequest::builder()
                     .method(method)
-                    .uri(encoded_url.as_str())
+                    .uri(encoded_url.as_ref())
                     .body(body)
                     .map_err(|error| NetworkError::HttpError(error.to_string()))?
             } else {
                 HyperRequest::builder()
                     .method(method)
-                    .uri(encoded_url.as_str())
+                    .uri(encoded_url.as_ref())
                     .body(
                         http_body_util::Empty::new()
                             .map_err(|_| unreachable!())
@@ -853,16 +907,30 @@ async fn obtain_response(
             // The headers go on the request in both branches; a request with a
             // body is the one that needs them most.
             let mut request = request;
-            *request.headers_mut() = headers.clone();
 
             #[cfg(feature = "devtools")]
-            let (request_id, closure_url, closure_method, send_start, headers) = (
-                request_id.map(|value| value.to_owned()),
-                url.clone(),
-                method.clone(),
-                CrossProcessInstant::now(),
-                headers.clone(),
-            );
+            let devtools_req_meta = if devtools_enabled &&
+                let (Some(request_id), Some(pipeline_id), Some(browsing_context_id)) =
+                    (request_id, pipeline_id, browsing_context_id)
+            {
+                Some((
+                    request_id.to_owned(),
+                    url.clone(),
+                    method.clone(),
+                    CrossProcessInstant::now(),
+                    headers.clone(),
+                    pipeline_id,
+                    browsing_context_id,
+                ))
+            } else {
+                None
+            };
+
+            *request.headers_mut() = if tries == 0 {
+                std::mem::take(headers)
+            } else {
+                headers.clone()
+            };
 
             // TODO(#21271) response_start: immediately after receiving first byte of response
             let response = match client.request(request).await {
@@ -877,49 +945,46 @@ async fn obtain_response(
                     warn!("network error: {error:?}");
                     return Err(NetworkError::from_hyper_error(
                         &error,
-                        override_manager.remove_certificate_failing_verification(host.as_str()),
+                        override_manager
+                            .remove_certificate_failing_verification(url.host_str().unwrap_or("")),
                     ));
                 },
             };
 
             #[cfg(feature = "devtools")]
-            let msg = if let Some(request_id) = request_id {
+            let msg = if let Some((
+                request_id,
+                closure_url,
+                closure_method,
+                send_start,
+                headers,
+                pipeline_id,
+                browsing_context_id,
+            )) = devtools_req_meta
+            {
                 let send_end = CrossProcessInstant::now();
-                if let Some(pipeline_id) = pipeline_id {
-                    if let Some(browsing_context_id) = browsing_context_id {
-                        // XHR uses the default destination;
-                        // other kinds of fetches (which haven't been implemented yet) do not.
-                        // Once we support other kinds of fetches we'll need to be more fine grained here
-                        // since things like image fetches are classified differently by devtools
-                        let is_xhr = destination == Destination::None;
+                // XHR uses the default destination;
+                // other kinds of fetches (which haven't been implemented yet) do not.
+                // Once we support other kinds of fetches we'll need to be more fine grained here
+                // since things like image fetches are classified differently by devtools
+                let is_xhr = destination == Destination::None;
 
-                        Some(prepare_devtools_request(
-                            request_id,
-                            closure_url,
-                            closure_method,
-                            headers,
-                            Some(devtools_bytes.lock().clone()),
-                            pipeline_id,
-                            (connect_end - connect_start).unsigned_abs(),
-                            (send_end - send_start).unsigned_abs(),
-                            destination,
-                            is_xhr,
-                            browsing_context_id,
-                        ))
-                    } else {
-                        debug!("Not notifying devtools (no browsing_context_id)");
-                        None
-                    }
-                    // TODO: ^This is not right, connect_start is taken before contructing the
-                    // request and connect_end at the end of it. send_start is takend before the
-                    // connection too. I'm not sure it's currently possible to get the time at the
-                    // point between the connection and the start of a request.
-                } else {
-                    debug!("Not notifying devtools (no pipeline_id)");
-                    None
-                }
+                Some(prepare_devtools_request(
+                    request_id,
+                    closure_url,
+                    closure_method,
+                    headers,
+                    devtools_bytes
+                        .as_ref()
+                        .map(|bytes| std::mem::take(&mut *bytes.lock())),
+                    pipeline_id,
+                    (connect_end - connect_start).unsigned_abs(),
+                    (send_end - send_start).unsigned_abs(),
+                    destination,
+                    is_xhr,
+                    browsing_context_id,
+                ))
             } else {
-                debug!("Not notifying devtools (no request_id)");
                 None
             };
 
@@ -1045,13 +1110,16 @@ fn obtain_response_setup_router_callback(
 
     let mut sink = Some(sink);
 
+    #[cfg(not(feature = "devtools"))]
+    let _ = devtools_bytes;
+
     ROUTER.add_typed_route(
         body_port,
         Box::new(move |message| {
-            info!("Received message");
-            let bytes = match message.unwrap() {
-                BodyChunkResponse::Chunk(bytes) => bytes,
-                BodyChunkResponse::Done => {
+            log::trace!("Received message");
+            let bytes = match message {
+                Ok(BodyChunkResponse::Chunk(bytes)) => bytes,
+                Ok(BodyChunkResponse::Done) => {
                     // Step 2.2.2. If fetchParams’s process request end-of-body is non-null,
                     // then run fetchParams’s process request end-of-body.
                     if fetch_terminated.send(false).is_err() {
@@ -1066,7 +1134,7 @@ fn obtain_response_setup_router_callback(
 
                     return;
                 },
-                BodyChunkResponse::Error => {
+                Ok(BodyChunkResponse::Error) => {
                     // Step 4 and/or 5.
                     // TODO: differentiate between the two steps,
                     // where step 5 requires setting an `aborted` flag on the fetch.
@@ -1074,6 +1142,20 @@ fn obtain_response_setup_router_callback(
                         log_fetch_terminated_send_failure(
                             true,
                             "handling request body stream error",
+                        );
+                    }
+                    if let Some(sink) = sink.take() {
+                        sink.close();
+                    }
+
+                    return;
+                },
+                Err(error) => {
+                    log_request_body_stream_closed("receive request body chunk", Some(&error));
+                    if fetch_terminated.send(true).is_err() {
+                        log_fetch_terminated_send_failure(
+                            true,
+                            "handling request body stream IPC error",
                         );
                     }
                     if let Some(sink) = sink.take() {
@@ -1157,9 +1239,9 @@ pub(crate) async fn http_fetch(
     // first-party hosts, or per-site allowlisted hosts.
     // In private browsing mode, block matching requests without recording
     // hostnames or incrementing process-global counters.
-    let blocked_by_adblock = pref!(network_adblock_enabled)
-        && request.destination != Destination::Document
-        && if context.state.is_private {
+    let blocked_by_adblock = pref!(network_adblock_enabled) &&
+        request.destination != Destination::Document &&
+        if context.state.is_private {
             request.url_list.last().is_some_and(|claimed_url| {
                 let initiator = adblock::initiator_host_from_request(request);
                 adblock::should_block(claimed_url.url().as_url(), initiator.as_deref(), false)
@@ -1229,21 +1311,18 @@ pub(crate) async fn http_fetch(
     if response.is_none() {
         // Step 4.1. If makeCORSPreflight is true and one of these conditions is true:
         if cors_preflight_flag {
+            let needs_method_check =
+                !is_cors_safelisted_method(&request.method) || request.use_cors_preflight;
             let (method_mismatch, header_mismatch) = {
                 let mut cors_cache = context.state.cors_cache.write();
-                let method_cache_match = cors_cache.match_method(request, &request.method);
-
-                // > There is no method cache entry match for request's method using request, and either
-                // > request's method is not a CORS-safelisted method or request's use-CORS-preflight flag
-                // > is set.
-                let method_mismatch = !method_cache_match &&
-                    (!is_cors_safelisted_method(&request.method) || request.use_cors_preflight);
+                let method_mismatch =
+                    needs_method_check && !cors_cache.match_method(request, &request.method);
 
                 // > There is at least one item in the CORS-unsafe request-header names with request's
                 // > header list for which there is no header-name cache entry match using request.
                 let header_mismatch = request.headers.iter().any(|(name, value)| {
-                    !cors_cache.match_header(request, name) &&
-                        !is_cors_safelisted_request_header(&name, &value)
+                    !is_cors_safelisted_request_header(&name, &value) &&
+                        !cors_cache.match_header(request, name)
                 });
                 (method_mismatch, header_mismatch)
             };
@@ -1396,27 +1475,19 @@ fn tao_check(request: &Request, response: &Response) -> Result<(), ()> {
 
     // Step 2. If request’s timing allow failed flag is set, then return failure.
 
-    // Step 3. Let values be the result of getting, decoding, and splitting `Timing-Allow-Origin`
-    // from response’s header list.
-    let values: Vec<&str> = response
-        .headers
-        .get_all("Timing-Allow-Origin")
-        .iter()
-        .map(|header_value| header_value.to_str().unwrap_or(""))
-        .collect();
-
-    // Step 4. If values contains "*", then return success.
-    if values.contains(&"*") {
-        return Ok(());
-    }
-
-    // Step 5. If values contains the result of serializing a request origin with request, then
-    // return success.
-    if values
-        .iter()
-        .any(|header_str| *header_str == request_origin.ascii_serialization().as_ref())
-    {
-        return Ok(());
+    // Step 3-5. Scan `Timing-Allow-Origin` values without heap allocation and compute
+    // `request_origin.ascii_serialization()` lazily at most once.
+    let mut serialized_origin: Option<Cow<'_, str>> = None;
+    for header_value in response.headers.get_all("Timing-Allow-Origin") {
+        let bytes = header_value.as_bytes();
+        if bytes == b"*" {
+            return Ok(());
+        }
+        let expected =
+            serialized_origin.get_or_insert_with(|| request_origin.ascii_serialization());
+        if bytes == expected.as_bytes() {
+            return Ok(());
+        }
     }
 
     // Step 6. If request’s mode is "navigate" and request’s current URL’s origin is not same origin
@@ -1825,39 +1896,51 @@ async fn http_network_or_cache_fetch(
 
     // Step 8.15: If httpRequest’s header list does not contain `User-Agent`, then user agents
     // should append (`User-Agent`, default `User-Agent` value) to httpRequest’s header list.
-    if !http_request.headers.contains_key(header::USER_AGENT) {
-        http_request
-            .headers
-            .typed_insert::<UserAgent>(context.user_agent.parse().unwrap());
+    let needs_ua = !http_request.headers.contains_key(header::USER_AGENT);
+    let needs_realistic_hints = pref!(network_send_browser_realistic_headers);
+    if needs_ua || needs_realistic_hints {
+        let cached_ua = cached_user_agent_headers(&context.user_agent);
+        if needs_ua {
+            http_request
+                .headers
+                .typed_insert::<UserAgent>(cached_ua.user_agent.clone());
+        }
+
+        // Steps 8.16 to 8.18
+        append_cache_data_to_headers(http_request);
+
+        // Step 8.19: If httpRequest’s header list contains `Range`, then append (`Accept-Encoding`,
+        // `identity`) to httpRequest’s header list.
+        if http_request.headers.contains_key(header::RANGE) &&
+            let Ok(value) = HeaderValue::from_str("identity")
+        {
+            http_request.headers.insert("Accept-Encoding", value);
+        }
+
+        // Step 8.20: Modify httpRequest’s header list per HTTP. Do not append a given header if
+        // httpRequest’s header list contains that header’s name.
+        // `Accept`, `Accept-Charset`, and `Accept-Language` must not be included at this point.
+        http_request.headers.remove(header::HOST);
+        // unlike http_loader, we should not set the accept header here
+        set_default_accept_encoding(&mut http_request.headers);
+
+        if needs_realistic_hints {
+            apply_browser_realistic_headers(
+                &mut http_request.headers,
+                &cached_ua,
+                http_request.destination,
+            );
+        }
+    } else {
+        append_cache_data_to_headers(http_request);
+        if http_request.headers.contains_key(header::RANGE) &&
+            let Ok(value) = HeaderValue::from_str("identity")
+        {
+            http_request.headers.insert("Accept-Encoding", value);
+        }
+        http_request.headers.remove(header::HOST);
+        set_default_accept_encoding(&mut http_request.headers);
     }
-
-    // Steps 8.16 to 8.18
-    append_cache_data_to_headers(http_request);
-
-    // Step 8.19: If httpRequest’s header list contains `Range`, then append (`Accept-Encoding`,
-    // `identity`) to httpRequest’s header list.
-    if http_request.headers.contains_key(header::RANGE) &&
-        let Ok(value) = HeaderValue::from_str("identity")
-    {
-        http_request.headers.insert("Accept-Encoding", value);
-    }
-
-    // Step 8.20: Modify httpRequest’s header list per HTTP. Do not append a given header if
-    // httpRequest’s header list contains that header’s name.
-    // `Accept`, `Accept-Charset`, and `Accept-Language` must not be included at this point.
-    http_request.headers.remove(header::HOST);
-    // unlike http_loader, we should not set the accept header here
-    set_default_accept_encoding(&mut http_request.headers);
-
-    // Fork: keep the outgoing header set consistent with what a real browser
-    // sends (Accept-Language paired with Accept-Encoding, Chromium client hints
-    // on document navigations). No-ops unless the
-    // `network_send_browser_realistic_headers` pref is enabled.
-    apply_browser_realistic_headers(
-        &mut http_request.headers,
-        &context.user_agent,
-        http_request.destination,
-    );
 
     let current_url = http_request.current_url();
 
@@ -1924,8 +2007,8 @@ async fn http_network_or_cache_fetch(
     }
 
     let should_wait = {
-        // Enter critical section on cache entry.
-        let mut cache_guard = block_for_cache_ready(
+        // Enter critical section on cache entry (shared read lock on HITs).
+        let cache_guard = block_for_cache_ready(
             context,
             http_request,
             done_chan,
@@ -1953,58 +2036,63 @@ async fn http_network_or_cache_fetch(
 
             let http_request = &mut http_fetch_params.request;
             let request_key = CacheKey::new(http_request);
-            cache_guard = context
-                .state
-                .http_cache
-                .get_or_guard(request_key.clone())
-                .await;
-            // Step 10.3 If httpRequest’s method is unsafe and forwardResponse’s status is in the range 200 to 399,
-            // inclusive, invalidate appropriate stored responses in httpCache, as per the
-            // "Invalidating Stored Responses" chapter of HTTP Caching, and set storedResponse to null.
-            if forward_response.status.in_range(200..=399) && !http_request.method.is_safe() {
-                if let Some(guard) = cache_guard.try_as_mut() {
-                    invalidate_cached_resources(guard);
+            let mut should_invalidate_related = false;
+            {
+                let mut write_guard = context
+                    .state
+                    .http_cache
+                    .get_or_guard(request_key.clone())
+                    .await;
+                // Step 10.3 If httpRequest’s method is unsafe and forwardResponse’s status is in the range 200 to 399,
+                // inclusive, invalidate appropriate stored responses in httpCache, as per the
+                // "Invalidating Stored Responses" chapter of HTTP Caching, and set storedResponse to null.
+                if forward_response.status.in_range(200..=399) && !http_request.method.is_safe() {
+                    if let Some(guard) = write_guard.try_as_mut() {
+                        invalidate_cached_resources(guard);
+                    }
+                    should_invalidate_related = true;
                 }
+
+                // Step 10.4 If the revalidatingFlag is set and forwardResponse’s status is 304, then:
+                if revalidating_flag && forward_response.status == StatusCode::NOT_MODIFIED {
+                    // Ensure done_chan is None,
+                    // since the network response will be replaced by the revalidated stored one.
+                    *done_chan = None;
+                    if let Some(guard) = write_guard.try_as_mut() {
+                        response = refresh(http_request, forward_response, done_chan, guard);
+                    }
+
+                    match &mut response {
+                        Some(response) => {
+                            response.cache_state = CacheState::Validated;
+                        },
+                        // The validated entry was no longer in the cache when we expected it to be.
+                        None => {
+                            *done_chan = None;
+                            return Response::network_error(NetworkError::CacheError);
+                        },
+                    }
+                } else if response.is_none() {
+                    // Step 10.5.1 Set response to forwardResponse.
+                    let forward_response = response.insert(forward_response);
+
+                    // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
+                    // if the No-Store directive is present or if buffering was skipped for oversized/discarded streams.
+                    if http_request.cache_mode != CacheMode::NoStore &&
+                        !matches!(*forward_response.body.lock(), ResponseBody::Empty)
+                    {
+                        // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
+                        //             "Storing Responses in Caches" chapter of HTTP Caching.
+                        write_guard.insert(http_request, forward_response);
+                    }
+                }
+            }
+            if should_invalidate_related && let Some(ref stored) = response {
                 context
                     .state
                     .http_cache
-                    .invalidate_related_urls(http_request, &forward_response, &request_key)
+                    .invalidate_related_urls(http_request, stored, &request_key)
                     .await;
-            }
-
-            // Step 10.4 If the revalidatingFlag is set and forwardResponse’s status is 304, then:
-            if revalidating_flag && forward_response.status == StatusCode::NOT_MODIFIED {
-                // Ensure done_chan is None,
-                // since the network response will be replaced by the revalidated stored one.
-                *done_chan = None;
-                if let Some(guard) = cache_guard.try_as_mut() {
-                    response = refresh(http_request, forward_response.clone(), done_chan, guard);
-                }
-
-                match &mut response {
-                    Some(response) => {
-                        response.cache_state = CacheState::Validated;
-                    },
-                    // The validated entry was no longer in the cache when we expected it to be.
-                    None => {
-                        *done_chan = None;
-                        return Response::network_error(NetworkError::CacheError);
-                    },
-                }
-            }
-
-            // Step 10.5 If response is null, then:
-            if response.is_none() {
-                // Step 10.5.1 Set response to forwardResponse.
-                let forward_response = response.insert(forward_response);
-
-                // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
-                // if the No-Store directive is present
-                if http_request.cache_mode != CacheMode::NoStore {
-                    // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
-                    //             "Storing Responses in Caches" chapter of HTTP Caching.
-                    cache_guard.insert(http_request, forward_response);
-                }
             }
             false
         } else {
@@ -2189,15 +2277,19 @@ async fn block_for_cache_ready<'a>(
     done_chan: &mut DoneChannel,
     revalidating_flag: &mut bool,
     response: &mut Option<Response>,
-) -> CachedResourcesOrGuard<'a> {
+) -> CachedResourcesReadOrGuard<'a> {
     let entry_key = CacheKey::new(http_request);
-    let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
+    let guard_result = context
+        .state
+        .http_cache
+        .get_for_read_or_guard(entry_key)
+        .await;
 
     match guard_result {
-        CachedResourcesOrGuard::Guard(_) => {
+        CachedResourcesReadOrGuard::Guard(_) => {
             *done_chan = None;
         },
-        CachedResourcesOrGuard::Value(ref cached_resources) => {
+        CachedResourcesReadOrGuard::Value(ref cached_resources) => {
             // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
             // HTTP cache partition, given httpRequest.
             // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
@@ -2447,6 +2539,10 @@ async fn http_network_fetch(
             {
                 Ok(response) => response,
                 Err(error) => {
+                    context
+                        .state
+                        .override_manager
+                        .remove_certificate_failing_verification(url.host_str().unwrap_or(""));
                     return Response::network_error(NetworkError::WebsocketConnectionFailure(
                         format!("{error:?}"),
                     ));
@@ -2572,11 +2668,9 @@ async fn http_network_fetch(
         .unwrap_or_default();
     response.status = HttpStatus::new(response_stream.status(), status_text);
 
-    info!(
-        "got {:?} response for {:?}",
-        response_stream.status(),
-        request.url()
-    );
+    if log_enabled!(log::Level::Info) {
+        info!("got {:?} response for {}", response_stream.status(), url);
+    }
     response.headers = response_stream.headers().clone();
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
@@ -2593,26 +2687,41 @@ async fn http_network_fetch(
     }
 
     #[cfg(feature = "devtools")]
-    let devtools_context = {
+    let devtools_context: Option<ResponseDevtoolsContext> = if context.devtools_chan.is_some() {
         if let Some(ref sender) = context.devtools_chan &&
             let Some(msg) = msg
         {
             send_request_to_devtools(msg, sender);
         }
-        ResponseDevtoolsContext {
+        Some(ResponseDevtoolsContext {
             request: request.clone(),
             status: response.status.clone(),
             headers: response.headers.clone(),
             devtools_chan: context.devtools_chan.clone(),
-        }
+        })
+    } else {
+        None
     };
 
-    let prealloc_size: usize = if let Some(possible_length) = response_stream
+    let max_content_length = pref!(network_max_content_length) as usize;
+    let content_length_header = response_stream
         .headers()
         .get(http::header::CONTENT_LENGTH)
         .and_then(|header_value| header_value.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-    {
+        .and_then(|s| s.parse::<usize>().ok());
+    let exceeds_max_content_length =
+        max_content_length > 0 && content_length_header.is_some_and(|len| len > max_content_length);
+    let is_uncacheable_prefetch = request.initiator == Initiator::Prefetch &&
+        (request.cache_mode == CacheMode::NoStore ||
+            request.method != Method::GET ||
+            request.headers.contains_key(header::AUTHORIZATION) ||
+            response_stream
+                .headers()
+                .typed_get::<CacheControl>()
+                .is_some_and(|cc| cc.no_store()));
+    let buffer_body = !exceeds_max_content_length && !is_uncacheable_prefetch;
+
+    let prealloc_size: usize = if let Some(possible_length) = content_length_header {
         // For compressed content, we pre-allocate a multiple of the
         // compressed size, assuming typical content will be highly compressed.
         let multiplier: usize = if response_stream.body().is_encoded() {
@@ -2626,9 +2735,19 @@ async fn http_network_fetch(
         // avoid some reallocs.
         4096
     }
-    .min(pref!(network_max_content_length) as usize);
+    .min(max_content_length);
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
-    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
+    if buffer_body {
+        let initial_cap = if content_length_header.is_some() && !response_stream.body().is_encoded()
+        {
+            prealloc_size
+        } else {
+            prealloc_size.min(512 * 1024)
+        };
+        *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(initial_cap));
+    } else {
+        *response_body.lock() = ResponseBody::Empty;
+    }
 
     let backpressure_state: Option<BackpressureState> =
         if let (Some(backpressure_receiver), BackpressureMode::Controlled { initial_bytes }) = (
@@ -2654,15 +2773,21 @@ async fn http_network_fetch(
 
     let timing_ptr2 = fetch_params.timing_info.clone();
     let url2 = request.url();
+    let cache_key = CacheKey::new(request);
+    let http_state2 = context.state.clone();
     spawn_task(async move {
         handle_response_stream(
             response_stream,
             url2,
+            cache_key,
+            http_state2,
             done_sender,
             response_body,
             cancellation_listener,
             backpressure_state,
             timing_ptr2,
+            buffer_body,
+            max_content_length,
             #[cfg(feature = "devtools")]
             devtools_context,
         )
@@ -2699,11 +2824,17 @@ async fn http_network_fetch(
             is_third_party,
         );
     }
-    context
-        .state
-        .hsts_list
-        .write()
-        .update_hsts_list_from_response(&url, &response.headers);
+    if url.scheme() == "https" &&
+        response
+            .headers
+            .contains_key(header::STRICT_TRANSPORT_SECURITY)
+    {
+        context
+            .state
+            .hsts_list
+            .write()
+            .update_hsts_list_from_response(&url, &response.headers);
+    }
 
     // TODO these steps
     // Step 16
@@ -2726,18 +2857,24 @@ async fn http_network_fetch(
 async fn handle_response_stream(
     response_stream: http::Response<Decoder>,
     url: ServoUrl,
+    cache_key: CacheKey,
+    http_state: StdArc<HttpState>,
     done_sender: UnboundedSender<Data>,
     response_body: ServoArc<Mutex<ResponseBody>>,
     cancellation_listener: StdArc<CancellationListener>,
     mut backpressure_state: Option<BackpressureState>,
     timing_ptr: ResourceFetchTimingContainer,
-    #[cfg(feature = "devtools")] devtools_context: ResponseDevtoolsContext,
+    buffer_body: bool,
+    max_content_length: usize,
+    #[cfg(feature = "devtools")] devtools_context: Option<ResponseDevtoolsContext>,
 ) {
     let mut body_stream = response_stream.into_body();
+    let mut buffered_bytes: usize = 0;
+    let mut buffer_overflowed = false;
 
     let response_body2 = response_body.clone();
     let done_sender2 = done_sender.clone();
-    let _ = async move {
+    let stream_result = async {
         while let Some(chunk) = body_stream.try_next().await? {
             if cancellation_listener.cancelled() {
                 *response_body2.lock() = ResponseBody::Done(vec![]);
@@ -2752,13 +2889,26 @@ async fn handle_response_stream(
                 backpressure.bytes_received += chunk.len() as u64;
             }
 
-            if let ResponseBody::Receiving(ref mut body) = *response_body2.lock() {
-                body.extend_from_slice(&chunk);
-                let guard = backpressure_state
-                    .as_mut()
-                    .and_then(|s| s.guard.take());
-                let _ = done_sender2.send(Data::Payload(chunk, guard));
+            if buffer_body && !buffer_overflowed {
+                if max_content_length > 0 &&
+                    buffered_bytes.saturating_add(chunk.len()) > max_content_length
+                {
+                    buffer_overflowed = true;
+                    *response_body2.lock() = ResponseBody::Done(Vec::new());
+                    http_state
+                        .http_cache
+                        .remove_oversized_resource(&cache_key, &response_body2)
+                        .await;
+                } else if let ResponseBody::Receiving(ref mut body) = *response_body2.lock() {
+                    buffered_bytes = buffered_bytes.saturating_add(chunk.len());
+                    body.extend_from_slice(&chunk);
+                }
             }
+
+            let guard = backpressure_state
+                .as_mut()
+                .and_then(|s| s.guard.take());
+            let _ = done_sender2.send(Data::Payload(chunk, guard));
 
             if let Some(backpressure) = backpressure_state.as_mut() {
                 while backpressure.bytes_received >= backpressure.byte_limit {
@@ -2802,59 +2952,78 @@ async fn handle_response_stream(
                 }
             }
         }
-        Ok(())
-    }.await.map(|_| {
-        debug!("successfully finished response for {:?}", url);
-        let mut body = response_body.lock();
-        let mut completed_body = match *body {
-            ResponseBody::Receiving(ref mut body) => std::mem::take(body),
-            _ => vec![],
-        };
-        // This allocation may be retained by the http-cache.
-        completed_body.shrink_to_fit();
-        // If devtools is disabled avoid cloning, since the result would
-        // be unused anyway.
-        #[cfg(feature = "devtools")]
-        let devtools_response_body = if devtools_context.devtools_chan.is_some() {
-            let (data, truncated, content_size) = body_for_devtools(&completed_body);
-            Some(DevtoolsHttpResponseBody {
-                data: data.into(),
-                truncated,
-                content_size,
-            })
-        } else {
-            None
-        };
-        *body = ResponseBody::Done(completed_body);
-        #[cfg(feature = "devtools")]
-        send_response_values_to_devtools(
-            Some(devtools_context.headers),
-            devtools_context.status,
-            devtools_response_body,
-            CacheState::None,
-            &devtools_context.request,
-            devtools_context.devtools_chan,
-        );
-        timing_ptr.set_attribute(ResourceAttribute::ResponseEnd);
-        let _ = done_sender.send(Data::Done);
-    }).map_err(|error| {
-        if let std::io::ErrorKind::InvalidData = error.kind() {
-            debug!("Content decompression error for {:?}", url);
-            let _ = done_sender.send(Data::Error(NetworkError::DecompressionError));
-            let mut body = response_body.lock();
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
 
-            *body = ResponseBody::Done(vec![]);
-        }
-        debug!("finished response for {:?}", url);
-        let mut body = response_body.lock();
-        let completed_body = match *body {
-            ResponseBody::Receiving(ref mut body) => std::mem::take(body),
-            _ => vec![],
-        };
-        *body = ResponseBody::Done(completed_body);
-        timing_ptr.set_attribute(ResourceAttribute::ResponseEnd);
-        let _ = done_sender.send(Data::Done);
-    });
+    match stream_result {
+        Ok(()) => {
+            debug!("successfully finished response for {:?}", url);
+            if buffer_overflowed {
+                *response_body.lock() = ResponseBody::Done(Vec::new());
+                http_state
+                    .http_cache
+                    .remove_oversized_resource(&cache_key, &response_body)
+                    .await;
+            }
+            if buffer_body && !buffer_overflowed {
+                let mut body = response_body.lock();
+                let mut completed_body = match *body {
+                    ResponseBody::Receiving(ref mut body) => std::mem::take(body),
+                    _ => vec![],
+                };
+                // This allocation may be retained by the http-cache.
+                completed_body.shrink_to_fit();
+                #[cfg(feature = "devtools")]
+                let devtools_response_body = devtools_context.as_ref().and_then(|ctx| {
+                    ctx.devtools_chan.as_ref()?;
+                    let (data, truncated, content_size) = body_for_devtools(&completed_body);
+                    Some(DevtoolsHttpResponseBody {
+                        data: data.into(),
+                        truncated,
+                        content_size,
+                    })
+                });
+                *body = ResponseBody::Done(completed_body);
+                drop(body);
+                #[cfg(feature = "devtools")]
+                if let Some(devtools_context) = devtools_context {
+                    send_response_values_to_devtools(
+                        Some(devtools_context.headers),
+                        devtools_context.status,
+                        devtools_response_body,
+                        CacheState::None,
+                        &devtools_context.request,
+                        devtools_context.devtools_chan,
+                    );
+                }
+            } else {
+                #[cfg(feature = "devtools")]
+                if let Some(devtools_context) = devtools_context {
+                    send_response_values_to_devtools(
+                        Some(devtools_context.headers),
+                        devtools_context.status,
+                        None,
+                        CacheState::None,
+                        &devtools_context.request,
+                        devtools_context.devtools_chan,
+                    );
+                }
+            }
+            timing_ptr.set_attribute(ResourceAttribute::ResponseEnd);
+            let _ = done_sender.send(Data::Done);
+        },
+        Err(error) => {
+            if let std::io::ErrorKind::InvalidData = error.kind() {
+                debug!("Content decompression error for {:?}", url);
+                let _ = done_sender.send(Data::Error(NetworkError::DecompressionError));
+            }
+            debug!("finished response with error for {:?}", url);
+            *response_body.lock() = ResponseBody::Done(Vec::new());
+            timing_ptr.set_attribute(ResourceAttribute::ResponseEnd);
+            let _ = done_sender.send(Data::Done);
+        },
+    }
 }
 
 struct BackpressureState {
@@ -3050,11 +3219,11 @@ async fn cors_preflight_fetch(request: &Request, context: &FetchContext) -> Resp
         //
         // Note: This check deviates from the spec. Other browsers (Chrome, Firefox, Safari) all treat a
         // `*` in headerNames as covering CORS non-wildcard request-header names.
-        let header_names_set: HashSet<&HeaderName> = HashSet::from_iter(header_names.iter());
+        let has_wildcard = header_names.iter().any(|h| h.as_str() == "*");
         if request.headers.iter().any(|(name, _)| {
             is_cors_non_wildcard_request_header_name(name) &&
-                !header_names_set.contains(name) &&
-                !header_names_set.contains(&HeaderName::from_static("*"))
+                !has_wildcard &&
+                !header_names.iter().any(|allowed| allowed == name)
         }) {
             return Response::network_error(NetworkError::CorsAuthorization);
         }
@@ -3064,9 +3233,8 @@ async fn cors_preflight_fetch(request: &Request, context: &FetchContext) -> Resp
         // mode is "include" or headerNames does not contain `*`, return a network error.
         let unsafe_names = get_cors_unsafe_header_names(&request.headers);
         for unsafe_name in unsafe_names.iter() {
-            if !header_names_set.contains(unsafe_name) &&
-                (request.credentials_mode == CredentialsMode::Include ||
-                    !header_names_set.contains(&HeaderName::from_static("*")))
+            if !header_names.iter().any(|allowed| allowed == unsafe_name) &&
+                (request.credentials_mode == CredentialsMode::Include || !has_wildcard)
             {
                 return Response::network_error(NetworkError::CorsHeaders);
             }
@@ -3115,25 +3283,97 @@ async fn cors_preflight_fetch(request: &Request, context: &FetchContext) -> Resp
     Response::network_error(NetworkError::CorsGeneral)
 }
 
+/// Fast zero-alloc check when `origin_bytes` matches `request`'s serialized origin for standard
+/// domain origins; returns `None` when fallback to `serialize_request_origin(request)` is needed.
+fn fast_request_origin_matches(request: &Request, origin_bytes: &[u8]) -> Option<bool> {
+    let Origin::Origin(origin) = &request.origin else {
+        panic!("origin cannot be \"client\" at this point in time");
+    };
+    if request.redirect_taint_for_request() != RedirectTaint::SameOrigin {
+        return Some(origin_bytes == b"null");
+    }
+    match origin {
+        ImmutableOrigin::Opaque(_) => Some(origin_bytes == b"null"),
+        ImmutableOrigin::Tuple(scheme, servo_url::Host::Domain(domain), port) => {
+            if !matches!(
+                scheme,
+                Scheme::Http | Scheme::Https | Scheme::Ws | Scheme::Wss | Scheme::Ftp
+            ) {
+                return None;
+            }
+            let rest = origin_bytes.strip_prefix(scheme.as_str().as_bytes())?;
+            let rest = rest.strip_prefix(b"://")?;
+            let rest = rest.strip_prefix(domain.as_bytes())?;
+            let default_port = match (scheme, *port) {
+                (Scheme::Http | Scheme::Ws, 80) |
+                (Scheme::Https | Scheme::Wss, 443) |
+                (Scheme::Ftp, 21) => true,
+                _ => false,
+            };
+            if default_port {
+                Some(rest.is_empty())
+            } else {
+                let rest = rest.strip_prefix(b":")?;
+                let mut port_buf = [0u8; 5];
+                let mut idx = port_buf.len();
+                let mut n = *port;
+                loop {
+                    idx -= 1;
+                    port_buf[idx] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    if n == 0 {
+                        break;
+                    }
+                }
+                Some(rest == &port_buf[idx..])
+            }
+        },
+        _ => None,
+    }
+}
+
 /// [CORS check](https://fetch.spec.whatwg.org#concept-cors-check)
 fn cors_check(request: &Request, response: &Response) -> Result<(), ()> {
-    // Step 1. Let origin be the result of getting `Access-Control-Allow-Origin` from response’s header list.
-    let Some(origins) =
-        get_value_from_header_list(ACCESS_CONTROL_ALLOW_ORIGIN.as_str(), &response.headers)
-    else {
-        // Step 2. If origin is null, then return failure.
+    // Step 1-2. Fast-path single `Access-Control-Allow-Origin` header with zero heap allocation.
+    let mut acao_values = response.headers.get_all(ACCESS_CONTROL_ALLOW_ORIGIN).iter();
+    let Some(first) = acao_values.next() else {
         return Err(());
     };
-    let origin = String::from_utf8(origins).map_err(|_| ())?;
+    if acao_values.next().is_none() {
+        let origin_bytes = first.as_bytes();
+        if std::str::from_utf8(origin_bytes).is_err() {
+            return Err(());
+        }
+        if request.credentials_mode != CredentialsMode::Include && origin_bytes == b"*" {
+            return Ok(());
+        }
+        let matches_origin = match fast_request_origin_matches(request, origin_bytes) {
+            Some(matched) => matched,
+            None => {
+                let expected = serialize_request_origin(request).to_string();
+                origin_bytes == expected.as_bytes()
+            },
+        };
+        if !matches_origin {
+            return Err(());
+        }
+    } else {
+        let Some(origins) =
+            get_value_from_header_list(ACCESS_CONTROL_ALLOW_ORIGIN.as_str(), &response.headers)
+        else {
+            return Err(());
+        };
+        let origin = String::from_utf8(origins).map_err(|_| ())?;
 
-    // Step 3. If request’s credentials mode is not "include" and origin is `*`, then return success.
-    if request.credentials_mode != CredentialsMode::Include && origin == "*" {
-        return Ok(());
-    }
+        // Step 3. If request’s credentials mode is not "include" and origin is `*`, then return success.
+        if request.credentials_mode != CredentialsMode::Include && origin == "*" {
+            return Ok(());
+        }
 
-    // Step 4. If the result of byte-serializing a request origin with request is not origin, then return failure.
-    if serialize_request_origin(request).to_string() != origin {
-        return Err(());
+        // Step 4. If the result of byte-serializing a request origin with request is not origin, then return failure.
+        if serialize_request_origin(request).to_string() != origin {
+            return Err(());
+        }
     }
 
     // Step 5. If request’s credentials mode is not "include", then return success.

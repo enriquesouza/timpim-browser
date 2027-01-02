@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "legacy-sqlite-migration")]
@@ -12,8 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "legacy-sqlite-migration")]
 use log::info;
 use log::{error, warn};
+use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{CompactionMode, Database, ReadableDatabase, ReadableTable, TableDefinition};
+use rustc_hash::FxHashMap;
 use servo_config::pref;
 use servo_url::ServoUrl;
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
@@ -42,18 +44,27 @@ const DISK_CACHE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("dis
 const DISK_CACHE_METADATA_TABLE: TableDefinition<&str, (u64, u64, u64)> =
     TableDefinition::new("disk_cache_metadata");
 
-#[derive(MallocSizeOf)]
-pub(crate) struct DiskCacheMetadata {
-    key: CacheKey,
-    /// The size of the serialization or the exact size from the cache metadata.
-    size: usize,
+/// Cap redb's internal page cache instead of inheriting its 1 GiB default.
+const MAX_REDB_CACHE_SIZE_BYTES: usize = 4 * 1024 * 1024;
+const MIN_REDB_CACHE_SIZE_BYTES: usize = 512 * 1024;
+
+fn redb_cache_size_for_max(max_disk_cache_size: usize) -> usize {
+    (max_disk_cache_size / 8).clamp(MIN_REDB_CACHE_SIZE_BYTES, MAX_REDB_CACHE_SIZE_BYTES)
+}
+
+fn open_redb_database(path: &Path, cache_size: usize) -> Result<Database, redb::DatabaseError> {
+    Database::builder().set_cache_size(cache_size).create(path)
 }
 
 /// The inner part of a `DiskCache`. This data structure stores the state of the cache, so if other
 /// instances share the same underlying redb database, care must be taken to ensure consistency.
 #[derive(MallocSizeOf)]
 struct DiskCacheInner {
-    entries: VecDeque<DiskCacheMetadata>,
+    /// Ordered FIFO entries keyed by insertion order token.
+    fifo_entries: BTreeMap<u64, (CacheKey, usize)>,
+    /// O(1) lookup from [`CacheKey`] to its current FIFO order token.
+    key_to_order: FxHashMap<CacheKey, u64>,
+    next_order: u64,
     size: usize,
     /// Sequence number assigned to the next entry stored in the cache. It is persisted in the
     /// metadata table for every entry so FIFO order can be rebuilt after a restart.
@@ -62,13 +73,23 @@ struct DiskCacheInner {
     db: Arc<Database>,
 }
 
-#[derive(MallocSizeOf)]
 /// A struct representing the disk cache.
 pub struct DiskCache {
     path: PathBuf,
     max_size: usize,
     // the non constant data.
     inner: TokioMutex<DiskCacheInner>,
+}
+
+impl MallocSizeOf for DiskCache {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.path.size_of(ops) +
+            self.max_size.size_of(ops) +
+            self.inner
+                .try_lock()
+                .map(|inner| inner.size_of(ops))
+                .unwrap_or(0)
+    }
 }
 
 /// A row read from the legacy SQLite cache before being written to redb.
@@ -203,8 +224,9 @@ fn migrate_legacy_rows(database: &Database, rows: &[LegacyCacheRow]) -> Result<(
 fn create_and_populate_redb(
     path: &Path,
     legacy_rows: Option<&[LegacyCacheRow]>,
+    redb_cache_size: usize,
 ) -> Result<(), redb::Error> {
-    let database = Database::create(path)?;
+    let database = open_redb_database(path, redb_cache_size)?;
     ensure_tables(&database)?;
     if let Some(legacy_rows) = legacy_rows {
         migrate_legacy_rows(&database, legacy_rows)?;
@@ -217,8 +239,8 @@ fn create_and_populate_redb(
 /// tables. The database is closed before returning so the file can be atomically renamed into
 /// place.
 #[cfg(not(feature = "legacy-sqlite-migration"))]
-fn create_and_populate_redb(path: &Path) -> Result<(), redb::Error> {
-    let database = Database::create(path)?;
+fn create_and_populate_redb(path: &Path, redb_cache_size: usize) -> Result<(), redb::Error> {
+    let database = open_redb_database(path, redb_cache_size)?;
     ensure_tables(&database)?;
     database.close()?;
     Ok(())
@@ -227,7 +249,16 @@ fn create_and_populate_redb(path: &Path) -> Result<(), redb::Error> {
 /// Rebuilds the in-memory FIFO metadata from the redb metadata table.
 fn load_entries_from_redb(
     database: &Database,
-) -> Result<(VecDeque<DiskCacheMetadata>, usize, u64), redb::Error> {
+) -> Result<
+    (
+        BTreeMap<u64, (CacheKey, usize)>,
+        FxHashMap<CacheKey, u64>,
+        u64,
+        usize,
+        u64,
+    ),
+    redb::Error,
+> {
     let read_txn = database.begin_read()?;
     let metadata_table = read_txn.open_table(DISK_CACHE_METADATA_TABLE)?;
     let mut records = Vec::new();
@@ -243,7 +274,9 @@ fn load_entries_from_redb(
     }
     records.sort_unstable_by_key(|record| (record.0, record.1));
 
-    let mut entries = VecDeque::with_capacity(records.len());
+    let mut fifo_entries = BTreeMap::new();
+    let mut key_to_order = FxHashMap::with_capacity_and_hasher(records.len(), Default::default());
+    let mut next_order = 0u64;
     let mut total_size = 0usize;
     let mut next_sequence = 0u64;
     for (_, sequence, record_size, key) in records {
@@ -256,52 +289,19 @@ fn load_entries_from_redb(
             continue;
         };
         total_size = total_size.saturating_add(record_size);
-        entries.push_back(DiskCacheMetadata {
-            key: CacheKey::from_url(url),
-            size: record_size,
-        });
+        let cache_key = CacheKey::from_url(url);
+        let order = next_order;
+        next_order = next_order.saturating_add(1);
+        key_to_order.insert(cache_key.clone(), order);
+        fifo_entries.insert(order, (cache_key, record_size));
     }
-    Ok((entries, total_size, next_sequence))
-}
-
-/// Queries the current disk cache size from the redb metadata table.
-fn get_disk_cache_total_size(database: &Database) -> Option<usize> {
-    let read_txn = match database.begin_read() {
-        Ok(read_txn) => read_txn,
-        Err(error) => {
-            error!("Could not read disk cache size. Redb Error {error:?}");
-            return None;
-        },
-    };
-    let metadata_table = match read_txn.open_table(DISK_CACHE_METADATA_TABLE) {
-        Ok(table) => table,
-        Err(error) => {
-            error!("Could not open disk cache metadata. Redb Error {error:?}");
-            return None;
-        },
-    };
-    let rows = match metadata_table.iter() {
-        Ok(rows) => rows,
-        Err(error) => {
-            error!("Could not iterate disk cache metadata. Redb Error {error:?}");
-            return None;
-        },
-    };
-
-    let mut total_size = 0usize;
-    for row in rows {
-        match row {
-            Ok((_, value)) => {
-                let (_, _, size) = value.value();
-                total_size = total_size.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
-            },
-            Err(error) => {
-                error!("Could not read disk cache metadata. Redb Error {error:?}");
-                return None;
-            },
-        }
-    }
-    Some(total_size)
+    Ok((
+        fifo_entries,
+        key_to_order,
+        next_order,
+        total_size,
+        next_sequence,
+    ))
 }
 
 impl DiskCache {
@@ -318,6 +318,7 @@ impl DiskCache {
         let Ok(max_disk_cache_size) = pref!(network_http_disk_cache_size).try_into() else {
             return None;
         };
+        let redb_cache_size = redb_cache_size_for_max(max_disk_cache_size);
 
         let existing_cache_file_len = match std::fs::metadata(&disk_cache_path) {
             Ok(metadata) => metadata.len(),
@@ -329,7 +330,7 @@ impl DiskCache {
         };
 
         let database = if existing_cache_file_len > 0 {
-            let Ok(database) = Database::create(&disk_cache_path) else {
+            let Ok(database) = open_redb_database(&disk_cache_path, redb_cache_size) else {
                 error!("Could not open disk cache database");
                 return None;
             };
@@ -395,9 +396,10 @@ impl DiskCache {
                 },
             }
             #[cfg(feature = "legacy-sqlite-migration")]
-            let create_result = create_and_populate_redb(&staging_path, legacy_rows.as_deref());
+            let create_result =
+                create_and_populate_redb(&staging_path, legacy_rows.as_deref(), redb_cache_size);
             #[cfg(not(feature = "legacy-sqlite-migration"))]
-            let create_result = create_and_populate_redb(&staging_path);
+            let create_result = create_and_populate_redb(&staging_path, redb_cache_size);
             if let Err(error) = create_result {
                 error!("Could not create disk cache redb database. Redb Error {error:?}");
                 let _ = std::fs::remove_file(&staging_path);
@@ -413,7 +415,7 @@ impl DiskCache {
                 return None;
             }
 
-            let Ok(database) = Database::create(&disk_cache_path) else {
+            let Ok(database) = open_redb_database(&disk_cache_path, redb_cache_size) else {
                 error!("Could not open disk cache database");
                 return None;
             };
@@ -421,16 +423,19 @@ impl DiskCache {
         };
         let database = Arc::new(database);
 
-        let (entries, size, next_sequence) = match load_entries_from_redb(&database) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                error!("Could not read disk cache database. Redb Error {error:?}");
-                return None;
-            },
-        };
+        let (fifo_entries, key_to_order, next_order, size, next_sequence) =
+            match load_entries_from_redb(&database) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    error!("Could not read disk cache database. Redb Error {error:?}");
+                    return None;
+                },
+            };
 
         let inner = DiskCacheInner {
-            entries,
+            fifo_entries,
+            key_to_order,
+            next_order,
             size,
             next_sequence,
             db: database,
@@ -447,58 +452,59 @@ impl DiskCache {
     #[servo_tracing::instrument(skip(self))]
     pub(crate) async fn get(&self, key: CacheKey) -> Option<Arc<TokioRwLock<Vec<CachedResource>>>> {
         let bytes = {
-            // we lock the metadata before we update the redb database so that
-            // the database and metadata are consistent when this lock is released.
+            // Lock the metadata before updating redb so database and metadata stay consistent.
             let mut inner = self.inner.lock().await;
-            let (bytes, new_size) = {
-                let _span = profile_traits::trace_span!("query disk cache").entered();
-                let database = inner.db.clone();
-                let data = (|| -> Result<Option<Vec<u8>>, redb::Error> {
+            let _span = profile_traits::trace_span!("query disk cache").entered();
+            let database = inner.db.clone();
+            let key_for_db = key.clone();
+            let db_result = tokio::task::spawn_blocking(
+                move || -> Result<Option<(Vec<u8>, usize)>, redb::Error> {
                     let write_txn = database.begin_write()?;
-                    let data = {
+                    let result = {
                         let mut data_table = write_txn.open_table(DISK_CACHE_TABLE)?;
                         let data = {
-                            let Some(data) = data_table.get(key.as_ref())? else {
+                            let Some(data) = data_table.get(key_for_db.as_ref())? else {
                                 return Ok(None);
                             };
                             data.value().to_vec()
                         };
-                        data_table.remove(key.as_ref())?;
+                        data_table.remove(key_for_db.as_ref())?;
                         let mut metadata_table = write_txn.open_table(DISK_CACHE_METADATA_TABLE)?;
-                        metadata_table.remove(key.as_ref())?;
-                        data
+                        let removed_size = metadata_table
+                            .remove(key_for_db.as_ref())?
+                            .and_then(|guard| usize::try_from(guard.value().2).ok())
+                            .unwrap_or(0);
+                        (data, removed_size)
                     };
                     write_txn.commit()?;
-                    Ok(Some(data))
-                })();
-                let data = match data {
-                    Ok(Some(data)) => data,
-                    Ok(None) => return None,
-                    Err(error) => {
-                        error!("Could not read cached data from disk. Redb Error {error:?}");
-                        return None;
-                    },
-                };
+                    Ok(Some(result))
+                },
+            )
+            .await;
 
-                (data, get_disk_cache_total_size(&database))
+            let (data, removed_size) = match db_result {
+                Ok(Ok(Some(found))) => found,
+                Ok(Ok(None)) => return None,
+                Ok(Err(error)) => {
+                    error!("Could not read cached data from disk. Redb Error {error:?}");
+                    return None;
+                },
+                Err(join_error) => {
+                    error!("Disk cache read task failed: {join_error:?}");
+                    return None;
+                },
             };
 
-            {
-                // update the metadata
-                let entry_index = inner
-                    .entries
-                    .iter()
-                    .position(|metadata| metadata.key == key);
-                if let Some(entry_index) = entry_index {
-                    inner.entries.remove(entry_index);
-                }
-                if let Some(new_size) = new_size {
-                    inner.size = new_size;
+            if let Some(order) = inner.key_to_order.remove(&key) {
+                if let Some((_, tracked_size)) = inner.fifo_entries.remove(&order) {
+                    inner.size = inner.size.saturating_sub(tracked_size.max(removed_size));
                 } else {
-                    error!("Could not get disk cache size");
+                    inner.size = inner.size.saturating_sub(removed_size);
                 }
+            } else {
+                inner.size = inner.size.saturating_sub(removed_size);
             }
-            bytes
+            data
         };
         let _span = profile_traits::trace_span!("deserialize cache request").entered();
         let Ok(value) = postcard::from_bytes(&bytes) else {
@@ -510,59 +516,128 @@ impl DiskCache {
         Some(deserialized_vec_cached_response)
     }
 
-    /// Stores a [`CacheEntry`]` to disk.
+    /// Stores a [`CacheEntry`] to disk.
     #[servo_tracing::instrument(skip(self))]
     pub(crate) async fn store(&self, key: CacheKey, entry: CacheEntry) {
-        let entry = entry.read().await;
-        let data_to_serialize: Vec<&CachedResource> = entry
-            .iter()
-            .filter(|cached_resource| cached_resource.is_done())
-            .collect();
-        let Ok(data) = postcard::to_stdvec(&*data_to_serialize) else {
-            error!("Could not deserialize value");
-            return;
+        let data = {
+            let entry = entry.resources().read().await;
+            let data_to_serialize: Vec<&CachedResource> = entry
+                .iter()
+                .filter(|cached_resource| cached_resource.is_done())
+                .collect();
+            if data_to_serialize.is_empty() {
+                return;
+            }
+            let Ok(data) = postcard::to_stdvec(&*data_to_serialize) else {
+                error!("Could not serialize disk cache value");
+                return;
+            };
+            data
         };
-        let data_size = data.len();
+        self.store_serialized_batch(vec![(key, data)]).await;
+    }
 
+    /// Stores multiple [`CacheEntry`] values to disk in a single redb transaction.
+    #[servo_tracing::instrument(skip(self, entries))]
+    pub(crate) async fn store_batch(&self, entries: Vec<(CacheKey, CacheEntry)>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut serialized = Vec::with_capacity(entries.len());
+        for (key, entry) in entries {
+            let resources = entry.resources().read().await;
+            let data_to_serialize: Vec<&CachedResource> = resources
+                .iter()
+                .filter(|cached_resource| cached_resource.is_done())
+                .collect();
+            if data_to_serialize.is_empty() {
+                continue;
+            }
+            match postcard::to_stdvec(&*data_to_serialize) {
+                Ok(data) => serialized.push((key, data)),
+                Err(_) => error!("Could not serialize disk cache value"),
+            }
+        }
+        if !serialized.is_empty() {
+            self.store_serialized_batch(serialized).await;
+        }
+    }
+
+    async fn store_serialized_batch(&self, items: Vec<(CacheKey, Vec<u8>)>) {
+        if items.is_empty() {
+            return;
+        }
         {
             let mut inner = self.inner.lock().await;
             let timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_secs())
                 .unwrap_or(0);
-            let sequence = inner.next_sequence;
-            let data_size_u64 = u64::try_from(data_size).unwrap_or(u64::MAX);
+            let start_sequence = inner.next_sequence;
             let database = inner.db.clone();
-            let result = (|| -> Result<(), redb::Error> {
-                let write_txn = database.begin_write()?;
-                {
-                    let mut data_table = write_txn.open_table(DISK_CACHE_TABLE)?;
-                    data_table.insert(key.as_ref(), data.as_slice())?;
-                    let mut metadata_table = write_txn.open_table(DISK_CACHE_METADATA_TABLE)?;
-                    metadata_table.insert(key.as_ref(), (timestamp, sequence, data_size_u64))?;
-                }
-                write_txn.commit()?;
-                Ok(())
-            })();
-            if let Err(error) = result {
-                error!("Could not insert cache data. Error {error:?}");
-                return;
-            }
-            inner.next_sequence = sequence.saturating_add(1);
-            // Keep the in-memory FIFO order in sync with the upsert in the database.
-            if let Some(entry_index) = inner
-                .entries
+            let items_for_db: Vec<(CacheKey, Vec<u8>, u64)> = items
                 .iter()
-                .position(|metadata| metadata.key == key)
-            {
-                inner.entries.remove(entry_index);
-            }
-            inner.entries.push_back(DiskCacheMetadata {
-                key,
-                size: data_size,
-            });
-            if let Some(new_cache_size) = get_disk_cache_total_size(&database) {
-                inner.size = new_cache_size;
+                .enumerate()
+                .map(|(offset, (key, data))| {
+                    (
+                        key.clone(),
+                        data.clone(),
+                        start_sequence.saturating_add(offset as u64),
+                    )
+                })
+                .collect();
+            let db_result = tokio::task::spawn_blocking(
+                move || -> Result<Vec<(CacheKey, usize, usize)>, redb::Error> {
+                    let write_txn = database.begin_write()?;
+                    let mut committed = Vec::with_capacity(items_for_db.len());
+                    {
+                        let mut data_table = write_txn.open_table(DISK_CACHE_TABLE)?;
+                        let mut metadata_table = write_txn.open_table(DISK_CACHE_METADATA_TABLE)?;
+                        for (key, data, sequence) in &items_for_db {
+                            let data_size = data.len();
+                            let data_size_u64 = u64::try_from(data_size).unwrap_or(u64::MAX);
+                            data_table.insert(key.as_ref(), data.as_slice())?;
+                            let old_size = metadata_table
+                                .insert(key.as_ref(), (timestamp, *sequence, data_size_u64))?
+                                .and_then(|guard| usize::try_from(guard.value().2).ok())
+                                .unwrap_or(0);
+                            committed.push((key.clone(), old_size, data_size));
+                        }
+                    }
+                    write_txn.commit()?;
+                    Ok(committed)
+                },
+            )
+            .await;
+
+            let committed = match db_result {
+                Ok(Ok(committed)) => committed,
+                Ok(Err(error)) => {
+                    error!("Could not insert cache data. Error {error:?}");
+                    return;
+                },
+                Err(join_error) => {
+                    error!("Disk cache write task failed: {join_error:?}");
+                    return;
+                },
+            };
+
+            inner.next_sequence = start_sequence.saturating_add(committed.len() as u64);
+            for (key, old_db_size, data_size) in committed {
+                let mut old_tracked_size = old_db_size;
+                if let Some(old_order) = inner.key_to_order.remove(&key) &&
+                    let Some((_, prev_size)) = inner.fifo_entries.remove(&old_order)
+                {
+                    old_tracked_size = prev_size;
+                }
+                let order = inner.next_order;
+                inner.next_order = inner.next_order.saturating_add(1);
+                inner.key_to_order.insert(key.clone(), order);
+                inner.fifo_entries.insert(order, (key, data_size));
+                inner.size = inner
+                    .size
+                    .saturating_sub(old_tracked_size)
+                    .saturating_add(data_size);
             }
         }
         self.delete_until_cache_size().await;
@@ -572,39 +647,62 @@ impl DiskCache {
     #[servo_tracing::instrument(skip(self))]
     async fn delete_until_cache_size(&self) {
         let mut inner = self.inner.lock().await;
-        let mut keys_to_delete = vec![];
-        // TODO: Remove the metadata only after the delete succeeded. If it
-        // fails, these entries stay in the database, and nothing evicts them
-        // before the next start.
-        while self.max_size < inner.size {
-            if let Some(metadata) = inner.entries.pop_front() {
-                keys_to_delete.push(metadata.key);
-                inner.size -= metadata.size;
-            } else {
-                break;
-            }
+        if inner.size <= self.max_size {
+            return;
         }
 
-        if keys_to_delete.is_empty() {
+        let mut projected_size = inner.size;
+        let mut entries_to_delete: Vec<(u64, CacheKey, usize)> = Vec::new();
+        for (&order, (key, size)) in &inner.fifo_entries {
+            if projected_size <= self.max_size {
+                break;
+            }
+            projected_size = projected_size.saturating_sub(*size);
+            entries_to_delete.push((order, key.clone(), *size));
+        }
+
+        if entries_to_delete.is_empty() {
             return;
         }
 
         let database = inner.db.clone();
-        let result = (|| -> Result<(), redb::Error> {
+        let keys_for_db: Vec<CacheKey> = entries_to_delete
+            .iter()
+            .map(|(_, key, _)| key.clone())
+            .collect();
+        let db_result = tokio::task::spawn_blocking(move || -> Result<(), redb::Error> {
             let write_txn = database.begin_write()?;
             {
                 let mut data_table = write_txn.open_table(DISK_CACHE_TABLE)?;
                 let mut metadata_table = write_txn.open_table(DISK_CACHE_METADATA_TABLE)?;
-                for key in &keys_to_delete {
+                for key in &keys_for_db {
                     data_table.remove(key.as_ref())?;
                     metadata_table.remove(key.as_ref())?;
                 }
             }
             write_txn.commit()?;
             Ok(())
-        })();
-        if let Err(error) = result {
-            error!("Could not delete old disk cache entries. Redb Error {error:?}");
+        })
+        .await;
+
+        match db_result {
+            Ok(Ok(())) => {
+                // Only mutate in-memory FIFO state and byte size after `write_txn.commit()`
+                // succeeds so failed commits never leave orphaned on-disk entries or underflow.
+                for (order, key, size) in entries_to_delete {
+                    inner.fifo_entries.remove(&order);
+                    if inner.key_to_order.get(&key) == Some(&order) {
+                        inner.key_to_order.remove(&key);
+                    }
+                    inner.size = inner.size.saturating_sub(size);
+                }
+            },
+            Ok(Err(error)) => {
+                error!("Could not delete old disk cache entries. Redb Error {error:?}");
+            },
+            Err(join_error) => {
+                error!("Disk cache eviction task failed: {join_error:?}");
+            },
         }
     }
 
@@ -613,9 +711,8 @@ impl DiskCache {
     #[servo_tracing::instrument(skip(self))]
     pub(crate) fn clear(&self) {
         let mut inner = self.inner.blocking_lock();
-        let database = inner.db.clone();
         let result = (|| -> Result<(), redb::Error> {
-            let write_txn = database.begin_write()?;
+            let write_txn = inner.db.begin_write()?;
             {
                 let mut data_table = write_txn.open_table(DISK_CACHE_TABLE)?;
                 let mut metadata_table = write_txn.open_table(DISK_CACHE_METADATA_TABLE)?;
@@ -627,10 +724,19 @@ impl DiskCache {
         })();
         if let Err(error) = result {
             error!("Could not clear disk cache. Redb Error {error:?}");
+        } else {
+            if let Some(db) = Arc::get_mut(&mut inner.db) {
+                let _ = db.compact(CompactionMode::Balanced);
+            }
+            inner.fifo_entries.clear();
+            inner.key_to_order.clear();
+            if inner.key_to_order.capacity() > 64 {
+                inner.key_to_order.shrink_to_fit();
+            }
+            inner.next_order = 0;
+            inner.size = 0;
+            inner.next_sequence = 0;
         }
-        inner.entries.clear();
-        inner.size = 0;
-        inner.next_sequence = 0;
     }
 
     #[cfg(feature = "test-util")]

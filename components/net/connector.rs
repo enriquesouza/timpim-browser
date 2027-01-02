@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::hash_map::HashMap;
+use std::collections::VecDeque;
 use std::convert::TryFrom;
 use std::error::Error;
 use std::sync::{Arc, LazyLock};
@@ -29,6 +29,7 @@ use lan_guard::is_blocked_address;
 use log::warn;
 use net_traits::ConnectionTimingInfo;
 use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{ClientConnection, EchStatus};
 use rustls::crypto::CryptoProvider;
@@ -86,10 +87,6 @@ impl Service<Destination> for ServoHttpConnector {
         std::pin::Pin<Box<dyn Future<Output = Result<TokioIo<TcpStream>, ConnectionError>> + Send>>;
 
     fn call(&mut self, dest: Destination) -> Self::Future {
-        // Perform host replacement when making the actual TCP connection.
-        let mut new_dest = dest.clone();
-        let mut parts = dest.into_parts();
-
         // Fork (LNA/SSRF guard): hosts mapped through Servo's local host table
         // (`hosts::replace_host`, populated by the WPT harness via the `HOST_FILE`
         // environment variable) are trusted machine-local mappings, so the local
@@ -97,29 +94,27 @@ impl Service<Destination> for ServoHttpConnector {
         // would break.
         let mut is_host_table_mapping = false;
 
-        if let Some(auth) = parts.authority {
-            let host = auth.host();
-            let host = replace_host(host);
-
-            // `replace_host` only returns an owned string when the host table
-            // contained a mapping for this host.
-            if matches!(host, Cow::Owned(_)) {
-                is_host_table_mapping = true;
-            }
-
-            let authority = if let Some(port) = auth.port() {
-                format!("{}:{}", host, port.as_str())
-            } else {
-                (*host).to_string()
+        // Fast-path: 99.99% of connections have no host-table override (`Cow::Borrowed`),
+        // so forward `dest` directly without cloning or re-parsing `Authority`/`Destination`.
+        let new_dest = if let Some(auth) = dest.authority() &&
+            let Cow::Owned(replaced_host) = replace_host(auth.host())
+        {
+            is_host_table_mapping = true;
+            let port_suffix = auth.port().map(|p| p.as_str());
+            let mut parts = dest.clone().into_parts();
+            let authority = match port_suffix {
+                Some(port) => format!("{replaced_host}:{port}"),
+                None => replaced_host,
             };
-
             if let Ok(authority) = Authority::from_maybe_shared(authority) {
                 parts.authority = Some(authority);
-                if let Ok(dest) = Destination::from_parts(parts) {
-                    new_dest = dest
-                }
+                Destination::from_parts(parts).unwrap_or(dest)
+            } else {
+                dest
             }
-        }
+        } else {
+            dest
+        };
 
         let future = self.inner.call(new_dest);
         let allow_local = self.allow_local;
@@ -154,8 +149,14 @@ impl Service<Destination> for ServoHttpConnector {
 /// harness relies on; and a request allowed to reach the local network is not
 /// checked. Every connection the engine makes goes through this, the HTTP
 /// connector and the WebSocket loader alike.
+#[inline]
 pub(crate) fn guard_applies(allow_local: bool, is_host_table_mapping: bool) -> bool {
     pref!(network_enforce_local_access_rules) && !is_host_table_mapping && !allow_local
+}
+
+#[cold]
+fn blocked_peer_address_error(error: io::Error) -> io::Error {
+    error
 }
 
 /// Fork (LNA/SSRF guard): verify that the address of an established TCP stream is
@@ -173,10 +174,10 @@ pub(crate) fn verify_peer_address_is_public(stream: &TcpStream) -> io::Result<()
             warn!(
                 "(LNA/SSRF guard) Could not determine the peer address, blocking connection: {error}"
             );
-            return Err(io::Error::new(
+            return Err(blocked_peer_address_error(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 "connection blocked: could not determine peer address",
-            ));
+            )));
         },
     };
 
@@ -184,10 +185,10 @@ pub(crate) fn verify_peer_address_is_public(stream: &TcpStream) -> io::Result<()
         warn!(
             "(LNA/SSRF guard) Blocking connection to local, private, or reserved address: {peer_addr}"
         );
-        return Err(io::Error::new(
+        return Err(blocked_peer_address_error(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "connection blocked: refusing to connect to a local or reserved address",
-        ));
+        )));
     }
 
     Ok(())
@@ -235,7 +236,7 @@ pub struct TlsHandshakeInfo {
     pub kea_group_name: Option<NamedGroup>,
     pub signature_scheme_name: Option<String>,
     pub alpn_protocol: Option<String>,
-    pub certificate_chain_der: Vec<Vec<u8>>,
+    pub certificate_chain_der: Arc<[Box<[u8]>]>,
     pub used_ech: bool,
 }
 
@@ -246,10 +247,15 @@ impl TlsHandshakeInfo {
         let kea_group_name = conn
             .negotiated_key_exchange_group()
             .map(|group| group.name());
-        let certificate_chain_der = conn
+        let certificate_chain_der: Arc<[Box<[u8]>]> = conn
             .peer_certificates()
-            .map(|certs| certs.iter().map(|cert| cert.as_ref().to_vec()).collect())
-            .unwrap_or_default();
+            .map(|certs| {
+                certs
+                    .iter()
+                    .map(|cert| cert.as_ref().to_vec().into_boxed_slice())
+                    .collect()
+            })
+            .unwrap_or_else(|| Arc::from([]));
         let alpn_protocol = conn
             .alpn_protocol()
             .map(|proto| String::from_utf8_lossy(proto).into_owned());
@@ -420,20 +426,25 @@ where
 pub type Connector = InstrumentedConnector<ServoHttpConnector>;
 pub type TlsConfig = ClientConfig;
 
+const MAX_FAILING_CERTS: usize = 64;
+const MAX_CERT_OVERRIDES: usize = 256;
+
 #[derive(Clone, Debug, Default)]
 struct CertificateErrorOverrideManagerInternal {
     /// A mapping of certificates and their hosts, which have seen certificate errors.
-    /// This is used to later create an override in this [CertificateErrorOverrideManager].
-    certificates_failing_to_verify: HashMap<ServerName<'static>, CertificateDer<'static>>,
-    /// A list of certificates that should be accepted despite encountering verification
-    /// errors.
-    overrides: Vec<CertificateDer<'static>>,
+    /// Bounded to `MAX_FAILING_CERTS` so failed WS/retry/aborted TLS handshakes cannot
+    /// retain certificates unboundedly.
+    certificates_failing_to_verify: FxHashMap<ServerName<'static>, CertificateDer<'static>>,
+    failing_cert_order: VecDeque<ServerName<'static>>,
+    /// A deduplicated set of certificates that should be accepted despite encountering
+    /// verification errors.
+    overrides: FxHashSet<Box<[u8]>>,
 }
 
 /// This data structure is used to track certificate verification errors and overrides.
 /// It tracks:
-///  - A list of [Certificate]s with verification errors mapped by their [ServerName]
-///  - A list of [Certificate]s for which to ignore verification errors.
+///  - A bounded map of [Certificate]s with verification errors mapped by their [ServerName]
+///  - A deduplicated set of [Certificate]s for which to ignore verification errors.
 #[derive(Clone, Debug, Default)]
 pub struct CertificateErrorOverrideManager(Arc<Mutex<CertificateErrorOverrideManagerInternal>>);
 
@@ -442,10 +453,18 @@ impl CertificateErrorOverrideManager {
         Self(Default::default())
     }
 
-    /// Add a certificate to this manager's list of certificates for which to ignore
+    /// Add a certificate to this manager's set of certificates for which to ignore
     /// validation errors.
     pub fn add_override(&self, certificate: &CertificateDer<'static>) {
-        self.0.lock().overrides.push(certificate.clone());
+        let mut inner = self.0.lock();
+        if inner.overrides.len() >= MAX_CERT_OVERRIDES &&
+            !inner.overrides.contains(certificate.as_ref())
+        {
+            return;
+        }
+        inner
+            .overrides
+            .insert(certificate.as_ref().to_vec().into_boxed_slice());
     }
 
     /// Given the a string representation of a sever host name, remove information about
@@ -462,10 +481,12 @@ impl CertificateErrorOverrideManager {
                 return None;
             },
         };
-        self.0
-            .lock()
-            .certificates_failing_to_verify
-            .remove(&server_name)
+        let mut inner = self.0.lock();
+        let removed = inner.certificates_failing_to_verify.remove(&server_name);
+        if removed.is_some() {
+            inner.failing_cert_order.retain(|name| name != &server_name);
+        }
+        removed
     }
 }
 
@@ -544,6 +565,17 @@ static RUSTLS_PLATFORM_VERIFIER_CACHE: LazyLock<Arc<rustls_platform_verifier::Ve
         )
     });
 
+static WEBPKI_VERIFIER_CACHE: LazyLock<Arc<dyn ServerCertVerifier>> = LazyLock::new(|| {
+    let root_store =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    rustls::client::WebPkiServerVerifier::builder_with_provider(
+        root_store.into(),
+        CRYPTO_PROVIDER_CACHE.clone(),
+    )
+    .build()
+    .expect("Could not initialize webpki certificate verifier.") as Arc<dyn ServerCertVerifier>
+});
+
 /// Prewarm the TLS stack to speed up the first connection
 ///
 /// Currently, this force-seeds the crypto provider (from aws_lc_rs),
@@ -618,22 +650,26 @@ impl CertificateVerificationOverrideVerifier {
             };
             verifier as Arc<dyn ServerCertVerifier>
         } else {
-            let mut root_store =
-                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             match ca_certficates {
-                CACertificates::Default => {},
+                CACertificates::Default => WEBPKI_VERIFIER_CACHE.clone(),
                 CACertificates::Override(certificates) => {
+                    let mut root_store = rustls::RootCertStore::from_iter(
+                        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+                    );
                     for certificate in certificates {
                         if root_store.add(certificate).is_err() {
                             log::error!("Could not add an override certificate.");
                         }
                     }
+                    rustls::client::WebPkiServerVerifier::builder_with_provider(
+                        root_store.into(),
+                        CRYPTO_PROVIDER_CACHE.clone(),
+                    )
+                    .build()
+                    .expect("Could not initialize platform certificate verifier.")
+                        as Arc<dyn ServerCertVerifier>
                 },
             }
-            rustls::client::WebPkiServerVerifier::builder(root_store.into())
-                .build()
-                .expect("Could not initialize platform certificate verifier.")
-                as Arc<dyn ServerCertVerifier>
         };
 
         Self {
@@ -701,17 +737,28 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
             return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
 
-        // If there's an override for this certificate, just accept it.
-        for cert_with_exception in &*self.override_manager.0.lock().overrides {
-            if *end_entity == *cert_with_exception {
-                return Ok(rustls::client::danger::ServerCertVerified::assertion());
-            }
+        // If there's an override for this certificate, just accept it; otherwise record
+        // the failing certificate under the same lock acquisition, bounded to `MAX_FAILING_CERTS`.
+        let mut inner = self.override_manager.0.lock();
+        if inner.overrides.contains(end_entity.as_ref()) {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
         }
-        self.override_manager
-            .0
-            .lock()
-            .certificates_failing_to_verify
-            .insert(server_name.to_owned(), end_entity.clone().into_owned());
+        let owned_name = server_name.to_owned();
+        if let Some(existing) = inner.certificates_failing_to_verify.get_mut(&owned_name) {
+            *existing = end_entity.clone().into_owned();
+        } else {
+            while inner.certificates_failing_to_verify.len() >= MAX_FAILING_CERTS {
+                if let Some(oldest) = inner.failing_cert_order.pop_front() {
+                    inner.certificates_failing_to_verify.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            inner.failing_cert_order.push_back(owned_name.clone());
+            inner
+                .certificates_failing_to_verify
+                .insert(owned_name, end_entity.clone().into_owned());
+        }
         Err(error)
     }
 }
