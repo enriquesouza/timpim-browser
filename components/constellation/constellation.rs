@@ -484,6 +484,12 @@ pub struct Constellation<STF, SWF> {
     /// and the namespaces are allocated by the constellation.
     next_pipeline_namespace_id: Cell<PipelineNamespaceId>,
 
+    /// Next creation stamp for `Pipeline::creation_order`.
+    next_client_creation_order: u64,
+
+    /// Next focus stamp for `Pipeline::last_focus_order`.
+    next_client_focus_order: u64,
+
     /// Senders to notify WebDriver of navigation events, keyed by webview.
     webdriver_load_status_senders: FxHashMap<WebViewId, GenericSender<WebDriverLoadStatusMessage>>,
 
@@ -764,6 +770,8 @@ where
                     worker_animation_frame_providers: Default::default(),
                     browsing_contexts: Default::default(),
                     next_pipeline_namespace_id: Cell::new(FIRST_CONTENT_PIPELINE_NAMESPACE_ID),
+                    next_client_creation_order: 1,
+                    next_client_focus_order: 1,
                     time_profiler_chan: state.time_profiler_chan,
                     mem_profiler_chan: state.mem_profiler_chan.clone(),
                     phantom: PhantomData,
@@ -1091,6 +1099,7 @@ where
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
         self.pipelines.insert(new_pipeline_id, pipeline);
+        self.stamp_client_creation_order(new_pipeline_id);
 
         // A new client under a scope with an active worker is born
         // controlled, without waiting for `clients.claim()`.
@@ -1365,23 +1374,57 @@ where
         warn!("Component hang alert: {:?}", message);
     }
 
+    fn stamp_client_creation_order(&mut self, pipeline_id: PipelineId) {
+        let order = self.next_client_creation_order;
+        self.next_client_creation_order = order.saturating_add(1);
+        if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+            pipeline.creation_order = order;
+        }
+    }
+
+    fn stamp_client_focus_order(&mut self, focused_browsing_context_id: BrowsingContextId) {
+        let focus_order = self.next_client_focus_order;
+        self.next_client_focus_order = focus_order.saturating_add(1);
+        let focused_pipeline_ids: Vec<PipelineId> = self
+            .ancestor_or_self_pipelines_of_browsing_context_iter(focused_browsing_context_id)
+            .map(|pipeline| pipeline.id)
+            .collect();
+        for pipeline_id in focused_pipeline_ids {
+            if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+                pipeline.last_focus_order = focus_order;
+            }
+        }
+    }
+
     /// Snapshot one pipeline as a service worker client.
     /// <https://w3c.github.io/ServiceWorker/#get-frame-type>
     fn service_worker_client_info(&self, pipeline: &Pipeline) -> ServiceWorkerClientInfo {
-        let frame_type = if self.pipelines.values().any(|parent| {
-            parent.children.contains(&pipeline.browsing_context_id)
-        }) {
+        let browsing_context = self.browsing_contexts.get(&pipeline.browsing_context_id);
+        let frame_type = if browsing_context
+            .is_some_and(|context| context.parent_pipeline_id.is_some()) ||
+            self.pipelines
+                .values()
+                .any(|parent| parent.children.contains(&pipeline.browsing_context_id))
+        {
             ServiceWorkerClientFrameType::Nested
         } else if pipeline.opener.is_some() {
             ServiceWorkerClientFrameType::Auxiliary
         } else {
             ServiceWorkerClientFrameType::TopLevel
         };
+        let webview = self.webviews.get(&pipeline.webview_id);
+        let focused = webview.is_some_and(|webview| {
+            webview.focused_browsing_context_id == pipeline.browsing_context_id &&
+                webview.has_system_focus()
+        });
+        let visible = webview.is_none_or(|webview| !webview.hidden());
         ServiceWorkerClientInfo {
             id: format!("{}", pipeline.id),
             pipeline_id: pipeline.id,
             url: pipeline.url.clone(),
             frame_type,
+            focused,
+            visible,
         }
     }
 
@@ -1446,7 +1489,7 @@ where
                 // matching client, set its active service worker to the
                 // registration's active worker (done in the script thread).
                 self.pipelines
-                    .values()
+                    .values_mut()
                     .filter(|pipeline| {
                         !pipeline.event_loop.is_private() &&
                             pipeline.url.origin() == registration.scope_url.origin() &&
@@ -1456,6 +1499,10 @@ where
                                 .starts_with(registration.scope_url.path())
                     })
                     .for_each(|pipeline| {
+                        // Record the controller constellation-side as well, so
+                        // `Clients.matchAll` can tell controlled clients from
+                        // uncontrolled ones without a script-thread round trip.
+                        pipeline.service_worker_controller = registration.active_worker;
                         if pipeline
                             .event_loop
                             .send(ScriptThreadMessage::SetServiceWorkerController {
@@ -1481,7 +1528,7 @@ where
                 // explicit `clients.claim()`. Revalidate against the
                 // pipeline's current URL (updated after redirects) with the
                 // same origin + path-prefix filter as ClaimClients.
-                let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+                let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
                     warn!(
                         "SetControllerForPipeline for unknown pipeline {}",
                         pipeline_id
@@ -1493,19 +1540,22 @@ where
                     pipeline
                         .url
                         .path()
-                        .starts_with(registration.scope_url.path()) &&
-                    pipeline
+                        .starts_with(registration.scope_url.path())
+                {
+                    pipeline.service_worker_controller = registration.active_worker;
+                    if pipeline
                         .event_loop
                         .send(ScriptThreadMessage::SetServiceWorkerController {
                             pipeline_id,
                             registration,
                         })
                         .is_err()
-                {
-                    error!(
-                        "Failed to send SetServiceWorkerController to pipeline {}",
-                        pipeline_id
-                    );
+                    {
+                        error!(
+                            "Failed to send SetServiceWorkerController to pipeline {}",
+                            pipeline_id
+                        );
+                    }
                 }
             },
             ServiceWorkerManagerMsg::ResolveReady { registration } => {
@@ -1571,31 +1621,57 @@ where
                 callback,
             } => {
                 // <https://w3c.github.io/ServiceWorker/#get-the-clients>:
-                // enumerate clients of the requesting worker's
-                // registration. Only window clients exist as pipelines;
-                // worker and sharedworker clients are not modelled yet,
-                // so those types honestly match nothing. "Controlled"
-                // is approximated by the scope origin + path-prefix
-                // filter used by `ClaimClients` and `GetClient`, since
-                // the constellation does not record which registration
-                // controls each pipeline.
+                // enumerate window clients of the requesting worker's
+                // registration. Dedicated and shared worker clients are not
+                // modelled yet, so `worker`/`sharedworker` queries return an
+                // empty list (and `all` returns windows only).
                 let clients = if matches!(
                     client_type,
                     ServiceWorkerClientType::Worker | ServiceWorkerClientType::SharedWorker
                 ) {
                     Vec::new()
                 } else {
-                    self.pipelines
+                    let mut pipelines: Vec<&Pipeline> = self
+                        .pipelines
                         .values()
                         .filter(|pipeline| {
-                            !pipeline.event_loop.is_private() &&
-                                pipeline.url.origin() == registration.scope_url.origin() &&
-                                (include_uncontrolled ||
-                                    pipeline
-                                        .url
-                                        .path()
-                                        .starts_with(registration.scope_url.path()))
+                            if pipeline.event_loop.is_private() ||
+                                pipeline.url.origin() != registration.scope_url.origin()
+                            {
+                                return false;
+                            }
+                            // Only the current pipeline of each browsing context is a
+                            // client; a pending pipeline has not replaced it yet.
+                            let Some(browsing_context) =
+                                self.browsing_contexts.get(&pipeline.browsing_context_id)
+                            else {
+                                return false;
+                            };
+                            if browsing_context.pipeline_id != pipeline.id {
+                                return false;
+                            }
+                            if self
+                                .webviews
+                                .get(&pipeline.webview_id)
+                                .is_some_and(|webview| webview.pipeline_is_pending(pipeline.id))
+                            {
+                                return false;
+                            }
+                            include_uncontrolled ||
+                                registration.active_worker.is_some_and(|active_worker| {
+                                    pipeline.service_worker_controller == Some(active_worker)
+                                })
                         })
+                        .collect();
+                    // Most recently focused first; focus ties and never-focused clients
+                    // (stamp 0) fall back to creation order.
+                    pipelines.sort_by(|a, b| {
+                        b.last_focus_order
+                            .cmp(&a.last_focus_order)
+                            .then_with(|| a.creation_order.cmp(&b.creation_order))
+                    });
+                    pipelines
+                        .into_iter()
                         .map(|pipeline| self.service_worker_client_info(pipeline))
                         .collect()
                 };
@@ -1640,7 +1716,20 @@ where
                             url.clone(),
                             new_webview_details,
                         );
-                        Some(OpenWindowResult { url, pipeline_id })
+                        let (focused, visible) = self
+                            .pipelines
+                            .get(&pipeline_id)
+                            .map(|pipeline| {
+                                let info = self.service_worker_client_info(pipeline);
+                                (info.focused, info.visible)
+                            })
+                            .unwrap_or((false, true));
+                        Some(OpenWindowResult {
+                            url,
+                            pipeline_id,
+                            focused,
+                            visible,
+                        })
                     },
                     None => None,
                 };
@@ -1747,17 +1836,13 @@ where
                                 .is_some_and(|ctx| ctx.pipeline_id == pipeline_id) &&
                             self.get_activity(pipeline_id) != DocumentActivity::Inactive
                     })
-                    .map(|pipeline| {
-                        (
-                            pipeline.webview_id,
-                            pipeline.browsing_context_id,
-                            self.service_worker_client_info(pipeline),
-                        )
-                    });
-                let focused_info = target.map(|(webview_id, browsing_context_id, info)| {
+                    .map(|pipeline| (pipeline.webview_id, pipeline.browsing_context_id));
+                let focused_info = target.and_then(|(webview_id, browsing_context_id)| {
                     self.focus_browsing_context(None, browsing_context_id);
                     self.handle_set_has_system_focus(webview_id, true);
-                    info
+                    self.pipelines
+                        .get(&pipeline_id)
+                        .map(|pipeline| self.service_worker_client_info(pipeline))
                 });
                 if response_callback.send(focused_info).is_err() {
                     warn!("Failed to send FocusWindowClient result to service worker.");
@@ -1784,15 +1869,18 @@ where
                     if ctx.pipeline_id != pipeline_id {
                         return None;
                     }
+                    let info = self.service_worker_client_info(pipeline);
                     Some((
                         pipeline.webview_id,
                         ctx.parent_pipeline_id,
-                        self.service_worker_client_info(pipeline).frame_type,
+                        info.frame_type,
+                        info.focused,
+                        info.visible,
                     ))
                 });
                 let result = match target {
                     None => NavigateWindowClientResult::Failed,
-                    Some((webview_id, parent_pipeline_id, frame_type)) => {
+                    Some((webview_id, parent_pipeline_id, frame_type, focused, visible)) => {
                         let load_data = LoadData::new_for_new_unrelated_webview(url.clone());
                         let new_pipeline_id = self.load_url(
                             webview_id,
@@ -1811,6 +1899,8 @@ where
                                         pipeline_id,
                                         url,
                                         frame_type,
+                                        focused,
+                                        visible,
                                     })
                                 } else {
                                     NavigateWindowClientResult::CrossOrigin
@@ -1825,6 +1915,8 @@ where
                                                 pipeline_id: new_pid,
                                                 url,
                                                 frame_type,
+                                                focused,
+                                                visible,
                                             },
                                         )
                                     } else {
@@ -2233,8 +2325,20 @@ where
                 {
                     return warn!("Attempt to add channel name from an unexpected origin.");
                 }
+                let Some(is_private) = self
+                    .pipelines
+                    .get(&source_pipeline_id)
+                    .map(|pipeline| pipeline.event_loop.is_private())
+                else {
+                    return;
+                };
                 self.broadcast_channels
-                    .new_broadcast_channel_name_in_router(router_id, channel_name, origin);
+                    .new_broadcast_channel_name_in_router(
+                        router_id,
+                        channel_name,
+                        origin,
+                        is_private,
+                    );
             },
             ScriptToConstellationMessage::RemoveBroadcastChannelNameInRouter(
                 router_id,
@@ -2247,8 +2351,20 @@ where
                 {
                     return warn!("Attempt to remove channel name from an unexpected origin.");
                 }
+                let Some(is_private) = self
+                    .pipelines
+                    .get(&source_pipeline_id)
+                    .map(|pipeline| pipeline.event_loop.is_private())
+                else {
+                    return;
+                };
                 self.broadcast_channels
-                    .remove_broadcast_channel_name_in_router(router_id, channel_name, origin);
+                    .remove_broadcast_channel_name_in_router(
+                        router_id,
+                        channel_name,
+                        origin,
+                        is_private,
+                    );
             },
             ScriptToConstellationMessage::NewClientStorageConnection(origin, client) => {
                 self.handle_new_client_storage_connection(source_pipeline_id, origin, client);
@@ -2272,8 +2388,15 @@ where
                         "Attempt to schedule broadcast from an origin not matching the origin of the msg."
                     );
                 }
+                let Some(is_private) = self
+                    .pipelines
+                    .get(&source_pipeline_id)
+                    .map(|pipeline| pipeline.event_loop.is_private())
+                else {
+                    return;
+                };
                 self.broadcast_channels
-                    .schedule_broadcast(router_id, message);
+                    .schedule_broadcast(router_id, message, is_private);
             },
             ScriptToConstellationMessage::PipelineExited => {
                 self.handle_pipeline_exited(source_pipeline_id, PipelineExitSource::Constellation);
@@ -4066,7 +4189,11 @@ where
             return;
         }
 
+        let focused_browsing_context_id = webview.focused_browsing_context_id;
         let state = webview.state();
+        if has_system_focus {
+            self.stamp_client_focus_order(focused_browsing_context_id);
+        }
         for event_loop in self.event_loops() {
             if let Err(error) =
                 event_loop.send(ScriptThreadMessage::UpdateWebViewState(state.clone()))
@@ -4729,6 +4856,7 @@ where
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
         self.pipelines.insert(new_pipeline_id, pipeline);
+        self.stamp_client_creation_order(new_pipeline_id);
 
         // Per <https://html.spec.whatwg.org/multipage/#initialize-the-navigable>
         // we want to set the session history entry directly instead of adding
@@ -4865,6 +4993,7 @@ where
 
         assert!(!self.pipelines.contains_key(&new_pipeline_id));
         self.pipelines.insert(new_pipeline_id, pipeline);
+        self.stamp_client_creation_order(new_pipeline_id);
 
         let mut new_webview = ConstellationWebView::new(
             new_webview_id,
@@ -6270,6 +6399,12 @@ where
                 );
             },
         };
+
+        // Stamp every pipeline in the new focus chain (the focused browsing
+        // context and its ancestors) with the same focus order, so
+        // `Clients.matchAll` can order by most recent focus and break ties
+        // by creation order (parents before nested frames).
+        self.stamp_client_focus_order(focused_browsing_context_id);
 
         // The following part is similar to [the focus update steps][1] except
         // that only `Document`s in the given focus chains are considered. It's

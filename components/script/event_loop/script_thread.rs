@@ -35,6 +35,7 @@ use background_hang_monitor_api::{
 };
 use bytes::Bytes;
 use content_security_policy::NavigationCheckType;
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::unbounded;
 use data_url::mime::Mime;
 #[cfg(feature = "devtools")]
@@ -44,14 +45,14 @@ use devtools_traits::{
 };
 use embedder_traits::user_contents::{UserContentManagerId, UserContents, UserScript};
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
+    DownloadRequest, EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
     InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
     ViewportDetails, WebDriverScriptCommand,
 };
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
-use headers::{HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
-use http::header::REFRESH;
+use headers::{ContentLength, HeaderMapExt, LastModified, ReferrerPolicy as ReferrerPolicyHeader};
+use http::header::{CONTENT_DISPOSITION, REFRESH};
 use hyper_serde::Serde;
 use jiff::ZonedDateTime;
 use js::context::{JSContext, NoGC};
@@ -66,6 +67,7 @@ use metrics::MAX_TASK_NS;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::image_cache::{ImageCache, ImageCacheFactory, ImageCacheResponseMessage};
+use net_traits::mime_classifier::{MediaType, MimeClassifier};
 use net_traits::pub_domains::is_same_site;
 use net_traits::request::{Referrer, RequestId, UpgradeInsecureNavigations};
 use net_traits::response::ResponseInit;
@@ -3478,6 +3480,98 @@ impl ScriptThread {
             return None;
         };
 
+        // Intercept 2xx responses that should be downloaded rather than rendered inline:
+        // either `Content-Disposition: attachment` or a supplied MIME type that Servo
+        // does not render inline (such as PDFs, archives, binaries, or fonts).
+        if metadata.status.in_range(200..=299) {
+            let content_disposition = metadata
+                .headers
+                .as_ref()
+                .and_then(|headers| headers.get(CONTENT_DISPOSITION))
+                .and_then(|value| value.to_str().ok());
+            let is_attachment = content_disposition.is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|disposition_type| {
+                        disposition_type.trim().eq_ignore_ascii_case("attachment")
+                    })
+            });
+            let content_type_mime: Option<mime::Mime> = metadata
+                .content_type
+                .clone()
+                .map(Serde::into_inner)
+                .map(Into::into);
+            let is_non_renderable_mime = content_type_mime.as_ref().is_some_and(|mime| {
+                matches!(
+                    MimeClassifier::get_media_type(mime),
+                    None | Some(MediaType::Font)
+                )
+            });
+
+            if is_attachment || is_non_renderable_mime {
+                let mut load = self.incomplete_loads.borrow_mut().remove(idx);
+                load.controller.abort();
+
+                if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
+                    let window_proxy = window.window_proxy();
+                    if window_proxy.parent().is_some() {
+                        window_proxy.stop_delaying_load_events_mode();
+                    }
+                } else if load.parent_info.is_some() &&
+                    let Some(window_proxy) = self
+                        .window_proxies
+                        .find_window_proxy(load.browsing_context_id) &&
+                    window_proxy.parent().is_some()
+                {
+                    window_proxy.stop_delaying_load_events_mode();
+                }
+
+                self.senders
+                    .pipeline_to_constellation_sender
+                    .send((
+                        webview_id,
+                        pipeline_id,
+                        ScriptToConstellationMessage::AbortLoadUrl,
+                    ))
+                    .unwrap();
+
+                let downloads_blocked = load
+                    .target_snapshot_params
+                    .sandboxing_flags
+                    .contains(SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG) ||
+                    load.load_data
+                        .creation_sandboxing_flag_set
+                        .contains(SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG);
+
+                if !downloads_blocked {
+                    let suggested_filename =
+                        content_disposition.and_then(extract_content_disposition_filename);
+                    let content_type = content_type_mime.map(|mime| mime.to_string());
+                    let content_length = metadata
+                        .headers
+                        .as_ref()
+                        .and_then(|headers| headers.typed_get::<ContentLength>())
+                        .map(|length| length.0);
+                    let referrer = metadata.referrer.clone().map(ServoUrl::into_url);
+                    let _ = self.senders.pipeline_to_embedder_sender.send(
+                        EmbedderMsg::RequestDownload(
+                            webview_id,
+                            DownloadRequest {
+                                url: metadata.final_url.clone().into_url(),
+                                suggested_filename,
+                                content_type,
+                                content_length,
+                                referrer,
+                            },
+                        ),
+                    );
+                }
+
+                return None;
+            }
+        }
+
         let load = self.incomplete_loads.borrow_mut().remove(idx);
         Some(self.load(cx, metadata, load, origin, inherited_cookie_url))
     }
@@ -5247,4 +5341,47 @@ fn obtain_a_browsing_context(
     // Step 15. Return newBrowsingContext.
     // TODO
     Some(browsing_context)
+}
+
+/// Extract a suggested filename from an HTTP `Content-Disposition` header value,
+/// preferring RFC 5987 `filename*=` over `filename=` per RFC 6266 §4.3.
+fn extract_content_disposition_filename(header_value: &str) -> Option<String> {
+    let mut filename_star = None;
+    let mut filename = None;
+
+    for param in header_value.split(';').skip(1) {
+        let Some((key, raw_value)) = param.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = raw_value.trim();
+        if key.eq_ignore_ascii_case("filename*") {
+            let unquoted = value.trim_matches('"');
+            if let Some((_, rest)) = unquoted.split_once('\'') &&
+                let Some((_, encoded)) = rest.split_once('\'')
+            {
+                let decoded = percent_decode(encoded.as_bytes())
+                    .decode_utf8_lossy()
+                    .trim()
+                    .to_owned();
+                if !decoded.is_empty() {
+                    filename_star = Some(decoded);
+                }
+            }
+        } else if key.eq_ignore_ascii_case("filename") && filename.is_none() {
+            let cleaned = if let Some(inner) =
+                value.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            {
+                inner.replace("\\\"", "\"").replace("\\\\", "\\")
+            } else {
+                value.to_owned()
+            };
+            let cleaned = cleaned.trim().to_owned();
+            if !cleaned.is_empty() {
+                filename = Some(cleaned);
+            }
+        }
+    }
+
+    filename_star.or(filename)
 }

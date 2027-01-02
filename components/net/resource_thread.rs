@@ -345,13 +345,14 @@ impl ResourceChannelManager {
                                 log::error!("memory reporter should only send CollectMemoryReport");
                             }
                         } else {
-                            let group = if id == private_id {
+                            let is_private = id == private_id;
+                            let group = if is_private {
                                 &private_http_state
                             } else {
                                 assert_eq!(id, public_id);
                                 &public_http_state
                             };
-                            if !self.process_msg(msg, group, Arc::clone(&protocols)) {
+                            if !self.process_msg(msg, group, is_private, Arc::clone(&protocols)) {
                                 return;
                             }
                         }
@@ -434,6 +435,7 @@ impl ResourceChannelManager {
         &mut self,
         msg: CoreResourceMsg,
         http_state: &Arc<HttpState>,
+        is_private: bool,
         protocols: Arc<ProtocolRegistry>,
     ) -> bool {
         match msg {
@@ -459,6 +461,7 @@ impl ResourceChannelManager {
                         None,
                         target,
                         http_state,
+                        is_private,
                         cancellation_listener,
                         backpressure_listener,
                         protocols,
@@ -485,6 +488,7 @@ impl ResourceChannelManager {
                     None,
                     DiscardFetch,
                     http_state,
+                    is_private,
                     Arc::new(Default::default()),
                     None,
                     protocols,
@@ -551,6 +555,7 @@ impl ResourceChannelManager {
                     Some(res_init),
                     target,
                     http_state,
+                    is_private,
                     cancellation_listener,
                     backpressure_listener,
                     protocols,
@@ -681,9 +686,11 @@ impl ResourceChannelManager {
                     .remove_listener(cookie_store_id);
             },
             CoreResourceMsg::NetworkMediator(mediator_chan, origin) => {
-                self.resource_manager
-                    .sw_managers
-                    .insert(origin, mediator_chan);
+                if !is_private {
+                    self.resource_manager
+                        .sw_managers
+                        .insert(origin, mediator_chan);
+                }
             },
             CoreResourceMsg::ListCookies(sender) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
@@ -874,6 +881,7 @@ impl CoreResourceManager {
         res_init_: Option<ResponseInit>,
         mut sender: Target,
         http_state: &Arc<HttpState>,
+        is_private: bool,
         cancellation_listener: Arc<CancellationListener>,
         backpressure_listener: Option<BackpressureListener>,
         protocols: Arc<ProtocolRegistry>,
@@ -918,7 +926,11 @@ impl CoreResourceManager {
         let ignore_certificate_errors = self.ignore_certificate_errors;
         let in_flight_keep_alive_records = self.in_flight_keep_alive_records.clone();
         let preloaded_resources = self.preloaded_resources.clone();
-        let sw_mediator_sender = self.sw_managers.get(&url.origin()).cloned();
+        let sw_mediator_sender = if is_private {
+            None
+        } else {
+            self.sw_managers.get(&url.origin()).cloned()
+        };
         if let Some(ref preload_id) = request.preload_id {
             let mut preloaded_resources = self.preloaded_resources.lock().unwrap();
             let entry = PreloadEntry::new(request.integrity_metadata.clone());

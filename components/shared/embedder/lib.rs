@@ -501,6 +501,22 @@ pub enum CredentialMediationRequirement {
     Required,
 }
 
+/// A request to download a resource instead of rendering it inline, triggered by
+/// `Content-Disposition: attachment`, non-renderable response MIME types, or `<a download>`.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub struct DownloadRequest {
+    /// The URL of the resource to download.
+    pub url: Url,
+    /// Optional filename suggested by `Content-Disposition` or the `<a download>` attribute.
+    pub suggested_filename: Option<String>,
+    /// Optional MIME `Content-Type` of the resource, if already known from response headers.
+    pub content_type: Option<String>,
+    /// Optional `Content-Length` in bytes, if known from response headers.
+    pub content_length: Option<u64>,
+    /// Optional referrer URL for the download request.
+    pub referrer: Option<Url>,
+}
+
 /// Information about a single Bluetooth device.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct BluetoothDeviceDescription {
@@ -635,6 +651,8 @@ pub enum EmbedderMsg {
     InputEventsHandled(WebViewId, Vec<InputEventOutcome>),
     /// Send the embedder an accessibility tree update.
     AccessibilityTreeUpdate(WebViewId, TreeUpdate, Epoch),
+    /// Request that the embedder download a resource rather than render it inline.
+    RequestDownload(WebViewId, DownloadRequest),
 }
 
 impl Debug for EmbedderMsg {

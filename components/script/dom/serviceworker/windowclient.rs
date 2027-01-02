@@ -17,6 +17,7 @@ use servo_constellation_traits::{
 use servo_url::ServoUrl;
 
 use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientType, FrameType};
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentVisibilityState;
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::TrustedPromise;
@@ -40,9 +41,16 @@ fn frame_type_from_constellation(frame_type: ServiceWorkerClientFrameType) -> Fr
 #[dom_struct]
 pub(crate) struct WindowClient {
     client: Client,
+
+    /// <https://w3c.github.io/ServiceWorker/#windowclient-focused>
+    focused: bool,
+
+    /// <https://w3c.github.io/ServiceWorker/#windowclient-visibilitystate>
+    visibility_state: DocumentVisibilityState,
 }
 
 impl WindowClient {
+    #[allow(clippy::too_many_arguments)]
     fn new_inherited(
         swmanager_sender: GenericSender<ServiceWorkerMsg>,
         url: ServoUrl,
@@ -50,7 +58,14 @@ impl WindowClient {
         worker_id: ServiceWorkerId,
         pipeline_id: PipelineId,
         id: DOMString,
+        focused: bool,
+        visible: bool,
     ) -> WindowClient {
+        let visibility_state = if visible {
+            DocumentVisibilityState::Visible
+        } else {
+            DocumentVisibilityState::Hidden
+        };
         WindowClient {
             client: Client::new_inherited(
                 swmanager_sender,
@@ -61,6 +76,8 @@ impl WindowClient {
                 id,
                 ClientType::Window,
             ),
+            focused,
+            visibility_state,
         }
     }
 
@@ -74,6 +91,8 @@ impl WindowClient {
         worker_id: ServiceWorkerId,
         pipeline_id: PipelineId,
         id: DOMString,
+        focused: bool,
+        visible: bool,
     ) -> DomRoot<WindowClient> {
         reflect_dom_object(
             cx,
@@ -84,6 +103,8 @@ impl WindowClient {
                 worker_id,
                 pipeline_id,
                 id,
+                focused,
+                visible,
             )),
             global,
         )
@@ -91,13 +112,26 @@ impl WindowClient {
 }
 
 impl WindowClientMethods<crate::DomTypeHolder> for WindowClient {
+    /// <https://w3c.github.io/ServiceWorker/#windowclient-visibilitystate>
+    fn VisibilityState(&self) -> DocumentVisibilityState {
+        self.visibility_state
+    }
+
+    /// <https://w3c.github.io/ServiceWorker/#windowclient-focused>
+    fn Focused(&self) -> bool {
+        self.focused
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-focus>
     fn Focus(&self, cx: &mut JSContext) -> RootedPromise {
         let global = self.global();
         let promise = Promise::new(cx, &global);
 
         if !global.is::<ServiceWorkerGlobalScope>() {
-            promise.reject_error(cx, Error::InvalidAccess(None));
+            promise.reject_error(
+                cx,
+                Error::InvalidAccess(Some("focus called outside a service worker".to_owned())),
+            );
             return promise;
         }
 
@@ -141,11 +175,18 @@ impl WindowClientMethods<crate::DomTypeHolder> for WindowClient {
                                 worker_id,
                                 info.pipeline_id,
                                 info.id.into(),
+                                info.focused,
+                                info.visible,
                             );
                             promise.resolve_native(cx, &window_client);
                         },
                         None => {
-                            promise.reject_error(cx, Error::InvalidAccess(None));
+                            promise.reject_error(
+                                cx,
+                                Error::InvalidAccess(Some(
+                                    "Failed to focus window client".to_owned(),
+                                )),
+                            );
                         },
                     }
                 }));
@@ -163,7 +204,10 @@ impl WindowClientMethods<crate::DomTypeHolder> for WindowClient {
         };
         if !sent {
             warn!("Failed to send FocusWindowClient to the service worker manager.");
-            promise.reject_error(cx, Error::InvalidAccess(None));
+            promise.reject_error(
+                cx,
+                Error::InvalidAccess(Some("Failed to focus window client".to_owned())),
+            );
         }
 
         promise
@@ -245,6 +289,8 @@ impl WindowClientMethods<crate::DomTypeHolder> for WindowClient {
                                 worker_id,
                                 info.pipeline_id,
                                 info.id.into(),
+                                info.focused,
+                                info.visible,
                             );
                             promise.resolve_native(cx, &Some(window_client));
                         },

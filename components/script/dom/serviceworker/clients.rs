@@ -72,8 +72,6 @@ impl Clients {
     /// instance on every call. Window clients get a `WindowClient`;
     /// worker clients are the only ones whose frame type is "none"
     /// (<https://w3c.github.io/ServiceWorker/#get-frame-type>).
-    /// Note: `visibilityState` and `focused` are not in this base's
-    /// WebIDL or in `ServiceWorkerClientInfo` yet.
     fn make_client(
         &self,
         cx: &mut JSContext,
@@ -107,6 +105,8 @@ impl Clients {
                 self.worker_id,
                 info.pipeline_id,
                 info.id.into(),
+                info.focused,
+                info.visible,
             )),
         }
     }
@@ -150,9 +150,6 @@ impl Clients {
         let global = promise.global();
         let mut realm = enter_auto_realm(cx, &*global);
         let cx = &mut realm.current_realm();
-        // Note: the spec orders window clients by most-recent focus;
-        // the constellation does not track focus order, so clients are
-        // resolved in pipeline enumeration order.
         let clients: Vec<DomRoot<Client>> = client_infos
             .into_iter()
             .map(|info| self.make_client(cx, &global, info))
@@ -397,6 +394,8 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
                             worker_id,
                             opened.pipeline_id,
                             format!("{}", opened.pipeline_id).into(),
+                            opened.focused,
+                            opened.visible,
                         );
                         promise.resolve_native(cx, &Some(window_client));
                     },

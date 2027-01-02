@@ -2,9 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+use embedder_traits::{DownloadRequest, EmbedderMsg};
 use html5ever::{local_name, ns};
 use js::context::{JSContext, NoGC};
+use net_traits::ReferrerPolicy;
 use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::request::Referrer;
 use num_traits::ToPrimitive;
 use script_bindings::cell::DomRefCell;
 use servo_url::ServoUrl;
@@ -20,7 +24,7 @@ use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
-use crate::dom::html::links::relations::follow_hyperlink;
+use crate::dom::html::links::relations::{follow_hyperlink, hyperlink_referrer_policy};
 use crate::dom::html::textual::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::links::relations::LinkRelations;
 use crate::dom::mouseevent::MouseEvent;
@@ -627,7 +631,52 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
         // or if the user has expressed a preference to download the hyperlink,
         // then download the hyperlink created by element with hyperlinkSuffix set
         // to hyperlinkSuffix and userInvolvement set to userInvolvement.
-        // TODO
+        if element.has_attribute(&local_name!("download")) {
+            let document = element.owner_document();
+            if document.has_active_sandboxing_flag(
+                SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG,
+            ) {
+                return;
+            }
+            if element.cannot_navigate() {
+                return;
+            }
+            let Some(mut href) = element.get_attribute_string_value(&local_name!("href")) else {
+                return;
+            };
+            if let Some(suffix) = hyperlink_suffix {
+                href.push_str(&suffix);
+            }
+            let Ok(url) = document.encoding_parse_a_url(&href) else {
+                return;
+            };
+            if url.scheme() == "javascript" {
+                return;
+            }
+            let suggested_filename = element
+                .get_attribute_string_value(&local_name!("download"))
+                .filter(|name| !name.is_empty());
+            let referrer_policy = hyperlink_referrer_policy(element, self.relations());
+            let referrer = if referrer_policy == ReferrerPolicy::NoReferrer {
+                None
+            } else {
+                match document.window().as_global_scope().get_referrer() {
+                    Referrer::Client(url) | Referrer::ReferrerUrl(url) => Some(url.into_url()),
+                    Referrer::NoReferrer => None,
+                }
+            };
+            document.send_to_embedder(EmbedderMsg::RequestDownload(
+                document.webview_id(),
+                DownloadRequest {
+                    url: url.into_url(),
+                    suggested_filename,
+                    content_type: None,
+                    content_length: None,
+                    referrer,
+                },
+            ));
+            return;
+        }
 
         // Step 7. Otherwise, follow the hyperlink created by element with hyperlinkSuffix
         // set to hyperlinkSuffix and userInvolvement set to userInvolvement.

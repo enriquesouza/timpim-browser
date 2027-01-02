@@ -8,12 +8,12 @@ use std::rc::Rc;
 use embedder_traits::{
     AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
-    ContextMenuItem, CredentialMediationRequirement, EmbedderControlId, EmbedderControlResponse,
-    FilePickerRequest, FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus,
-    LoginFormSubmission, MediaSessionEvent, NewWebViewDetails, Notification, PermissionFeature,
-    PromptResponse, RgbColor, ScreenGeometry, SelectElementOptionOrOptgroup, SelectElementRequest,
-    SimpleDialogRequest, TraversalId, WebResourceRequest, WebResourceResponse,
-    WebResourceResponseMsg,
+    ContextMenuItem, CredentialMediationRequirement, DownloadRequest, EmbedderControlId,
+    EmbedderControlResponse, FilePickerRequest, FilterPattern, InputEventId, InputEventResult,
+    InputMethodType, LoadStatus, LoginFormSubmission, MediaSessionEvent, NewWebViewDetails,
+    Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
+    SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
+    WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
 };
 use paint_api::rendering_context::RenderingContext;
 use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
@@ -1058,6 +1058,9 @@ pub trait WebViewDelegate {
     /// Whether or not to allow a [`WebView`] to load a URL in its main frame or one of its
     /// nested `<iframe>`s. [`NavigationRequest`]s are accepted by default.
     fn request_navigation(&self, _webview: WebView, _navigation_request: NavigationRequest) {}
+    /// Page navigation or `<a download>` requested downloading a file rather than rendering it
+    /// inline.
+    fn request_download(&self, _webview: WebView, _request: DownloadRequest) {}
     /// Whether or not to allow a [`WebView`]  to unload a `Document` in its main frame or one
     /// of its nested `<iframe>`s. By default, unloads are allowed.
     fn request_unload(&self, _webview: WebView, _unload_request: AllowOrDenyRequest) {}

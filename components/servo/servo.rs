@@ -950,6 +950,11 @@ impl ServoInner {
                     webview.process_accessibility_tree_update(tree_update, epoch);
                 }
             },
+            EmbedderMsg::RequestDownload(webview_id, request) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.delegate().request_download(webview, request);
+                }
+            },
         }
     }
 

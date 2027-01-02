@@ -99,6 +99,10 @@ pub struct OpenWindowResult {
     /// The pipeline created for the new browsing context; this is the
     /// identity (`Client.id`) of the resulting service worker client.
     pub pipeline_id: PipelineId,
+    /// <https://w3c.github.io/ServiceWorker/#windowclient-focused>
+    pub focused: bool,
+    /// <https://w3c.github.io/ServiceWorker/#windowclient-visibilitystate>
+    pub visible: bool,
 }
 
 /// Outcome of <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>.
@@ -684,6 +688,10 @@ pub struct ServiceWorkerClientInfo {
     pub url: ServoUrl,
     /// <https://w3c.github.io/ServiceWorker/#dfn-service-worker-client-frame-type>
     pub frame_type: ServiceWorkerClientFrameType,
+    /// <https://w3c.github.io/ServiceWorker/#windowclient-focused>
+    pub focused: bool,
+    /// <https://w3c.github.io/ServiceWorker/#windowclient-visibilitystate>
+    pub visible: bool,
 }
 
 /// <https://w3c.github.io/ServiceWorker/#algorithms>

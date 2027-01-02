@@ -13,7 +13,9 @@ use script_traits::{
     DiscardBrowsingContext, DocumentActivity, NewPipelineInfo, ScriptThreadMessage,
 };
 use servo_base::generic_channel::SendError;
-use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
+use servo_base::id::{
+    BrowsingContextId, HistoryStateId, PipelineId, ServiceWorkerId, WebViewId, WorkerId,
+};
 use servo_constellation_traits::{
     LoadData, LoadOrigin, ServiceWorkerManagerFactory, TargetSnapshotParams, determine_the_origin,
 };
@@ -89,6 +91,21 @@ pub struct Pipeline {
     /// no active document, the [`Pipeline`] will never be unthrottled. Throttled pipelines do
     /// not update animations and their timers are slowed.
     has_active_document: bool,
+
+    /// The service worker controlling this pipeline's client, as last set by
+    /// `Clients.claim` or `SetControllerForPipeline` in the constellation.
+    /// `None` until controlled; the script-side controller remains authoritative
+    /// for fetch handling.
+    pub service_worker_controller: Option<ServiceWorkerId>,
+
+    /// Monotonic creation stamp assigned by the constellation, used to order
+    /// clients for `Clients.matchAll`. Zero until stamped.
+    pub creation_order: u64,
+
+    /// Monotonic stamp of the last focus event affecting this pipeline
+    /// (including focus of a nested browsing context), used to order clients
+    /// for `Clients.matchAll`. Zero if never focused.
+    pub last_focus_order: u64,
 }
 
 impl Pipeline {
@@ -154,6 +171,9 @@ impl Pipeline {
             focus_sequence: FocusSequenceNumber::default(),
             // Assume that every new Pipeline has an active document until told otherwise.
             has_active_document: true,
+            service_worker_controller: None,
+            creation_order: 0,
+            last_focus_order: 0,
         };
 
         if webview_hidden {
