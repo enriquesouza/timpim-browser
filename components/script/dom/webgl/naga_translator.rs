@@ -38,8 +38,19 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 use servo_canvas_traits::webgl::{GlType, WebGLSLVersion, WebGLVersion};
 
 /// Prefix expected by `components/webgl/webgl_thread.rs` (`ANGLE_NAME_PREFIX`)
-/// when looking up uniforms, attributes, and fragment outputs in compiled GLSL.
+/// when looking up uniforms, attributes, struct fields, uniform blocks, and
+/// fragment outputs in compiled GLSL.
 const SERVO_GLSL_NAME_PREFIX: &str = "_u";
+
+/// Synthetic struct/uniform names used to bridge WebGL's built-in `gl_DepthRange`
+/// through Naga's Vulkan GLSL frontend before restoring `gl_DepthRange` in output.
+const DEPTH_RANGE_STRUCT_NAME: &str = "_timpim_DepthRangeParameters";
+const DEPTH_RANGE_UNIFORM_NAME: &str = "_timpim_gl_DepthRange";
+
+/// Internal uniform emitted by Naga's GLSL backend when `BuiltIn::InstanceIndex`
+/// is lowered without `WriterFlags::DRAW_PARAMETERS`. WebGL 2's `gl_InstanceID`
+/// is always 0-based, so postprocessing substitutes `0u` and drops this uniform.
+const NAGA_FIRST_INSTANCE_UNIFORM: &str = "naga_vs_first_instance";
 
 /// WebGL extension enablement and resource limits relevant to shader validation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -123,7 +134,7 @@ pub(crate) fn translate_shader(
 
     let mut frontend = glsl_front::Frontend::default();
     let parse_options = glsl_front::Options::from(stage);
-    let module = frontend
+    let mut module = frontend
         .parse(&parse_options, &preprocessed.source)
         .map_err(|errors| {
             format!(
@@ -149,6 +160,12 @@ pub(crate) fn translate_shader(
         )
     })?;
 
+    // Replace user struct / UBO member names with collision-free sentinels so
+    // Naga's `Namer` preserves them verbatim (even for digit-ending names like
+    // `light0` or desktop GLSL keywords) and postprocessing restores exact
+    // `_u<member>` names expected by `webgl_thread.rs::to_name_in_compiled_shader`.
+    let struct_member_renames = prefix_user_struct_members(&mut module);
+
     let target_version = select_target_version(api_type, glsl_version);
     let writer_options = glsl_back::Options {
         version: target_version,
@@ -166,12 +183,12 @@ pub(crate) fn translate_shader(
     let bounds_check_policies = BoundsCheckPolicies {
         index: BoundsCheckPolicy::Restrict,
         buffer: BoundsCheckPolicy::Restrict,
-        // Image load bounds checks query textureQueryLevels/textureSamples,
-        // which are desktop-GL-only features in Naga's GLSL backend.
-        image_load: if target_version.is_es() {
-            BoundsCheckPolicy::Unchecked
-        } else {
-            BoundsCheckPolicy::Restrict
+        // Image load bounds checks query `textureQueryLevels`/`textureSamples`,
+        // which emit `#extension GL_ARB_texture_query_levels : require` on desktop
+        // GL < 4.30 (unsupported on macOS OpenGL 4.1 Core) and are unavailable on ES.
+        image_load: match target_version {
+            glsl_back::Version::Desktop(v) if v >= 430 => BoundsCheckPolicy::Restrict,
+            _ => BoundsCheckPolicy::Unchecked,
         },
         binding_array: BoundsCheckPolicy::Unchecked,
     };
@@ -192,12 +209,83 @@ pub(crate) fn translate_shader(
             .map_err(|error| format!("ERROR: GLSL code generation failed: {error}\n"))?;
     }
 
-    let translated_source = postprocess_naga_glsl(&raw_glsl, stage, &preprocessed.symbols);
+    let translated_source = postprocess_naga_glsl(
+        &raw_glsl,
+        stage,
+        &preprocessed.symbols,
+        &struct_member_renames,
+    );
 
     Ok(TranslationOutput {
         translated_source,
         info_log: String::new(),
     })
+}
+
+/// Replaces member names of user-defined `struct` types (including WebGL 2 UBO
+/// block types) in `module.types` with unique sentinels that Naga's `Namer`
+/// never mangles, returning a map from sentinel -> `_u<orig_member_name>`.
+fn prefix_user_struct_members(module: &mut naga::Module) -> HashMap<String, String> {
+    let predeclared: HashSet<naga::Handle<naga::Type>> = module
+        .special_types
+        .predeclared_types
+        .values()
+        .copied()
+        .collect();
+    let mut renames = HashMap::new();
+    let updates: Vec<(naga::Handle<naga::Type>, naga::Type)> = module
+        .types
+        .iter()
+        .filter_map(|(handle, ty)| {
+            if predeclared.contains(&handle) {
+                return None;
+            }
+            let struct_name = ty.name.as_deref()?;
+            if struct_name == DEPTH_RANGE_STRUCT_NAME {
+                return None;
+            }
+            let naga::TypeInner::Struct { ref members, span } = ty.inner else {
+                return None;
+            };
+            // Skip synthetic entry-point I/O structs whose members carry bindings.
+            if members.iter().any(|m| m.binding.is_some()) {
+                return None;
+            }
+            let mut updated_members = Vec::with_capacity(members.len());
+            let mut changed = false;
+            for (member_idx, member) in members.iter().enumerate() {
+                let mut next = member.clone();
+                if let Some(orig_name) = member.name.as_deref() {
+                    let sentinel = format!("_naga_sm_{}_{member_idx}_m", handle.index());
+                    renames.insert(
+                        sentinel.clone(),
+                        format!("{SERVO_GLSL_NAME_PREFIX}{orig_name}"),
+                    );
+                    next.name = Some(sentinel);
+                    changed = true;
+                }
+                updated_members.push(next);
+            }
+            changed.then(|| {
+                (
+                    handle,
+                    naga::Type {
+                        name: ty.name.clone(),
+                        inner: naga::TypeInner::Struct {
+                            members: updated_members,
+                            span,
+                        },
+                    },
+                )
+            })
+        })
+        .collect();
+
+    for (handle, updated_ty) in updates {
+        module.types.replace(handle, updated_ty);
+    }
+
+    renames
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,6 +410,118 @@ fn sampler_spec(type_name: &str) -> Option<SamplerSpec> {
     Some(spec)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BoolUniformSpec {
+    int_type: &'static str,
+    zero_vec_type: Option<&'static str>,
+}
+
+fn bool_uniform_spec(type_name: &str) -> Option<BoolUniformSpec> {
+    match type_name {
+        "bool" => Some(BoolUniformSpec {
+            int_type: "int",
+            zero_vec_type: None,
+        }),
+        "bvec2" => Some(BoolUniformSpec {
+            int_type: "ivec2",
+            zero_vec_type: Some("ivec2"),
+        }),
+        "bvec3" => Some(BoolUniformSpec {
+            int_type: "ivec3",
+            zero_vec_type: Some("ivec3"),
+        }),
+        "bvec4" => Some(BoolUniformSpec {
+            int_type: "ivec4",
+            zero_vec_type: Some("ivec4"),
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BoolUniformEntry {
+    spec: BoolUniformSpec,
+    is_array: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MatrixIoSpec {
+    cols: u32,
+    col_vec_type: &'static str,
+    mat_type: &'static str,
+}
+
+fn matrix_io_spec(type_name: &str) -> Option<MatrixIoSpec> {
+    match type_name {
+        "mat2" | "mat2x2" => Some(MatrixIoSpec {
+            cols: 2,
+            col_vec_type: "vec2",
+            mat_type: "mat2",
+        }),
+        "mat2x3" => Some(MatrixIoSpec {
+            cols: 2,
+            col_vec_type: "vec3",
+            mat_type: "mat2x3",
+        }),
+        "mat2x4" => Some(MatrixIoSpec {
+            cols: 2,
+            col_vec_type: "vec4",
+            mat_type: "mat2x4",
+        }),
+        "mat3x2" => Some(MatrixIoSpec {
+            cols: 3,
+            col_vec_type: "vec2",
+            mat_type: "mat3x2",
+        }),
+        "mat3" | "mat3x3" => Some(MatrixIoSpec {
+            cols: 3,
+            col_vec_type: "vec3",
+            mat_type: "mat3",
+        }),
+        "mat3x4" => Some(MatrixIoSpec {
+            cols: 3,
+            col_vec_type: "vec4",
+            mat_type: "mat3x4",
+        }),
+        "mat4x2" => Some(MatrixIoSpec {
+            cols: 4,
+            col_vec_type: "vec2",
+            mat_type: "mat4x2",
+        }),
+        "mat4x3" => Some(MatrixIoSpec {
+            cols: 4,
+            col_vec_type: "vec3",
+            mat_type: "mat4x3",
+        }),
+        "mat4" | "mat4x4" => Some(MatrixIoSpec {
+            cols: 4,
+            col_vec_type: "vec4",
+            mat_type: "mat4",
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SamplerRef {
+    tex: String,
+    smp: String,
+    ctor: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HelperSamplerSig {
+    orig_param_count: usize,
+    sampler_param_indices: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct MatrixIoVar {
+    orig_name: String,
+    mat_type: &'static str,
+    cols: u32,
+}
+
 #[derive(Debug)]
 struct LocationBinding {
     location: u32,
@@ -332,7 +532,17 @@ struct LocationBinding {
 }
 
 #[derive(Debug)]
+struct MatrixLocationBinding {
+    base_location: u32,
+    cols: u32,
+    orig_name: String,
+    mat_type: &'static str,
+    explicit_location: bool,
+}
+
+#[derive(Debug)]
 struct DefaultUniformBinding {
+    set: u32,
     binding: u32,
     orig_name: String,
 }
@@ -343,12 +553,26 @@ struct SamplerBinding {
     orig_name: String,
 }
 
+#[derive(Debug)]
+struct UboBlockBinding {
+    set: u32,
+    binding: u32,
+    block_name: String,
+    instance_name: Option<String>,
+    array_suffix: String,
+    layout_prefix: String,
+}
+
 #[derive(Debug, Default)]
 struct SymbolTable {
     inputs: Vec<LocationBinding>,
     outputs: Vec<LocationBinding>,
+    matrix_inputs: Vec<MatrixLocationBinding>,
+    matrix_outputs: Vec<MatrixLocationBinding>,
     default_uniforms: Vec<DefaultUniformBinding>,
     samplers: Vec<SamplerBinding>,
+    ubo_blocks: Vec<UboBlockBinding>,
+    depth_range_binding: Option<u32>,
 }
 
 struct PreprocessedShader {
@@ -982,93 +1206,710 @@ fn rewrite_essl100_texture_fn(ident: &str, ext: WebGLExtensionFlags) -> Option<&
     }
 }
 
-/// Rewrites identifier references inside shader bodies and `#define` bodies.
-#[allow(clippy::too_many_arguments)]
-fn rewrite_body_tokens(
+fn is_non_type_leading_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "struct"
+            | "uniform"
+            | "attribute"
+            | "varying"
+            | "in"
+            | "out"
+            | "inout"
+            | "layout"
+            | "precision"
+            | "invariant"
+            | "const"
+            | "flat"
+            | "smooth"
+            | "noperspective"
+            | "centroid"
+            | "sample"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "do"
+            | "switch"
+            | "case"
+            | "default"
+            | "return"
+            | "discard"
+            | "break"
+            | "continue"
+    )
+}
+
+fn is_glsl_builtin_type_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "bool"
+            | "int"
+            | "uint"
+            | "float"
+            | "double"
+            | "vec2"
+            | "vec3"
+            | "vec4"
+            | "ivec2"
+            | "ivec3"
+            | "ivec4"
+            | "uvec2"
+            | "uvec3"
+            | "uvec4"
+            | "bvec2"
+            | "bvec3"
+            | "bvec4"
+            | "mat2"
+            | "mat3"
+            | "mat4"
+            | "mat2x2"
+            | "mat2x3"
+            | "mat2x4"
+            | "mat3x2"
+            | "mat3x3"
+            | "mat3x4"
+            | "mat4x2"
+            | "mat4x3"
+            | "mat4x4"
+    )
+}
+
+fn find_matching_delim(
     tokens: &[Token],
     source: &str,
+    open_idx: usize,
+    open: &str,
+    close: &str,
+) -> Option<usize> {
+    if tokens.get(open_idx)?.kind != TokenKind::Punct || tokens[open_idx].text(source) != open {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut cur = open_idx + 1;
+    while cur < tokens.len() {
+        if tokens[cur].kind == TokenKind::Punct {
+            let text = tokens[cur].text(source);
+            if text == open {
+                depth += 1;
+            } else if text == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(cur);
+                }
+            }
+        }
+        cur += 1;
+    }
+    None
+}
+
+fn split_top_level_commas<'a>(tokens: &'a [Token], source: &str) -> Vec<&'a [Token]> {
+    if !tokens.iter().any(|t| !t.is_trivia()) {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind == TokenKind::Punct {
+            match tok.text(source) {
+                "(" => paren_depth += 1,
+                ")" => paren_depth = paren_depth.saturating_sub(1),
+                "[" => bracket_depth += 1,
+                "]" => bracket_depth = bracket_depth.saturating_sub(1),
+                "{" => brace_depth += 1,
+                "}" => brace_depth = brace_depth.saturating_sub(1),
+                "," if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                    parts.push(&tokens[start..idx]);
+                    start = idx + 1;
+                },
+                _ => {},
+            }
+        }
+    }
+    parts.push(&tokens[start..]);
+    parts
+}
+
+fn extract_single_ident<'a>(tokens: &[Token], source: &'a str) -> Option<&'a str> {
+    let mut non_trivia: Vec<Token> = tokens.iter().copied().filter(|t| !t.is_trivia()).collect();
+    while non_trivia.len() >= 2
+        && non_trivia
+            .first()
+            .is_some_and(|t| t.kind == TokenKind::Punct && t.text(source) == "(")
+        && non_trivia
+            .last()
+            .is_some_and(|t| t.kind == TokenKind::Punct && t.text(source) == ")")
+    {
+        // Only strip outer parens if the opening '(' matches the final ')'.
+        let mut depth = 0usize;
+        let mut wraps_whole = true;
+        for (i, tok) in non_trivia.iter().enumerate() {
+            if tok.kind == TokenKind::Punct {
+                if tok.text(source) == "(" {
+                    depth += 1;
+                } else if tok.text(source) == ")" {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < non_trivia.len() {
+                        wraps_whole = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !wraps_whole {
+            break;
+        }
+        non_trivia.remove(0);
+        non_trivia.pop();
+    }
+    if non_trivia.len() == 1 && non_trivia[0].kind == TokenKind::Ident {
+        Some(non_trivia[0].text(source))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ParsedFunctionParam {
+    qualifier: Option<&'static str>,
+    ty: String,
+    type_array_suffix: String,
+    name: Option<String>,
+    name_array_suffix: String,
+    sampler: Option<SamplerSpec>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedFunctionHeader {
+    return_type: String,
+    return_array_suffix: String,
+    name: String,
+    params: Vec<ParsedFunctionParam>,
+    body_or_semi_idx: usize,
+    is_definition: bool,
+}
+
+/// Parses a top-level GLSL function prototype (`;`) or definition (`{`),
+/// normalizing parameter qualifiers (stripping precision and collapsing
+/// `const in` -> `const`) and detecting sampler parameters.
+fn parse_top_level_function_header(
+    tokens: &[Token],
+    source: &str,
+    start: usize,
+) -> Option<ParsedFunctionHeader> {
+    let mut cur = next_non_trivia(tokens, start)?;
+    if tokens[cur].kind != TokenKind::Ident {
+        return None;
+    }
+    if matches!(tokens[cur].text(source), "lowp" | "mediump" | "highp") {
+        cur = next_non_trivia(tokens, cur + 1)?;
+        if tokens[cur].kind != TokenKind::Ident {
+            return None;
+        }
+    }
+
+    let return_type = tokens[cur].text(source);
+    if is_non_type_leading_keyword(return_type) {
+        return None;
+    }
+    let (return_array_suffix, _, after_ret_arr) = parse_array_suffix(tokens, source, cur + 1);
+
+    let name_idx = next_non_trivia(tokens, after_ret_arr)?;
+    if tokens[name_idx].kind != TokenKind::Ident {
+        return None;
+    }
+    let name = tokens[name_idx].text(source);
+    if is_non_type_leading_keyword(name) {
+        return None;
+    }
+
+    let lparen_idx = next_non_trivia(tokens, name_idx + 1)?;
+    if tokens[lparen_idx].kind != TokenKind::Punct || tokens[lparen_idx].text(source) != "(" {
+        return None;
+    }
+    let rparen_idx = find_matching_delim(tokens, source, lparen_idx, "(", ")")?;
+    let body_or_semi_idx = next_non_trivia(tokens, rparen_idx + 1)?;
+    if tokens[body_or_semi_idx].kind != TokenKind::Punct {
+        return None;
+    }
+    let is_definition = match tokens[body_or_semi_idx].text(source) {
+        "{" => true,
+        ";" => false,
+        _ => return None,
+    };
+
+    let raw_params = split_top_level_commas(&tokens[lparen_idx + 1..rparen_idx], source);
+    let mut params = Vec::new();
+    if raw_params.len() == 1 {
+        let non_trivia: Vec<Token> = raw_params[0]
+            .iter()
+            .copied()
+            .filter(|t| !t.is_trivia())
+            .collect();
+        if non_trivia.len() == 1
+            && non_trivia[0].kind == TokenKind::Ident
+            && non_trivia[0].text(source) == "void"
+        {
+            return Some(ParsedFunctionHeader {
+                return_type: return_type.to_string(),
+                return_array_suffix,
+                name: name.to_string(),
+                params,
+                body_or_semi_idx,
+                is_definition,
+            });
+        }
+    }
+
+    for param_slice in raw_params {
+        let mut p_idx = 0usize;
+        let mut has_const = false;
+        let mut dir: Option<&'static str> = None;
+
+        while let Some(tok_i) = next_non_trivia(param_slice, p_idx) {
+            if param_slice[tok_i].kind != TokenKind::Ident {
+                break;
+            }
+            match param_slice[tok_i].text(source) {
+                "lowp" | "mediump" | "highp" => {
+                    p_idx = tok_i + 1;
+                },
+                "const" => {
+                    has_const = true;
+                    p_idx = tok_i + 1;
+                },
+                "in" => {
+                    dir = Some("in");
+                    p_idx = tok_i + 1;
+                },
+                "out" => {
+                    dir = Some("out");
+                    p_idx = tok_i + 1;
+                },
+                "inout" => {
+                    dir = Some("inout");
+                    p_idx = tok_i + 1;
+                },
+                _ => break,
+            }
+        }
+
+        let ty_idx = next_non_trivia(param_slice, p_idx)?;
+        if param_slice[ty_idx].kind != TokenKind::Ident {
+            return None;
+        }
+        let ty_text = param_slice[ty_idx].text(source);
+        if ty_text == "void" || is_non_type_leading_keyword(ty_text) {
+            return None;
+        }
+        let (type_array_suffix, _, after_ty_arr) =
+            parse_array_suffix(param_slice, source, ty_idx + 1);
+
+        let (param_name, name_array_suffix, after_name) =
+            if let Some(n_idx) = next_non_trivia(param_slice, after_ty_arr) {
+                if param_slice[n_idx].kind != TokenKind::Ident {
+                    return None;
+                }
+                let n_text = param_slice[n_idx].text(source).to_string();
+                let (n_arr, _, after_n_arr) = parse_array_suffix(param_slice, source, n_idx + 1);
+                (Some(n_text), n_arr, after_n_arr)
+            } else {
+                (None, String::new(), after_ty_arr)
+            };
+
+        if next_non_trivia(param_slice, after_name).is_some() {
+            return None;
+        }
+
+        let qualifier = if has_const { Some("const") } else { dir };
+        params.push(ParsedFunctionParam {
+            qualifier,
+            ty: ty_text.to_string(),
+            type_array_suffix,
+            name: param_name,
+            name_array_suffix,
+            sampler: sampler_spec(ty_text),
+        });
+    }
+
+    Some(ParsedFunctionHeader {
+        return_type: return_type.to_string(),
+        return_array_suffix,
+        name: name.to_string(),
+        params,
+        body_or_semi_idx,
+        is_definition,
+    })
+}
+
+fn parse_ubo_instance_tail(
+    tokens: &[Token],
+    source: &str,
+    close_brace: usize,
+    end_idx: usize,
+) -> (Option<String>, String) {
+    let semi_idx = end_idx.saturating_sub(1);
+    let Some(inst_idx) = next_non_trivia(tokens, close_brace + 1) else {
+        return (None, String::new());
+    };
+    if inst_idx >= semi_idx || tokens[inst_idx].kind != TokenKind::Ident {
+        return (None, String::new());
+    }
+    let inst_name = tokens[inst_idx].text(source).to_string();
+    let (arr_suffix, _, _) = parse_array_suffix(tokens, source, inst_idx + 1);
+    (Some(inst_name), arr_suffix)
+}
+
+/// Strips member qualifiers (`lowp`/`mediump`/`highp`/`row_major`/`column_major`)
+/// and rewrites `bool`/`bvecN` members inside UBO blocks to `int`/`ivecN` so
+/// Naga accepts them under `AddressSpace::Uniform` with identical std140 layout.
+fn rewrite_ubo_members(raw: &str) -> (String, Vec<(String, BoolUniformEntry)>) {
+    let tokens = tokenize(raw);
+    let mut out = String::with_capacity(raw.len());
+    let mut bool_members = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok.is_trivia() || tok.kind == TokenKind::Directive {
+            out.push_str(tok.text(raw));
+            idx += 1;
+            continue;
+        }
+        if tok.kind == TokenKind::Ident {
+            let text = tok.text(raw);
+            if matches!(
+                text,
+                "lowp" | "mediump" | "highp" | "row_major" | "column_major"
+            ) {
+                idx += 1;
+                continue;
+            }
+            if text == "layout" {
+                if let Some(paren_idx) = next_non_trivia(&tokens, idx + 1) {
+                    if let Some((_, after_paren)) = parse_layout_parens(&tokens, raw, paren_idx) {
+                        idx = after_paren;
+                        continue;
+                    }
+                }
+            }
+            if let Some(spec) = bool_uniform_spec(text) {
+                if let Some((_, decls, next_idx)) = parse_typed_declarators(&tokens, raw, idx) {
+                    out.push_str(spec.int_type);
+                    out.push(' ');
+                    for (decl_i, decl) in decls.into_iter().enumerate() {
+                        if decl_i > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(&decl.name);
+                        out.push_str(&decl.array_suffix);
+                        bool_members.push((
+                            decl.name,
+                            BoolUniformEntry {
+                                spec,
+                                is_array: !decl.array_suffix.is_empty(),
+                            },
+                        ));
+                    }
+                    out.push(';');
+                    idx = next_idx;
+                    continue;
+                }
+            }
+        }
+        out.push_str(tok.text(raw));
+        idx += 1;
+    }
+
+    (out, bool_members)
+}
+
+struct BodyRewriteCtx<'a> {
     dialect: ShaderDialect,
     stage: naga::ShaderStage,
     extensions: WebGLExtensionFlags,
-    sampler_ctors: &HashMap<String, &'static str>,
-    uses_frag_color: &mut bool,
-    uses_frag_data: &mut bool,
+    samplers: &'a HashMap<String, SamplerRef>,
+    bool_uniforms: &'a HashMap<String, BoolUniformEntry>,
+    ubo_bool_members: &'a HashMap<(String, String), BoolUniformEntry>,
+    helper_sampler_sigs: &'a HashMap<String, Vec<HelperSamplerSig>>,
+    shadowed: &'a HashSet<String>,
+}
+
+#[derive(Default)]
+struct BodyRewriteState {
+    uses_frag_color: bool,
+    uses_frag_data: bool,
+    uses_depth_range: bool,
+}
+
+fn emit_bool_expr(spec: BoolUniformSpec, expr: &str, out: &mut String) {
+    if let Some(ivec_ty) = spec.zero_vec_type {
+        out.push_str(&format!("notEqual({expr}, {ivec_ty}(0))"));
+    } else {
+        out.push_str(&format!("({expr} != 0)"));
+    }
+}
+
+/// Rewrites identifier references and helper calls inside shader bodies and `#define` bodies.
+fn rewrite_body_tokens(
+    tokens: &[Token],
+    source: &str,
+    ctx: &BodyRewriteCtx<'_>,
+    state: &mut BodyRewriteState,
     out: &mut String,
 ) {
     let mut prev_non_trivia: Option<usize> = None;
-    for (idx, tok) in tokens.iter().enumerate() {
+    let mut idx = 0usize;
+
+    while idx < tokens.len() {
+        let tok = tokens[idx];
         let text = tok.text(source);
+
         if tok.kind == TokenKind::Directive {
             if let Some((keyword, _)) = split_directive(text) {
                 if keyword == "define" {
-                    let rewritten = rewrite_define_directive(
-                        text,
-                        dialect,
-                        stage,
-                        extensions,
-                        sampler_ctors,
-                        uses_frag_color,
-                        uses_frag_data,
-                    );
+                    let rewritten = rewrite_define_directive(text, ctx, state);
                     out.push_str(&rewritten);
+                    idx += 1;
                     continue;
                 }
             }
             out.push_str(text);
+            idx += 1;
             continue;
         }
+
         if tok.kind == TokenKind::Ident {
             let preceded_by_dot = prev_non_trivia.is_some_and(|p| {
                 tokens[p].kind == TokenKind::Punct && tokens[p].text(source) == "."
             });
-            let followed_by_lparen = next_non_trivia(tokens, idx + 1).is_some_and(|n| {
+            let preceded_by_type_kw = prev_non_trivia.is_some_and(|p| {
+                tokens[p].kind == TokenKind::Ident
+                    && is_glsl_builtin_type_keyword(tokens[p].text(source))
+            });
+            let next_nt = next_non_trivia(tokens, idx + 1);
+            let followed_by_lparen = next_nt.is_some_and(|n| {
                 tokens[n].kind == TokenKind::Punct && tokens[n].text(source) == "("
             });
 
             if !preceded_by_dot {
-                if dialect == ShaderDialect::Essl100 && followed_by_lparen {
-                    if let Some(mapped) = rewrite_essl100_texture_fn(text, extensions) {
+                // 1. Call to a helper function taking one or more sampler parameters:
+                //    `sampleTile(u_img, uv)` -> `sampleTile(_naga_tex_u_img, _naga_smp_u_img, uv)`
+                //    (or nested `inner(s, uv)` -> `inner(s_tex, s_smp, uv)`).
+                if followed_by_lparen {
+                    if let Some(sigs) = ctx.helper_sampler_sigs.get(text) {
+                        if let Some(lparen_idx) = next_nt {
+                            if let Some(rparen_idx) =
+                                find_matching_delim(tokens, source, lparen_idx, "(", ")")
+                            {
+                                let raw_args = split_top_level_commas(
+                                    &tokens[lparen_idx + 1..rparen_idx],
+                                    source,
+                                );
+                                let matched_sig = sigs.iter().find(|sig| {
+                                    sig.orig_param_count == raw_args.len()
+                                        && sig.sampler_param_indices.iter().all(|&param_idx| {
+                                            extract_single_ident(raw_args[param_idx], source)
+                                                .is_some_and(|ident| {
+                                                    !ctx.shadowed.contains(ident)
+                                                        && ctx.samplers.contains_key(ident)
+                                                })
+                                        })
+                                });
+                                if let Some(sig) = matched_sig {
+                                    out.push_str(text);
+                                    out.push('(');
+                                    for (arg_i, arg_slice) in raw_args.iter().enumerate() {
+                                        if arg_i > 0 {
+                                            out.push_str(", ");
+                                        }
+                                        if sig.sampler_param_indices.contains(&arg_i) {
+                                            if let Some(ident) =
+                                                extract_single_ident(arg_slice, source)
+                                            {
+                                                if let Some(binding) = ctx.samplers.get(ident) {
+                                                    out.push_str(&binding.tex);
+                                                    out.push_str(", ");
+                                                    out.push_str(&binding.smp);
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        rewrite_body_tokens(arg_slice, source, ctx, state, out);
+                                    }
+                                    out.push(')');
+                                    prev_non_trivia = Some(rparen_idx);
+                                    idx = rparen_idx + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Legacy ESSL 100 texture lookup functions.
+                if ctx.dialect == ShaderDialect::Essl100 && followed_by_lparen {
+                    if let Some(mapped) = rewrite_essl100_texture_fn(text, ctx.extensions) {
                         out.push_str(mapped);
                         prev_non_trivia = Some(idx);
+                        idx += 1;
                         continue;
                     }
                 }
 
-                if let Some(&ctor) = sampler_ctors.get(text) {
-                    out.push_str(&format!("{ctor}(_naga_tex_{text}, _naga_smp_{text})"));
+                // 3. Direct reference to a sampler uniform or helper sampler parameter.
+                if !preceded_by_type_kw && !ctx.shadowed.contains(text) {
+                    if let Some(binding) = ctx.samplers.get(text) {
+                        out.push_str(&format!(
+                            "{}({}, {})",
+                            binding.ctor, binding.tex, binding.smp
+                        ));
+                        prev_non_trivia = Some(idx);
+                        idx += 1;
+                        continue;
+                    }
+                }
+
+                // 4. Named-instance UBO `bool`/`bvecN` member access (`u_ubo.flag` / `u_ubo.flags[i]`).
+                if !preceded_by_type_kw
+                    && !ctx.shadowed.contains(text)
+                    && !ctx.ubo_bool_members.is_empty()
+                {
+                    if let Some(dot_idx) = next_nt {
+                        if tokens[dot_idx].kind == TokenKind::Punct
+                            && tokens[dot_idx].text(source) == "."
+                        {
+                            if let Some(mem_idx) = next_non_trivia(tokens, dot_idx + 1) {
+                                if tokens[mem_idx].kind == TokenKind::Ident {
+                                    let mem_name = tokens[mem_idx].text(source);
+                                    if let Some(entry) = ctx
+                                        .ubo_bool_members
+                                        .get(&(text.to_string(), mem_name.to_string()))
+                                    {
+                                        if !entry.is_array {
+                                            let base = format!("{text}.{mem_name}");
+                                            emit_bool_expr(entry.spec, &base, out);
+                                            prev_non_trivia = Some(mem_idx);
+                                            idx = mem_idx + 1;
+                                            continue;
+                                        }
+                                        if let Some(lbracket) = next_non_trivia(tokens, mem_idx + 1)
+                                        {
+                                            if let Some(rbracket) = find_matching_delim(
+                                                tokens, source, lbracket, "[", "]",
+                                            ) {
+                                                let mut idx_expr = String::new();
+                                                rewrite_body_tokens(
+                                                    &tokens[lbracket + 1..rbracket],
+                                                    source,
+                                                    ctx,
+                                                    state,
+                                                    &mut idx_expr,
+                                                );
+                                                let full = format!("{text}.{mem_name}[{idx_expr}]");
+                                                emit_bool_expr(entry.spec, &full, out);
+                                                prev_non_trivia = Some(rbracket);
+                                                idx = rbracket + 1;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5. Top-level `uniform bool`/`bvecN` (and anonymous UBO `bool`/`bvecN` members).
+                if !preceded_by_type_kw && !ctx.shadowed.contains(text) {
+                    if let Some(entry) = ctx.bool_uniforms.get(text) {
+                        if !entry.is_array {
+                            emit_bool_expr(entry.spec, text, out);
+                            prev_non_trivia = Some(idx);
+                            idx += 1;
+                            continue;
+                        }
+                        if let Some(lbracket) = next_nt {
+                            if let Some(rbracket) =
+                                find_matching_delim(tokens, source, lbracket, "[", "]")
+                            {
+                                let mut idx_expr = String::new();
+                                rewrite_body_tokens(
+                                    &tokens[lbracket + 1..rbracket],
+                                    source,
+                                    ctx,
+                                    state,
+                                    &mut idx_expr,
+                                );
+                                let full = format!("{text}[{idx_expr}]");
+                                emit_bool_expr(entry.spec, &full, out);
+                                prev_non_trivia = Some(rbracket);
+                                idx = rbracket + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // 6. Built-in `gl_DepthRange` uniform (available in WebGL 1 & 2 VS/FS).
+                if text == "gl_DepthRange" {
+                    state.uses_depth_range = true;
+                    out.push_str(DEPTH_RANGE_UNIFORM_NAME);
                     prev_non_trivia = Some(idx);
+                    idx += 1;
+                    continue;
+                }
+                if text == "gl_DepthRangeParameters" {
+                    state.uses_depth_range = true;
+                    out.push_str(DEPTH_RANGE_STRUCT_NAME);
+                    prev_non_trivia = Some(idx);
+                    idx += 1;
                     continue;
                 }
 
-                if dialect == ShaderDialect::Essl100 && stage == naga::ShaderStage::Fragment {
+                // 7. Legacy ESSL 100 fragment outputs & depth extension.
+                if ctx.dialect == ShaderDialect::Essl100 && ctx.stage == naga::ShaderStage::Fragment
+                {
                     if text == "gl_FragColor" {
-                        *uses_frag_color = true;
+                        state.uses_frag_color = true;
                         out.push_str("_naga_gl_FragColor");
                         prev_non_trivia = Some(idx);
+                        idx += 1;
                         continue;
                     }
                     if text == "gl_FragData" {
-                        *uses_frag_data = true;
+                        state.uses_frag_data = true;
                         out.push_str("_naga_gl_FragData");
                         prev_non_trivia = Some(idx);
+                        idx += 1;
                         continue;
                     }
-                    if text == "gl_FragDepthEXT" && extensions.ext_frag_depth {
+                    if text == "gl_FragDepthEXT" && ctx.extensions.ext_frag_depth {
                         out.push_str("gl_FragDepth");
                         prev_non_trivia = Some(idx);
+                        idx += 1;
                         continue;
                     }
                 }
 
-                if dialect == ShaderDialect::Essl300Es && stage == naga::ShaderStage::Vertex {
+                // 8. WebGL 2 vertex built-ins mapped to Vulkan GLSL 450 equivalents.
+                if ctx.dialect == ShaderDialect::Essl300Es && ctx.stage == naga::ShaderStage::Vertex
+                {
                     if text == "gl_VertexID" {
                         out.push_str("int(gl_VertexIndex)");
                         prev_non_trivia = Some(idx);
+                        idx += 1;
                         continue;
                     }
                     if text == "gl_InstanceID" {
                         out.push_str("int(gl_InstanceIndex)");
                         prev_non_trivia = Some(idx);
+                        idx += 1;
                         continue;
                     }
                 }
@@ -1079,20 +1920,16 @@ fn rewrite_body_tokens(
         if !tok.is_trivia() {
             prev_non_trivia = Some(idx);
         }
+        idx += 1;
     }
 }
 
 /// Rewrites identifier references inside the replacement list of a `#define`
 /// directive while preserving `#define <NAME>[(params)]`.
-#[allow(clippy::too_many_arguments)]
 fn rewrite_define_directive(
     raw: &str,
-    dialect: ShaderDialect,
-    stage: naga::ShaderStage,
-    extensions: WebGLExtensionFlags,
-    sampler_ctors: &HashMap<String, &'static str>,
-    uses_frag_color: &mut bool,
-    uses_frag_data: &mut bool,
+    ctx: &BodyRewriteCtx<'_>,
+    state: &mut BodyRewriteState,
 ) -> String {
     let bytes = raw.as_bytes();
     let len = bytes.len();
@@ -1146,21 +1983,11 @@ fn rewrite_define_directive(
     let mut out = String::with_capacity(raw.len() + 32);
     out.push_str(prefix);
     let rep_tokens = tokenize(replacement);
-    rewrite_body_tokens(
-        &rep_tokens,
-        replacement,
-        dialect,
-        stage,
-        extensions,
-        sampler_ctors,
-        uses_frag_color,
-        uses_frag_data,
-        &mut out,
-    );
+    rewrite_body_tokens(&rep_tokens, replacement, ctx, state, &mut out);
     out
 }
 
-/// Strips `lowp`/`mediump`/`highp` inside UBO block bodies (Naga's
+/// Strips `lowp`/`mediump`/`highp` inside struct definitions (Naga's
 /// `parse_struct_declaration_list` does not accept member qualifiers yet).
 fn strip_member_precision(raw: &str) -> String {
     let tokens = tokenize(raw);
@@ -1304,11 +2131,16 @@ fn preprocess_webgl_glsl(
         }
     }
 
-    // Pre-scan top-level declarations for explicit locations/bindings and sampler uniforms.
+    // Pre-scan top-level declarations for explicit locations/bindings, sampler
+    // uniforms, boolean uniforms, UBO bool members, and helper functions taking
+    // sampler parameters.
     let mut used_in_locations: HashSet<u32> = HashSet::new();
     let mut used_out_locations: HashSet<u32> = HashSet::new();
     let mut used_bindings: HashSet<u32> = HashSet::new();
-    let mut sampler_ctors: HashMap<String, &'static str> = HashMap::new();
+    let mut global_samplers: HashMap<String, SamplerRef> = HashMap::new();
+    let mut bool_uniforms: HashMap<String, BoolUniformEntry> = HashMap::new();
+    let mut ubo_bool_members: HashMap<(String, String), BoolUniformEntry> = HashMap::new();
+    let mut helper_sampler_sigs: HashMap<String, Vec<HelperSamplerSig>> = HashMap::new();
 
     {
         let mut idx = 0usize;
@@ -1335,31 +2167,25 @@ fn preprocess_webgl_glsl(
             if brace_depth == 0 && paren_depth == 0 && tok.kind == TokenKind::Ident {
                 let quals = parse_top_level_qualifiers(&tokens, &normalized, idx);
                 if let Some(storage) = quals.storage {
-                    if let Some(loc) = quals.layout.as_ref().and_then(|l| l.location) {
-                        match storage {
-                            StorageKind::Attribute | StorageKind::In => {
-                                used_in_locations.insert(loc);
-                            },
-                            StorageKind::Out => {
-                                used_out_locations.insert(loc);
-                            },
-                            StorageKind::Varying => {
-                                if stage == naga::ShaderStage::Vertex {
-                                    used_out_locations.insert(loc);
-                                } else {
-                                    used_in_locations.insert(loc);
-                                }
-                            },
-                            StorageKind::Uniform => {},
-                        }
-                    }
                     if let Some(binding) = quals.layout.as_ref().and_then(|l| l.binding) {
                         used_bindings.insert(binding);
                     }
                     if storage == StorageKind::Uniform {
-                        if let Some((_, _, end_idx)) =
+                        if let Some((open_brace, close_brace, end_idx)) =
                             find_ubo_block_end(&tokens, &normalized, quals.next_idx)
                         {
+                            let raw_members =
+                                &normalized[tokens[open_brace].end..tokens[close_brace].start];
+                            let (_, ubo_bools) = rewrite_ubo_members(raw_members);
+                            let (inst_name, _) =
+                                parse_ubo_instance_tail(&tokens, &normalized, close_brace, end_idx);
+                            for (mem_name, entry) in ubo_bools {
+                                if let Some(ref inst) = inst_name {
+                                    ubo_bool_members.insert((inst.clone(), mem_name), entry);
+                                } else {
+                                    bool_uniforms.insert(mem_name, entry);
+                                }
+                            }
                             idx = end_idx;
                             continue;
                         }
@@ -1368,12 +2194,92 @@ fn preprocess_webgl_glsl(
                         {
                             if let Some(spec) = sampler_spec(&ty) {
                                 for decl in decls {
-                                    sampler_ctors.insert(decl.name, spec.constructor);
+                                    global_samplers.insert(
+                                        decl.name.clone(),
+                                        SamplerRef {
+                                            tex: format!("_naga_tex_{}", decl.name),
+                                            smp: format!("_naga_smp_{}", decl.name),
+                                            ctor: spec.constructor,
+                                        },
+                                    );
+                                }
+                            } else if let Some(spec) = bool_uniform_spec(&ty) {
+                                for decl in decls {
+                                    bool_uniforms.insert(
+                                        decl.name,
+                                        BoolUniformEntry {
+                                            spec,
+                                            is_array: !decl.array_suffix.is_empty(),
+                                        },
+                                    );
                                 }
                             }
                             idx = end_idx;
                             continue;
                         }
+                    } else if let Some((ty, decls, end_idx)) =
+                        parse_typed_declarators(&tokens, &normalized, quals.next_idx)
+                    {
+                        if let Some(loc) = quals.layout.as_ref().and_then(|l| l.location) {
+                            let first_span = decls.first().map_or(1, |decl| {
+                                if decl.array_suffix.is_empty() {
+                                    matrix_io_spec(&ty).map_or(1, |m| m.cols)
+                                } else {
+                                    decl.array_len.max(1)
+                                }
+                            });
+                            let target_set = match storage {
+                                StorageKind::Attribute | StorageKind::In => &mut used_in_locations,
+                                StorageKind::Out => &mut used_out_locations,
+                                StorageKind::Varying => {
+                                    if stage == naga::ShaderStage::Vertex {
+                                        &mut used_out_locations
+                                    } else {
+                                        &mut used_in_locations
+                                    }
+                                },
+                                StorageKind::Uniform => unreachable!(),
+                            };
+                            for slot in loc..loc.saturating_add(first_span) {
+                                target_set.insert(slot);
+                            }
+                        }
+                        idx = end_idx;
+                        continue;
+                    }
+                } else if let Some(header) =
+                    parse_top_level_function_header(&tokens, &normalized, idx)
+                {
+                    let sampler_param_indices: Vec<usize> = header
+                        .params
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| p.sampler.map(|_| i))
+                        .collect();
+                    if !sampler_param_indices.is_empty() {
+                        let sig = HelperSamplerSig {
+                            orig_param_count: header.params.len(),
+                            sampler_param_indices,
+                        };
+                        let entry = helper_sampler_sigs.entry(header.name.clone()).or_default();
+                        if !entry.contains(&sig) {
+                            entry.push(sig);
+                        }
+                    }
+                    if header.is_definition {
+                        if let Some(close_brace) = find_matching_delim(
+                            &tokens,
+                            &normalized,
+                            header.body_or_semi_idx,
+                            "{",
+                            "}",
+                        ) {
+                            idx = close_brace + 1;
+                            continue;
+                        }
+                    } else {
+                        idx = header.body_or_semi_idx + 1;
+                        continue;
                     }
                 }
             }
@@ -1386,8 +2292,10 @@ fn preprocess_webgl_glsl(
     let mut next_in_location = 0u32;
     let mut next_out_location = 0u32;
     let mut next_binding = 0u32;
-    let mut uses_frag_color = false;
-    let mut uses_frag_data = false;
+    let mut rewrite_state = BodyRewriteState::default();
+    let mut matrix_inputs: Vec<MatrixIoVar> = Vec::new();
+    let mut matrix_outputs: Vec<MatrixIoVar> = Vec::new();
+    let empty_shadowed: HashSet<String> = HashSet::new();
 
     let mut body = String::with_capacity(normalized.len() + 256);
     let mut idx = 0usize;
@@ -1416,14 +2324,20 @@ fn preprocess_webgl_glsl(
                     continue;
                 }
                 if keyword == "define" {
-                    let rewritten = rewrite_define_directive(
-                        tok.text(&normalized),
+                    let global_ctx = BodyRewriteCtx {
                         dialect,
                         stage,
                         extensions,
-                        &sampler_ctors,
-                        &mut uses_frag_color,
-                        &mut uses_frag_data,
+                        samplers: &global_samplers,
+                        bool_uniforms: &bool_uniforms,
+                        ubo_bool_members: &ubo_bool_members,
+                        helper_sampler_sigs: &helper_sampler_sigs,
+                        shadowed: &empty_shadowed,
+                    };
+                    let rewritten = rewrite_define_directive(
+                        tok.text(&normalized),
+                        &global_ctx,
+                        &mut rewrite_state,
                     );
                     body.push_str(&rewritten);
                     idx += 1;
@@ -1532,19 +2446,24 @@ fn preprocess_webgl_glsl(
                                 None => alloc_free_slots(&mut used_bindings, &mut next_binding, 1),
                             };
                             let set = quals.layout.as_ref().and_then(|l| l.set).unwrap_or(0);
-                            let mut layout_items: Vec<String> = quals
+                            let mut out_layout_items: Vec<String> = quals
                                 .layout
                                 .as_ref()
-                                .map(|l| l.other_items.clone())
+                                .map(|l| {
+                                    l.other_items
+                                        .iter()
+                                        .filter(|item| item.as_str() != "std430")
+                                        .cloned()
+                                        .collect()
+                                })
                                 .unwrap_or_default();
-                            if !layout_items
+                            if !out_layout_items
                                 .iter()
-                                .any(|item| item == "std140" || item == "std430")
+                                .any(|item| matches!(item.as_str(), "std140" | "shared" | "packed"))
                             {
-                                layout_items.insert(0, String::from("std140"));
+                                out_layout_items.insert(0, String::from("std140"));
                             }
-                            layout_items.push(format!("set = {set}"));
-                            layout_items.push(format!("binding = {binding}"));
+                            let layout_prefix = out_layout_items.join(", ");
 
                             let block_header_start =
                                 next_non_trivia(&tokens, quals.next_idx).unwrap_or(quals.next_idx);
@@ -1553,14 +2472,28 @@ fn preprocess_webgl_glsl(
                                 .trim();
                             let raw_members =
                                 &normalized[tokens[open_brace].end..tokens[close_brace].start];
-                            let clean_members = strip_member_precision(raw_members);
+                            let (clean_members, _) = rewrite_ubo_members(raw_members);
+                            let (instance_name, array_suffix) =
+                                parse_ubo_instance_tail(&tokens, &normalized, close_brace, end_idx);
                             let tail =
                                 &normalized[tokens[close_brace].end..tokens[end_idx - 1].end];
 
+                            // Feed `std430` to Naga's GLSL parser so 2-row matrices
+                            // (`mat2`, `mat2x2`, `mat3x2`, `mat4x2`) inside WebGL 2 UBOs
+                            // bypass Naga's `UnsupportedMatrixWithTwoRowsInStd140` error;
+                            // Naga's GLSL backend and our postprocessor emit valid
+                            // `layout(std140)` (or user packing) for the target driver.
                             body.push_str(&format!(
-                                "layout({}) uniform {block_name} {{{clean_members}}}{tail}",
-                                layout_items.join(", ")
+                                "layout(std430, set = {set}, binding = {binding}) uniform {block_name} {{{clean_members}}}{tail}"
                             ));
+                            symbols.ubo_blocks.push(UboBlockBinding {
+                                set,
+                                binding,
+                                block_name: block_name.to_string(),
+                                instance_name,
+                                array_suffix,
+                                layout_prefix,
+                            });
                             idx = end_idx;
                             continue;
                         }
@@ -1598,6 +2531,9 @@ fn preprocess_webgl_glsl(
                                 continue;
                             }
 
+                            let emitted_ty = bool_uniform_spec(&ty)
+                                .map(|spec| spec.int_type)
+                                .unwrap_or(ty.as_str());
                             let prec_prefix = quals
                                 .precision
                                 .as_ref()
@@ -1621,10 +2557,11 @@ fn preprocess_webgl_glsl(
                                     body.push('\n');
                                 }
                                 body.push_str(&format!(
-                                    "layout(set = {set}, binding = {binding}) uniform {prec_prefix}{ty} {}{};",
+                                    "layout(set = {set}, binding = {binding}) uniform {prec_prefix}{emitted_ty} {}{};",
                                     decl.name, decl.array_suffix
                                 ));
                                 symbols.default_uniforms.push(DefaultUniformBinding {
+                                    set,
                                     binding,
                                     orig_name: decl.name,
                                 });
@@ -1674,6 +2611,80 @@ fn preprocess_webgl_glsl(
                                 } else {
                                     None
                                 };
+
+                                // Lower matrix vertex attributes / varyings (`mat2`, `mat3`,
+                                // `mat4`, etc.) into 2/3/4 consecutive `vecN` location slots
+                                // because Naga IR only marks scalars/vectors `IO_SHAREABLE`.
+                                if decl.array_suffix.is_empty() {
+                                    if let Some(mspec) = matrix_io_spec(&ty) {
+                                        let (base_location, is_explicit) = match explicit_loc {
+                                            Some(loc) => {
+                                                let set = if is_input {
+                                                    &mut used_in_locations
+                                                } else {
+                                                    &mut used_out_locations
+                                                };
+                                                for slot in loc..loc.saturating_add(mspec.cols) {
+                                                    set.insert(slot);
+                                                }
+                                                (loc, true)
+                                            },
+                                            None => {
+                                                let loc = if is_input {
+                                                    alloc_free_slots(
+                                                        &mut used_in_locations,
+                                                        &mut next_in_location,
+                                                        mspec.cols,
+                                                    )
+                                                } else {
+                                                    alloc_free_slots(
+                                                        &mut used_out_locations,
+                                                        &mut next_out_location,
+                                                        mspec.cols,
+                                                    )
+                                                };
+                                                (loc, false)
+                                            },
+                                        };
+                                        if decl_i > 0 {
+                                            body.push('\n');
+                                        }
+                                        for col in 0..mspec.cols {
+                                            body.push_str(&format!(
+                                                "layout(location = {}) {interp_prefix}{sampling_prefix}{dir_kw} {prec_prefix}{} {}_col{col};\n",
+                                                base_location + col,
+                                                mspec.col_vec_type,
+                                                decl.name,
+                                            ));
+                                        }
+                                        body.push_str(&format!(
+                                            "{prec_prefix}{} {};",
+                                            mspec.mat_type, decl.name
+                                        ));
+
+                                        let mat_var = MatrixIoVar {
+                                            orig_name: decl.name.clone(),
+                                            mat_type: mspec.mat_type,
+                                            cols: mspec.cols,
+                                        };
+                                        let mat_binding = MatrixLocationBinding {
+                                            base_location,
+                                            cols: mspec.cols,
+                                            orig_name: decl.name,
+                                            mat_type: mspec.mat_type,
+                                            explicit_location: is_explicit,
+                                        };
+                                        if is_input {
+                                            matrix_inputs.push(mat_var);
+                                            symbols.matrix_inputs.push(mat_binding);
+                                        } else {
+                                            matrix_outputs.push(mat_var);
+                                            symbols.matrix_outputs.push(mat_binding);
+                                        }
+                                        continue;
+                                    }
+                                }
+
                                 let (location, is_explicit) = match explicit_loc {
                                     Some(loc) => {
                                         let set = if is_input {
@@ -1730,12 +2741,184 @@ fn preprocess_webgl_glsl(
                         }
                     },
                 }
+            } else if let Some(header) = parse_top_level_function_header(&tokens, &normalized, idx)
+            {
+                let param_names: HashSet<&str> = header
+                    .params
+                    .iter()
+                    .filter_map(|p| p.name.as_deref())
+                    .collect();
+
+                let mut emitted_params: Vec<String> = Vec::new();
+                let mut local_samplers = global_samplers.clone();
+                let mut local_shadowed: HashSet<String> = HashSet::new();
+
+                for param in &header.params {
+                    if let Some(spec) = param.sampler {
+                        if let Some(ref pname) = param.name {
+                            let tex_name = if param_names.contains(format!("{pname}_tex").as_str())
+                            {
+                                format!("_naga_tex_{pname}")
+                            } else {
+                                format!("{pname}_tex")
+                            };
+                            let smp_name = if param_names.contains(format!("{pname}_smp").as_str())
+                            {
+                                format!("_naga_smp_{pname}")
+                            } else {
+                                format!("{pname}_smp")
+                            };
+                            emitted_params.push(format!(
+                                "{} {tex_name}, {} {smp_name}",
+                                spec.texture_type, spec.sampler_type
+                            ));
+                            local_samplers.insert(
+                                pname.clone(),
+                                SamplerRef {
+                                    tex: tex_name,
+                                    smp: smp_name,
+                                    ctor: spec.constructor,
+                                },
+                            );
+                        } else {
+                            emitted_params
+                                .push(format!("{}, {}", spec.texture_type, spec.sampler_type));
+                        }
+                    } else {
+                        let qual_prefix =
+                            param.qualifier.map(|q| format!("{q} ")).unwrap_or_default();
+                        let ty_str = if param.ty == "gl_DepthRangeParameters" {
+                            rewrite_state.uses_depth_range = true;
+                            DEPTH_RANGE_STRUCT_NAME
+                        } else {
+                            param.ty.as_str()
+                        };
+                        let name_part = match param.name.as_deref() {
+                            Some(pname) => {
+                                local_samplers.remove(pname);
+                                local_shadowed.insert(pname.to_string());
+                                format!(" {pname}{}", param.name_array_suffix)
+                            },
+                            None => String::new(),
+                        };
+                        emitted_params.push(format!(
+                            "{qual_prefix}{ty_str}{}{name_part}",
+                            param.type_array_suffix
+                        ));
+                    }
+                }
+
+                let ret_ty = if header.return_type == "gl_DepthRangeParameters" {
+                    rewrite_state.uses_depth_range = true;
+                    DEPTH_RANGE_STRUCT_NAME
+                } else {
+                    header.return_type.as_str()
+                };
+
+                if !header.is_definition {
+                    body.push_str(&format!(
+                        "{ret_ty}{} {}({});",
+                        header.return_array_suffix,
+                        header.name,
+                        emitted_params.join(", ")
+                    ));
+                    idx = header.body_or_semi_idx + 1;
+                    continue;
+                }
+
+                if let Some(close_brace) =
+                    find_matching_delim(&tokens, &normalized, header.body_or_semi_idx, "{", "}")
+                {
+                    let fn_ctx = BodyRewriteCtx {
+                        dialect,
+                        stage,
+                        extensions,
+                        samplers: &local_samplers,
+                        bool_uniforms: &bool_uniforms,
+                        ubo_bool_members: &ubo_bool_members,
+                        helper_sampler_sigs: &helper_sampler_sigs,
+                        shadowed: &local_shadowed,
+                    };
+
+                    if header.name == "main"
+                        && header.params.is_empty()
+                        && (!matrix_inputs.is_empty() || !matrix_outputs.is_empty())
+                    {
+                        let mut rewritten_inner = String::new();
+                        rewrite_body_tokens(
+                            &tokens[header.body_or_semi_idx + 1..close_brace],
+                            &normalized,
+                            &fn_ctx,
+                            &mut rewrite_state,
+                            &mut rewritten_inner,
+                        );
+
+                        let mut reconstruct_stmts = String::new();
+                        for mat in &matrix_inputs {
+                            let cols_args: Vec<String> = (0..mat.cols)
+                                .map(|c| format!("{}_col{c}", mat.orig_name))
+                                .collect();
+                            reconstruct_stmts.push_str(&format!(
+                                "    {} = {}({});\n",
+                                mat.orig_name,
+                                mat.mat_type,
+                                cols_args.join(", ")
+                            ));
+                        }
+
+                        if matrix_outputs.is_empty() {
+                            body.push_str("void main() {\n");
+                            body.push_str(&reconstruct_stmts);
+                            body.push_str(&rewritten_inner);
+                            body.push('}');
+                        } else {
+                            body.push_str("void _naga_webgl_main() {");
+                            body.push_str(&rewritten_inner);
+                            body.push_str("}\nvoid main() {\n");
+                            body.push_str(&reconstruct_stmts);
+                            body.push_str("    _naga_webgl_main();\n");
+                            for mat in &matrix_outputs {
+                                for col in 0..mat.cols {
+                                    body.push_str(&format!(
+                                        "    {}_col{col} = {}[{col}];\n",
+                                        mat.orig_name, mat.orig_name
+                                    ));
+                                }
+                            }
+                            body.push('}');
+                        }
+                    } else {
+                        body.push_str(&format!(
+                            "{ret_ty}{} {}({}) ",
+                            header.return_array_suffix,
+                            header.name,
+                            emitted_params.join(", ")
+                        ));
+                        rewrite_body_tokens(
+                            &tokens[header.body_or_semi_idx..=close_brace],
+                            &normalized,
+                            &fn_ctx,
+                            &mut rewrite_state,
+                            &mut body,
+                        );
+                    }
+                    idx = close_brace + 1;
+                    continue;
+                }
             }
         }
 
-        // Non-interface token (function definitions, structs, consts, statements).
-        // When entering a `{ ... }` block at top level, rewrite the entire block
-        // via `rewrite_body_tokens` so dot-access and lookahead work cleanly.
+        // Non-interface token (consts, global initializers, fallback blocks).
+        let global_ctx = BodyRewriteCtx {
+            dialect,
+            stage,
+            extensions,
+            samplers: &global_samplers,
+            bool_uniforms: &bool_uniforms,
+            ubo_bool_members: &ubo_bool_members,
+            helper_sampler_sigs: &helper_sampler_sigs,
+            shadowed: &empty_shadowed,
+        };
         if tok.kind == TokenKind::Punct {
             match tok.text(&normalized) {
                 "{" => {
@@ -1755,12 +2938,8 @@ fn preprocess_webgl_glsl(
                     rewrite_body_tokens(
                         &tokens[block_start..scan],
                         &normalized,
-                        dialect,
-                        stage,
-                        extensions,
-                        &sampler_ctors,
-                        &mut uses_frag_color,
-                        &mut uses_frag_data,
+                        &global_ctx,
+                        &mut rewrite_state,
                         &mut body,
                     );
                     idx = scan;
@@ -1776,30 +2955,47 @@ fn preprocess_webgl_glsl(
             continue;
         }
 
-        // Single non-block top-level token (e.g., global initializer or function header).
         rewrite_body_tokens(
             &tokens[idx..=idx],
             &normalized,
-            dialect,
-            stage,
-            extensions,
-            &sampler_ctors,
-            &mut uses_frag_color,
-            &mut uses_frag_data,
+            &global_ctx,
+            &mut rewrite_state,
             &mut body,
         );
         idx += 1;
     }
 
-    if uses_frag_color && uses_frag_data {
+    if rewrite_state.uses_frag_color && rewrite_state.uses_frag_data {
         return Err(String::from(
             "ERROR: Shader cannot statically reference both gl_FragColor and gl_FragData\n",
         ));
     }
 
-    let mut final_source = String::with_capacity(body.len() + 128);
+    let mut final_source = String::with_capacity(body.len() + 256);
     final_source.push_str("#version 450 core\n");
-    if uses_frag_color {
+    if dialect == ShaderDialect::Essl100 {
+        if extensions.oes_standard_derivatives {
+            final_source.push_str("#define GL_OES_standard_derivatives 1\n");
+        }
+        if extensions.ext_shader_texture_lod {
+            final_source.push_str("#define GL_EXT_shader_texture_lod 1\n");
+        }
+        if extensions.ext_frag_depth {
+            final_source.push_str("#define GL_EXT_frag_depth 1\n");
+        }
+        if extensions.max_draw_buffers > 1 {
+            final_source.push_str("#define GL_EXT_draw_buffers 1\n");
+        }
+    }
+    if rewrite_state.uses_depth_range {
+        let depth_binding = alloc_free_slots(&mut used_bindings, &mut next_binding, 1);
+        symbols.depth_range_binding = Some(depth_binding);
+        final_source.push_str(&format!(
+            "struct {DEPTH_RANGE_STRUCT_NAME} {{\n    float near;\n    float far;\n    float diff;\n}};\n\
+             layout(set = 0, binding = {depth_binding}) uniform {DEPTH_RANGE_STRUCT_NAME} {DEPTH_RANGE_UNIFORM_NAME};\n"
+        ));
+    }
+    if rewrite_state.uses_frag_color {
         final_source.push_str("layout(location = 0) out vec4 _naga_gl_FragColor;\n");
         symbols.outputs.push(LocationBinding {
             location: 0,
@@ -1808,7 +3004,7 @@ fn preprocess_webgl_glsl(
             array_len: 1,
             is_builtin_frag_output: true,
         });
-    } else if uses_frag_data {
+    } else if rewrite_state.uses_frag_data {
         let draw_buffers = extensions.max_draw_buffers.max(1);
         final_source.push_str(&format!(
             "layout(location = 0) out vec4 _naga_gl_FragData[{draw_buffers}];\n"
@@ -1863,22 +3059,153 @@ fn replace_identifiers(source: &str, replacements: &HashMap<String, String>) -> 
     out
 }
 
+struct NagaStructBlock {
+    name: String,
+    start_line: usize,
+    end_line: usize,
+    body_lines: String,
+}
+
+fn parse_naga_struct_blocks(lines: &[&str]) -> Vec<NagaStructBlock> {
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(rest) = trimmed.strip_prefix("struct ") {
+            if let Some(raw_name) = rest.strip_suffix(" {") {
+                let name = raw_name.trim();
+                if !name.is_empty() && !name.contains(char::is_whitespace) {
+                    let start_line = i;
+                    let mut body_lines = String::new();
+                    i += 1;
+                    while i < lines.len() {
+                        if lines[i].trim() == "};" {
+                            blocks.push(NagaStructBlock {
+                                name: name.to_string(),
+                                start_line,
+                                end_line: i,
+                                body_lines,
+                            });
+                            break;
+                        }
+                        body_lines.push_str(lines[i]);
+                        i += 1;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    blocks
+}
+
+enum MatrixDeclAction {
+    Keep,
+    Drop,
+    Replace(String),
+}
+
+fn rewrite_matrix_io_decl_line(
+    trimmed: &str,
+    col0_map: &HashMap<String, &MatrixLocationBinding>,
+    drop_cols: &HashSet<String>,
+) -> MatrixDeclAction {
+    if col0_map.is_empty() && drop_cols.is_empty() {
+        return MatrixDeclAction::Keep;
+    }
+    let Some(no_semi) = trimmed.strip_suffix(';') else {
+        return MatrixDeclAction::Keep;
+    };
+    let (had_layout, after_layout) = if let Some(rest) = no_semi.strip_prefix("layout(") {
+        let Some(close_idx) = rest.find(") ") else {
+            return MatrixDeclAction::Keep;
+        };
+        (true, &rest[close_idx + 2..])
+    } else {
+        (false, no_semi)
+    };
+    let words: Vec<&str> = after_layout.split_whitespace().collect();
+    let Some(dir_idx) = words.iter().position(|&w| w == "in" || w == "out") else {
+        return MatrixDeclAction::Keep;
+    };
+    if words.len() != dir_idx + 3 {
+        return MatrixDeclAction::Keep;
+    }
+    let var_name = words[dir_idx + 2];
+    if drop_cols.contains(var_name) {
+        return MatrixDeclAction::Drop;
+    }
+    let Some(mat) = col0_map.get(var_name) else {
+        return MatrixDeclAction::Keep;
+    };
+    let mut rebuilt = String::new();
+    if had_layout && mat.explicit_location {
+        rebuilt.push_str(&format!("layout(location = {}) ", mat.base_location));
+    }
+    for &qual in &words[..dir_idx] {
+        rebuilt.push_str(qual);
+        rebuilt.push(' ');
+    }
+    rebuilt.push_str(words[dir_idx]);
+    rebuilt.push(' ');
+    rebuilt.push_str(mat.mat_type);
+    rebuilt.push(' ');
+    rebuilt.push_str(SERVO_GLSL_NAME_PREFIX);
+    rebuilt.push_str(&mat.orig_name);
+    rebuilt.push(';');
+    MatrixDeclAction::Replace(rebuilt)
+}
+
+/// Strips whole-identifier `<naga_var>.` prefixes used when Naga accesses
+/// members of an anonymous WebGL 2 UBO block (`layout(std140) uniform Block { ... };`).
+fn strip_anonymous_ubo_prefixes(source: &str, prefixes: &HashSet<String>) -> String {
+    if prefixes.is_empty() {
+        return source.to_string();
+    }
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &source[start..i];
+            if prefixes.contains(ident) && i < len && bytes[i] == b'.' {
+                i += 1;
+                continue;
+            }
+            out.push_str(ident);
+        } else {
+            let ch_len = source[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&source[i..i + ch_len]);
+            i += ch_len;
+        }
+    }
+    out
+}
+
 /// Postprocesses Naga's emitted GLSL to restore Servo's WebGL runtime contract:
 ///
 /// 1. Unwraps Naga's synthetic `layout(std140) uniform <T>_block_NStage { <T> _group_0_binding_B_st; };`
 ///    back into plain default-block `uniform <T> _u<name>;` declarations so
 ///    `glGetUniformLocation` and `glUniform*` work identically to ANGLE.
-/// 2. Renames Naga's `_group_0_binding_*`, `_p2vs_location*`, `_vs2fs_location*`,
-///    and `_fs2p_location*` symbols back to `_u<orig_name>` (matching
-///    `components/webgl/webgl_thread.rs`'s `ANGLE_NAME_PREFIX = "_u"`), ensuring
-///    independent vertex/fragment stages link varyings by name.
-/// 3. Strips synthetic `layout(location = N)` from vertex inputs and varyings that
-///    did not specify an explicit location in the WebGL source so
-///    `glBindAttribLocation` continues to take effect.
+/// 2. Unwraps user WebGL 2 Uniform Interface Blocks (`layout(std140) uniform _uBlock { ... } [_uinst];`)
+///    so `glGetUniformBlockIndex`, `glGetActiveUniformBlockName`, and
+///    `glGetUniformIndices` match `components/webgl/webgl_thread.rs`.
+/// 3. Restores matrix vertex attributes / varyings (`in mat4 _ua_instance;`),
+///    built-in `gl_DepthRange`, and `_u`-prefixed struct field names while
+///    stripping synthetic `naga_vs_first_instance` and implicit `layout(location = N)`.
 fn postprocess_naga_glsl(
     raw_glsl: &str,
     stage: naga::ShaderStage,
     symbols: &SymbolTable,
+    struct_member_renames: &HashMap<String, String>,
 ) -> String {
     let stage_suffix = match stage {
         naga::ShaderStage::Vertex => "vs",
@@ -1886,12 +3213,17 @@ fn postprocess_naga_glsl(
         _ => "cs",
     };
 
-    let mut ident_map: HashMap<String, String> = HashMap::new();
+    let mut ident_map: HashMap<String, String> = struct_member_renames.clone();
     let mut default_uniform_naga_names: HashSet<String> = HashSet::new();
+    let mut ubo_by_naga_var: HashMap<String, &UboBlockBinding> = HashMap::new();
+    let mut anonymous_ubo_naga_vars: HashSet<String> = HashSet::new();
     let mut strip_location_for_naga_names: HashSet<String> = HashSet::new();
 
     for uniform in &symbols.default_uniforms {
-        let naga_name = format!("_group_0_binding_{}_{stage_suffix}", uniform.binding);
+        let naga_name = format!(
+            "_group_{}_binding_{}_{stage_suffix}",
+            uniform.set, uniform.binding
+        );
         let target_name = format!("{SERVO_GLSL_NAME_PREFIX}{}", uniform.orig_name);
         default_uniform_naga_names.insert(naga_name.clone());
         ident_map.insert(naga_name, target_name);
@@ -1902,6 +3234,26 @@ fn postprocess_naga_glsl(
         let target_name = format!("{SERVO_GLSL_NAME_PREFIX}{}", sampler.orig_name);
         ident_map.insert(naga_name, target_name);
     }
+
+    for ubo in &symbols.ubo_blocks {
+        let naga_name = format!("_group_{}_binding_{}_{stage_suffix}", ubo.set, ubo.binding);
+        ubo_by_naga_var.insert(naga_name.clone(), ubo);
+        if let Some(ref inst) = ubo.instance_name {
+            ident_map.insert(naga_name, format!("{SERVO_GLSL_NAME_PREFIX}{inst}"));
+        } else {
+            anonymous_ubo_naga_vars.insert(naga_name);
+        }
+    }
+
+    let depth_range_naga_name = symbols.depth_range_binding.map(|binding| {
+        let naga_name = format!("_group_0_binding_{binding}_{stage_suffix}");
+        ident_map.insert(naga_name.clone(), String::from("gl_DepthRange"));
+        ident_map.insert(
+            DEPTH_RANGE_STRUCT_NAME.to_string(),
+            String::from("gl_DepthRangeParameters"),
+        );
+        naga_name
+    });
 
     let in_prefix = match stage {
         naga::ShaderStage::Vertex => "_p2vs_location",
@@ -1953,27 +3305,131 @@ fn postprocess_naga_glsl(
         }
     }
 
-    let mut rewritten_lines = String::with_capacity(raw_glsl.len());
-    for line in raw_glsl.split_inclusive('\n') {
-        let trimmed = line.trim();
+    let mut matrix_col0_map: HashMap<String, &MatrixLocationBinding> = HashMap::new();
+    let mut matrix_drop_cols: HashSet<String> = HashSet::new();
+    for mat_in in &symbols.matrix_inputs {
+        for col in 0..mat_in.cols {
+            let naga_name = format!("{in_prefix}{}", mat_in.base_location + col);
+            if col == 0 {
+                matrix_col0_map.insert(naga_name.clone(), mat_in);
+            } else {
+                matrix_drop_cols.insert(naga_name.clone());
+            }
+            ident_map.insert(
+                naga_name,
+                format!("{SERVO_GLSL_NAME_PREFIX}{}[{col}]", mat_in.orig_name),
+            );
+        }
+    }
+    for mat_out in &symbols.matrix_outputs {
+        for col in 0..mat_out.cols {
+            let naga_name = format!("{out_prefix}{}", mat_out.base_location + col);
+            if col == 0 {
+                matrix_col0_map.insert(naga_name.clone(), mat_out);
+            } else {
+                matrix_drop_cols.insert(naga_name.clone());
+            }
+            ident_map.insert(
+                naga_name,
+                format!("{SERVO_GLSL_NAME_PREFIX}{}[{col}]", mat_out.orig_name),
+            );
+        }
+    }
 
-        // Unwrap synthetic default-block uniform UBOs:
-        // `layout(std140) uniform <block_name> { <inner_decl>; };`
+    let lines: Vec<&str> = raw_glsl.split_inclusive('\n').collect();
+    let struct_blocks = parse_naga_struct_blocks(&lines);
+    let struct_by_name: HashMap<&str, &NagaStructBlock> =
+        struct_blocks.iter().map(|b| (b.name.as_str(), b)).collect();
+    let mut struct_start_to_idx: HashMap<usize, usize> = HashMap::new();
+    let mut inside_struct_line: HashSet<usize> = HashSet::new();
+    for (block_idx, block) in struct_blocks.iter().enumerate() {
+        struct_start_to_idx.insert(block.start_line, block_idx);
+        for line_i in block.start_line..=block.end_line {
+            inside_struct_line.insert(line_i);
+        }
+    }
+
+    let mut force_drop_structs: HashSet<String> = HashSet::new();
+    let mut candidate_drop_structs: HashSet<String> = HashSet::new();
+    if symbols.depth_range_binding.is_some() {
+        force_drop_structs.insert(DEPTH_RANGE_STRUCT_NAME.to_string());
+    }
+
+    let first_instance_decl = format!("uniform uint {NAGA_FIRST_INSTANCE_UNIFORM};");
+    let mut rewritten_non_struct: Vec<Option<String>> = vec![None; lines.len()];
+
+    for (line_idx, &line) in lines.iter().enumerate() {
+        if inside_struct_line.contains(&line_idx) {
+            continue;
+        }
+        let trimmed = line.trim();
+        let newline = if line.ends_with('\n') { "\n" } else { "" };
+
+        // Strip Naga's synthetic `naga_vs_first_instance` uniform (WebGL 2 `gl_InstanceID`
+        // is always 0-based).
+        if trimmed == first_instance_decl {
+            ident_map.insert(NAGA_FIRST_INSTANCE_UNIFORM.to_string(), String::from("0u"));
+            continue;
+        }
+
+        // Unwrap synthetic default-block uniforms, synthetic `gl_DepthRange` UBO,
+        // and user WebGL 2 UBO blocks.
         if trimmed.starts_with("layout(std140) uniform ") && trimmed.ends_with(" };") {
             if let Some(brace_pos) = trimmed.find(" { ") {
                 let inner = &trimmed[brace_pos + 3..trimmed.len() - 3];
+
+                if depth_range_naga_name
+                    .as_ref()
+                    .is_some_and(|sym| contains_identifier(inner, sym))
+                {
+                    continue;
+                }
+
+                if let Some((_, ubo)) = ubo_by_naga_var
+                    .iter()
+                    .find(|(sym, _)| contains_identifier(inner, sym))
+                {
+                    let struct_type_name = inner.split_whitespace().next().unwrap_or("");
+                    if let Some(block_def) = struct_by_name.get(struct_type_name) {
+                        candidate_drop_structs.insert(struct_type_name.to_string());
+                        let unwrapped = if let Some(ref inst) = ubo.instance_name {
+                            format!(
+                                "layout({}) uniform {SERVO_GLSL_NAME_PREFIX}{} {{\n{}}} {SERVO_GLSL_NAME_PREFIX}{}{};{newline}",
+                                ubo.layout_prefix,
+                                ubo.block_name,
+                                block_def.body_lines,
+                                inst,
+                                ubo.array_suffix,
+                            )
+                        } else {
+                            format!(
+                                "layout({}) uniform {SERVO_GLSL_NAME_PREFIX}{} {{\n{}}};{newline}",
+                                ubo.layout_prefix, ubo.block_name, block_def.body_lines,
+                            )
+                        };
+                        rewritten_non_struct[line_idx] = Some(unwrapped);
+                        continue;
+                    }
+                }
+
                 let inner_has_default_uniform = default_uniform_naga_names
                     .iter()
                     .any(|sym| contains_identifier(inner, sym));
                 if inner_has_default_uniform {
-                    rewritten_lines.push_str("uniform ");
-                    rewritten_lines.push_str(inner);
-                    if line.ends_with('\n') {
-                        rewritten_lines.push('\n');
-                    }
+                    rewritten_non_struct[line_idx] = Some(format!("uniform {inner}{newline}"));
                     continue;
                 }
             }
+        }
+
+        // Collapse lowered matrix vertex attributes / varyings back into `in/out matN _u<name>;`.
+        match rewrite_matrix_io_decl_line(trimmed, &matrix_col0_map, &matrix_drop_cols) {
+            MatrixDeclAction::Drop => continue,
+            MatrixDeclAction::Replace(rebuilt) => {
+                rewritten_non_struct[line_idx] = Some(format!("{rebuilt}{newline}"));
+                continue;
+            },
+            MatrixDeclAction::Keep => {},
         }
 
         // Strip synthetic `layout(location = N) ` from implicit-location inputs/varyings.
@@ -1984,19 +3440,54 @@ fn postprocess_naga_glsl(
                     .iter()
                     .any(|sym| contains_identifier(after_layout, sym));
                 if should_strip {
-                    rewritten_lines.push_str(after_layout);
-                    if line.ends_with('\n') {
-                        rewritten_lines.push('\n');
-                    }
+                    rewritten_non_struct[line_idx] = Some(format!("{after_layout}{newline}"));
                     continue;
                 }
             }
         }
 
-        rewritten_lines.push_str(line);
+        rewritten_non_struct[line_idx] = Some(line.to_string());
     }
 
-    replace_identifiers(&rewritten_lines, &ident_map)
+    let mut non_struct_text = String::with_capacity(raw_glsl.len());
+    for entry in rewritten_non_struct.iter().flatten() {
+        non_struct_text.push_str(entry);
+    }
+
+    let mut dropped_structs: HashSet<String> = force_drop_structs;
+    for candidate in candidate_drop_structs {
+        let used_in_body = contains_identifier(&non_struct_text, &candidate);
+        let used_in_other_struct = struct_blocks.iter().any(|b| {
+            b.name != candidate
+                && !dropped_structs.contains(&b.name)
+                && contains_identifier(&b.body_lines, &candidate)
+        });
+        if !used_in_body && !used_in_other_struct {
+            dropped_structs.insert(candidate);
+        }
+    }
+
+    let mut assembled = String::with_capacity(raw_glsl.len());
+    let mut line_idx = 0usize;
+    while line_idx < lines.len() {
+        if let Some(&block_idx) = struct_start_to_idx.get(&line_idx) {
+            let block = &struct_blocks[block_idx];
+            if !dropped_structs.contains(&block.name) {
+                for l in &lines[block.start_line..=block.end_line] {
+                    assembled.push_str(l);
+                }
+            }
+            line_idx = block.end_line + 1;
+            continue;
+        }
+        if let Some(ref text) = rewritten_non_struct[line_idx] {
+            assembled.push_str(text);
+        }
+        line_idx += 1;
+    }
+
+    let stripped = strip_anonymous_ubo_prefixes(&assembled, &anonymous_ubo_naga_vars);
+    replace_identifiers(&stripped, &ident_map)
 }
 
 fn contains_identifier(haystack: &str, needle: &str) -> bool {
@@ -2394,5 +3885,481 @@ mod tests {
         )
         .expect_err("discard in vertex shader must fail stage validation");
         assert!(!err.is_empty());
+    }
+
+    fn gles_300() -> WebGLSLVersion {
+        WebGLSLVersion { major: 3, minor: 0 }
+    }
+
+    #[test]
+    fn maplibre_vertex_and_fragment_with_sampler_helper_bool_ifdef_and_derivatives() {
+        let vs_source = r#"
+            #define USE_OFFSET 1
+            attribute vec2 a_pos;
+            attribute vec2 a_uv;
+            uniform mat4 u_matrix;
+            uniform bool u_extrude;
+            uniform vec2 u_offset;
+            varying vec2 v_uv;
+
+            void main() {
+                vec2 pos = a_pos;
+                #ifdef USE_OFFSET
+                if (u_extrude) {
+                    pos += u_offset;
+                }
+                #endif
+                v_uv = a_uv;
+                gl_Position = u_matrix * vec4(pos, 0.0, 1.0);
+            }
+        "#;
+
+        for (api, ver, expected_header) in [
+            (GlType::Gl, desktop_410(), "#version 410 core"),
+            (GlType::Gles, gles_300(), "#version 300 es"),
+        ] {
+            let vs_out = translate_shader(
+                vs_source,
+                glow::VERTEX_SHADER,
+                api,
+                WebGLVersion::WebGL1,
+                ver,
+                WebGLExtensionFlags::default(),
+            )
+            .expect("MapLibre-style WebGL 1 vertex shader should translate");
+
+            assert!(vs_out.translated_source.starts_with(expected_header));
+            assert!(
+                vs_out
+                    .translated_source
+                    .contains("uniform int _uu_extrude;")
+            );
+            assert!(vs_out.translated_source.contains("!= 0"));
+            assert!(
+                vs_out
+                    .translated_source
+                    .contains("uniform mat4x4 _uu_matrix;")
+            );
+            assert!(vs_out.translated_source.contains("in vec2 _ua_pos;"));
+            assert!(vs_out.translated_source.contains("out vec2 _uv_uv;"));
+            assert!(!vs_out.translated_source.contains("_group_0_binding_"));
+        }
+
+        let fs_source = r#"
+            #extension GL_OES_standard_derivatives : enable
+            precision highp float;
+            uniform sampler2D u_image;
+            uniform bool u_use_tint;
+            uniform vec4 u_tint;
+            varying vec2 v_uv;
+
+            vec4 sampleTile(highp sampler2D s, vec2 uv);
+
+            vec4 sampleTile(highp sampler2D s, vec2 uv) {
+                return texture2D(s, uv);
+            }
+
+            vec4 sampleFiltered(sampler2D img, vec2 uv) {
+                return sampleTile(img, uv);
+            }
+
+            void main() {
+                #ifdef GL_OES_standard_derivatives
+                vec2 dx = dFdx(v_uv);
+                float fw = fwidth(v_uv.x);
+                #else
+                vec2 dx = vec2(0.0);
+                float fw = 0.0;
+                #endif
+                vec4 c = sampleFiltered(u_image, v_uv + dx);
+                gl_FragColor = u_use_tint ? (c * u_tint + vec4(fw)) : c;
+            }
+        "#;
+
+        let ext = WebGLExtensionFlags {
+            oes_standard_derivatives: true,
+            ..Default::default()
+        };
+
+        for (api, ver, expected_header) in [
+            (GlType::Gl, desktop_410(), "#version 410 core"),
+            (GlType::Gles, gles_300(), "#version 300 es"),
+        ] {
+            let fs_out = translate_shader(
+                fs_source,
+                glow::FRAGMENT_SHADER,
+                api,
+                WebGLVersion::WebGL1,
+                ver,
+                ext,
+            )
+            .expect("MapLibre-style WebGL 1 fragment shader with sampler helper should translate");
+
+            assert!(fs_out.translated_source.starts_with(expected_header));
+            assert!(fs_out.translated_source.contains("sampler2D _uu_image;"));
+            assert!(
+                fs_out
+                    .translated_source
+                    .contains("uniform int _uu_use_tint;")
+            );
+            assert!(fs_out.translated_source.contains("!= 0"));
+            assert!(fs_out.translated_source.contains("dFdx("));
+            assert!(fs_out.translated_source.contains("fwidth("));
+            assert!(fs_out.translated_source.contains("sampleTile("));
+            assert!(fs_out.translated_source.contains("sampleFiltered("));
+            assert!(!fs_out.translated_source.contains("texture2D "));
+            assert!(!fs_out.translated_source.contains("_naga_tex_"));
+            assert!(!fs_out.translated_source.contains("_naga_smp_"));
+            assert!(!fs_out.translated_source.contains("_group_0_binding_"));
+        }
+    }
+
+    #[test]
+    fn webgl2_helper_with_sampler_cube_3d_array_texel_fetch_and_texture_size() {
+        let fs_source = r#"#version 300 es
+            precision highp float;
+            precision highp sampler3D;
+            precision highp sampler2DArray;
+
+            uniform sampler2D u_tex2d;
+            uniform samplerCube u_cube;
+            uniform sampler3D u_vol;
+            uniform sampler2DArray u_arr;
+
+            in vec3 v_uvw;
+            out vec4 fragColor;
+
+            vec4 fetchPixel(sampler2D s, ivec2 p) {
+                ivec2 sz = textureSize(s, 0);
+                return texelFetch(s, clamp(p, ivec2(0), sz - ivec2(1)), 0);
+            }
+
+            vec4 sampleEnv(samplerCube env, vec3 d) {
+                return texture(env, d);
+            }
+
+            vec4 sampleVol(sampler3D vol, vec3 p) {
+                return texture(vol, p);
+            }
+
+            vec4 sampleLayer(sampler2DArray arr, vec3 p) {
+                return texture(arr, p);
+            }
+
+            void main() {
+                vec4 a = fetchPixel(u_tex2d, ivec2(v_uvw.xy * 16.0));
+                vec4 b = sampleEnv(u_cube, normalize(v_uvw));
+                vec4 c = sampleVol(u_vol, v_uvw);
+                vec4 d = sampleLayer(u_arr, v_uvw);
+                fragColor = (a + b + c + d) * 0.25;
+            }
+        "#;
+
+        for (api, ver, expected_header) in [
+            (GlType::Gl, desktop_410(), "#version 410 core"),
+            (GlType::Gles, gles_300(), "#version 300 es"),
+        ] {
+            let out = translate_shader(
+                fs_source,
+                glow::FRAGMENT_SHADER,
+                api,
+                WebGLVersion::WebGL2,
+                ver,
+                WebGLExtensionFlags {
+                    max_draw_buffers: 4,
+                    ..Default::default()
+                },
+            )
+            .expect("WebGL 2 multi-sampler helper shader should translate");
+
+            assert!(out.translated_source.starts_with(expected_header));
+            assert!(
+                !out.translated_source
+                    .contains("GL_ARB_texture_query_levels")
+            );
+            assert!(out.translated_source.contains("sampler2D _uu_tex2d;"));
+            assert!(out.translated_source.contains("samplerCube _uu_cube;"));
+            assert!(out.translated_source.contains("sampler3D _uu_vol;"));
+            assert!(out.translated_source.contains("sampler2DArray _uu_arr;"));
+            assert!(out.translated_source.contains("textureSize("));
+            assert!(out.translated_source.contains("texelFetch("));
+            assert!(!out.translated_source.contains("_group_0_binding_"));
+        }
+    }
+
+    #[test]
+    fn vertex_matrix_attributes_mat2_mat3_mat4_and_explicit_location() {
+        let vs_source = r#"#version 300 es
+            in vec3 a_pos;
+            in mat4 a_instance;
+            layout(location = 6) in mat3 a_normal_mat;
+            in mat2 a_uv_rot;
+            out vec3 v_normal;
+            out vec2 v_rot;
+
+            void main() {
+                v_normal = a_normal_mat * a_pos;
+                v_rot = a_uv_rot * a_pos.xy;
+                gl_Position = a_instance * vec4(a_pos, 1.0);
+            }
+        "#;
+
+        let preprocessed = preprocess_webgl_glsl(
+            vs_source,
+            naga::ShaderStage::Vertex,
+            WebGLVersion::WebGL2,
+            WebGLExtensionFlags::default(),
+        )
+        .expect("Matrix attribute shader should preprocess");
+        assert!(preprocessed.source.contains("a_instance_col0"));
+        assert!(preprocessed.source.contains("a_instance_col3"));
+        assert!(preprocessed.source.contains(
+            "a_instance = mat4(a_instance_col0, a_instance_col1, a_instance_col2, a_instance_col3);"
+        ));
+        assert!(
+            preprocessed
+                .source
+                .contains("layout(location = 6) in vec3 a_normal_mat_col0;")
+        );
+        assert!(
+            preprocessed
+                .source
+                .contains("layout(location = 8) in vec3 a_normal_mat_col2;")
+        );
+        assert!(preprocessed.source.contains("a_uv_rot_col0"));
+        assert!(preprocessed.source.contains("a_uv_rot_col1"));
+
+        for (api, ver, expected_header) in [
+            (GlType::Gl, desktop_410(), "#version 410 core"),
+            (GlType::Gl, desktop_330(), "#version 330 core"),
+            (GlType::Gles, gles_300(), "#version 300 es"),
+        ] {
+            let out = translate_shader(
+                vs_source,
+                glow::VERTEX_SHADER,
+                api,
+                WebGLVersion::WebGL2,
+                ver,
+                WebGLExtensionFlags::default(),
+            )
+            .expect("Vertex shader with mat2/mat3/mat4 attributes should translate");
+
+            assert!(out.translated_source.starts_with(expected_header));
+            assert!(out.translated_source.contains("in vec3 _ua_pos;"));
+            assert!(out.translated_source.contains("in mat4 _ua_instance;"));
+            assert!(
+                out.translated_source
+                    .contains("layout(location = 6) in mat3 _ua_normal_mat;")
+            );
+            assert!(out.translated_source.contains("in mat2 _ua_uv_rot;"));
+            assert!(out.translated_source.contains("_ua_instance[0]"));
+            assert!(out.translated_source.contains("_ua_instance[3]"));
+            assert!(!out.translated_source.contains("_p2vs_location"));
+        }
+
+        let webgl1_mat_vs = r#"
+            attribute vec3 a_pos;
+            attribute mat4 a_model;
+            void main() {
+                gl_Position = a_model * vec4(a_pos, 1.0);
+            }
+        "#;
+        let out_v1 = translate_shader(
+            webgl1_mat_vs,
+            glow::VERTEX_SHADER,
+            GlType::Gl,
+            WebGLVersion::WebGL1,
+            desktop_410(),
+            WebGLExtensionFlags::default(),
+        )
+        .expect("WebGL 1 attribute mat4 should translate");
+        assert!(out_v1.translated_source.contains("in mat4 _ua_model;"));
+        assert!(!out_v1.translated_source.contains("_p2vs_location"));
+    }
+
+    #[test]
+    fn webgl2_ubo_block_std140_mat2_depth_range_and_invariant_out() {
+        let vs_source = r#"#version 300 es
+            layout(std140) uniform SceneUbo {
+                highp mat4 viewProj;
+                mat2 rot2;
+                mat3x2 affine;
+                mat4x2 proj2;
+                vec4 tint0;
+                bool useTint;
+            } u_scene;
+
+            in vec4 a_pos;
+            invariant out vec4 v_color;
+            invariant gl_Position;
+
+            void main() {
+                vec2 r = u_scene.rot2 * a_pos.xy;
+                vec2 a = u_scene.affine * a_pos.xyz;
+                vec2 p = u_scene.proj2 * a_pos;
+                float depthScale = (gl_DepthRange.far - gl_DepthRange.near) + gl_DepthRange.diff;
+                vec4 baseColor = vec4(r + a + p, depthScale, float(gl_InstanceID));
+                v_color = u_scene.useTint ? (baseColor * u_scene.tint0) : baseColor;
+                gl_Position = u_scene.viewProj * a_pos;
+            }
+        "#;
+
+        for (api, ver, expected_header) in [
+            (GlType::Gl, desktop_410(), "#version 410 core"),
+            (GlType::Gl, desktop_330(), "#version 330 core"),
+            (GlType::Gles, gles_300(), "#version 300 es"),
+        ] {
+            let out = translate_shader(
+                vs_source,
+                glow::VERTEX_SHADER,
+                api,
+                WebGLVersion::WebGL2,
+                ver,
+                WebGLExtensionFlags {
+                    max_draw_buffers: 4,
+                    ..Default::default()
+                },
+            )
+            .expect(
+                "WebGL 2 UBO + std140 mat2/3x2/4x2 + gl_DepthRange + invariant should translate",
+            );
+
+            assert!(out.translated_source.starts_with(expected_header));
+            assert!(
+                out.translated_source
+                    .contains("layout(std140) uniform _uSceneUbo")
+            );
+            assert!(out.translated_source.contains("} _uu_scene;"));
+            assert!(out.translated_source.contains("mat4x4 _uviewProj;"));
+            assert!(out.translated_source.contains("mat2x2 _urot2;"));
+            assert!(out.translated_source.contains("mat3x2 _uaffine;"));
+            assert!(out.translated_source.contains("mat4x2 _uproj2;"));
+            assert!(out.translated_source.contains("vec4 _utint0;"));
+            assert!(out.translated_source.contains("int _uuseTint;"));
+            assert!(out.translated_source.contains("out vec4 _uv_color;"));
+            assert!(!out.translated_source.contains("invariant out"));
+            assert!(out.translated_source.contains("invariant gl_Position;"));
+            assert!(out.translated_source.contains("gl_DepthRange.near"));
+            assert!(out.translated_source.contains("gl_DepthRange.far"));
+            assert!(out.translated_source.contains("gl_DepthRange.diff"));
+            assert!(
+                !out.translated_source
+                    .contains("_timpim_DepthRangeParameters")
+            );
+            assert!(!out.translated_source.contains("_timpim_gl_DepthRange"));
+            assert!(!out.translated_source.contains("naga_vs_first_instance"));
+            assert!(!out.translated_source.contains("_naga_sm_"));
+            assert!(!out.translated_source.contains("_group_0_binding_"));
+            assert!(!out.translated_source.contains("_block_"));
+        }
+    }
+
+    #[test]
+    fn webgl2_anonymous_ubo_and_default_struct_uniform_naming() {
+        let fs_source = r#"#version 300 es
+            precision highp float;
+
+            struct Light {
+                highp vec3 pos0;
+                vec4 color;
+            };
+
+            layout(std140) uniform Globals {
+                vec4 ambient0;
+                Light sun;
+                bool enabled;
+            };
+
+            uniform Light u_extra_light;
+
+            in vec3 v_pos;
+            out vec4 fragColor;
+
+            void main() {
+                float d = dot(v_pos, sun.pos0) + dot(v_pos, u_extra_light.pos0);
+                vec4 lit = ambient0 + sun.color * d + u_extra_light.color;
+                fragColor = enabled ? lit : vec4(0.0);
+            }
+        "#;
+
+        for (api, ver, expected_header) in [
+            (GlType::Gl, desktop_410(), "#version 410 core"),
+            (GlType::Gles, gles_300(), "#version 300 es"),
+        ] {
+            let out = translate_shader(
+                fs_source,
+                glow::FRAGMENT_SHADER,
+                api,
+                WebGLVersion::WebGL2,
+                ver,
+                WebGLExtensionFlags {
+                    max_draw_buffers: 4,
+                    ..Default::default()
+                },
+            )
+            .expect("WebGL 2 anonymous UBO + struct uniform should translate");
+
+            assert!(out.translated_source.starts_with(expected_header));
+            assert!(out.translated_source.contains("struct Light {"));
+            assert!(out.translated_source.contains("vec3 _upos0;"));
+            assert!(out.translated_source.contains("vec4 _ucolor;"));
+            assert!(
+                out.translated_source
+                    .contains("layout(std140) uniform _uGlobals {")
+            );
+            assert!(out.translated_source.contains("vec4 _uambient0;"));
+            assert!(out.translated_source.contains("Light _usun;"));
+            assert!(out.translated_source.contains("int _uenabled;"));
+            assert!(
+                out.translated_source
+                    .contains("uniform Light _uu_extra_light;")
+            );
+            assert!(out.translated_source.contains("_uu_extra_light._upos0"));
+            assert!(out.translated_source.contains("_usun._upos0"));
+            assert!(!out.translated_source.contains("_group_0_binding_"));
+            assert!(!out.translated_source.contains("_naga_sm_"));
+            assert!(!out.translated_source.contains("_block_"));
+        }
+    }
+
+    #[test]
+    fn uniform_bool_array_bvec_and_helper_shadowing() {
+        let fs_source = r#"#version 300 es
+            precision highp float;
+
+            uniform bool u_flag;
+            uniform bool u_flags[2];
+            uniform bvec2 u_mask;
+
+            out vec4 fragColor;
+
+            float pick(bool u_flag, float a, float b) {
+                return u_flag ? a : b;
+            }
+
+            void main() {
+                float r = pick(u_flag, 1.0, 0.25);
+                float g = u_flags[0] ? 1.0 : 0.0;
+                float b = (u_flags[1] && any(u_mask)) ? 1.0 : 0.0;
+                float a = u_mask.x ? 1.0 : 0.5;
+                fragColor = vec4(r, g, b, a);
+            }
+        "#;
+
+        let out = translate_shader(
+            fs_source,
+            glow::FRAGMENT_SHADER,
+            GlType::Gl,
+            WebGLVersion::WebGL2,
+            desktop_410(),
+            WebGLExtensionFlags::default(),
+        )
+        .expect("Bool array, bvec2, and shadowed bool helper should translate");
+
+        assert!(out.translated_source.contains("uniform int _uu_flag;"));
+        assert!(out.translated_source.contains("uniform int _uu_flags[2];"));
+        assert!(out.translated_source.contains("uniform ivec2 _uu_mask;"));
+        assert!(out.translated_source.contains("float pick(bool "));
+        assert!(!out.translated_source.contains("_group_0_binding_"));
     }
 }

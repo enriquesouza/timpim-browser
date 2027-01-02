@@ -2537,7 +2537,7 @@ impl WebGLImpl {
             WebGLCommand::GetActiveUniformBlockName(program_id, block_idx, ref sender) => {
                 let name =
                     unsafe { gl.get_active_uniform_block_name(program_id.glow(), block_idx) };
-                sender.send(name).unwrap();
+                sender.send(from_name_in_compiled_shader(&name)).unwrap();
             },
             WebGLCommand::GetActiveUniformBlockParameter(
                 program_id,
@@ -2926,7 +2926,8 @@ impl WebGLImpl {
             unsafe { gl.get_program_parameter_i32(program.glow(), gl::ACTIVE_UNIFORM_BLOCKS) };
         let active_uniform_blocks = (0..num_active_uniform_blocks as u32)
             .map(|i| {
-                let name = unsafe { gl.get_active_uniform_block_name(program.glow(), i) };
+                let raw_name = unsafe { gl.get_active_uniform_block_name(program.glow(), i) };
+                let name = from_name_in_compiled_shader(&raw_name);
                 let size = unsafe {
                     gl.get_active_uniform_block_parameter_i32(
                         program.glow(),
@@ -3156,12 +3157,11 @@ impl WebGLImpl {
     }
 }
 
-/// ANGLE adds a `_u` prefix to variable names:
+/// Shader variable prefix (`_u`) added by Servo's Naga WebGL shader translator
+/// (preserving the ANGLE naming convention for attributes, uniforms, struct fields,
+/// varyings, fragment outputs, and uniform blocks):
 ///
 /// <https://chromium.googlesource.com/angle/angle/+/855d964bd0d05f6b2cb303f625506cf53d37e94f>
-///
-/// To avoid hard-coding this we would need to use the `sh::GetAttributes` and `sh::GetUniforms`
-/// API to look up the `x.name` and `x.mappedName` members.
 const ANGLE_NAME_PREFIX: &str = "_u";
 
 /// Adds `_u` prefix to variable names

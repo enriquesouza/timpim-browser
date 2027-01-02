@@ -38,12 +38,11 @@ tracing = ["dep:tracing", "script_bindings/tracing"]
 subtlecrypto = ["script_webcrypto/subtlecrypto"]
 webgl_backtrace = ["servo-canvas-traits/webgl_backtrace"]
 webgl = [
-    "dep:mozangle",
+    "dep:naga",
     "script_bindings/webgl",
     "script_traits/webgl",
     "servo-constellation-traits/webgl",
 ]
-webgl-naga = ["dep:naga"]
 webgpu = [
     "dep:script_webgpu",
     "dep:webgpu_traits",
@@ -169,6 +168,3 @@ webrender_api = { workspace = true }
 webxr-api = { workspace = true, optional = true }
 xml5ever = { workspace = true }
 xpath = { workspace = true }
-
-[target.'cfg(not(target_os = "ios"))'.dependencies]
-mozangle = { workspace = true, optional = true }
