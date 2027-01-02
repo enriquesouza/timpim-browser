@@ -108,6 +108,14 @@ pub(crate) struct ServoShellPreferences {
     pub config_dir: Option<PathBuf>,
     /// Loaded browser settings from `<config_dir>/settings.json` (or defaults).
     pub browser_settings: BrowserSettings,
+    /// Run Timpim Browser as an MCP stdio server (`stdin`/`stdout` JSON-RPC 2.0).
+    pub mcp_mode: bool,
+    /// When launching standalone via `--mcp`, open a visible window instead of headless.
+    pub mcp_headed: bool,
+    /// Optional custom Unix domain socket path override for the native MCP server.
+    pub mcp_socket: Option<PathBuf>,
+    /// Import passwords CSV directly into Timpim's encrypted PasswordVault and exit cleanly.
+    pub import_passwords: Option<PathBuf>,
     /// Log filter given in the `log_filter` spec as a String, if any.
     /// If a filter is passed, the logger should adjust accordingly.
     #[cfg(target_env = "ohos")]
@@ -149,6 +157,10 @@ impl Default for ServoShellPreferences {
             experimental_preferences_enabled: false,
             config_dir: None,
             browser_settings: BrowserSettings::default(),
+            mcp_mode: false,
+            mcp_headed: false,
+            mcp_socket: None,
+            import_passwords: None,
             memory_output: false,
             #[cfg(feature = "storage-sql-conformance")]
             check_storage_sql_conformance: false,
@@ -484,6 +496,10 @@ struct CmdArgs {
     #[bpaf(long)]
     ignore_certificate_errors: bool,
 
+    /// Import Apple Passwords, Chrome, Bitwarden, 1Password, or Firefox CSV into the vault and exit.
+    #[bpaf(long("import-passwords"), argument("/path/to/passwords.csv"))]
+    import_passwords: Option<PathBuf>,
+
     /// Number of threads to use for layout.
     #[bpaf(short('y'), long, argument("1"))]
     layout_threads: Option<u64>,
@@ -506,6 +522,18 @@ struct CmdArgs {
     /// Should we output memory stats after a page load. Only useful if tracing is enabled
     #[bpaf(long)]
     memory_output: bool,
+
+    /// Run Timpim Browser as an MCP stdio server (stdin/stdout JSON-RPC 2.0).
+    #[bpaf(long("mcp"))]
+    mcp: bool,
+
+    /// Open a visible browser window when launching standalone via --mcp (defaults to headless).
+    #[bpaf(long("mcp-headed"))]
+    mcp_headed: bool,
+
+    /// Custom Unix domain socket path for the native MCP browser server.
+    #[bpaf(long("mcp-socket"), argument("/path/to/timpim-mcp.sock"))]
+    mcp_socket: Option<PathBuf>,
 
     /// Run in multiprocess mode.
     #[bpaf(short('M'), long)]
@@ -619,6 +647,7 @@ struct CmdArgs {
 fn update_preferences_from_command_line_arguments(
     preferences: &mut Preferences,
     cmd_args: &CmdArgs,
+    effective_headless: bool,
 ) {
     #[cfg(feature = "devtools")]
     if let Some(listen_address) = &cmd_args.devtools {
@@ -654,7 +683,7 @@ fn update_preferences_from_command_line_arguments(
         preferences.layout_threads = layout_threads;
     }
 
-    if cmd_args.headless && preferences.media_glvideo_enabled {
+    if effective_headless && preferences.media_glvideo_enabled {
         warn!("GL video rendering is not supported on headless windows.");
         preferences.media_glvideo_enabled = false;
     }
@@ -755,7 +784,13 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         fs::create_dir_all(&path).expect("Error in creating profiler trace path");
     }
 
-    update_preferences_from_command_line_arguments(&mut preferences, &cmd_args);
+    let effective_headless = if cmd_args.mcp {
+        !cmd_args.mcp_headed
+    } else {
+        cmd_args.headless
+    };
+
+    update_preferences_from_command_line_arguments(&mut preferences, &cmd_args, effective_headless);
 
     // FIXME: enable JIT compilation on 32-bit Android after the startup crash issue (#31134) is fixed.
     if cfg!(target_os = "android") && cfg!(target_pointer_width = "32") {
@@ -787,10 +822,14 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         url: cmd_args.url,
         config_dir: persistent_config_dir,
         browser_settings,
+        mcp_mode: cmd_args.mcp,
+        mcp_headed: cmd_args.mcp_headed,
+        mcp_socket: cmd_args.mcp_socket,
+        import_passwords: cmd_args.import_passwords,
         no_native_titlebar: cmd_args.no_native_titlebar,
         device_pixel_ratio_override: cmd_args.device_pixel_ratio,
         clean_shutdown: cmd_args.clean_shutdown,
-        headless: cmd_args.headless,
+        headless: effective_headless,
         tracing_filter: cmd_args.tracing_filter,
         initial_window_size: cmd_args.window_size.unwrap_or(default_window_size),
         screen_size_override: cmd_args.screen_size_override,
@@ -1034,4 +1073,35 @@ fn test_servoshell_cmd() {
         let p = test_parse("--zealous-gc").1;
         p.js_mem_gc_zeal_level == 2 && p.js_mem_gc_zeal_frequency == 1
     });
+}
+
+#[test]
+fn test_mcp_and_import_passwords_flags() {
+    let (_, _, default_prefs) = test_parse("");
+    assert!(!default_prefs.mcp_mode);
+    assert!(!default_prefs.mcp_headed);
+    assert!(default_prefs.mcp_socket.is_none());
+    assert!(default_prefs.import_passwords.is_none());
+    assert!(!default_prefs.headless);
+
+    // Standalone `--mcp` defaults to headless unless `--mcp-headed` is set.
+    let (_, _, mcp_headless) = test_parse("--mcp");
+    assert!(mcp_headless.mcp_mode);
+    assert!(!mcp_headless.mcp_headed);
+    assert!(mcp_headless.headless);
+
+    let (_, _, mcp_headed) = test_parse("--mcp --mcp-headed --mcp-socket /tmp/custom-mcp.sock");
+    assert!(mcp_headed.mcp_mode);
+    assert!(mcp_headed.mcp_headed);
+    assert!(!mcp_headed.headless);
+    assert_eq!(
+        mcp_headed.mcp_socket.as_deref(),
+        Some(Path::new("/tmp/custom-mcp.sock"))
+    );
+
+    let (_, _, import_prefs) = test_parse("--import-passwords /tmp/apple-passwords.csv");
+    assert_eq!(
+        import_prefs.import_passwords.as_deref(),
+        Some(Path::new("/tmp/apple-passwords.csv"))
+    );
 }

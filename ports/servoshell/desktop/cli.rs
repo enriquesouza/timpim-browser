@@ -19,7 +19,8 @@ pub fn main() {
 
     // Skip the first argument, which is the binary name.
     let args: Vec<String> = env::args().skip(1).collect();
-    let (opts, preferences, servoshell_preferences) = match parse_command_line_arguments(&*args) {
+    let (opts, preferences, mut servoshell_preferences) = match parse_command_line_arguments(&*args)
+    {
         #[cfg(not(feature = "multiprocess"))]
         ArgumentParsingResult::ContentProcess(_) => {
             log::error!("IPC not enabled, cannot use contentprocesses");
@@ -39,6 +40,49 @@ pub fn main() {
             std::process::exit(1);
         },
     };
+
+    if let Some(csv_path) = servoshell_preferences.import_passwords.as_ref() {
+        match crate::running_app_state::RunningAppState::open_password_vault_with_config_dir(
+            servoshell_preferences.config_dir.as_deref(),
+        ) {
+            Ok(vault) => match vault.import_csv_file(csv_path) {
+                Ok(summary) => {
+                    println!(
+                        "Imported {}, updated {}, TOTP {}, skipped {}",
+                        summary.imported, summary.updated, summary.totp_imported, summary.skipped
+                    );
+                    std::process::exit(0);
+                },
+                Err(error) => {
+                    eprintln!("Failed to import passwords CSV: {error}");
+                    std::process::exit(1);
+                },
+            },
+            Err(error) => {
+                eprintln!("Failed to open Timpim password vault: {error}");
+                std::process::exit(1);
+            },
+        }
+    }
+
+    if servoshell_preferences.mcp_mode {
+        let socket_path = servoshell_preferences
+            .mcp_socket
+            .clone()
+            .unwrap_or_else(crate::browser::mcp_server::default_mcp_socket_path);
+        match crate::browser::mcp_server::try_run_stdio_proxy(&socket_path) {
+            Ok(true) => {
+                std::process::exit(0);
+            },
+            Ok(false) => {
+                servoshell_preferences.headless = !servoshell_preferences.mcp_headed;
+            },
+            Err(error) => {
+                eprintln!("Failed to connect MCP stdio proxy to live Timpim socket: {error}");
+                std::process::exit(1);
+            },
+        }
+    }
 
     crate::init_tracing(servoshell_preferences.tracing_filter.as_deref());
 

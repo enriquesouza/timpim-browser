@@ -12,6 +12,7 @@ pub mod downloads;
 pub mod extensions;
 pub mod history;
 pub mod mcp_auth;
+pub mod mcp_bridge;
 pub mod mcp_server;
 pub mod print;
 pub mod session;

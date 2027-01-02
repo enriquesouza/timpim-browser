@@ -4,12 +4,14 @@
 
 //! Pure-Rust `egui` Settings window (`about:settings` / `Cmd+,`).
 
+use std::time::Instant;
+
 use egui::{
-    Button, ComboBox, Context, Id, Key, RichText, ScrollArea, Sides, Slider, TextEdit, Ui, Vec2,
-    Window,
+    Button, Color32, ComboBox, Context, Id, Key, RichText, ScrollArea, Sense, Sides, Slider,
+    TextEdit, Ui, Vec2, Window,
 };
 
-use super::{BadgeTone, danger_color, section_frame, status_badge, toggle_switch};
+use super::{BadgeTone, danger_color, section_frame, status_badge, success_color, toggle_switch};
 
 /// Minimum allowed default page zoom percentage in Settings.
 pub const MIN_DEFAULT_ZOOM_PERCENT: u16 = 25;
@@ -135,6 +137,10 @@ pub struct SettingsViewModel {
     pub auto_check_updates: bool,
     pub current_version: String,
     pub update_status: UpdateStateView,
+    pub mcp_server_enabled: bool,
+    pub mcp_server_running: bool,
+    pub mcp_socket_path: String,
+    pub password_import_status: Option<String>,
 }
 
 impl Default for SettingsViewModel {
@@ -154,6 +160,10 @@ impl Default for SettingsViewModel {
             auto_check_updates: true,
             current_version: "0.1.0".to_owned(),
             update_status: UpdateStateView::Idle,
+            mcp_server_enabled: true,
+            mcp_server_running: false,
+            mcp_socket_path: String::new(),
+            password_import_status: None,
         }
     }
 }
@@ -171,6 +181,9 @@ pub enum SettingsAction {
     OpenPrivateWindow,
     OpenClearHistory,
     OpenPasswords,
+    ImportPasswordsCsv,
+    SetMcpServerEnabled(bool),
+    CopyMcpConfig,
     SetHardwareVideoDecode(bool),
     SetRustMediaPlayer(bool),
     SetAccessibilityEnabled(bool),
@@ -189,6 +202,7 @@ pub struct SettingsPanel {
     last_synced_home_page: String,
     custom_search_draft: String,
     last_synced_custom_search: String,
+    mcp_copied_at: Option<Instant>,
     initialized: bool,
 }
 
@@ -560,8 +574,108 @@ impl SettingsPanel {
                     });
                 },
                 |ui| {
-                    if ui.button("Abrir about:passwords").clicked() {
-                        actions.push(SettingsAction::OpenPasswords);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Abrir about:passwords").clicked() {
+                            actions.push(SettingsAction::OpenPasswords);
+                        }
+                        if ui.button("Importar do Apple Passwords (CSV)...").clicked() {
+                            actions.push(SettingsAction::ImportPasswordsCsv);
+                        }
+                    });
+                },
+            );
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "No app Senhas do Mac: Arquivo → Exportar Todas as Senhas... (suporta também Chrome, Bitwarden e 1Password, incluindo códigos 2FA)",
+                )
+                .small()
+                .weak(),
+            );
+
+            if let Some(import_status) = &view.password_import_status {
+                ui.add_space(6.0);
+                let is_err = import_status.starts_with("Erro") || import_status.starts_with("Falha");
+                status_badge(
+                    ui,
+                    import_status,
+                    if is_err {
+                        BadgeTone::Danger
+                    } else {
+                        BadgeTone::Success
+                    },
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // Native MCP Server card
+        section_frame(ui).show(ui, |ui| {
+            ui.label(RichText::new("Agentes IA & Servidor MCP Nativo").strong());
+            ui.add_space(4.0);
+
+            let mut mcp_enabled = view.mcp_server_enabled;
+            if setting_toggle_row(
+                ui,
+                "Ativar servidor MCP nativo (sem pop-ups de depuração)",
+                "Permite que Antigravity, Claude, Codex, ZCode e Cursor controlem abas e façam login direto pelo cofre criptografado.",
+                &mut mcp_enabled,
+            ) {
+                actions.push(SettingsAction::SetMcpServerEnabled(mcp_enabled));
+            }
+
+            ui.add_space(6.0);
+            Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        let dot_color = if view.mcp_server_running {
+                            success_color(ui.visuals())
+                        } else if ui.visuals().dark_mode {
+                            Color32::from_gray(148)
+                        } else {
+                            Color32::from_gray(110)
+                        };
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 4.5, dot_color);
+                        ui.label(
+                            RichText::new(if view.mcp_server_running {
+                                "Ativo"
+                            } else {
+                                "Inativo"
+                            })
+                            .small()
+                            .strong(),
+                        );
+                        if !view.mcp_socket_path.is_empty() {
+                            ui.label(
+                                RichText::new(&view.mcp_socket_path)
+                                    .small()
+                                    .monospace()
+                                    .weak(),
+                            );
+                        }
+                    });
+                },
+                |ui| {
+                    let show_copied = self
+                        .mcp_copied_at
+                        .is_some_and(|at| at.elapsed().as_secs_f32() < 2.5);
+                    if show_copied {
+                        ui.ctx().request_repaint();
+                    }
+                    let btn_label = if show_copied {
+                        "Copiado!"
+                    } else {
+                        "Copiar config MCP (JSON)"
+                    };
+                    if ui.button(btn_label).clicked() {
+                        self.mcp_copied_at = Some(Instant::now());
+                        actions.push(SettingsAction::CopyMcpConfig);
                     }
                 },
             );

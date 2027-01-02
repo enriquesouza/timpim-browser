@@ -179,6 +179,10 @@ const fn default_timpim_ai_allow_remote_tools() -> bool {
     false
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Persistent browser settings stored atomically in `<config_dir>/settings.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -200,6 +204,8 @@ pub struct BrowserSettings {
     pub timpim_ai_custom_ws_url: String,
     #[serde(default = "default_timpim_ai_allow_remote_tools")]
     pub timpim_ai_allow_remote_tools: bool,
+    #[serde(default = "default_true")]
+    pub mcp_server_enabled: bool,
 }
 
 impl Default for BrowserSettings {
@@ -219,6 +225,7 @@ impl Default for BrowserSettings {
             timpim_ai_environment: default_timpim_ai_environment(),
             timpim_ai_custom_ws_url: default_timpim_ai_custom_ws_url(),
             timpim_ai_allow_remote_tools: default_timpim_ai_allow_remote_tools(),
+            mcp_server_enabled: default_true(),
         }
     }
 }
@@ -660,6 +667,7 @@ mod tests {
         assert_eq!(settings.timpim_ai_environment, "hlg");
         assert_eq!(settings.timpim_ai_custom_ws_url, "");
         assert!(!settings.timpim_ai_allow_remote_tools);
+        assert!(settings.mcp_server_enabled);
     }
 
     #[test]
@@ -823,6 +831,7 @@ mod tests {
             timpim_ai_environment: "prod".to_owned(),
             timpim_ai_custom_ws_url: "wss://custom.timpim.ai/ws/chat".to_owned(),
             timpim_ai_allow_remote_tools: true,
+            mcp_server_enabled: false,
         };
 
         settings.save(Some(dir.path())).expect("save settings.json");
@@ -852,6 +861,7 @@ mod tests {
             "wss://custom.timpim.ai/ws/chat"
         );
         assert!(reloaded.timpim_ai_allow_remote_tools);
+        assert!(!reloaded.mcp_server_enabled);
 
         // Verify lower clamp from tampered JSON on disk too.
         fs::write(
@@ -883,6 +893,7 @@ mod tests {
         assert_eq!(loaded.timpim_ai_environment, "hlg");
         assert_eq!(loaded.timpim_ai_custom_ws_url, "");
         assert!(!loaded.timpim_ai_allow_remote_tools);
+        assert!(loaded.mcp_server_enabled);
 
         // Unknown environment names sanitize to "hlg", control chars in URL are stripped.
         fs::write(

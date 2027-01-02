@@ -16,12 +16,13 @@ use mach2::vm::mach_vm_deallocate;
 
 pub fn deinit(clean_shutdown: bool) {
     // Stop the CoreLocation run loop, cancel any in-flight update check, tear down the shared
-    // download worker runtime and Timpim AI WebSocket runtime, and flush Perfetto traces before
-    // the thread-count check below.
+    // download worker runtime, Timpim AI WebSocket runtime, and native MCP server, and flush
+    // Perfetto traces before the thread-count check below.
     crate::geolocation::shutdown();
     crate::browser::updater::shutdown();
     crate::browser::downloads::shutdown();
     crate::browser::timpim_ws::shutdown();
+    crate::browser::mcp_server::shutdown();
     crate::flush_perfetto_trace();
     url_handler::uninstall_url_event_handler();
 

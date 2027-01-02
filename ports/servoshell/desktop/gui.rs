@@ -1708,6 +1708,7 @@ impl Gui {
 
             drop(current_settings_ref);
             dispatch_panel_actions(
+                ctx,
                 pending_panel_actions,
                 state,
                 window,
@@ -2530,11 +2531,16 @@ fn build_settings_view_model(
         auto_check_updates: settings.auto_check_updates,
         current_version: crate::VERSION.to_owned(),
         update_status,
+        mcp_server_enabled: settings.mcp_server_enabled,
+        mcp_server_running: state.is_mcp_server_running(),
+        mcp_socket_path: state.mcp_socket_display_path(),
+        password_import_status: state.password_import_status(),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_panel_actions(
+    ctx: &egui::Context,
     actions: Vec<PanelAction>,
     state: &RunningAppState,
     window: &ServoShellWindow,
@@ -2873,6 +2879,28 @@ fn dispatch_panel_actions(
                     window.queue_user_interface_command(UserInterfaceCommand::Go(
                         "about:passwords".into(),
                     ));
+                },
+                SettingsAction::ImportPasswordsCsv => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Importar senhas (CSV)")
+                        .add_filter("CSV", &["csv"])
+                        .pick_file()
+                    {
+                        state.import_passwords_csv_file(&path);
+                    }
+                },
+                SettingsAction::SetMcpServerEnabled(enabled) => {
+                    updated_settings
+                        .get_or_insert_with(|| state.browser_settings())
+                        .mcp_server_enabled = enabled;
+                },
+                SettingsAction::CopyMcpConfig => {
+                    let binary_path = std::env::current_exe()
+                        .ok()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "timpim".to_owned());
+                    let snippet = crate::browser::mcp_server::mcp_config_snippet(&binary_path);
+                    ctx.copy_text(snippet);
                 },
                 SettingsAction::SetHardwareVideoDecode(enabled) => {
                     updated_settings

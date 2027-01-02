@@ -41,7 +41,7 @@ use servo::{
     DeviceIntPoint, DeviceIntSize, DownloadRequest, EmbedderControl, EmbedderControlId,
     EventLoopWaker, GenericSender, InputEvent, InputEventId, InputEventResult, JSValue, LoadStatus,
     LoginFormSubmission, PasswordCredentialRequest, PermissionRequest, PrefValue, Preferences,
-    ScreenshotCaptureError, Servo, ServoDelegate, ServoError, UserContentManager,
+    ScreenshotCaptureError, Servo, ServoDelegate, ServoError, StorageType, UserContentManager,
     WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatusMessage, WebDriverScriptCommand,
     WebDriverSenders, WebView, WebViewDelegate, WebViewId, pref,
 };
@@ -55,6 +55,16 @@ use crate::browser::downloads::{
 };
 use crate::browser::extensions::{AppliedExtensionContent, ExtensionManager, InstalledExtension};
 use crate::browser::history::{HistoryEntry, HistoryStore, OmniboxSuggestion};
+use crate::browser::mcp_auth::{self, RedactedSecret};
+use crate::browser::mcp_bridge::{
+    self, FillStepDecision, InitialDetectDecision, LOGIN_JOB_DEADLINE, LoginPhase, LogoutPhase,
+    MAX_LOGIN_NAV_WAIT, MAX_MCP_INVOCATIONS_PER_TICK, MIN_LOAD_SETTLE_DELAY,
+    MULTI_STEP_SETTLE_DELAY, McpBridge, McpJsEvent, PendingLoginJob, PendingLogoutJob,
+    PendingWaitJob, SecondStepDetectDecision, TotpDetectDecision,
+};
+use crate::browser::mcp_server::{
+    McpBrowserTool, McpReplyGuard, McpToolInvocation, McpToolOutcome,
+};
 use crate::browser::session::{ClosedTab, SavedTab, SavedWindow, SessionStore, is_persistable_url};
 use crate::browser::settings::BrowserSettings;
 use crate::browser::timpim_ai_bridge::{
@@ -639,6 +649,12 @@ pub(crate) struct RunningAppState {
     /// Always-on Timpim AI WebSocket bridge, UI event stream, and §6.4 remote approvals.
     timpim_ai: RefCell<TimpimAiBridge>,
 
+    /// Native pure-Rust MCP browser server (Unix socket and/or stdio) and async tool jobs.
+    mcp_bridge: RefCell<McpBridge>,
+
+    /// Last password CSV import summary status shown in `about:settings` (never holds secrets).
+    password_import_status: RefCell<Option<String>>,
+
     /// Whether accessibility is active in servoshell.
     ///
     /// Set by the platform via AccessKit, and forwarded to existing and new WebViews via
@@ -660,7 +676,9 @@ impl RunningAppState {
         ))]
         gamepad_delegate: Option<Rc<ServoshellGamepadDelegate>>,
     ) -> Self {
-        servo.set_delegate(Rc::new(ServoShellServoDelegate));
+        servo.set_delegate(Rc::new(ServoShellServoDelegate {
+            mcp_mode: servoshell_preferences.mcp_mode,
+        }));
 
         // Logging is set up by now on all platforms.
         #[cfg(feature = "storage-sql-conformance")]
@@ -732,9 +750,9 @@ impl RunningAppState {
         let mut initial_vault_tried = false;
         let mut initial_token = env_token.clone();
         let mut has_persisted_token = false;
-        if initial_token.is_none() && Self::password_vault_exists() {
+        if initial_token.is_none() && Self::password_vault_exists_for(config_dir) {
             initial_vault_tried = true;
-            initial_vault = Self::open_password_vault();
+            initial_vault = Self::open_password_vault_with_config_dir(config_dir).ok();
             if let Some(vault) = initial_vault.as_ref() {
                 match timpim_ws::load_token_from_vault(vault) {
                     Ok(Some(token)) => {
@@ -747,6 +765,16 @@ impl RunningAppState {
             }
         }
         let has_initial_token = initial_token.is_some();
+
+        let mcp_wake = event_loop_waker.clone_box();
+        let mcp_bridge = RefCell::new(McpBridge::new(
+            servoshell_preferences.mcp_mode,
+            servoshell_preferences.mcp_socket.clone(),
+            browser_settings.mcp_server_enabled,
+            Arc::new(move || {
+                mcp_wake.wake();
+            }),
+        ));
 
         let ai_client = if !is_timpim_ai_disabled() {
             let wake_waker = event_loop_waker.clone_box();
@@ -787,6 +815,8 @@ impl RunningAppState {
             focused_window: Default::default(),
             last_active_window: Default::default(),
             timpim_ai,
+            mcp_bridge,
+            password_import_status: RefCell::new(None),
             #[cfg(all(
                 feature = "gamepad",
                 not(any(target_os = "android", target_env = "ohos"))
@@ -959,6 +989,7 @@ impl RunningAppState {
     pub(crate) fn schedule_exit(&self) {
         updater::shutdown();
         self.shutdown_timpim_ai();
+        self.shutdown_mcp();
         self.persist_session_if_non_empty();
         crate::flush_perfetto_trace();
         // When explicitly required to shutdown, unset webdriver port
@@ -1002,13 +1033,25 @@ impl RunningAppState {
     fn with_password_vault<R>(&self, f: impl FnOnce(&PasswordVault) -> R) -> Option<R> {
         if !self.password_vault_tried.get() {
             self.password_vault_tried.set(true);
-            *self.password_vault.borrow_mut() = Self::open_password_vault();
+            *self.password_vault.borrow_mut() = match Self::open_password_vault_with_config_dir(
+                self.servoshell_preferences.config_dir.as_deref(),
+            ) {
+                Ok(vault) => Some(vault),
+                Err(error) => {
+                    warn!("Could not open the password vault: {error}");
+                    None
+                },
+            };
         }
         self.password_vault.borrow().as_ref().map(f)
     }
 
-    fn password_vault_exists() -> bool {
-        Self::password_vault_path().is_some_and(|path| {
+    fn password_vault_exists(&self) -> bool {
+        Self::password_vault_exists_for(self.servoshell_preferences.config_dir.as_deref())
+    }
+
+    pub(crate) fn password_vault_exists_for(config_dir: Option<&std::path::Path>) -> bool {
+        Self::password_vault_path_for(config_dir).is_some_and(|path| {
             // A user upgrading from the SQLite vault only has the legacy
             // `password-vault.sqlite3` until the redb vault is migrated on
             // first open; count it as an existing vault so listing/autofill
@@ -1017,19 +1060,25 @@ impl RunningAppState {
         })
     }
 
-    fn password_vault_path() -> Option<std::path::PathBuf> {
+    pub(crate) fn password_vault_path_for(config_dir: Option<&std::path::Path>) -> Option<PathBuf> {
         match std::env::var_os("TIMPIM_PASSWORD_VAULT_PATH") {
-            Some(path) => Some(std::path::PathBuf::from(path)),
-            None => {
-                crate::prefs::default_config_directory().map(|dir| dir.join("password-vault.redb"))
-            },
+            Some(path) => Some(PathBuf::from(path)),
+            None => config_dir
+                .map(|dir| dir.join("password-vault.redb"))
+                .or_else(|| {
+                    crate::prefs::default_config_directory()
+                        .map(|dir| dir.join("password-vault.redb"))
+                }),
         }
     }
 
-    fn open_password_vault() -> Option<PasswordVault> {
+    pub(crate) fn open_password_vault_with_config_dir(
+        config_dir: Option<&std::path::Path>,
+    ) -> Result<PasswordVault, String> {
         use servo_passwords::FileKeyProvider;
 
-        let vault_path = Self::password_vault_path()?;
+        let vault_path = Self::password_vault_path_for(config_dir)
+            .ok_or_else(|| "could not determine password vault directory".to_owned())?;
         let opened = if let Some(key_file) = std::env::var_os("TIMPIM_PASSWORD_VAULT_KEY_FILE") {
             PasswordVault::open(&vault_path, &FileKeyProvider::new(key_file))
         } else {
@@ -1061,13 +1110,7 @@ impl RunningAppState {
                 )
             }
         };
-        match opened {
-            Ok(vault) => Some(vault),
-            Err(error) => {
-                warn!("Could not open the password vault: {error}");
-                None
-            },
-        }
+        opened.map_err(|error| error.to_string())
     }
 
     fn store_credential(&self, submission: &LoginFormSubmission) {
@@ -1104,7 +1147,7 @@ impl RunningAppState {
         {
             return true;
         }
-        if !Self::password_vault_exists() {
+        if !self.password_vault_exists() {
             return false;
         }
         self.with_password_vault(|vault| vault.is_silent_access_blocked(origin).unwrap_or(false))
@@ -1178,7 +1221,7 @@ impl RunningAppState {
     }
 
     fn refresh_password_manager_entries(&self) {
-        let entries = if Self::password_vault_exists() {
+        let entries = if self.password_vault_exists() {
             self.with_password_vault(|vault| vault.list_stored().unwrap_or_default())
                 .unwrap_or_default()
         } else {
@@ -1347,7 +1390,7 @@ impl RunningAppState {
         };
         // Nothing can be filled before the first save created the vault, so don't
         // create (or unlock) one just because a page finished loading.
-        if !Self::password_vault_exists() {
+        if !self.password_vault_exists() {
             return;
         }
         let origin = url.origin().ascii_serialization();
@@ -1544,6 +1587,9 @@ impl RunningAppState {
         if let Some(ai_deadline) = self.timpim_ai.borrow().next_approval_deadline() {
             next_deadline = Some(next_deadline.map_or(ai_deadline, |d| d.min(ai_deadline)));
         }
+        if let Some(mcp_deadline) = self.mcp_bridge.borrow().next_deadline() {
+            next_deadline = Some(next_deadline.map_or(mcp_deadline, |d| d.min(mcp_deadline)));
+        }
         next_deadline
     }
 
@@ -1577,6 +1623,7 @@ impl RunningAppState {
     pub(crate) fn teardown_for_exit(&self, store_http_cache: bool) {
         updater::shutdown();
         self.shutdown_timpim_ai();
+        self.shutdown_mcp();
         self.persist_session_if_non_empty();
         self.servoshell_preferences.webdriver_port.set(None);
         self.exit_scheduled.set(true);
@@ -1656,6 +1703,9 @@ impl RunningAppState {
             if let Some(ai_deadline) = self.timpim_ai.borrow().next_approval_deadline() {
                 next_deadline = Some(next_deadline.map_or(ai_deadline, |d| d.min(ai_deadline)));
             }
+            if let Some(mcp_deadline) = self.mcp_bridge.borrow().next_deadline() {
+                next_deadline = Some(next_deadline.map_or(mcp_deadline, |d| d.min(mcp_deadline)));
+            }
             return next_deadline;
         }
 
@@ -1684,6 +1734,9 @@ impl RunningAppState {
         }
         if let Some(ai_deadline) = self.timpim_ai.borrow().next_approval_deadline() {
             next_deadline = Some(next_deadline.map_or(ai_deadline, |d| d.min(ai_deadline)));
+        }
+        if let Some(mcp_deadline) = self.mcp_bridge.borrow().next_deadline() {
+            next_deadline = Some(next_deadline.map_or(mcp_deadline, |d| d.min(mcp_deadline)));
         }
         next_deadline
     }
@@ -1891,7 +1944,43 @@ impl RunningAppState {
         self.settings_panel_open.set(open);
         if open {
             self.refresh_default_browser_cached();
+        } else {
+            *self.password_import_status.borrow_mut() = None;
         }
+        self.mark_all_windows_needs_update();
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_mcp_server_running(&self) -> bool {
+        self.mcp_bridge.borrow().is_running()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn mcp_socket_display_path(&self) -> String {
+        self.mcp_bridge.borrow().socket_display_path()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn password_import_status(&self) -> Option<String> {
+        self.password_import_status.borrow().clone()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn import_passwords_csv_file(&self, path: &std::path::Path) {
+        let status = match self.with_password_vault(|vault| vault.import_csv_file(path)) {
+            Some(Ok(summary)) => {
+                if self.password_manager_open.get() {
+                    self.refresh_password_manager_entries();
+                }
+                format!(
+                    "Importadas: {}, atualizadas: {}, 2FA/TOTP: {}, ignoradas: {}",
+                    summary.imported, summary.updated, summary.totp_imported, summary.skipped
+                )
+            },
+            Some(Err(err)) => format!("Erro ao importar CSV: {err}"),
+            None => "Erro: não foi possível abrir o cofre de senhas.".to_owned(),
+        };
+        *self.password_import_status.borrow_mut() = Some(status);
         self.mark_all_windows_needs_update();
     }
 
@@ -2308,7 +2397,11 @@ impl RunningAppState {
             warn!("Could not save browser settings: {error}");
         }
 
+        let mcp_enabled = settings.mcp_server_enabled;
         *self.browser_settings.borrow_mut() = settings;
+        self.mcp_bridge
+            .borrow_mut()
+            .set_unix_socket_enabled(mcp_enabled);
         self.notify_active_tab_changed();
         self.mark_all_windows_needs_update();
     }
@@ -2809,6 +2902,11 @@ impl RunningAppState {
         }
 
         self.pump_timpim_ai_events(create_platform_window);
+        self.pump_mcp_invocations(create_platform_window);
+
+        if self.servoshell_preferences.mcp_mode && self.mcp_bridge.borrow().is_stdio_eof() {
+            self.schedule_exit();
+        }
 
         for window in self.windows.borrow().iter() {
             window.update_and_request_repaint_if_necessary(self);
@@ -2842,9 +2940,11 @@ impl RunningAppState {
         }
 
         // When no more windows are open, exit the application. Do not do this when
-        // running WebDriver, which expects to keep running with no WebView open.
-        if self.servoshell_preferences.webdriver_port.get().is_none() &&
-            self.windows.borrow().is_empty()
+        // running WebDriver or headless standalone MCP, which expect to keep running
+        // even if all tabs/windows are temporarily closed.
+        if self.servoshell_preferences.webdriver_port.get().is_none()
+            && !(self.servoshell_preferences.mcp_mode && self.servoshell_preferences.headless)
+            && self.windows.borrow().is_empty()
         {
             self.schedule_exit()
         }
@@ -3372,7 +3472,7 @@ impl RunningAppState {
         let mut restored_token = self.timpim_ai.borrow().env_token.clone();
         let mut loaded_from_vault = false;
         if restored_token.is_none()
-            && Self::password_vault_exists()
+            && self.password_vault_exists()
             && let Some(Some(vault_token)) = self
                 .with_password_vault(|vault| timpim_ws::load_token_from_vault(vault).ok().flatten())
         {
@@ -3408,7 +3508,7 @@ impl RunningAppState {
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
     pub(crate) fn clear_timpim_ai_token(&self) {
-        let cleared_vault = if Self::password_vault_exists() {
+        let cleared_vault = if self.password_vault_exists() {
             match self.with_password_vault(timpim_ws::clear_token_from_vault) {
                 Some(Ok(_)) => true,
                 Some(Err(err)) => {
@@ -4246,6 +4346,1558 @@ impl RunningAppState {
             reply.send(content);
         });
     }
+
+    // -----------------------------------------------------------------------
+    // Native MCP Browser Server (`mcp_server.rs` / `mcp_auth.rs` / `mcp_bridge.rs`)
+    // -----------------------------------------------------------------------
+
+    /// Shut down the active native MCP transports, cancel in-flight MCP jobs, and unlink sockets.
+    pub(crate) fn shutdown_mcp(&self) {
+        self.mcp_bridge.borrow_mut().shutdown();
+    }
+
+    fn pump_mcp_invocations(
+        self: &Rc<Self>,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) {
+        let invocations = self
+            .mcp_bridge
+            .borrow()
+            .pop_invocations(MAX_MCP_INVOCATIONS_PER_TICK);
+        for invocation in invocations {
+            self.dispatch_mcp_invocation(invocation, create_platform_window);
+        }
+
+        let now = Instant::now();
+        self.mcp_bridge
+            .borrow_mut()
+            .sweep_expired_in_flight_ops(now);
+        self.advance_pending_mcp_waits(now);
+
+        let js_events = self.mcp_bridge.borrow().drain_js_events();
+        for event in js_events {
+            if self
+                .mcp_bridge
+                .borrow()
+                .pending_logins
+                .contains_key(&event.job_id)
+            {
+                self.handle_mcp_login_js_event(event);
+            } else if self
+                .mcp_bridge
+                .borrow()
+                .pending_logouts
+                .contains_key(&event.job_id)
+            {
+                self.handle_mcp_logout_js_event(event);
+            }
+        }
+
+        self.advance_pending_mcp_logins(now);
+        self.sweep_expired_mcp_logouts(now);
+    }
+
+    fn resolve_non_private_mcp_tab(
+        &self,
+        tab_id: Option<&str>,
+    ) -> Result<(Rc<ServoShellWindow>, WebView), McpToolOutcome> {
+        let (window, webview) = self
+            .resolve_target_tab(tab_id)
+            .map_err(|(code, msg)| mcp_bridge::error_tuple_to_outcome(&code, &msg))?;
+        if window.is_private() || webview.is_private() {
+            return Err(McpToolOutcome::error_code(
+                "private_tab_blocked",
+                "MCP browser tools cannot access private/incognito tabs",
+            ));
+        }
+        Ok((window, webview))
+    }
+
+    fn resolve_validated_mcp_tab(
+        &self,
+        tab_id: Option<&str>,
+    ) -> Result<(Rc<ServoShellWindow>, WebView, String), McpToolOutcome> {
+        let (window, webview) = self.resolve_non_private_mcp_tab(tab_id)?;
+        let origin = validate_tab_access(false, webview.url().as_ref())
+            .map_err(|err| mcp_bridge::outcome_from_tool_err(&err, "access_denied"))?;
+        Ok((window, webview, origin))
+    }
+
+    fn dispatch_mcp_invocation(
+        self: &Rc<Self>,
+        invocation: McpToolInvocation,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) {
+        let McpToolInvocation { tool, reply_tx, .. } = invocation;
+        match tool {
+            McpBrowserTool::ListTabs => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                let active_window = self.active_browser_window();
+                let mut tabs: Vec<SanitizedTabInfo> = Vec::new();
+                for window in self.windows.borrow().iter() {
+                    if window.is_private() {
+                        continue;
+                    }
+                    let window_is_active = active_window
+                        .as_ref()
+                        .is_some_and(|active| Rc::ptr_eq(active, window));
+                    let active_id = window.webview_collection().active_id();
+                    for (webview_id, webview) in window.webviews() {
+                        let is_active = window_is_active && active_id == Some(webview_id);
+                        let title = webview.page_title().unwrap_or_default();
+                        let url = webview.url();
+                        if let Some(info) = build_sanitized_tab_info(
+                            &format_tab_id(webview_id),
+                            &title,
+                            webview.is_private(),
+                            url.as_ref(),
+                            is_active,
+                        ) {
+                            tabs.push(info);
+                        }
+                    }
+                }
+                reply.send_text(serialize_list_tabs(&tabs));
+            },
+            McpBrowserTool::GetActiveTab => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                let info = self.active_browser_window().and_then(|window| {
+                    if window.is_private() {
+                        return None;
+                    }
+                    let webview = window.active_webview()?;
+                    let title = webview.page_title().unwrap_or_default();
+                    let url = webview.url();
+                    build_sanitized_tab_info(
+                        &format_tab_id(webview.id()),
+                        &title,
+                        webview.is_private(),
+                        url.as_ref(),
+                        true,
+                    )
+                });
+                reply.send_text(serialize_active_tab(info.as_ref()));
+            },
+            McpBrowserTool::OpenTab { url, active } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                if !is_tool_allowed_url(&url) {
+                    reply.send_error_code(
+                        "disallowed_url",
+                        "Only public http:// or https:// URLs are permitted",
+                    );
+                    return;
+                }
+                let webview = if let Some(window) = self.find_non_private_window() {
+                    if active || window.webview_count() == 0 {
+                        window.create_and_activate_toplevel_webview(
+                            self.clone(),
+                            TopLevelWebViewCreationRequest::WithUrl(url.clone()),
+                        )
+                    } else {
+                        let wv = window.create_toplevel_webview(
+                            self.clone(),
+                            TopLevelWebViewCreationRequest::WithUrl(url.clone()),
+                        );
+                        wv.hide();
+                        wv
+                    }
+                } else if let Some(create_platform_window) = create_platform_window {
+                    let platform_window = create_platform_window(url.clone());
+                    let new_win = self.open_window_with_privacy(
+                        platform_window,
+                        TopLevelWebViewCreationRequest::WithUrl(url.clone()),
+                        false,
+                    );
+                    let Some(wv) = new_win.active_webview() else {
+                        reply.send_error_code("open_tab_failed", "Failed to create tab");
+                        return;
+                    };
+                    wv
+                } else {
+                    reply.send_error_code(
+                        "no_public_window",
+                        "No non-private window available to open tab",
+                    );
+                    return;
+                };
+                self.persist_session_if_non_empty();
+                self.notify_active_tab_changed();
+                reply.send(McpToolOutcome::json(&serde_json::json!({
+                    "ok": true,
+                    "tab_id": format_tab_id(webview.id()),
+                    "origin": sanitize_tool_origin(&url).unwrap_or_default(),
+                })));
+            },
+            McpBrowserTool::SwitchTab { tab_id } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                let (window, webview, origin) = match self.resolve_validated_mcp_tab(Some(&tab_id))
+                {
+                    Ok(v) => v,
+                    Err(outcome) => {
+                        reply.send(outcome);
+                        return;
+                    },
+                };
+                window.activate_webview(webview.id());
+                if !window.platform_window().platform_manages_focus() {
+                    self.set_window_has_focus(window.clone(), true);
+                }
+                self.notify_active_tab_changed();
+                reply.send(McpToolOutcome::json(&serde_json::json!({
+                    "ok": true,
+                    "tab_id": format_tab_id(webview.id()),
+                    "title": webview.page_title().unwrap_or_default(),
+                    "origin": origin,
+                })));
+            },
+            McpBrowserTool::CloseTab { tab_id } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                let (window, webview, _origin) = match self.resolve_validated_mcp_tab(Some(&tab_id))
+                {
+                    Ok(v) => v,
+                    Err(outcome) => {
+                        reply.send(outcome);
+                        return;
+                    },
+                };
+                let webview_id = webview.id();
+                self.record_closed_tab_from_webview(false, &webview);
+                window.close_webview(webview_id);
+                self.cleanup_closed_webview(webview_id);
+                self.persist_session_if_non_empty();
+                self.notify_active_tab_changed();
+                reply.send(McpToolOutcome::json(&serde_json::json!({
+                    "ok": true,
+                    "tab_id": format_tab_id(webview_id),
+                    "closed": true,
+                })));
+            },
+            McpBrowserTool::Navigate { url, tab_id } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                if !is_tool_allowed_url(&url) {
+                    reply.send_error_code(
+                        "disallowed_url",
+                        "Only public http:// or https:// URLs are permitted",
+                    );
+                    return;
+                }
+                let (_window, webview) = match self.resolve_non_private_mcp_tab(tab_id.as_deref()) {
+                    Ok(pair) => pair,
+                    Err(outcome) => {
+                        reply.send(outcome);
+                        return;
+                    },
+                };
+                if let Some(current_url) = webview.url() {
+                    let is_allowed_source = is_tool_allowed_url(&current_url)
+                        || matches!(
+                            current_url.as_str(),
+                            "about:blank" | "servo:newtab" | "about:newtab"
+                        );
+                    if !is_allowed_source {
+                        reply.send_error_code(
+                            "disallowed_tab_scheme",
+                            &format!(
+                                "MCP tools cannot navigate away from '{}' internal pages",
+                                current_url.scheme()
+                            ),
+                        );
+                        return;
+                    }
+                }
+                let tab_id_str = format_tab_id(webview.id());
+                webview.load(url.clone());
+                self.notify_active_tab_changed();
+                reply.send(McpToolOutcome::json(&serde_json::json!({
+                    "ok": true,
+                    "tab_id": tab_id_str,
+                    "origin": sanitize_tool_origin(&url).unwrap_or_default(),
+                })));
+            },
+            McpBrowserTool::Back { tab_id } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                let (_window, webview, origin) =
+                    match self.resolve_validated_mcp_tab(tab_id.as_deref()) {
+                        Ok(v) => v,
+                        Err(outcome) => {
+                            reply.send(outcome);
+                            return;
+                        },
+                    };
+                let can_go_back = webview.can_go_back();
+                if can_go_back {
+                    webview.go_back(1);
+                }
+                reply.send(McpToolOutcome::json(&serde_json::json!({
+                    "ok": true,
+                    "tab_id": format_tab_id(webview.id()),
+                    "origin": origin,
+                    "navigated": can_go_back,
+                })));
+            },
+            McpBrowserTool::Forward { tab_id } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                let (_window, webview, origin) =
+                    match self.resolve_validated_mcp_tab(tab_id.as_deref()) {
+                        Ok(v) => v,
+                        Err(outcome) => {
+                            reply.send(outcome);
+                            return;
+                        },
+                    };
+                let can_go_forward = webview.can_go_forward();
+                if can_go_forward {
+                    webview.go_forward(1);
+                }
+                reply.send(McpToolOutcome::json(&serde_json::json!({
+                    "ok": true,
+                    "tab_id": format_tab_id(webview.id()),
+                    "origin": origin,
+                    "navigated": can_go_forward,
+                })));
+            },
+            McpBrowserTool::Reload { tab_id } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                let (_window, webview, origin) =
+                    match self.resolve_validated_mcp_tab(tab_id.as_deref()) {
+                        Ok(v) => v,
+                        Err(outcome) => {
+                            reply.send(outcome);
+                            return;
+                        },
+                    };
+                webview.reload();
+                reply.send(McpToolOutcome::json(&serde_json::json!({
+                    "ok": true,
+                    "tab_id": format_tab_id(webview.id()),
+                    "origin": origin,
+                    "reloaded": true,
+                })));
+            },
+            McpBrowserTool::Snapshot {
+                tab_id,
+                max_elements,
+            } => {
+                self.execute_mcp_dom_js_tool(
+                    tab_id.as_deref(),
+                    mcp_auth::build_snapshot_js(max_elements),
+                    reply_tx,
+                );
+            },
+            McpBrowserTool::ReadPage {
+                tab_id,
+                max_chars,
+                include_links,
+            } => {
+                self.execute_mcp_dom_js_tool(
+                    tab_id.as_deref(),
+                    build_read_page_js(max_chars, include_links),
+                    reply_tx,
+                );
+            },
+            McpBrowserTool::FindInPage {
+                query,
+                tab_id,
+                max_matches,
+            } => {
+                self.execute_mcp_dom_js_tool(
+                    tab_id.as_deref(),
+                    build_find_in_page_js(&query, max_matches),
+                    reply_tx,
+                );
+            },
+            McpBrowserTool::Screenshot { tab_id, max_width } => {
+                let (reply, completed) = McpReplyGuard::new(reply_tx.clone());
+                let (_window, webview, origin) =
+                    match self.resolve_validated_mcp_tab(tab_id.as_deref()) {
+                        Ok(v) => v,
+                        Err(outcome) => {
+                            reply.send(outcome);
+                            return;
+                        },
+                    };
+                let tab_id_str = format_tab_id(webview.id());
+                self.mcp_bridge
+                    .borrow_mut()
+                    .register_in_flight_op(completed, reply_tx);
+                webview.take_screenshot(None, move |result| {
+                    let outcome = mcp_bridge::encode_screenshot_outcome(
+                        result,
+                        max_width,
+                        &tab_id_str,
+                        &origin,
+                    );
+                    reply.send(outcome);
+                });
+            },
+            McpBrowserTool::Click {
+                tab_id,
+                ref_id,
+                selector,
+                text,
+            } => {
+                let script = match ref_id.as_deref() {
+                    Some(r) => mcp_auth::build_click_ref_js(r),
+                    None => build_click_js(selector.as_deref(), text.as_deref()),
+                };
+                self.execute_mcp_dom_js_tool(tab_id.as_deref(), script, reply_tx);
+            },
+            McpBrowserTool::Type {
+                text,
+                tab_id,
+                ref_id,
+                selector,
+                clear,
+                submit,
+            } => {
+                let script = match ref_id.as_deref() {
+                    Some(r) => mcp_auth::build_type_ref_js(r, &text, clear, submit),
+                    None => build_type_js(selector.as_deref(), &text, clear, submit),
+                };
+                self.execute_mcp_dom_js_tool(tab_id.as_deref(), script, reply_tx);
+            },
+            McpBrowserTool::PressKey {
+                key,
+                tab_id,
+                ref_id,
+                selector,
+            } => {
+                let target = ref_id.as_deref().or(selector.as_deref());
+                self.execute_mcp_dom_js_tool(
+                    tab_id.as_deref(),
+                    mcp_auth::build_press_key_js(&key, target),
+                    reply_tx,
+                );
+            },
+            McpBrowserTool::Scroll {
+                tab_id,
+                delta_x,
+                delta_y,
+                position,
+            } => {
+                self.execute_mcp_dom_js_tool(
+                    tab_id.as_deref(),
+                    build_scroll_js(delta_x, delta_y, position.map(|p| p.as_str())),
+                    reply_tx,
+                );
+            },
+            McpBrowserTool::Wait { ms, tab_id } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                let (webview_id, resolved_tab_id) = if let Some(requested_id) = tab_id.as_deref() {
+                    match self.resolve_non_private_mcp_tab(Some(requested_id)) {
+                        Ok((_win, wv)) => (Some(wv.id()), Some(format_tab_id(wv.id()))),
+                        Err(outcome) => {
+                            reply.send(outcome);
+                            return;
+                        },
+                    }
+                } else if let Some(win) = self.active_browser_window() {
+                    if win.is_private() {
+                        reply.send_error_code(
+                            "private_tab_blocked",
+                            "MCP browser tools cannot access private/incognito tabs",
+                        );
+                        return;
+                    }
+                    match win.active_webview() {
+                        Some(wv) if wv.is_private() => {
+                            reply.send_error_code(
+                                "private_tab_blocked",
+                                "MCP browser tools cannot access private/incognito tabs",
+                            );
+                            return;
+                        },
+                        Some(wv) => (Some(wv.id()), Some(format_tab_id(wv.id()))),
+                        None => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+
+                let delay = Duration::from_millis(ms);
+                let mut bridge = self.mcp_bridge.borrow_mut();
+                bridge.pending_waits.push(PendingWaitJob {
+                    webview_id,
+                    tab_id: resolved_tab_id,
+                    deadline: Instant::now() + delay,
+                    waited_ms: ms,
+                    reply: Some(reply),
+                });
+                bridge.schedule_wakeup(delay);
+            },
+            McpBrowserTool::ListSavedAccounts { query } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                if !self.password_vault_exists() {
+                    reply.send(McpToolOutcome::json(&serde_json::json!({
+                        "accounts": [],
+                        "count": 0,
+                    })));
+                    return;
+                }
+                match self
+                    .with_password_vault(|vault| vault.list_accounts_summary(query.as_deref()))
+                {
+                    Some(Ok(accounts)) => {
+                        let count = accounts.len();
+                        reply.send(McpToolOutcome::json(&serde_json::json!({
+                            "accounts": accounts,
+                            "count": count,
+                        })));
+                    },
+                    Some(Err(err)) => {
+                        reply.send_error_code("vault_error", &err.to_string());
+                    },
+                    None => {
+                        reply.send_error_code(
+                            "vault_unavailable",
+                            "PasswordVault could not be opened",
+                        );
+                    },
+                }
+            },
+            McpBrowserTool::ImportPasswordsCsv { path } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                if !path.is_file() {
+                    reply.send_error_code(
+                        "csv_not_found",
+                        &format!("CSV file does not exist: {}", path.display()),
+                    );
+                    return;
+                }
+                match self.with_password_vault(|vault| vault.import_csv_file(&path)) {
+                    Some(Ok(summary)) => {
+                        if self.password_manager_open.get() {
+                            self.refresh_password_manager_entries();
+                        }
+                        self.mark_all_windows_needs_update();
+                        reply.send(McpToolOutcome::json(&serde_json::json!({
+                            "ok": true,
+                            "imported": summary.imported,
+                            "updated": summary.updated,
+                            "totp_imported": summary.totp_imported,
+                            "skipped": summary.skipped,
+                            "warnings": summary.warnings,
+                        })));
+                    },
+                    Some(Err(err)) => {
+                        reply.send_error_code("csv_import_failed", &err.to_string());
+                    },
+                    None => {
+                        reply.send_error_code(
+                            "vault_unavailable",
+                            "PasswordVault could not be opened",
+                        );
+                    },
+                }
+            },
+            McpBrowserTool::Login {
+                site,
+                username,
+                tab_id,
+                submit,
+                use_totp,
+            } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                self.start_mcp_login_job(
+                    site,
+                    username,
+                    tab_id,
+                    submit,
+                    use_totp,
+                    reply,
+                    create_platform_window,
+                );
+            },
+            McpBrowserTool::Logout {
+                tab_id,
+                site,
+                clear_session,
+            } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                self.start_mcp_logout_job(tab_id, site, clear_session, reply);
+            },
+            McpBrowserTool::SearchBookmarks { query, limit } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                reply.send_text(execute_search_bookmarks(
+                    &self.bookmark_store,
+                    &query,
+                    limit,
+                ));
+            },
+            McpBrowserTool::SearchHistory { query, limit } => {
+                let (reply, _) = McpReplyGuard::new(reply_tx);
+                reply.send_text(execute_search_history(&self.history_store, &query, limit));
+            },
+        }
+    }
+
+    fn execute_mcp_dom_js_tool(
+        &self,
+        tab_id: Option<&str>,
+        script: String,
+        reply_tx: crossbeam_channel::Sender<McpToolOutcome>,
+    ) {
+        let (reply, completed) = McpReplyGuard::new(reply_tx.clone());
+        let (_window, webview, origin) = match self.resolve_validated_mcp_tab(tab_id) {
+            Ok(v) => v,
+            Err(outcome) => {
+                reply.send(outcome);
+                return;
+            },
+        };
+        let tab_id_str = format_tab_id(webview.id());
+        self.mcp_bridge
+            .borrow_mut()
+            .register_in_flight_op(completed, reply_tx);
+        webview.evaluate_javascript(script, move |result| {
+            let outcome =
+                mcp_bridge::format_mcp_js_outcome(result, Some(&tab_id_str), Some(&origin));
+            reply.send(outcome);
+        });
+    }
+
+    fn advance_pending_mcp_waits(&self, now: Instant) {
+        let ready: Vec<PendingWaitJob> = {
+            let mut bridge = self.mcp_bridge.borrow_mut();
+            let mut due = Vec::new();
+            let mut remaining = Vec::with_capacity(bridge.pending_waits.len());
+            for wait in bridge.pending_waits.drain(..) {
+                if now >= wait.deadline {
+                    due.push(wait);
+                } else {
+                    remaining.push(wait);
+                }
+            }
+            bridge.pending_waits = remaining;
+            due
+        };
+
+        for mut wait in ready {
+            let Some(reply) = wait.reply.take() else {
+                continue;
+            };
+            let mut payload = serde_json::json!({
+                "ok": true,
+                "waited_ms": wait.waited_ms,
+                "tab_id": wait.tab_id,
+            });
+            if let Some(wv_id) = wait.webview_id {
+                if let Some(webview) = self.webview_by_id(wv_id) {
+                    let is_private = webview.is_private()
+                        || self
+                            .maybe_window_for_webview(&webview)
+                            .is_some_and(|w| w.is_private());
+                    if !is_private {
+                        if let Some(url) = webview.url() {
+                            if let Some(orig) = sanitize_tool_origin(&url) {
+                                payload["origin"] = serde_json::json!(orig);
+                            }
+                            let clean_url = mcp_bridge::sanitize_url_without_credentials(&url);
+                            if !clean_url.is_empty() {
+                                payload["url"] = serde_json::json!(clean_url);
+                            }
+                        }
+                        if let Some(title) = webview.page_title() {
+                            payload["title"] = serde_json::json!(title);
+                        }
+                    }
+                } else {
+                    payload["tab_closed"] = serde_json::json!(true);
+                }
+            }
+            reply.send(McpToolOutcome::json(&payload));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_mcp_login_job(
+        self: &Rc<Self>,
+        site: String,
+        username: Option<String>,
+        tab_id: Option<String>,
+        submit: bool,
+        use_totp: bool,
+        reply: McpReplyGuard,
+        create_platform_window: Option<&dyn Fn(Url) -> Rc<dyn PlatformWindow>>,
+    ) {
+        let Some(target_url) = mcp_bridge::resolve_login_target_url(&site) else {
+            reply.send_error_code(
+                "invalid_site",
+                "Could not resolve site to a valid public http(s) login URL",
+            );
+            return;
+        };
+        let target_origin = sanitize_tool_origin(&target_url).unwrap_or_default();
+
+        if !self.password_vault_exists() {
+            reply.send_error_code(
+                "no_saved_credentials",
+                &format!(
+                    "No saved credentials found for {target_origin}. Import an Apple Passwords / Chrome / Bitwarden CSV via browser_import_passwords_csv or `timpim --import-passwords <path>`."
+                ),
+            );
+            return;
+        }
+
+        let mut creds = match self
+            .with_password_vault(|vault| vault.find_credentials_for_url(target_url.as_str()))
+        {
+            Some(Ok(list)) => list,
+            Some(Err(err)) => {
+                reply.send_error_code("vault_error", &err.to_string());
+                return;
+            },
+            None => {
+                reply.send_error_code("vault_unavailable", "PasswordVault could not be opened");
+                return;
+            },
+        };
+
+        let picked_idx = if let Some(ref wanted_user) = username {
+            let trimmed = wanted_user.trim();
+            creds
+                .iter()
+                .position(|c| c.username.eq_ignore_ascii_case(trimmed))
+        } else if !creds.is_empty() {
+            Some(0)
+        } else {
+            None
+        };
+
+        let mut chosen_username = String::new();
+        let mut chosen_password: Option<RedactedSecret> = None;
+        let mut chosen_totp: Option<RedactedSecret> = None;
+
+        for (idx, cred) in creds.iter_mut().enumerate() {
+            if Some(idx) == picked_idx {
+                chosen_username = std::mem::take(&mut cred.username);
+                chosen_password = Some(RedactedSecret::from_string(std::mem::take(
+                    &mut cred.password,
+                )));
+                chosen_totp = cred.totp_uri.take().map(RedactedSecret::from_string);
+            } else {
+                mcp_auth::zeroize_string(&mut cred.username);
+                mcp_auth::zeroize_string(&mut cred.password);
+                if let Some(ref mut totp) = cred.totp_uri {
+                    mcp_auth::zeroize_string(totp);
+                }
+            }
+            if let Some(ref mut notes) = cred.notes {
+                mcp_auth::zeroize_string(notes);
+            }
+        }
+        drop(creds);
+
+        let Some(chosen_password) = chosen_password else {
+            let hint = if username.is_some() {
+                format!(
+                    "No matching saved credential found for the requested username on {target_origin}."
+                )
+            } else {
+                format!(
+                    "No saved credentials found for {target_origin}. Import an Apple Passwords / Chrome / Bitwarden CSV via browser_import_passwords_csv or `timpim --import-passwords <path>`."
+                )
+            };
+            reply.send_error_code("no_saved_credentials", &hint);
+            return;
+        };
+
+        let (webview, created_on_target) = if let Some(req_tab_id) = tab_id.as_deref() {
+            match self.resolve_non_private_mcp_tab(Some(req_tab_id)) {
+                Ok((_win, wv)) => {
+                    if let Some(current_url) = wv.url() {
+                        let allowed = is_tool_allowed_url(&current_url)
+                            || matches!(
+                                current_url.as_str(),
+                                "about:blank" | "servo:newtab" | "about:newtab"
+                            );
+                        if !allowed {
+                            reply.send_error_code(
+                                "disallowed_tab_scheme",
+                                &format!(
+                                    "Cannot use internal '{}' tab for browser_login",
+                                    current_url.scheme()
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                    (wv, false)
+                },
+                Err(outcome) => {
+                    reply.send(outcome);
+                    return;
+                },
+            }
+        } else if let Some(active_win) = self.active_browser_window() {
+            if active_win.is_private() {
+                reply.send_error_code(
+                    "private_tab_blocked",
+                    "MCP browser tools cannot access private/incognito tabs",
+                );
+                return;
+            }
+            if let Some(wv) = active_win.active_webview() {
+                if wv.is_private() {
+                    reply.send_error_code(
+                        "private_tab_blocked",
+                        "MCP browser tools cannot access private/incognito tabs",
+                    );
+                    return;
+                }
+                let can_reuse = wv.url().is_none_or(|u| {
+                    is_tool_allowed_url(&u)
+                        || matches!(u.as_str(), "about:blank" | "servo:newtab" | "about:newtab")
+                });
+                if can_reuse {
+                    (wv, false)
+                } else {
+                    let new_wv = active_win.create_and_activate_toplevel_webview(
+                        self.clone(),
+                        TopLevelWebViewCreationRequest::WithUrl(target_url.clone()),
+                    );
+                    self.persist_session_if_non_empty();
+                    self.notify_active_tab_changed();
+                    (new_wv, true)
+                }
+            } else {
+                let new_wv = active_win.create_and_activate_toplevel_webview(
+                    self.clone(),
+                    TopLevelWebViewCreationRequest::WithUrl(target_url.clone()),
+                );
+                self.persist_session_if_non_empty();
+                self.notify_active_tab_changed();
+                (new_wv, true)
+            }
+        } else if let Some(create_platform_window) = create_platform_window {
+            let pw = create_platform_window(target_url.clone());
+            let new_win = self.open_window_with_privacy(
+                pw,
+                TopLevelWebViewCreationRequest::WithUrl(target_url.clone()),
+                false,
+            );
+            let Some(new_wv) = new_win.active_webview() else {
+                reply.send_error_code("open_tab_failed", "Failed to create tab for login");
+                return;
+            };
+            (new_wv, true)
+        } else {
+            reply.send_error_code(
+                "no_public_window",
+                "No non-private window available for browser_login",
+            );
+            return;
+        };
+
+        let now = Instant::now();
+        let tab_id_str = format_tab_id(webview.id());
+        let already_on_site = !created_on_target
+            && webview
+                .url()
+                .as_ref()
+                .is_some_and(|cur| mcp_bridge::is_same_site_for_login(cur, &target_url));
+
+        let mut navigated_to_target = created_on_target;
+        if !already_on_site && !created_on_target {
+            webview.load(target_url.clone());
+            navigated_to_target = true;
+            self.notify_active_tab_changed();
+        }
+
+        let job_id = self.mcp_bridge.borrow_mut().next_job_id();
+        let needs_load_wait = created_on_target
+            || !already_on_site
+            || !matches!(webview.load_status(), LoadStatus::Complete);
+
+        let mut job = PendingLoginJob {
+            job_id,
+            step_seq: 1,
+            webview_id: webview.id(),
+            tab_id: tab_id_str,
+            target_url,
+            username: chosen_username,
+            password: chosen_password,
+            totp_uri: chosen_totp,
+            submit,
+            use_totp,
+            phase: if needs_load_wait {
+                LoginPhase::WaitingForLoad {
+                    saw_started: false,
+                    min_wait_until: now + MIN_LOAD_SETTLE_DELAY,
+                    step_deadline: now + MAX_LOGIN_NAV_WAIT,
+                }
+            } else {
+                LoginPhase::DetectingInitial
+            },
+            navigated_to_target,
+            followed_login_link: false,
+            filled_username: false,
+            filled_password: false,
+            filled_totp: false,
+            submitted: false,
+            last_step: String::new(),
+            overall_deadline: now + LOGIN_JOB_DEADLINE,
+            reply: Some(reply),
+        };
+
+        if needs_load_wait {
+            let mut bridge = self.mcp_bridge.borrow_mut();
+            bridge.schedule_wakeup(Duration::from_millis(250));
+            bridge.pending_logins.insert(job_id, job);
+        } else {
+            self.dispatch_login_detect(&mut job, &webview, LoginPhase::DetectingInitial);
+            self.mcp_bridge
+                .borrow_mut()
+                .pending_logins
+                .insert(job_id, job);
+        }
+    }
+
+    fn dispatch_login_detect(
+        &self,
+        job: &mut PendingLoginJob,
+        webview: &WebView,
+        phase: LoginPhase,
+    ) {
+        let step_seq = job.next_step_seq();
+        job.phase = phase;
+        let guard = self
+            .mcp_bridge
+            .borrow()
+            .spawn_js_guard(job.job_id, step_seq);
+        webview.evaluate_javascript(mcp_auth::build_login_detect_js(), move |res| {
+            guard.resolve(res);
+        });
+    }
+
+    fn dispatch_login_fill(&self, job: &mut PendingLoginJob, webview: &WebView, second_step: bool) {
+        let step_seq = job.next_step_seq();
+        job.phase = LoginPhase::FillingCredentials { second_step };
+        let guard = self
+            .mcp_bridge
+            .borrow()
+            .spawn_js_guard(job.job_id, step_seq);
+        let creds = job.to_login_credentials(mcp_bridge::unix_now_secs());
+        let script = mcp_auth::build_login_fill_js_from_credentials(&creds, job.submit);
+        webview.evaluate_javascript(script.expose(), move |res| {
+            guard.resolve(res);
+        });
+        drop(script);
+        drop(creds);
+    }
+
+    fn dispatch_login_totp_fill(&self, job: &mut PendingLoginJob, webview: &WebView) {
+        let Some(totp_code) = job.generate_live_totp(mcp_bridge::unix_now_secs()) else {
+            job.finish(McpToolOutcome::error_code(
+                "totp_required",
+                "OTP/2FA challenge detected, but no valid TOTP secret is saved for this account",
+            ));
+            return;
+        };
+        let step_seq = job.next_step_seq();
+        job.phase = LoginPhase::FillingTotp;
+        let guard = self
+            .mcp_bridge
+            .borrow()
+            .spawn_js_guard(job.job_id, step_seq);
+        let script = mcp_auth::build_totp_fill_js_redacted(&totp_code, job.submit);
+        webview.evaluate_javascript(script.expose(), move |res| {
+            guard.resolve(res);
+        });
+        drop(script);
+        drop(totp_code);
+    }
+
+    fn build_login_success_outcome(
+        &self,
+        job: &PendingLoginJob,
+        webview: &WebView,
+    ) -> McpToolOutcome {
+        let (final_url, origin) = match webview.url() {
+            Some(u) => (
+                mcp_bridge::sanitize_url_without_credentials(&u),
+                sanitize_tool_origin(&u)
+                    .unwrap_or_else(|| sanitize_tool_origin(&job.target_url).unwrap_or_default()),
+            ),
+            None => (
+                String::new(),
+                sanitize_tool_origin(&job.target_url).unwrap_or_default(),
+            ),
+        };
+        let final_title = webview.page_title().unwrap_or_default();
+        let step = if job.last_step.is_empty() {
+            "credentials_submitted".to_owned()
+        } else {
+            job.last_step.clone()
+        };
+        McpToolOutcome::json(&serde_json::json!({
+            "ok": true,
+            "origin": origin,
+            "username": job.username,
+            "tab_id": job.tab_id,
+            "step": step,
+            "filled_username": job.filled_username,
+            "filled_password": job.filled_password,
+            "filled_totp": job.filled_totp,
+            "submitted": job.submitted,
+            "final_url": final_url,
+            "final_title": final_title,
+        }))
+    }
+
+    fn handle_mcp_login_js_event(&self, event: McpJsEvent) {
+        let Some(mut job) = self
+            .mcp_bridge
+            .borrow_mut()
+            .pending_logins
+            .remove(&event.job_id)
+        else {
+            return;
+        };
+        if job.step_seq != event.step_seq {
+            self.mcp_bridge
+                .borrow_mut()
+                .pending_logins
+                .insert(event.job_id, job);
+            return;
+        }
+        let Some(webview) = self.webview_by_id(job.webview_id) else {
+            job.finish(McpToolOutcome::error_code(
+                "tab_closed",
+                "Target tab closed during browser_login",
+            ));
+            return;
+        };
+
+        let val = match event.result {
+            Ok(v) => v,
+            Err(err) => {
+                job.finish(McpToolOutcome::error_code("js_evaluation_failed", &err));
+                return;
+            },
+        };
+
+        let target_origin = sanitize_tool_origin(&job.target_url).unwrap_or_default();
+        let mut keep_running = true;
+
+        match job.phase {
+            LoginPhase::DetectingInitial => {
+                match mcp_bridge::decide_initial_detect_action(
+                    &val,
+                    &job.target_url,
+                    job.followed_login_link,
+                ) {
+                    InitialDetectDecision::AbortCaptcha { origin } => {
+                        job.finish(mcp_bridge::captcha_abort_outcome(&origin, &job.tab_id));
+                        keep_running = false;
+                    },
+                    InitialDetectDecision::AlreadyLoggedIn { origin } => {
+                        let final_url = webview
+                            .url()
+                            .as_ref()
+                            .map(mcp_bridge::sanitize_url_without_credentials)
+                            .unwrap_or_default();
+                        let final_title = webview.page_title().unwrap_or_default();
+                        job.finish(McpToolOutcome::json(&serde_json::json!({
+                            "ok": true,
+                            "already_logged_in": true,
+                            "origin": origin,
+                            "username": job.username,
+                            "tab_id": job.tab_id,
+                            "final_url": final_url,
+                            "final_title": final_title,
+                        })));
+                        keep_running = false;
+                    },
+                    InitialDetectDecision::NavigateToLoginLink { url } => {
+                        let now = Instant::now();
+                        job.followed_login_link = true;
+                        job.phase = LoginPhase::WaitingForLoad {
+                            saw_started: false,
+                            min_wait_until: now + MIN_LOAD_SETTLE_DELAY,
+                            step_deadline: now + MAX_LOGIN_NAV_WAIT,
+                        };
+                        webview.load(url);
+                        self.mcp_bridge
+                            .borrow_mut()
+                            .schedule_wakeup(Duration::from_millis(250));
+                    },
+                    InitialDetectDecision::FailNoLoginForm => {
+                        if !job.navigated_to_target
+                            && webview.url().as_ref() != Some(&job.target_url)
+                        {
+                            let now = Instant::now();
+                            job.navigated_to_target = true;
+                            job.phase = LoginPhase::WaitingForLoad {
+                                saw_started: false,
+                                min_wait_until: now + MIN_LOAD_SETTLE_DELAY,
+                                step_deadline: now + MAX_LOGIN_NAV_WAIT,
+                            };
+                            webview.load(job.target_url.clone());
+                            self.mcp_bridge
+                                .borrow_mut()
+                                .schedule_wakeup(Duration::from_millis(250));
+                        } else {
+                            job.finish(McpToolOutcome::error_code(
+                                "no_login_form",
+                                "No login form detected on target page",
+                            ));
+                            keep_running = false;
+                        }
+                    },
+                    InitialDetectDecision::ProceedToFill => {
+                        self.dispatch_login_fill(&mut job, &webview, false);
+                    },
+                }
+            },
+            LoginPhase::FillingCredentials { second_step } => {
+                job.record_fill_outcome(&val);
+                match mcp_bridge::decide_fill_action(
+                    &val,
+                    job.submit,
+                    job.use_totp,
+                    job.totp_uri.is_some(),
+                    second_step,
+                    &target_origin,
+                ) {
+                    FillStepDecision::AbortCaptcha { origin } => {
+                        job.finish(mcp_bridge::captcha_abort_outcome(&origin, &job.tab_id));
+                        keep_running = false;
+                    },
+                    FillStepDecision::WaitForSecondStep => {
+                        let delay = MULTI_STEP_SETTLE_DELAY;
+                        job.phase = LoginPhase::WaitingSecondStep {
+                            ready_at: Instant::now() + delay,
+                        };
+                        self.mcp_bridge.borrow_mut().schedule_wakeup(delay);
+                    },
+                    FillStepDecision::WaitForTotpCheck => {
+                        let delay = MULTI_STEP_SETTLE_DELAY;
+                        job.phase = LoginPhase::WaitingTotpStep {
+                            ready_at: Instant::now() + delay,
+                        };
+                        self.mcp_bridge.borrow_mut().schedule_wakeup(delay);
+                    },
+                    FillStepDecision::FinishSuccess => {
+                        let outcome = self.build_login_success_outcome(&job, &webview);
+                        job.finish(outcome);
+                        keep_running = false;
+                    },
+                    FillStepDecision::Fail { error, message } => {
+                        job.finish(McpToolOutcome::error(
+                            serde_json::json!({
+                                "ok": false,
+                                "error": error,
+                                "message": message,
+                                "origin": target_origin,
+                                "tab_id": job.tab_id,
+                                "step": job.last_step,
+                            })
+                            .to_string(),
+                        ));
+                        keep_running = false;
+                    },
+                }
+            },
+            LoginPhase::DetectingSecondStep => {
+                match mcp_bridge::decide_second_step_detect_action(&val, &target_origin) {
+                    SecondStepDetectDecision::AbortCaptcha { origin } => {
+                        job.finish(mcp_bridge::captcha_abort_outcome(&origin, &job.tab_id));
+                        keep_running = false;
+                    },
+                    SecondStepDetectDecision::AlreadyLoggedIn { origin } => {
+                        let final_url = webview
+                            .url()
+                            .as_ref()
+                            .map(mcp_bridge::sanitize_url_without_credentials)
+                            .unwrap_or_default();
+                        let final_title = webview.page_title().unwrap_or_default();
+                        job.finish(McpToolOutcome::json(&serde_json::json!({
+                            "ok": true,
+                            "already_logged_in": true,
+                            "origin": origin,
+                            "username": job.username,
+                            "tab_id": job.tab_id,
+                            "final_url": final_url,
+                            "final_title": final_title,
+                        })));
+                        keep_running = false;
+                    },
+                    SecondStepDetectDecision::ProceedToFillPassword => {
+                        self.dispatch_login_fill(&mut job, &webview, true);
+                    },
+                    SecondStepDetectDecision::ProceedToOtpOnly => {
+                        if job.use_totp && job.totp_uri.is_some() {
+                            self.dispatch_login_totp_fill(&mut job, &webview);
+                            keep_running = job.reply.is_some();
+                        } else {
+                            job.finish(McpToolOutcome::error_code(
+                                "totp_required",
+                                "OTP/2FA challenge detected — TOTP secret required",
+                            ));
+                            keep_running = false;
+                        }
+                    },
+                    SecondStepDetectDecision::Fail { error, message } => {
+                        job.finish(McpToolOutcome::error_code(&error, &message));
+                        keep_running = false;
+                    },
+                }
+            },
+            LoginPhase::DetectingTotpStep => {
+                match mcp_bridge::decide_totp_detect_action(&val, &target_origin) {
+                    TotpDetectDecision::AbortCaptcha { origin } => {
+                        job.finish(mcp_bridge::captcha_abort_outcome(&origin, &job.tab_id));
+                        keep_running = false;
+                    },
+                    TotpDetectDecision::ProceedToFillTotp => {
+                        self.dispatch_login_totp_fill(&mut job, &webview);
+                        keep_running = job.reply.is_some();
+                    },
+                    TotpDetectDecision::FinishWithoutOtp => {
+                        let outcome = self.build_login_success_outcome(&job, &webview);
+                        job.finish(outcome);
+                        keep_running = false;
+                    },
+                }
+            },
+            LoginPhase::FillingTotp => {
+                if val.get("blocked").and_then(serde_json::Value::as_str)
+                    == Some("captcha_detected")
+                {
+                    job.finish(mcp_bridge::captcha_abort_outcome(
+                        &target_origin,
+                        &job.tab_id,
+                    ));
+                    keep_running = false;
+                } else {
+                    job.record_fill_outcome(&val);
+                    let outcome = self.build_login_success_outcome(&job, &webview);
+                    job.finish(outcome);
+                    keep_running = false;
+                }
+            },
+            LoginPhase::WaitingForLoad { .. }
+            | LoginPhase::WaitingSecondStep { .. }
+            | LoginPhase::WaitingTotpStep { .. } => {},
+        }
+
+        if keep_running && job.reply.is_some() {
+            self.mcp_bridge
+                .borrow_mut()
+                .pending_logins
+                .insert(job.job_id, job);
+        }
+    }
+
+    fn advance_pending_mcp_logins(&self, now: Instant) {
+        let job_ids: Vec<u64> = self
+            .mcp_bridge
+            .borrow()
+            .pending_logins
+            .keys()
+            .copied()
+            .collect();
+
+        for job_id in job_ids {
+            let Some(mut job) = self.mcp_bridge.borrow_mut().pending_logins.remove(&job_id) else {
+                continue;
+            };
+
+            if now >= job.overall_deadline {
+                job.finish(McpToolOutcome::error_code(
+                    "login_timeout",
+                    "browser_login exceeded the 60 second overall deadline",
+                ));
+                continue;
+            }
+
+            let Some(webview) = self.webview_by_id(job.webview_id) else {
+                job.finish(McpToolOutcome::error_code(
+                    "tab_closed",
+                    "Target tab closed during browser_login",
+                ));
+                continue;
+            };
+
+            match job.phase {
+                LoginPhase::WaitingForLoad {
+                    saw_started,
+                    min_wait_until,
+                    step_deadline,
+                } => {
+                    let ready = (now >= min_wait_until
+                        && (saw_started || webview.url().as_ref() == Some(&job.target_url))
+                        && matches!(
+                            webview.load_status(),
+                            LoadStatus::Complete | LoadStatus::Stopped
+                        ))
+                        || now >= step_deadline;
+                    if ready {
+                        self.dispatch_login_detect(
+                            &mut job,
+                            &webview,
+                            LoginPhase::DetectingInitial,
+                        );
+                    }
+                },
+                LoginPhase::WaitingSecondStep { ready_at } => {
+                    if now >= ready_at {
+                        self.dispatch_login_detect(
+                            &mut job,
+                            &webview,
+                            LoginPhase::DetectingSecondStep,
+                        );
+                    }
+                },
+                LoginPhase::WaitingTotpStep { ready_at } => {
+                    if now >= ready_at {
+                        self.dispatch_login_detect(
+                            &mut job,
+                            &webview,
+                            LoginPhase::DetectingTotpStep,
+                        );
+                    }
+                },
+                LoginPhase::DetectingInitial
+                | LoginPhase::FillingCredentials { .. }
+                | LoginPhase::DetectingSecondStep
+                | LoginPhase::DetectingTotpStep
+                | LoginPhase::FillingTotp => {},
+            }
+
+            if job.reply.is_some() {
+                self.mcp_bridge
+                    .borrow_mut()
+                    .pending_logins
+                    .insert(job.job_id, job);
+            }
+        }
+    }
+
+    fn start_mcp_logout_job(
+        &self,
+        tab_id: Option<String>,
+        site: Option<String>,
+        clear_session: bool,
+        reply: McpReplyGuard,
+    ) {
+        let target_tab: Option<(Rc<ServoShellWindow>, WebView, Url, String)> =
+            if let Some(req_id) = tab_id.as_deref() {
+                match self.resolve_validated_mcp_tab(Some(req_id)) {
+                    Ok((win, wv, origin)) => wv.url().map(|u| (win, wv, u, origin)),
+                    Err(outcome) => {
+                        reply.send(outcome);
+                        return;
+                    },
+                }
+            } else if let Some(site_hint) = site.as_deref() {
+                let Some(hint_url) = mcp_bridge::resolve_login_target_url(site_hint) else {
+                    reply.send_error_code(
+                        "invalid_site",
+                        "Could not resolve site hint to a valid public http(s) URL",
+                    );
+                    return;
+                };
+                let mut found = None;
+                for win in self.windows.borrow().iter() {
+                    if win.is_private() {
+                        continue;
+                    }
+                    for (_id, wv) in win.webviews() {
+                        if wv.is_private() {
+                            continue;
+                        }
+                        if let Some(u) = wv.url()
+                            && mcp_bridge::url_matches_site_for_logout(&u, &hint_url)
+                            && let Some(origin) = sanitize_tool_origin(&u)
+                        {
+                            found = Some((win.clone(), wv, u, origin));
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                if found.is_none() {
+                    if clear_session {
+                        self.clear_site_data_for_url(&hint_url);
+                        reply.send(McpToolOutcome::json(&serde_json::json!({
+                            "ok": true,
+                            "origin": sanitize_tool_origin(&hint_url).unwrap_or_default(),
+                            "ui_logout_clicked": false,
+                            "session_cleared": true,
+                        })));
+                    } else {
+                        reply.send_error_code(
+                            "tab_not_found",
+                            "No open non-private tab found matching the specified site",
+                        );
+                    }
+                    return;
+                }
+                found
+            } else {
+                match self.resolve_validated_mcp_tab(None) {
+                    Ok((win, wv, origin)) => wv.url().map(|u| (win, wv, u, origin)),
+                    Err(outcome) => {
+                        reply.send(outcome);
+                        return;
+                    },
+                }
+            };
+
+        let Some((_window, webview, tab_url, origin)) = target_tab else {
+            reply.send_error_code(
+                "tab_url_unavailable",
+                "Target tab has no active http(s) URL",
+            );
+            return;
+        };
+
+        let job_id = self.mcp_bridge.borrow_mut().next_job_id();
+        let tab_id_str = format_tab_id(webview.id());
+        let guard = self.mcp_bridge.borrow().spawn_js_guard(job_id, 1);
+        let job = PendingLogoutJob {
+            job_id,
+            step_seq: 1,
+            webview_id: webview.id(),
+            tab_id: tab_id_str,
+            origin,
+            tab_url,
+            clear_session,
+            phase: LogoutPhase::RunningUiLogout,
+            deadline: Instant::now() + crate::browser::mcp_server::DEFAULT_TOOL_CALL_TIMEOUT,
+            reply: Some(reply),
+        };
+        self.mcp_bridge
+            .borrow_mut()
+            .pending_logouts
+            .insert(job_id, job);
+        webview.evaluate_javascript(mcp_auth::build_logout_js(), move |res| {
+            guard.resolve(res);
+        });
+    }
+
+    fn handle_mcp_logout_js_event(&self, event: McpJsEvent) {
+        let Some(mut job) = self
+            .mcp_bridge
+            .borrow_mut()
+            .pending_logouts
+            .remove(&event.job_id)
+        else {
+            return;
+        };
+        if job.step_seq != event.step_seq {
+            self.mcp_bridge
+                .borrow_mut()
+                .pending_logouts
+                .insert(event.job_id, job);
+            return;
+        }
+
+        match job.phase {
+            LogoutPhase::RunningUiLogout => {
+                let ui_logout_clicked = matches!(
+                    event.result,
+                    Ok(ref val) if val.get("ok") == Some(&serde_json::Value::Bool(true))
+                );
+                if job.clear_session || !ui_logout_clicked {
+                    self.clear_site_data_for_url(&job.tab_url);
+                    if let Some(webview) = self.webview_by_id(job.webview_id)
+                        && !webview.is_private()
+                        && webview.url().as_ref().is_some_and(|u| {
+                            mcp_bridge::url_matches_site_for_logout(u, &job.tab_url)
+                        })
+                    {
+                        let step_seq = job.next_step_seq();
+                        job.phase = LogoutPhase::ClearingOriginStorage { ui_logout_clicked };
+                        let guard = self
+                            .mcp_bridge
+                            .borrow()
+                            .spawn_js_guard(job.job_id, step_seq);
+                        self.mcp_bridge
+                            .borrow_mut()
+                            .pending_logouts
+                            .insert(job.job_id, job);
+                        webview.evaluate_javascript(
+                            mcp_auth::build_clear_origin_storage_js(),
+                            move |res| {
+                                guard.resolve(res);
+                            },
+                        );
+                        return;
+                    }
+                    job.finish(McpToolOutcome::json(&serde_json::json!({
+                        "ok": true,
+                        "origin": job.origin,
+                        "tab_id": job.tab_id,
+                        "ui_logout_clicked": ui_logout_clicked,
+                        "session_cleared": true,
+                    })));
+                } else {
+                    job.finish(McpToolOutcome::json(&serde_json::json!({
+                        "ok": true,
+                        "origin": job.origin,
+                        "tab_id": job.tab_id,
+                        "ui_logout_clicked": true,
+                        "session_cleared": false,
+                    })));
+                }
+            },
+            LogoutPhase::ClearingOriginStorage { ui_logout_clicked } => {
+                job.finish(McpToolOutcome::json(&serde_json::json!({
+                    "ok": true,
+                    "origin": job.origin,
+                    "tab_id": job.tab_id,
+                    "ui_logout_clicked": ui_logout_clicked,
+                    "session_cleared": true,
+                })));
+            },
+        }
+    }
+
+    fn sweep_expired_mcp_logouts(&self, now: Instant) {
+        let expired: Vec<u64> = self
+            .mcp_bridge
+            .borrow()
+            .pending_logouts
+            .iter()
+            .filter_map(|(&id, job)| (now >= job.deadline).then_some(id))
+            .collect();
+        for id in expired {
+            if let Some(mut job) = self.mcp_bridge.borrow_mut().pending_logouts.remove(&id) {
+                job.finish(McpToolOutcome::error_code(
+                    "logout_timeout",
+                    "browser_logout exceeded timeout",
+                ));
+            }
+        }
+    }
+
+    fn clear_site_data_for_url(&self, url: &Url) {
+        let mut sites = mcp_bridge::extract_site_descriptors_for_url(url);
+        if let Some(host) = url.host_str()
+            && !cfg!(test)
+        {
+            for site_data in self.servo.site_data_manager().site_data(StorageType::all()) {
+                let name = site_data.name();
+                if mcp_bridge::host_matches_site_descriptor(host, &name)
+                    && servo::is_reg_domain(&name)
+                    && !sites.contains(&name)
+                {
+                    sites.push(name);
+                }
+            }
+        }
+        if !sites.is_empty() {
+            let site_refs: Vec<&str> = sites.iter().map(String::as_str).collect();
+            self.servo
+                .site_data_manager()
+                .clear_site_data(&site_refs, StorageType::all());
+        }
+    }
 }
 
 struct WeakRunningAppStateDelegate(Weak<RunningAppState>);
@@ -4627,6 +6279,30 @@ impl WebViewDelegate for RunningAppState {
         if matches!(status, LoadStatus::Complete) {
             self.maybe_autofill_passwords(&webview);
         }
+        if !self.mcp_bridge.borrow().pending_logins.is_empty() {
+            let webview_id = webview.id();
+            let mut wake_needed = false;
+            for job in self.mcp_bridge.borrow_mut().pending_logins.values_mut() {
+                if job.webview_id == webview_id
+                    && let LoginPhase::WaitingForLoad { saw_started, .. } = &mut job.phase
+                    && matches!(
+                        status,
+                        LoadStatus::Started
+                            | LoadStatus::HeadParsed
+                            | LoadStatus::Complete
+                            | LoadStatus::Stopped
+                    )
+                {
+                    *saw_started = true;
+                    if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
+                        wake_needed = true;
+                    }
+                }
+            }
+            if wake_needed {
+                self.event_loop_waker.wake();
+            }
+        }
         if matches!(status, LoadStatus::Complete | LoadStatus::Stopped) {
             // Fork (timpim): a load leaves freed heap behind; ask the allocator to give
             // those pages back once the page settles, as discarding a tab already does.
@@ -4667,7 +6343,7 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn request_password_credential(&self, webview: WebView, request: PasswordCredentialRequest) {
-        if !pref!(password_manager_enabled) || !Self::password_vault_exists() {
+        if !pref!(password_manager_enabled) || !self.password_vault_exists() {
             request.answer(None);
             return;
         }
@@ -4765,7 +6441,7 @@ impl WebViewDelegate for RunningAppState {
         self.silent_credential_access_prevented
             .borrow_mut()
             .insert(origin.clone());
-        if Self::password_vault_exists() {
+        if self.password_vault_exists() {
             if let Some(Err(error)) =
                 self.with_password_vault(|vault| vault.set_silent_access_blocked(&origin, true))
             {
@@ -4856,6 +6532,10 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn show_console_message(&self, webview: WebView, level: ConsoleLogLevel, message: String) {
+        if self.servoshell_preferences.mcp_mode {
+            log::log!(level.into(), "{message}");
+            return;
+        }
         if let Some(platform_window) = self.maybe_platform_window_for_webview(&webview) {
             platform_window.show_console_message(level, &message);
         }
@@ -4872,7 +6552,9 @@ impl WebViewDelegate for RunningAppState {
     }
 }
 
-struct ServoShellServoDelegate;
+struct ServoShellServoDelegate {
+    mcp_mode: bool,
+}
 impl ServoDelegate for ServoShellServoDelegate {
     fn notify_devtools_server_started(&self, port: u16, _token: String) {
         info!("Devtools Server running on port {port}");
@@ -4887,9 +6569,11 @@ impl ServoDelegate for ServoShellServoDelegate {
     }
 
     fn show_console_message(&self, level: ConsoleLogLevel, message: String) {
-        // For messages without a WebView context, apply platform-specific behavior
+        // Never print page/console output to stdout while running as an MCP stdio server.
         #[cfg(not(any(target_os = "android", target_env = "ohos")))]
-        println!("{message}");
+        if !self.mcp_mode {
+            println!("{message}");
+        }
         log::log!(level.into(), "{message}");
     }
 }
