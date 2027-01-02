@@ -30,6 +30,10 @@ use redb::{
 };
 use rusqlite::Connection;
 
+pub mod biometric;
+
+pub use biometric::{authenticate_biometric, is_running_in_app_bundle};
+
 /// Errors returned by the password vault.
 #[derive(Debug)]
 pub enum PasswordError {
@@ -45,9 +49,14 @@ pub enum PasswordError {
     Decrypt,
     /// A stored credential record is malformed.
     Corrupt(String),
+    /// Biometric / LocalAuthentication verification failed unexpectedly.
+    Biometric(String),
     /// A filesystem operation failed.
     Io(std::io::Error),
 }
+
+/// Alias for [`PasswordError`] used by biometric and embedder helpers.
+pub type VaultError = PasswordError;
 
 impl std::fmt::Display for PasswordError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -61,6 +70,9 @@ impl std::fmt::Display for PasswordError {
             PasswordError::Decrypt => write!(f, "stored credential could not be decrypted"),
             PasswordError::Corrupt(message) => {
                 write!(f, "stored credential is corrupt: {message}")
+            },
+            PasswordError::Biometric(message) => {
+                write!(f, "biometric authentication error: {message}")
             },
             PasswordError::Io(error) => write!(f, "password vault I/O error: {error}"),
         }
@@ -273,8 +285,24 @@ pub struct Credential {
     pub password: String,
 }
 
+/// Unencrypted metadata for a stored credential, returned by
+/// [`PasswordVault::list_for_origin`] so an embedder can render an account
+/// chooser without decrypting any passwords until one is picked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredCredentialMeta {
+    pub origin: String,
+    pub username: String,
+    pub created_unix_ms: i64,
+    pub updated_unix_ms: i64,
+}
+
 /// The redb table holding one record per (origin, username).
 const CREDENTIALS_TABLE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("credentials");
+
+/// The redb table tracking origins where `navigator.credentials.preventSilentAccess()`
+/// has been called. Presence with a non-zero value marks silent access blocked.
+const SILENT_ACCESS_BLOCKED: TableDefinition<&str, u8> =
+    TableDefinition::new("silent_access_blocked");
 
 /// Format version stored as the first byte of every record value.
 const VALUE_VERSION: u8 = 1;
@@ -358,7 +386,7 @@ fn encode_value(
     value
 }
 
-fn decode_value(bytes: &[u8]) -> Result<StoredCredential> {
+fn decode_value_header(bytes: &[u8]) -> Result<(i64, i64)> {
     if bytes.len() < VALUE_HEADER_LEN {
         return Err(PasswordError::Corrupt(format!(
             "credential record is {} bytes long, shorter than its {VALUE_HEADER_LEN}-byte header",
@@ -371,33 +399,45 @@ fn decode_value(bytes: &[u8]) -> Result<StoredCredential> {
             bytes[0]
         )));
     }
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce.copy_from_slice(&bytes[1..1 + NONCE_LEN]);
     let mut created_bytes = [0u8; 8];
     created_bytes.copy_from_slice(&bytes[1 + NONCE_LEN..1 + NONCE_LEN + 8]);
+    let mut updated_bytes = [0u8; 8];
+    updated_bytes.copy_from_slice(&bytes[1 + NONCE_LEN + 8..VALUE_HEADER_LEN]);
+    Ok((
+        i64::from_be_bytes(created_bytes),
+        i64::from_be_bytes(updated_bytes),
+    ))
+}
+
+fn decode_value(bytes: &[u8]) -> Result<StoredCredential> {
+    let (created_unix_ms, _updated_unix_ms) = decode_value_header(bytes)?;
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce.copy_from_slice(&bytes[1..1 + NONCE_LEN]);
     Ok(StoredCredential {
         nonce,
         ciphertext: bytes[VALUE_HEADER_LEN..].to_vec(),
-        created_unix_ms: i64::from_be_bytes(created_bytes),
+        created_unix_ms,
     })
 }
 
 fn ensure_schema(db: &Database) -> Result<()> {
-    // Fast path: the table already exists, which is the common case for every
+    // Fast path: all tables already exist, which is the common case for every
     // open after the first one. Opening a missing table fails in a read
-    // transaction, so the write transaction (and its fsync) only runs when the
+    // transaction, so the write transaction (and its fsync) only runs when a
     // table really has to be created. A table with a mismatched type also
     // fails here and is reported by the write transaction below.
     let read_txn = db.begin_read()?;
-    let table_exists = read_txn.open_table(CREDENTIALS_TABLE).is_ok();
+    let tables_exist = read_txn.open_table(CREDENTIALS_TABLE).is_ok()
+        && read_txn.open_table(SILENT_ACCESS_BLOCKED).is_ok();
     drop(read_txn);
-    if table_exists {
+    if tables_exist {
         return Ok(());
     }
 
     let write_txn = db.begin_write()?;
     {
         write_txn.open_table(CREDENTIALS_TABLE)?;
+        write_txn.open_table(SILENT_ACCESS_BLOCKED)?;
     }
     write_txn.commit()?;
     Ok(())
@@ -590,6 +630,7 @@ fn migrate_legacy_sqlite(legacy_path: &Path, redb_path: &Path) -> Result<Databas
             for (key, value) in &rows {
                 table.insert(key.as_slice(), value.as_slice())?;
             }
+            write_txn.open_table(SILENT_ACCESS_BLOCKED)?;
         }
         write_txn.commit()?;
         Ok(())
@@ -673,6 +714,9 @@ impl PasswordVault {
     /// Store `password` for (`origin`, `username`), replacing any existing
     /// password for the same pair. The original `created_unix_ms` is kept on
     /// overwrite, matching the old upsert behaviour.
+    ///
+    /// Explicitly saving a credential for `origin` also resets its persisted
+    /// `preventSilentAccess` flag to `false` in the same transaction.
     pub fn put(&self, origin: &str, username: &str, password: &str) -> Result<()> {
         let nonce = random_bytes::<NONCE_LEN>()?;
         let ciphertext = self
@@ -693,8 +737,62 @@ impl PasswordVault {
             let value = encode_value(&nonce, &ciphertext, created_unix_ms, now_ms);
             table.insert(key.as_slice(), value.as_slice())?;
         }
+        {
+            let mut silent = write_txn.open_table(SILENT_ACCESS_BLOCKED)?;
+            silent.remove(origin)?;
+        }
         write_txn.commit()?;
         Ok(())
+    }
+
+    /// Persist whether silent credential access (`navigator.credentials.get({mediation: "silent"})`)
+    /// is blocked for `origin` across browser restarts.
+    pub fn set_silent_access_blocked(&self, origin: &str, blocked: bool) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(SILENT_ACCESS_BLOCKED)?;
+            if blocked {
+                table.insert(origin, 1u8)?;
+            } else {
+                table.remove(origin)?;
+            }
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Whether `origin` has silent credential access blocked (e.g. after calling
+    /// `navigator.credentials.preventSilentAccess()`).
+    pub fn is_silent_access_blocked(&self, origin: &str) -> Result<bool> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(SILENT_ACCESS_BLOCKED)?;
+        Ok(table.get(origin)?.is_some_and(|flag| flag.value() != 0))
+    }
+
+    /// Metadata for every credential stored for `origin`, ordered by username,
+    /// without decrypting any password. Intended for mediated `get()` account
+    /// choosers and management UIs.
+    pub fn list_for_origin(&self, origin: &str) -> Result<Vec<StoredCredentialMeta>> {
+        let prefix = encode_origin_prefix(origin);
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CREDENTIALS_TABLE)?;
+        let mut entries = Vec::new();
+        for entry in table.range(prefix.as_slice()..)? {
+            let (key, value) = entry?;
+            let key_bytes = key.value();
+            if !key_bytes.starts_with(prefix.as_slice()) {
+                break;
+            }
+            let username = decode_username(key_bytes)?;
+            let (created_unix_ms, updated_unix_ms) = decode_value_header(value.value())?;
+            entries.push(StoredCredentialMeta {
+                origin: origin.to_owned(),
+                username,
+                created_unix_ms,
+                updated_unix_ms,
+            });
+        }
+        Ok(entries)
     }
 
     /// All credentials stored for `origin`, decrypted, ordered by username.
@@ -718,6 +816,11 @@ impl PasswordVault {
             });
         }
         Ok(credentials)
+    }
+
+    /// The decrypted password for (`origin`, `username`), if one is stored.
+    pub fn get_password(&self, origin: &str, username: &str) -> Result<Option<String>> {
+        self.get(origin, username)
     }
 
     /// The password for (`origin`, `username`), if one is stored.
@@ -1254,6 +1357,198 @@ mod test {
             vault.get("https://example.com", "alice").unwrap(),
             Some("a-pass".to_owned())
         );
+    }
+
+    #[test]
+    fn silent_access_blocked_persists_across_reopen_and_resets_on_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("passwords.redb");
+        {
+            let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
+            assert!(
+                !vault
+                    .is_silent_access_blocked("https://example.com")
+                    .unwrap()
+            );
+            vault
+                .set_silent_access_blocked("https://example.com", true)
+                .unwrap();
+            vault
+                .set_silent_access_blocked("https://other.example", true)
+                .unwrap();
+            assert!(
+                vault
+                    .is_silent_access_blocked("https://example.com")
+                    .unwrap()
+            );
+            assert!(
+                vault
+                    .is_silent_access_blocked("https://other.example")
+                    .unwrap()
+            );
+        }
+        // State persists across vault close and reopen.
+        {
+            let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
+            assert!(
+                vault
+                    .is_silent_access_blocked("https://example.com")
+                    .unwrap()
+            );
+            assert!(
+                vault
+                    .is_silent_access_blocked("https://other.example")
+                    .unwrap()
+            );
+            assert!(
+                !vault
+                    .is_silent_access_blocked("https://unknown.example")
+                    .unwrap()
+            );
+
+            // Saving a credential for an origin clears only that origin's flag.
+            vault
+                .put("https://example.com", "alice", "new-secret")
+                .unwrap();
+            assert!(
+                !vault
+                    .is_silent_access_blocked("https://example.com")
+                    .unwrap()
+            );
+            assert!(
+                vault
+                    .is_silent_access_blocked("https://other.example")
+                    .unwrap()
+            );
+
+            // Explicitly clearing works as well.
+            vault
+                .set_silent_access_blocked("https://other.example", false)
+                .unwrap();
+            assert!(
+                !vault
+                    .is_silent_access_blocked("https://other.example")
+                    .unwrap()
+            );
+        }
+        // Resets persist across another reopen.
+        let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
+        assert!(
+            !vault
+                .is_silent_access_blocked("https://example.com")
+                .unwrap()
+        );
+        assert!(
+            !vault
+                .is_silent_access_blocked("https://other.example")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn list_for_origin_reads_metadata_without_decrypting_and_get_password_decrypts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("passwords.redb");
+        {
+            let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
+            vault.put("https://example.com", "bob", "b-pass").unwrap();
+            vault.put("https://example.com", "alice", "a-pass").unwrap();
+            // Ensure an origin sharing a string prefix does not bleed into results.
+            vault
+                .put("https://example.com.other", "carol", "c-pass")
+                .unwrap();
+        }
+
+        // Open with the WRONG key: `list_for_origin` must still succeed because it
+        // reads only keys and record headers without decrypting passwords.
+        let wrong_key = FixedKeyProvider([99; KEY_LEN]);
+        let wrong_vault = PasswordVault::open(&db_path, &wrong_key).unwrap();
+        let meta = wrong_vault.list_for_origin("https://example.com").unwrap();
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta[0].origin, "https://example.com");
+        assert_eq!(meta[0].username, "alice");
+        assert!(meta[0].created_unix_ms > 0);
+        assert!(meta[0].updated_unix_ms >= meta[0].created_unix_ms);
+        assert_eq!(meta[1].origin, "https://example.com");
+        assert_eq!(meta[1].username, "bob");
+        // Decrypting the chosen credential with the wrong key must fail.
+        assert!(matches!(
+            wrong_vault.get_password("https://example.com", "alice"),
+            Err(PasswordError::Decrypt)
+        ));
+        drop(wrong_vault);
+
+        // With the right key, `get_password` decrypts only the chosen account.
+        let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
+        assert_eq!(
+            vault.get_password("https://example.com", "alice").unwrap(),
+            Some("a-pass".to_owned())
+        );
+        assert_eq!(
+            vault.get_password("https://example.com", "bob").unwrap(),
+            Some("b-pass".to_owned())
+        );
+        assert_eq!(
+            vault.get_password("https://example.com", "nobody").unwrap(),
+            None
+        );
+        assert!(
+            vault
+                .list_for_origin("https://empty.example")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn biometric_gate_is_headless_and_test_safe() {
+        // In unit tests / loose test binaries, biometric authentication must never
+        // prompt or block, and must report that we are not inside a signed `.app`.
+        assert!(!is_running_in_app_bundle());
+        assert!(authenticate_biometric("reveal a test password").unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        // Loose binary outside any `.app` bundle -> never prompt.
+        let loose_exe = dir.path().join("servoshell");
+        assert!(!biometric::is_biometric_prompt_allowed_for(
+            &loose_exe, false, false
+        ));
+
+        // `.app` bundle directory missing `Info.plist` and `_CodeSignature` -> never prompt.
+        let fake_exe = dir
+            .path()
+            .join("timpim.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("timpim");
+        std::fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+        std::fs::write(&fake_exe, b"").unwrap();
+        assert!(!biometric::is_biometric_prompt_allowed_for(
+            &fake_exe, false, false
+        ));
+
+        // Adding `Info.plist` without `_CodeSignature/CodeResources` -> still unsigned.
+        let contents = dir.path().join("timpim.app").join("Contents");
+        std::fs::write(contents.join("Info.plist"), b"<plist/>").unwrap();
+        assert!(!biometric::is_biometric_prompt_allowed_for(
+            &fake_exe, false, false
+        ));
+
+        // Real signed bundle layout -> allowed when no headless overrides are active.
+        let sig_dir = contents.join("_CodeSignature");
+        std::fs::create_dir_all(&sig_dir).unwrap();
+        std::fs::write(sig_dir.join("CodeResources"), b"<plist/>").unwrap();
+        assert!(biometric::is_biometric_prompt_allowed_for(
+            &fake_exe, false, false
+        ));
+
+        // Headless / key-file override or explicit disable flag -> never prompt.
+        assert!(!biometric::is_biometric_prompt_allowed_for(
+            &fake_exe, true, false
+        ));
+        assert!(!biometric::is_biometric_prompt_allowed_for(
+            &fake_exe, false, true
+        ));
     }
 
     #[test]

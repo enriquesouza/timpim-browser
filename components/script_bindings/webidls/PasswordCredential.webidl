@@ -6,6 +6,13 @@
  * https://www.w3.org/TR/credential-management-1/#passwordcredential-interface
  */
 
+// https://www.w3.org/TR/credential-management-1/#credentialuserdata
+[SecureContext]
+interface mixin CredentialUserData {
+  readonly attribute USVString name;
+  readonly attribute USVString iconURL;
+};
+
 // https://www.w3.org/TR/credential-management-1/#passwordcredential-interface
 [Pref="dom_credential_management_enabled", Exposed=Window, SecureContext]
 interface PasswordCredential : Credential {
@@ -13,12 +20,13 @@ interface PasswordCredential : Credential {
   [Throws] constructor(PasswordCredentialData data);
   readonly attribute USVString password;
 };
+PasswordCredential includes CredentialUserData;
 
 // https://www.w3.org/TR/credential-management-1/#dictdef-passwordcredentialdata
 dictionary PasswordCredentialData : CredentialData {
   USVString name;
   USVString iconURL;
-  required USVString origin;
+  USVString origin;
   required USVString password;
 };
 

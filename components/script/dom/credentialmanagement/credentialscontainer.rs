@@ -159,17 +159,21 @@ impl CredentialsContainer {
             promise.reject_error(cx, Error::InvalidState(None));
             return Ok(promise);
         }
-        // Creating from password data just builds the object; nothing is stored.
-        // Creating from a form is not supported yet (the form constructor rejects).
-        if let Some(PasswordCredentialInit::PasswordCredentialData(data)) = &options.password {
-            let credential = PasswordCredential::new(
-                cx,
-                &global,
-                data.parent.id.clone(),
-                data.origin.clone(),
-                data.password.clone(),
-            );
-            promise.resolve_native(cx, &Some(credential));
+        // Creating a PasswordCredential from dictionary data or an HTMLFormElement
+        // builds the credential object without storing it.
+        if let Some(password_init) = &options.password {
+            let result = match password_init {
+                PasswordCredentialInit::PasswordCredentialData(data) => {
+                    PasswordCredential::from_data(cx, global.as_window(), None, data)
+                },
+                PasswordCredentialInit::HTMLFormElement(form) => {
+                    PasswordCredential::from_form(cx, global.as_window(), None, form)
+                },
+            };
+            match result {
+                Ok(credential) => promise.resolve_native(cx, &Some(credential)),
+                Err(error) => promise.reject_error(cx, error),
+            }
             return Ok(promise);
         }
         promise.reject_error(cx, Error::NotSupported(None));

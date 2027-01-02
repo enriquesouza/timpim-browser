@@ -22,6 +22,12 @@ redb = { workspace = true }
 rusqlite = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "NSError",
+    "NSString",
+] }
 security-framework = { workspace = true }
 
 [dev-dependencies]
