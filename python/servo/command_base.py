@@ -281,6 +281,8 @@ class CommandBase(object):
     def __init__(self, context: Any) -> None:
         self.context = context
         self.enable_media = False
+        self.use_gstreamer = False
+        self.media_stack = "rust"
         self.enable_code_coverage = False
         self.features = []
 
@@ -379,7 +381,7 @@ class CommandBase(object):
 
         # If we are installing on MacOS and Windows, we need to make sure that GStreamer's
         # `pkg-config` is on the path and takes precedence over other `pkg-config`s.
-        if self.enable_media:
+        if self.use_gstreamer:
             platform = servo.platform.get()
             gstreamer_root = platform.gstreamer_root(self.target)
             if gstreamer_root:
@@ -508,8 +510,8 @@ class CommandBase(object):
                     "--media-stack",
                     default=None,
                     group="Feature Selection",
-                    choices=["gstreamer", "dummy"],
-                    help="Which media stack to use",
+                    choices=["rust", "gstreamer", "dummy"],
+                    help="Which media stack to use (default: rust)",
                 ),
                 CommandArgument(
                     "--debug-mozjs",
@@ -582,7 +584,9 @@ class CommandBase(object):
                 if build_configuration:
                     self.configure_build_target(kwargs)
                     self.features = kwargs.get("features", None) or []
-                    self.enable_media = self.is_media_enabled(kwargs["media_stack"])
+                    self.media_stack = self.resolve_media_stack(kwargs["media_stack"])
+                    self.use_gstreamer = self.media_stack == "gstreamer"
+                    self.enable_media = self.media_stack != "dummy"
 
                 if build_configuration or binary_selection:
                     self.enable_code_coverage = kwargs.pop("coverage", False)
@@ -712,23 +716,31 @@ class CommandBase(object):
         if self.target.is_cross_build() and not suppress_log:
             print(f"Targeting '{self.target.triple()}' for cross-compilation", file=sys.stderr)
 
+    def resolve_media_stack(self, media_stack: Optional[str]) -> str:
+        """Resolve which media stack to build: `rust` (default), `gstreamer`, or `dummy`."""
+        if not media_stack:
+            configured = self.config["build"]["media-stack"]
+            if configured != "auto":
+                media_stack = configured
+            else:
+                media_stack = "rust"
+
+        if media_stack == "gstreamer":
+            platform = servo.platform.get()
+            if (
+                not self.target.is_cross_build()
+                and platform.is_linux
+                and not platform.is_gstreamer_installed(self.target)
+            ):
+                return "dummy"
+
+        return media_stack
+
     def is_media_enabled(self, media_stack: Optional[str]) -> bool:
         """Determine whether media is enabled based on the value of the build target
         platform and the value of the '--media-stack' command-line argument.
         Returns true if media is enabled."""
-        if not media_stack:
-            if self.config["build"]["media-stack"] != "auto":
-                media_stack = self.config["build"]["media-stack"]
-                assert media_stack
-
-        # This is a workaround for Ubuntu 20.04, which doesn't support a new enough GStreamer.
-        # Once we drop support for this platform (it's currently needed for wpt.fyi runners),
-        # we can remove this workaround and officially only support Ubuntu 22.04 and up.
-        platform = servo.platform.get()
-        if not self.target.is_cross_build() and platform.is_linux and not platform.is_gstreamer_installed(self.target):
-            return False
-
-        return media_stack != "dummy"
+        return self.resolve_media_stack(media_stack) != "dummy"
 
     def run_cargo_build_like_command(
         self,
@@ -751,7 +763,7 @@ class CommandBase(object):
         # NB: On non-Linux platforms we cannot check whether GStreamer is installed until
         # environment variables are set via `self.build_env()`.
         platform = servo.platform.get()
-        if not self.target.is_cross_build() and self.enable_media and not platform.is_gstreamer_installed(self.target):
+        if not self.target.is_cross_build() and self.use_gstreamer and not platform.is_gstreamer_installed(self.target):
             raise FileNotFoundError(
                 "GStreamer libraries not found (>= version 1.18).Please see installation instructions in README.md"
             )
@@ -808,6 +820,11 @@ class CommandBase(object):
                         " Skipping `mach` override of default features. If you are not sure what"
                         " you are doing, consider removing `--no-default-features` from your invocation."
                     )
+            elif self.use_gstreamer:
+                if "--no-default-features" not in cargo_args:
+                    cargo_args.insert(0, "--no-default-features")
+                    features.append("default_base")
+                    features.append("media-gstreamer")
 
             if self.config["build"]["debug-mozjs"] or debug_mozjs:
                 features.append("debugmozjs")
