@@ -81,6 +81,19 @@ pub(crate) struct ServoShellWindow {
     pending_commands: RefCell<Vec<UserInterfaceCommand>>,
     /// Whether this window is a private browsing window (no history, session, or password saving).
     is_private: Cell<bool>,
+    /// Whether this window's Downloads panel is open (isolated per window).
+    downloads_panel_open: Cell<bool>,
+    /// Whether this window's Find-in-Page bar is open (isolated per window).
+    find_bar_open: Cell<bool>,
+    /// Live Find-in-Page `(active_1based, total)` counter for this window.
+    find_match_counts: Rc<Cell<(usize, usize)>>,
+    /// Last non-empty `(query, case_sensitive)` searched in this window (`Cmd+G` repeat).
+    find_last_query: RefCell<(String, bool)>,
+    /// The [`WebViewId`] that currently holds Find-in-Page `<mark>` highlights in this window.
+    find_highlighted_webview: Cell<Option<WebViewId>>,
+    /// Monotonic counter incremented on every search/clear/tab-switch so stale async JS
+    /// callbacks cannot overwrite newer match counts.
+    find_request_generation: Rc<Cell<u64>>,
 }
 
 pub(crate) enum TopLevelWebViewCreationRequest {
@@ -107,11 +120,115 @@ impl ServoShellWindow {
             pending_favicon_loads: Default::default(),
             pending_commands: Default::default(),
             is_private: Cell::new(is_private),
+            downloads_panel_open: Cell::new(false),
+            find_bar_open: Cell::new(false),
+            find_match_counts: Rc::new(Cell::new((0, 0))),
+            find_last_query: RefCell::new((String::new(), false)),
+            find_highlighted_webview: Cell::new(None),
+            find_request_generation: Rc::new(Cell::new(0)),
         }
     }
 
     pub(crate) fn is_private(&self) -> bool {
         self.is_private.get()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_downloads_panel_open(&self) -> bool {
+        self.downloads_panel_open.get()
+    }
+
+    pub(crate) fn set_downloads_panel_open(&self, open: bool) {
+        self.downloads_panel_open.set(open);
+        self.set_needs_update();
+        self.set_needs_repaint();
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_find_bar_open(&self) -> bool {
+        self.find_bar_open.get()
+    }
+
+    pub(crate) fn set_find_bar_open(&self, open: bool) {
+        self.find_bar_open.set(open);
+        if !open {
+            self.reset_find_state();
+        }
+        self.set_needs_update();
+        self.set_needs_repaint();
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn find_match_counts(&self) -> (usize, usize) {
+        self.find_match_counts.get()
+    }
+
+    pub(crate) fn find_match_counts_cell(&self) -> Rc<Cell<(usize, usize)>> {
+        self.find_match_counts.clone()
+    }
+
+    pub(crate) fn find_last_query(&self) -> (String, bool) {
+        self.find_last_query.borrow().clone()
+    }
+
+    pub(crate) fn set_find_last_query(&self, query: String, case_sensitive: bool) {
+        *self.find_last_query.borrow_mut() = (query, case_sensitive);
+    }
+
+    pub(crate) fn find_highlighted_webview(&self) -> Option<WebViewId> {
+        self.find_highlighted_webview.get()
+    }
+
+    pub(crate) fn set_find_highlighted_webview(&self, webview_id: Option<WebViewId>) {
+        self.find_highlighted_webview.set(webview_id);
+    }
+
+    pub(crate) fn next_find_generation(&self) -> u64 {
+        let next = self.find_request_generation.get().wrapping_add(1);
+        self.find_request_generation.set(next);
+        next
+    }
+
+    pub(crate) fn find_request_generation_cell(&self) -> Rc<Cell<u64>> {
+        self.find_request_generation.clone()
+    }
+
+    pub(crate) fn reset_find_state(&self) {
+        self.next_find_generation();
+        self.find_match_counts.set((0, 0));
+        *self.find_last_query.borrow_mut() = (String::new(), false);
+        self.find_highlighted_webview.set(None);
+    }
+
+    pub(crate) fn clear_find_highlights_if_different(&self, target_webview_id: Option<WebViewId>) {
+        if let Some(highlighted_id) = self.find_highlighted_webview.get()
+            && Some(highlighted_id) != target_webview_id
+        {
+            if let Some(webview) = self.webview_by_id(highlighted_id) {
+                webview
+                    .evaluate_javascript(crate::running_app_state::CLEAR_FIND_IN_PAGE_JS, |_| {});
+            }
+            self.find_highlighted_webview.set(None);
+            self.next_find_generation();
+            self.find_match_counts.set((0, 0));
+            self.set_needs_update();
+            self.set_needs_repaint();
+        }
+    }
+
+    pub(crate) fn on_webview_navigated(&self, webview_id: WebViewId) {
+        let was_highlighted = self.find_highlighted_webview.get() == Some(webview_id);
+        let is_active = self.webview_collection.borrow().active_id() == Some(webview_id);
+        if was_highlighted {
+            self.find_highlighted_webview.set(None);
+        }
+        if was_highlighted || is_active {
+            self.next_find_generation();
+            self.find_match_counts.set((0, 0));
+            if self.find_bar_open.get() {
+                self.set_needs_repaint();
+            }
+        }
     }
 
     pub(crate) fn id(&self) -> ServoShellWindowId {
@@ -250,18 +367,26 @@ impl ServoShellWindow {
     }
 
     pub(crate) fn activate_webview(&self, webview_id: WebViewId) {
+        self.clear_find_highlights_if_different(Some(webview_id));
         self.webview_collection
             .borrow_mut()
             .activate_webview(webview_id);
         self.set_needs_update();
+        self.set_needs_repaint();
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
     pub(crate) fn activate_webview_by_index(&self, index_to_activate: usize) {
-        self.webview_collection
-            .borrow_mut()
-            .activate_webview_by_index(index_to_activate);
-        self.set_needs_update();
+        let Some(webview_id) = self
+            .webview_collection
+            .borrow()
+            .creation_order
+            .get(index_to_activate)
+            .copied()
+        else {
+            return;
+        };
+        self.activate_webview(webview_id);
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
@@ -291,6 +416,11 @@ impl ServoShellWindow {
     /// Note: This can happen because we can trigger a close with a UI action and then get
     /// the close notification via the [`WebViewDelegate`] later.
     pub(crate) fn close_webview(&self, webview_id: WebViewId) {
+        if self.find_highlighted_webview.get() == Some(webview_id) {
+            self.find_highlighted_webview.set(None);
+            self.next_find_generation();
+            self.find_match_counts.set((0, 0));
+        }
         let mut webview_collection = self.webview_collection.borrow_mut();
         if webview_collection.remove(webview_id).is_none() {
             return;
@@ -374,7 +504,7 @@ impl ServoShellWindow {
             match event {
                 UserInterfaceCommand::Go(location) => {
                     self.set_needs_update();
-                    if try_handle_internal_about_url(&location, state) {
+                    if try_handle_internal_about_url(&location, self, state) {
                         continue;
                     }
                     let url = state.resolve_omnibox_url(&location);
@@ -412,10 +542,10 @@ impl ServoShellWindow {
                     }
                 },
                 UserInterfaceCommand::SavePendingPassword => {
-                    state.save_pending_password();
+                    state.save_pending_password(self.id());
                 },
                 UserInterfaceCommand::DismissPendingPassword => {
-                    state.dismiss_pending_password();
+                    state.dismiss_pending_password(self.id());
                 },
                 UserInterfaceCommand::ClosePasswordManager => {
                     state.set_password_manager_open(false);
@@ -448,7 +578,10 @@ impl ServoShellWindow {
                     self.close_webview(id);
                     state.persist_session_if_non_empty();
                 },
-                UserInterfaceCommand::NewWindow(creation_request) => {
+                UserInterfaceCommand::NewWindow {
+                    creation_request,
+                    is_private,
+                } => {
                     let Some(create_platform_window) = create_platform_window else {
                         continue;
                     };
@@ -459,11 +592,11 @@ impl ServoShellWindow {
                         },
                     };
                     let platform_window = create_platform_window(url);
-                    state.open_window(platform_window, creation_request);
+                    state.open_window_with_privacy(platform_window, creation_request, is_private);
                 },
                 UserInterfaceCommand::OpenUrlInNewTab(url) => {
                     self.set_needs_update();
-                    if try_handle_internal_about_url(url.as_str(), state) {
+                    if try_handle_internal_about_url(url.as_str(), self, state) {
                         continue;
                     }
                     self.create_and_activate_toplevel_webview(
@@ -556,40 +689,40 @@ impl ServoShellWindow {
                     state.history_clear_all();
                 },
                 UserInterfaceCommand::SetDownloadsPanelOpen(open) => {
-                    state.set_downloads_panel_open(open);
+                    self.set_downloads_panel_open(open);
                 },
                 UserInterfaceCommand::StartDownload {
                     url,
                     suggested_filename,
                 } => {
-                    state.start_download(url, suggested_filename, self.is_private());
-                    if !state.servoshell_preferences.headless {
-                        state.set_downloads_panel_open(true);
+                    let tracked = state.start_download(url, suggested_filename, self.is_private());
+                    if tracked && !state.servoshell_preferences.headless {
+                        self.set_downloads_panel_open(true);
                     }
                 },
                 UserInterfaceCommand::DownloadCancel(id) => {
-                    state.download_cancel(id);
+                    state.download_cancel(id, self.is_private());
                 },
                 UserInterfaceCommand::DownloadOpen(id) => {
-                    state.download_open(id);
+                    state.download_open(id, self.is_private());
                 },
                 UserInterfaceCommand::DownloadReveal(id) => {
-                    state.download_reveal(id);
+                    state.download_reveal(id, self.is_private());
                 },
                 UserInterfaceCommand::DownloadRetry(id) => {
                     state.download_retry(id, self.is_private());
                 },
                 UserInterfaceCommand::DownloadRemove(id) => {
-                    state.download_remove(id);
+                    state.download_remove(id, self.is_private());
                 },
                 UserInterfaceCommand::DownloadClearFinished => {
-                    state.download_clear_finished();
+                    state.download_clear_finished(self.is_private());
                 },
                 UserInterfaceCommand::SetFindBarOpen(open) => {
-                    state.set_find_bar_open(open);
-                    if !open && let Some(active_webview) = self.active_webview() {
-                        state.clear_find_in_page(self, &active_webview);
+                    if !open {
+                        state.clear_find_in_page(self);
                     }
+                    self.set_find_bar_open(open);
                 },
                 UserInterfaceCommand::FindInPage {
                     query,
@@ -609,9 +742,7 @@ impl ServoShellWindow {
                     }
                 },
                 UserInterfaceCommand::ClearFindInPage => {
-                    if let Some(active_webview) = self.active_webview() {
-                        state.clear_find_in_page(self, &active_webview);
-                    }
+                    state.clear_find_in_page(self);
                 },
                 UserInterfaceCommand::SetSettingsPanelOpen(open) => {
                     state.set_settings_panel_open(open);
@@ -712,6 +843,7 @@ impl ServoShellWindow {
                         let next = (active_webview.page_zoom() + 0.1).clamp(0.25, 3.0);
                         active_webview.set_page_zoom(next);
                         self.set_needs_update();
+                        self.set_needs_repaint();
                     }
                 },
                 UserInterfaceCommand::ZoomOut => {
@@ -719,16 +851,18 @@ impl ServoShellWindow {
                         let next = (active_webview.page_zoom() - 0.1).clamp(0.25, 3.0);
                         active_webview.set_page_zoom(next);
                         self.set_needs_update();
+                        self.set_needs_repaint();
                     }
                 },
                 UserInterfaceCommand::ZoomReset => {
                     if let Some(active_webview) = self.active_webview() {
                         active_webview.set_page_zoom(1.0);
                         self.set_needs_update();
+                        self.set_needs_repaint();
                     }
                 },
                 UserInterfaceCommand::SelectPasswordCredential(selected_username) => {
-                    state.select_password_credential(selected_username);
+                    state.select_password_credential(self.id(), selected_username);
                 },
             }
         }
@@ -746,7 +880,11 @@ impl ServoShellWindow {
 
 /// Intercept built-in `about:*` chrome panel URLs and open the corresponding
 /// native chrome panel instead of navigating the WebView.
-fn try_handle_internal_about_url(raw: &str, state: &RunningAppState) -> bool {
+fn try_handle_internal_about_url(
+    raw: &str,
+    window: &ServoShellWindow,
+    state: &RunningAppState,
+) -> bool {
     match raw.trim().to_ascii_lowercase().as_str() {
         "about:passwords" => {
             state.set_password_manager_open(true);
@@ -761,7 +899,7 @@ fn try_handle_internal_about_url(raw: &str, state: &RunningAppState) -> bool {
             true
         },
         "about:downloads" => {
-            state.set_downloads_panel_open(true);
+            window.set_downloads_panel_open(true);
             true
         },
         "about:settings" | "about:preferences" => {

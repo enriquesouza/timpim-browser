@@ -277,7 +277,7 @@ impl MimeClassifier {
             mt.essence_str() == "application/ogg"
     }
 
-    fn is_explicit_unknown(mt: &Mime) -> bool {
+    pub fn is_explicit_unknown(mt: &Mime) -> bool {
         mt.type_().as_str() == "unknown" && mt.subtype().as_str() == "unknown" ||
             mt.type_() == mime::APPLICATION && mt.subtype().as_str() == "unknown" ||
             mt.type_() == mime::STAR && mt.subtype() == mime::STAR
@@ -330,7 +330,7 @@ impl MimeClassifier {
     }
 
     fn is_text(mt: &Mime) -> bool {
-        *mt == mime::TEXT_PLAIN || mt.essence_str() == "text/vtt"
+        mt.essence_str() == "text/plain" || mt.essence_str() == "text/vtt"
     }
 
     pub fn is_css(mt: &Mime) -> bool {

@@ -3503,10 +3503,11 @@ impl ScriptThread {
                 .map(Serde::into_inner)
                 .map(Into::into);
             let is_non_renderable_mime = content_type_mime.as_ref().is_some_and(|mime| {
-                matches!(
-                    MimeClassifier::get_media_type(mime),
-                    None | Some(MediaType::Font)
-                )
+                !MimeClassifier::is_explicit_unknown(mime)
+                    && matches!(
+                        MimeClassifier::get_media_type(mime),
+                        None | Some(MediaType::Font)
+                    )
             });
 
             if is_attachment || is_non_renderable_mime {

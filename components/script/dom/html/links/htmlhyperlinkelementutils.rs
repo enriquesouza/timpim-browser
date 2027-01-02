@@ -2,15 +2,19 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use base64::Engine;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use embedder_traits::{DownloadRequest, EmbedderMsg};
 use html5ever::{local_name, ns};
 use js::context::{JSContext, NoGC};
-use net_traits::ReferrerPolicy;
-use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::blob_url_store::{UrlWithBlobClaim, parse_blob_url};
+use net_traits::filemanager_thread::{FileManagerThreadMsg, ReadFileProgress};
 use net_traits::request::Referrer;
+use net_traits::{CoreResourceMsg, ReferrerPolicy};
 use num_traits::ToPrimitive;
+use profile_traits::generic_callback as profile_generic_callback;
 use script_bindings::cell::DomRefCell;
+use servo_base::generic_channel::GenericSend;
 use servo_url::ServoUrl;
 
 use crate::dom::activation::Activatable;
@@ -653,18 +657,123 @@ impl<T: HyperlinkElement + DerivedFrom<Element> + Castable> Activatable for T {
             if url.scheme() == "javascript" {
                 return;
             }
-            let suggested_filename = element
-                .get_attribute_string_value(&local_name!("download"))
-                .filter(|name| !name.is_empty());
+            // Per HTML "download the hyperlink": only honor `<a download="name">` when
+            // the target URL is same-origin with the document or an inline `blob:`/`data:` URL.
+            let allow_suggested_filename = matches!(url.scheme(), "blob" | "data")
+                || &url.origin() == document.origin().immutable();
+            let suggested_filename = if allow_suggested_filename {
+                element
+                    .get_attribute_string_value(&local_name!("download"))
+                    .filter(|name| !name.is_empty())
+            } else {
+                None
+            };
             let referrer_policy = hyperlink_referrer_policy(element, self.relations());
+            let window = document.window();
+            let global = window.as_global_scope();
             let referrer = if referrer_policy == ReferrerPolicy::NoReferrer {
                 None
             } else {
-                match document.window().as_global_scope().get_referrer() {
+                match global.get_referrer() {
                     Referrer::Client(url) | Referrer::ReferrerUrl(url) => Some(url.into_url()),
                     Referrer::NoReferrer => None,
                 }
             };
+            if url.scheme() == "blob" {
+                let claimed = ensure_blob_referenced_by_url_is_kept_alive(global, url);
+                let Ok(blob_id) = parse_blob_url(&claimed) else {
+                    return;
+                };
+                let origin = global.origin().immutable().clone();
+                let embedder_chan = global.script_to_embedder_chan().clone();
+                let webview_id = document.webview_id();
+                let mut content_type: Option<String> = None;
+                let mut blob_filename: Option<String> = None;
+                let mut bytes: Vec<u8> = Vec::new();
+                let mut failed = false;
+                let mut blob_claim = Some(claimed);
+                const MAX_BLOB_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+                let Ok(chan) = profile_generic_callback::GenericCallback::new(move |msg| {
+                    if failed {
+                        return;
+                    }
+                    match msg {
+                        Ok(Ok(ReadFileProgress::Meta(blob_buf))) => {
+                            if !blob_buf.type_string.is_empty() {
+                                content_type = Some(blob_buf.type_string);
+                            }
+                            if blob_filename.is_none() {
+                                blob_filename = blob_buf.filename;
+                            }
+                            if blob_buf.bytes.len() > MAX_BLOB_DOWNLOAD_BYTES {
+                                failed = true;
+                                bytes.clear();
+                                let _ = blob_claim.take();
+                                return;
+                            }
+                            bytes.extend_from_slice(&blob_buf.bytes);
+                        },
+                        Ok(Ok(ReadFileProgress::Partial(chunk))) => {
+                            if bytes.len().saturating_add(chunk.len()) > MAX_BLOB_DOWNLOAD_BYTES {
+                                failed = true;
+                                bytes.clear();
+                                let _ = blob_claim.take();
+                                return;
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        },
+                        Ok(Ok(ReadFileProgress::EOF)) => {
+                            let _ = blob_claim.take();
+                            let mime = content_type
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| {
+                                    !s.is_empty()
+                                        && !s.contains(',')
+                                        && !s.bytes().any(|b| b.is_ascii_control())
+                                })
+                                .unwrap_or("application/octet-stream");
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            let data_url = url::Url::parse(&format!(
+                                "data:{mime};base64,{encoded}"
+                            ))
+                            .or_else(|_| {
+                                url::Url::parse(&format!(
+                                    "data:application/octet-stream;base64,{encoded}"
+                                ))
+                            });
+                            let Ok(data_url) = data_url else {
+                                return;
+                            };
+                            let final_suggested =
+                                suggested_filename.clone().or_else(|| blob_filename.clone());
+                            let _ = embedder_chan.send(EmbedderMsg::RequestDownload(
+                                webview_id,
+                                DownloadRequest {
+                                    url: data_url,
+                                    suggested_filename: final_suggested,
+                                    content_type: Some(mime.to_owned()),
+                                    content_length: Some(bytes.len() as u64),
+                                    referrer: referrer.clone(),
+                                },
+                            ));
+                        },
+                        Ok(Err(_)) | Err(_) => {
+                            failed = true;
+                            bytes.clear();
+                            let _ = blob_claim.take();
+                        },
+                    }
+                }) else {
+                    return;
+                };
+                let resource_threads = global.resource_threads();
+                let _ = resource_threads.send(CoreResourceMsg::ToFileManager(
+                    FileManagerThreadMsg::ReadFile(chan, blob_id, origin),
+                ));
+                return;
+            }
             document.send_to_embedder(EmbedderMsg::RequestDownload(
                 document.webview_id(),
                 DownloadRequest {

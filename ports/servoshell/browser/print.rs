@@ -20,6 +20,11 @@ use url::Url;
 const LETTER_WIDTH_PT: f64 = 612.0;
 /// Standard US Letter page height in PDF points (11.0 in * 72 pt/in).
 const LETTER_HEIGHT_PT: f64 = 792.0;
+/// Maximum PDF 1.4 page dimension in user-space points (200 in * 72 pt/in, Appendix C.2).
+const MAX_PDF_PAGE_PT: f64 = 14_400.0;
+/// Upper bound on total pixels accepted for single-page PDF encoding (64 MP, ~192 MiB RGB)
+/// to prevent unbounded allocations and OOM aborts on extreme dimensions.
+const MAX_PDF_PIXELS: usize = 64 * 1024 * 1024;
 
 /// Encode an RGBA8 bitmap into a valid single-page PDF 1.4 document with a
 /// `/FlateDecode` `/DeviceRGB` image XObject.
@@ -36,11 +41,17 @@ pub fn encode_rgba_as_pdf(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
         return encode_blank_pdf();
     };
+    if pixel_count > MAX_PDF_PIXELS {
+        return encode_blank_pdf();
+    }
     let Some(rgb_capacity) = pixel_count.checked_mul(3) else {
         return encode_blank_pdf();
     };
 
-    let mut rgb = Vec::with_capacity(rgb_capacity);
+    let mut rgb = Vec::new();
+    if rgb.try_reserve_exact(rgb_capacity).is_err() {
+        return encode_blank_pdf();
+    }
     for idx in 0..pixel_count {
         let base = idx.saturating_mul(4);
         if let Some(px) = rgba.get(base..base + 4) {
@@ -63,11 +74,23 @@ pub fn encode_rgba_as_pdf(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     }
 
     let compressed = zlib_compress(&rgb);
-    let page_w = LETTER_WIDTH_PT;
-    let page_h = (LETTER_WIDTH_PT * (height as f64) / (width as f64)).max(1.0);
+    let mut page_w = LETTER_WIDTH_PT;
+    let mut page_h = (LETTER_WIDTH_PT * (height as f64) / (width as f64)).max(1.0);
+    let max_dim = page_w.max(page_h);
+    if max_dim > MAX_PDF_PAGE_PT {
+        let scale = MAX_PDF_PAGE_PT / max_dim;
+        page_w = (page_w * scale).max(1.0);
+        page_h = (page_h * scale).max(1.0);
+    }
     let content_stream = format!("q\n{page_w:.2} 0 0 {page_h:.2} 0 0 cm\n/Im0 Do\nQ\n");
 
-    let mut pdf = Vec::with_capacity(compressed.len() + 1024);
+    let mut pdf = Vec::new();
+    if pdf
+        .try_reserve_exact(compressed.len().saturating_add(1024))
+        .is_err()
+    {
+        return encode_blank_pdf();
+    }
     // PDF 1.4 header + recommended 4-byte binary comment (PDF 1.4 §3.4.1).
     pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
 
@@ -329,6 +352,32 @@ mod tests {
         let pdf = encode_rgba_as_pdf(1, 1, &[0, 0, 0, 0]);
         assert!(pdf.starts_with(b"%PDF-1.4\n"));
         assert!(pdf.ends_with(b"%%EOF\n"));
+    }
+
+    #[test]
+    fn encode_rgba_as_pdf_rejects_oversized_dimensions_without_oom() {
+        let pdf = encode_rgba_as_pdf(100_000, 100_000, &[]);
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf.ends_with(b"%%EOF\n"));
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/MediaBox [0 0 612.00 792.00]"));
+    }
+
+    #[test]
+    fn encode_rgba_as_pdf_clamps_extreme_aspect_ratio_mediabox_to_pdf_1_4_limit() {
+        let pdf = encode_rgba_as_pdf(1, 1000, &[]);
+        let text = String::from_utf8_lossy(&pdf);
+        let marker = "/MediaBox [0 0 ";
+        let start = text.find(marker).expect("MediaBox present") + marker.len();
+        let end = text[start..].find(']').expect("closing bracket") + start;
+        let dims: Vec<f64> = text[start..end]
+            .split_whitespace()
+            .map(|s| s.parse::<f64>().expect("numeric MediaBox dimension"))
+            .collect();
+        assert_eq!(dims.len(), 2);
+        assert!(dims[0] >= 1.0 && dims[0] <= 14_400.0);
+        assert!(dims[1] >= 1.0 && dims[1] <= 14_400.0);
+        assert!((dims[1] - 14_400.0).abs() < 0.01);
     }
 
     #[test]

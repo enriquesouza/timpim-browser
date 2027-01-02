@@ -6,6 +6,9 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufWriter, Write as _};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,7 +50,7 @@ use url::Url;
 use crate::browser::bookmarks::{BookmarkEntry, BookmarkStore};
 use crate::browser::downloads::{
     DownloadId, DownloadItem, DownloadManager, default_downloads_dir, open_downloaded_file,
-    reveal_in_file_manager,
+    reserve_unique_destination, reveal_in_file_manager,
 };
 use crate::browser::extensions::{AppliedExtensionContent, ExtensionManager, InstalledExtension};
 use crate::browser::history::{HistoryEntry, HistoryStore, OmniboxSuggestion};
@@ -83,6 +86,46 @@ const WEBVIEW_DISCARD_DELAY: Duration = Duration::from_secs(60);
 /// Fork (alugue-main): how long after asking for a discard the allocator is asked to give
 /// the freed pages back. Closing the pipelines of a large page takes a moment.
 const PURGE_AFTER_DISCARD_DELAY: Duration = Duration::from_secs(3);
+
+/// Maximum decoded byte size accepted for inline `data:` URL downloads (64 MiB).
+const MAX_DATA_URL_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Threshold above which `data:` URL download decoding and file writing runs on a worker thread.
+const INLINE_DATA_URL_WRITE_THRESHOLD: usize = 256 * 1024;
+
+/// JavaScript snippet that cleanly unwraps all Find-in-Page `<mark>` highlights without
+/// touching unrelated sibling text nodes (avoiding `parent.normalize()` DOM reconciliation
+/// damage in React/Vue apps) and removes the highlight stylesheet.
+pub(crate) const CLEAR_FIND_IN_PAGE_JS: &str = "(function() {\
+    try {\
+        var marks = document.querySelectorAll('mark.__timpim-find-hit');\
+        for (var i = 0; i < marks.length; i++) {\
+            var m = marks[i];\
+            var p = m.parentNode;\
+            if (!p) continue;\
+            var text = m.textContent || '';\
+            var sp = m.classList.contains('__timpim-find-sp');\
+            var sn = m.classList.contains('__timpim-find-sn');\
+            var prev = m.previousSibling;\
+            var next = m.nextSibling;\
+            if (sp && prev && prev.nodeType === 3) {\
+                prev.nodeValue = (prev.nodeValue || '') + text;\
+                p.removeChild(m);\
+                if (sn && next && next.nodeType === 3) {\
+                    prev.nodeValue = (prev.nodeValue || '') + (next.nodeValue || '');\
+                    p.removeChild(next);\
+                }\
+            } else if (sn && next && next.nodeType === 3) {\
+                next.nodeValue = text + (next.nodeValue || '');\
+                p.removeChild(m);\
+            } else {\
+                p.replaceChild(document.createTextNode(text), m);\
+            }\
+        }\
+        var style = document.getElementById('__timpim-find-style');\
+        if (style && style.parentNode) style.parentNode.removeChild(style);\
+    } catch (_) {}\
+})()";
 
 #[derive(Default)]
 pub struct WebViewCollection {
@@ -225,15 +268,6 @@ impl WebViewCollection {
             .min()
     }
 
-    pub(crate) fn activate_webview_by_index(&mut self, index: usize) {
-        let Some(webview_id) = self.creation_order.get(index) else {
-            // Just ignore requests to activate unknown WebViews. This can happen by pressing
-            // keyboard shortcuts in the interface.
-            return;
-        };
-        self.activate_webview(*webview_id);
-    }
-
     pub(crate) fn set_focused(&mut self, focused: bool) {
         self.has_system_focus = focused;
         if let Some(active) = self.active() {
@@ -254,7 +288,10 @@ pub(crate) enum UserInterfaceCommand {
     Stop,
     NewWebView,
     CloseWebView(WebViewId),
-    NewWindow(TopLevelWebViewCreationRequest),
+    NewWindow {
+        creation_request: TopLevelWebViewCreationRequest,
+        is_private: bool,
+    },
     SavePendingPassword,
     DismissPendingPassword,
     ClosePasswordManager,
@@ -331,6 +368,7 @@ pub(crate) enum UserInterfaceCommand {
 /// A mediated `navigator.credentials.get({password: true})` request awaiting
 /// user selection from the password account chooser modal.
 struct PendingCredentialChooser {
+    window_id: ServoShellWindowId,
     origin: String,
     usernames: Vec<String>,
     request: PasswordCredentialRequest,
@@ -396,12 +434,18 @@ pub(crate) struct RunningAppState {
     /// on every page load.
     password_vault_tried: Cell<bool>,
 
-    /// A submitted login form waiting for the user to accept or dismiss the save prompt.
-    pub(crate) pending_password_save: RefCell<Option<LoginFormSubmission>>,
+    /// A submitted login form waiting for the user to accept or dismiss the save prompt,
+    /// scoped to the window in which the form was submitted.
+    pending_password_save: RefCell<Option<(ServoShellWindowId, LoginFormSubmission)>>,
 
-    /// Origins whose pages called `navigator.credentials.preventSilentAccess()`; silent
-    /// credential requests from them are answered with no credential. Session-scoped.
+    /// Origins whose pages called `navigator.credentials.preventSilentAccess()` in normal
+    /// windows; silent credential requests from them are answered with no credential.
     silent_credential_access_prevented: RefCell<HashSet<String>>,
+
+    /// Origins whose pages called `navigator.credentials.preventSilentAccess()` in private
+    /// windows; kept strictly isolated from normal browsing and purged when the last private
+    /// window closes.
+    private_silent_credential_access_prevented: RefCell<HashSet<String>>,
 
     /// Whether the `about:passwords` manager window is open.
     pub(crate) password_manager_open: Cell<bool>,
@@ -413,6 +457,20 @@ pub(crate) struct RunningAppState {
     /// The one password the user asked to reveal in the manager window:
     /// `(origin, username, password)`. Cleared when the window closes.
     pub(crate) revealed_password: RefCell<Option<(String, String, String)>>,
+
+    /// Completed result from the background biometric authentication worker thread:
+    /// `(generation, origin, username, approved)`.
+    pending_biometric_reveal: Arc<Mutex<Option<(u64, String, String, bool)>>>,
+
+    /// Set by the biometric authentication worker thread when a reveal result is ready.
+    biometric_reveal_dirty: Arc<AtomicBool>,
+
+    /// Monotonic generation counter for biometric reveal requests so stale completions
+    /// cannot reveal a password after the manager closes or the user hides/deletes an entry.
+    biometric_reveal_generation: Cell<u64>,
+
+    /// Prevents spawning overlapping OS biometric prompts when the user double-clicks Reveal.
+    biometric_reveal_in_flight: Arc<AtomicBool>,
 
     /// The running storage SQL conformance check, joined before exiting.
     #[cfg(feature = "storage-sql-conformance")]
@@ -436,11 +494,18 @@ pub(crate) struct RunningAppState {
     /// Suppresses intermediate `session.json` rewrites while restoring saved windows/tabs at startup.
     restoring_session: Cell<bool>,
 
-    /// Pure-Rust streaming download manager (`downloads.json`).
+    /// Pure-Rust streaming download manager for normal windows (`downloads.json`).
     download_manager: DownloadManager,
 
-    /// Set from background download tasks when progress or status changes.
+    /// Ephemeral in-memory download manager for private browsing windows, purged when the
+    /// last private window closes and never written to `downloads.json`.
+    private_download_manager: RefCell<DownloadManager>,
+
+    /// Set from background normal download tasks when progress or status changes.
     downloads_dirty: Arc<AtomicBool>,
+
+    /// Set from background private download tasks when progress or status changes.
+    private_downloads_dirty: Arc<AtomicBool>,
 
     /// Pure-Rust MV3 Extensions and `.user.js` manager (`extensions/`).
     extension_manager: RefCell<ExtensionManager>,
@@ -463,19 +528,11 @@ pub(crate) struct RunningAppState {
     /// Cached default-browser check result (refreshed when Settings opens or changes).
     default_browser_cached: Cell<bool>,
 
-    /// Chrome panel open flags.
+    /// Chrome panel open flags (window-shared panels).
     bookmarks_manager_open: Cell<bool>,
     history_panel_open: Cell<bool>,
-    downloads_panel_open: Cell<bool>,
     settings_panel_open: Cell<bool>,
     extensions_panel_open: Cell<bool>,
-    find_bar_open: Cell<bool>,
-
-    /// Live Find-in-Page `(active_1based, total)` counter updated asynchronously via JS.
-    find_match_counts: Rc<Cell<(usize, usize)>>,
-
-    /// Last non-empty `(query, case_sensitive)` used by Find-in-Page (`Cmd+G` repeat).
-    find_last_query: RefCell<(String, bool)>,
 
     /// Pending mediated password credential request waiting for user account selection.
     pending_credential_chooser: RefCell<Option<PendingCredentialChooser>>,
@@ -601,9 +658,14 @@ impl RunningAppState {
             password_vault_tried: Default::default(),
             pending_password_save: Default::default(),
             silent_credential_access_prevented: Default::default(),
+            private_silent_credential_access_prevented: Default::default(),
             password_manager_open: Default::default(),
             password_manager_entries: Default::default(),
             revealed_password: Default::default(),
+            pending_biometric_reveal: Arc::new(Mutex::new(None)),
+            biometric_reveal_dirty: Arc::new(AtomicBool::new(false)),
+            biometric_reveal_generation: Cell::new(0),
+            biometric_reveal_in_flight: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "storage-sql-conformance")]
             storage_sql_check: Cell::new(storage_sql_check),
             user_content_manager,
@@ -614,7 +676,9 @@ impl RunningAppState {
             session_store,
             restoring_session: Cell::new(false),
             download_manager,
+            private_download_manager: RefCell::new(DownloadManager::in_memory()),
             downloads_dirty: Arc::new(AtomicBool::new(false)),
+            private_downloads_dirty: Arc::new(AtomicBool::new(false)),
             extension_manager,
             applied_extensions: RefCell::new(applied_extensions),
             browser_settings: RefCell::new(browser_settings),
@@ -624,12 +688,8 @@ impl RunningAppState {
             default_browser_cached: Cell::new(default_browser_cached),
             bookmarks_manager_open: Cell::new(false),
             history_panel_open: Cell::new(false),
-            downloads_panel_open: Cell::new(false),
             settings_panel_open: Cell::new(false),
             extensions_panel_open: Cell::new(false),
-            find_bar_open: Cell::new(false),
-            find_match_counts: Rc::new(Cell::new((0, 0))),
-            find_last_query: RefCell::new((String::new(), false)),
             pending_credential_chooser: RefCell::new(None),
             accessibility_active: Cell::new(false),
         }
@@ -864,7 +924,13 @@ impl RunningAppState {
         }
     }
 
-    fn is_silent_access_blocked(&self, origin: &str) -> bool {
+    fn is_silent_access_blocked(&self, origin: &str, is_private: bool) -> bool {
+        if is_private {
+            return self
+                .private_silent_credential_access_prevented
+                .borrow()
+                .contains(origin);
+        }
         if self
             .silent_credential_access_prevented
             .borrow()
@@ -879,27 +945,67 @@ impl RunningAppState {
             .unwrap_or(false)
     }
 
-    /// Accept the pending save prompt: store the credential and clear the prompt.
-    pub(crate) fn save_pending_password(&self) {
-        if let Some(submission) = self.pending_password_save.borrow_mut().take() {
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn pending_password_save_for_window(
+        &self,
+        window_id: ServoShellWindowId,
+    ) -> Option<(String, String)> {
+        self.pending_password_save
+            .borrow()
+            .as_ref()
+            .filter(|(owner_id, _)| *owner_id == window_id)
+            .map(|(_, submission)| (submission.origin.clone(), submission.username.clone()))
+    }
+
+    /// Accept the pending save prompt for `window_id`: store the credential and clear the prompt.
+    pub(crate) fn save_pending_password(&self, window_id: ServoShellWindowId) {
+        let should_take = self
+            .pending_password_save
+            .borrow()
+            .as_ref()
+            .is_some_and(|(owner_id, _)| *owner_id == window_id);
+        if !should_take {
+            return;
+        }
+        if let Some((_, submission)) = self.pending_password_save.borrow_mut().take() {
             self.store_credential(&submission);
+        }
+        if let Some(window) = self.window(window_id) {
+            window.set_needs_update();
+            window.set_needs_repaint();
         }
     }
 
-    /// Dismiss the pending save prompt without storing anything.
-    pub(crate) fn dismiss_pending_password(&self) {
+    /// Dismiss the pending save prompt for `window_id` without storing anything.
+    pub(crate) fn dismiss_pending_password(&self, window_id: ServoShellWindowId) {
+        let should_take = self
+            .pending_password_save
+            .borrow()
+            .as_ref()
+            .is_some_and(|(owner_id, _)| *owner_id == window_id);
+        if !should_take {
+            return;
+        }
         self.pending_password_save.borrow_mut().take();
+        if let Some(window) = self.window(window_id) {
+            window.set_needs_update();
+            window.set_needs_repaint();
+        }
     }
 
     /// Open or close the `about:passwords` manager window. Opening refreshes the
-    /// entry list; closing forgets any revealed password.
+    /// entry list; closing forgets any revealed password and invalidates any in-flight
+    /// biometric reveal request.
     pub(crate) fn set_password_manager_open(&self, open: bool) {
         self.password_manager_open.set(open);
         if open {
             self.refresh_password_manager_entries();
         } else {
+            self.biometric_reveal_generation
+                .set(self.biometric_reveal_generation.get().wrapping_add(1));
             self.revealed_password.borrow_mut().take();
         }
+        self.mark_all_windows_needs_update();
     }
 
     fn refresh_password_manager_entries(&self) {
@@ -914,6 +1020,8 @@ impl RunningAppState {
 
     /// Delete one stored credential from the manager window and refresh the list.
     pub(crate) fn delete_stored_password(&self, origin: &str, username: &str) {
+        self.biometric_reveal_generation
+            .set(self.biometric_reveal_generation.get().wrapping_add(1));
         let removed = self.with_password_vault(|vault| vault.remove(origin, username));
         match removed {
             Some(Ok(true)) => info!("Deleted saved password for {username} on {origin}"),
@@ -929,34 +1037,96 @@ impl RunningAppState {
             self.revealed_password.borrow_mut().take();
         }
         self.refresh_password_manager_entries();
+        self.mark_all_windows_needs_update();
     }
 
-    /// Decrypt one stored password for display in the manager window.
-    ///
-    /// On signed macOS `.app` bundles this first gates on Touch ID / LocalAuthentication
-    /// (falling back cleanly in tests, loose dev binaries, and non-macOS builds).
+    /// Initiate biometric authentication on a background worker thread before decrypting
+    /// a stored password for display in the manager window, so the UI runloop never freezes.
     pub(crate) fn reveal_stored_password(&self, origin: &str, username: &str) {
-        match servo_passwords::authenticate_biometric("Mostrar senha salva no timpim") {
-            Ok(true) => {},
-            Ok(false) => {
-                info!("Biometric authentication cancelled; keeping stored password hidden");
-                return;
-            },
-            Err(error) => {
-                warn!("Biometric authentication failed: {error}");
-                return;
-            },
+        if self.biometric_reveal_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let generation = self.biometric_reveal_generation.get().wrapping_add(1);
+        self.biometric_reveal_generation.set(generation);
+
+        let origin_owned = origin.to_owned();
+        let username_owned = username.to_owned();
+        let slot = self.pending_biometric_reveal.clone();
+        let dirty = self.biometric_reveal_dirty.clone();
+        let in_flight = self.biometric_reveal_in_flight.clone();
+        let waker = self.event_loop_waker.clone_box();
+
+        let spawn_result = std::thread::Builder::new()
+            .name("timpim-biometric-auth".to_owned())
+            .spawn(move || {
+                let approved = match servo_passwords::authenticate_biometric(
+                    "Mostrar senha salva no timpim",
+                ) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        info!("Biometric authentication cancelled; keeping stored password hidden");
+                        false
+                    },
+                    Err(error) => {
+                        warn!("Biometric authentication failed: {error}");
+                        false
+                    },
+                };
+                *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some((generation, origin_owned, username_owned, approved));
+                in_flight.store(false, Ordering::Release);
+                dirty.store(true, Ordering::Release);
+                waker.wake();
+            });
+
+        if let Err(error) = spawn_result {
+            self.biometric_reveal_in_flight
+                .store(false, Ordering::Release);
+            warn!("Could not spawn biometric authentication worker thread: {error}");
+        }
+    }
+
+    /// Complete an asynchronous biometric authentication result delivered from the worker
+    /// thread: decrypt and reveal the password on the UI thread only if approved and still
+    /// current.
+    fn poll_pending_biometric_reveal(&self) {
+        let pending = self
+            .pending_biometric_reveal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some((generation, origin, username, approved)) = pending else {
+            return;
+        };
+        if !approved
+            || !self.password_manager_open.get()
+            || generation != self.biometric_reveal_generation.get()
+        {
+            return;
         }
         let password = self
-            .with_password_vault(|vault| vault.get_password(origin, username).unwrap_or_default())
+            .with_password_vault(|vault| vault.get_password(&origin, &username).unwrap_or_default())
             .flatten();
         *self.revealed_password.borrow_mut() =
-            password.map(|password| (origin.to_owned(), username.to_owned(), password));
+            password.map(|password| (origin, username, password));
+        self.mark_all_windows_needs_update();
     }
 
-    /// Resolve a pending mediated password credential chooser with the selected
-    /// `username` (or `None` when the user dismissed the chooser).
-    pub(crate) fn select_password_credential(&self, selected_username: Option<String>) {
+    /// Resolve a pending mediated password credential chooser owned by `window_id` with the
+    /// selected `username` (or `None` when the user dismissed the chooser).
+    pub(crate) fn select_password_credential(
+        &self,
+        window_id: ServoShellWindowId,
+        selected_username: Option<String>,
+    ) {
+        let is_owner = self
+            .pending_credential_chooser
+            .borrow()
+            .as_ref()
+            .is_some_and(|pending| pending.window_id == window_id);
+        if !is_owner {
+            return;
+        }
         let Some(pending) = self.pending_credential_chooser.borrow_mut().take() else {
             return;
         };
@@ -982,12 +1152,18 @@ impl RunningAppState {
             })
         });
         pending.request.answer(credential);
-        self.mark_all_windows_needs_update();
+        if let Some(window) = self.window(window_id) {
+            window.set_needs_update();
+            window.set_needs_repaint();
+        }
     }
 
     /// Stop showing the revealed password in the manager window.
     pub(crate) fn hide_revealed_password(&self) {
+        self.biometric_reveal_generation
+            .set(self.biometric_reveal_generation.get().wrapping_add(1));
         self.revealed_password.borrow_mut().take();
+        self.mark_all_windows_needs_update();
     }
 
     /// If the vault holds a credential for this page's origin, fill the first login form.
@@ -1055,9 +1231,16 @@ impl RunningAppState {
     /// Close any [`ServoShellWindow`] that doesn't have an open [`WebView`].
     fn close_empty_windows(&self) {
         let mut move_focus = false;
+        let mut closed_window_ids: Vec<ServoShellWindowId> = Vec::new();
+        let mut closed_private_window = false;
         self.windows.borrow_mut().retain(|window| {
             if !self.exit_scheduled.get() && !window.should_close() {
                 return true;
+            }
+
+            closed_window_ids.push(window.id());
+            if window.is_private() {
+                closed_private_window = true;
             }
 
             if let Some(focused_window) = self.focused_window()
@@ -1068,6 +1251,36 @@ impl RunningAppState {
             }
             false
         });
+
+        for closed_id in closed_window_ids {
+            if self
+                .pending_credential_chooser
+                .borrow()
+                .as_ref()
+                .is_some_and(|pending| pending.window_id == closed_id)
+                && let Some(pending) = self.pending_credential_chooser.borrow_mut().take()
+            {
+                pending.request.answer(None);
+            }
+            if self
+                .pending_password_save
+                .borrow()
+                .as_ref()
+                .is_some_and(|(owner_id, _)| *owner_id == closed_id)
+            {
+                self.pending_password_save.borrow_mut().take();
+            }
+        }
+
+        if closed_private_window
+            && !self
+                .windows
+                .borrow()
+                .iter()
+                .any(|window| window.is_private())
+        {
+            self.purge_private_session_state();
+        }
 
         // If the platform doesn't manage focus, then focus the most recently opened
         // window.
@@ -1081,6 +1294,24 @@ impl RunningAppState {
         {
             self.set_window_has_focus(newly_focused_window, true);
         }
+    }
+
+    /// Purge all ephemeral private-browsing state (private downloads and private
+    /// `preventSilentAccess` entries) once the last private window closes.
+    fn purge_private_session_state(&self) {
+        {
+            let private_mgr = self.private_download_manager.borrow();
+            for item in private_mgr.list() {
+                if item.is_active() {
+                    private_mgr.cancel(item.id);
+                }
+            }
+        }
+        *self.private_download_manager.borrow_mut() = DownloadManager::in_memory();
+        self.private_downloads_dirty.store(false, Ordering::Release);
+        self.private_silent_credential_access_prevented
+            .borrow_mut()
+            .clear();
     }
 
     /// Discards every [`WebView`] that has been hidden for at least [`WEBVIEW_DISCARD_DELAY`],
@@ -1149,6 +1380,16 @@ impl RunningAppState {
     pub(crate) fn mark_all_windows_needs_update(&self) {
         for window in self.windows.borrow().iter() {
             window.set_needs_update();
+            window.set_needs_repaint();
+        }
+    }
+
+    fn mark_windows_needs_update_for_privacy(&self, is_private: bool) {
+        for window in self.windows.borrow().iter() {
+            if window.is_private() == is_private {
+                window.set_needs_update();
+                window.set_needs_repaint();
+            }
         }
     }
 
@@ -1183,13 +1424,21 @@ impl RunningAppState {
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
-    pub(crate) fn downloads_snapshot(&self) -> Vec<DownloadItem> {
-        self.download_manager.list()
+    pub(crate) fn downloads_snapshot(&self, is_private: bool) -> Vec<DownloadItem> {
+        if is_private {
+            self.private_download_manager.borrow().list()
+        } else {
+            self.download_manager.list()
+        }
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
-    pub(crate) fn active_downloads_count(&self) -> usize {
-        self.download_manager.active_count()
+    pub(crate) fn active_downloads_count(&self, is_private: bool) -> usize {
+        if is_private {
+            self.private_download_manager.borrow().active_count()
+        } else {
+            self.download_manager.active_count()
+        }
     }
 
     pub(crate) fn browser_settings(&self) -> BrowserSettings {
@@ -1220,11 +1469,6 @@ impl RunningAppState {
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
-    pub(crate) fn is_downloads_panel_open(&self) -> bool {
-        self.downloads_panel_open.get()
-    }
-
-    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
     pub(crate) fn is_settings_panel_open(&self) -> bool {
         self.settings_panel_open.get()
     }
@@ -1232,16 +1476,6 @@ impl RunningAppState {
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
     pub(crate) fn is_extensions_panel_open(&self) -> bool {
         self.extensions_panel_open.get()
-    }
-
-    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
-    pub(crate) fn is_find_bar_open(&self) -> bool {
-        self.find_bar_open.get()
-    }
-
-    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
-    pub(crate) fn find_match_counts(&self) -> (usize, usize) {
-        self.find_match_counts.get()
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
@@ -1260,10 +1494,14 @@ impl RunningAppState {
     }
 
     #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
-    pub(crate) fn pending_credential_chooser(&self) -> Option<(String, Vec<String>)> {
+    pub(crate) fn pending_credential_chooser(
+        &self,
+        window_id: ServoShellWindowId,
+    ) -> Option<(String, Vec<String>)> {
         self.pending_credential_chooser
             .borrow()
             .as_ref()
+            .filter(|pending| pending.window_id == window_id)
             .map(|pending| (pending.origin.clone(), pending.usernames.clone()))
     }
 
@@ -1294,11 +1532,6 @@ impl RunningAppState {
         self.mark_all_windows_needs_update();
     }
 
-    pub(crate) fn set_downloads_panel_open(&self, open: bool) {
-        self.downloads_panel_open.set(open);
-        self.mark_all_windows_needs_update();
-    }
-
     pub(crate) fn set_settings_panel_open(&self, open: bool) {
         self.settings_panel_open.set(open);
         if open {
@@ -1309,15 +1542,6 @@ impl RunningAppState {
 
     pub(crate) fn set_extensions_panel_open(&self, open: bool) {
         self.extensions_panel_open.set(open);
-        self.mark_all_windows_needs_update();
-    }
-
-    pub(crate) fn set_find_bar_open(&self, open: bool) {
-        self.find_bar_open.set(open);
-        if !open {
-            self.find_match_counts.set((0, 0));
-            *self.find_last_query.borrow_mut() = (String::new(), false);
-        }
         self.mark_all_windows_needs_update();
     }
 
@@ -1528,8 +1752,12 @@ impl RunningAppState {
     // Downloads actions
     // -----------------------------------------------------------------------
 
-    fn download_wake_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let dirty = self.downloads_dirty.clone();
+    fn download_wake_callback(&self, is_private: bool) -> Arc<dyn Fn() + Send + Sync> {
+        let dirty = if is_private {
+            self.private_downloads_dirty.clone()
+        } else {
+            self.downloads_dirty.clone()
+        };
         let waker = self.event_loop_waker.clone_box();
         Arc::new(move || {
             dirty.store(true, Ordering::Release);
@@ -1537,36 +1765,66 @@ impl RunningAppState {
         })
     }
 
+    /// Start a download. Inline `data:` URLs (including `blob:` URLs resolved by script)
+    /// are decoded and written atomically before handing off to the HTTP `DownloadManager`,
+    /// returning `false`; HTTP/HTTPS downloads are tracked in the normal or private-session
+    /// `DownloadManager` and return `true`.
     pub(crate) fn start_download(
         &self,
         url: Url,
         suggested_filename: Option<String>,
         is_private: bool,
-    ) {
+    ) -> bool {
         let downloads_dir = self
             .browser_settings
             .borrow()
             .effective_downloads_dir()
             .unwrap_or_else(default_downloads_dir);
-        let wake_cb = Some(self.download_wake_callback());
-        let id = self.download_manager.start_download(
-            url,
-            suggested_filename,
-            downloads_dir,
-            is_private,
-            wake_cb,
-        );
+        if url.scheme() == "data" {
+            save_data_url_download(url, suggested_filename, downloads_dir);
+            return false;
+        }
+        let wake_cb = Some(self.download_wake_callback(is_private));
+        let id = if is_private {
+            self.private_download_manager.borrow().start_download(
+                url,
+                suggested_filename,
+                downloads_dir,
+                true,
+                wake_cb,
+            )
+        } else {
+            self.download_manager.start_download(
+                url,
+                suggested_filename,
+                downloads_dir,
+                false,
+                wake_cb,
+            )
+        };
         info!("Started download #{}", id.0);
-        self.mark_all_windows_needs_update();
+        self.mark_windows_needs_update_for_privacy(is_private);
+        true
     }
 
-    pub(crate) fn download_cancel(&self, id: u64) {
-        self.download_manager.cancel(DownloadId(id));
-        self.mark_all_windows_needs_update();
+    pub(crate) fn download_cancel(&self, id: u64, is_private: bool) {
+        if is_private {
+            self.private_download_manager
+                .borrow()
+                .cancel(DownloadId(id));
+        } else {
+            self.download_manager.cancel(DownloadId(id));
+        }
+        self.mark_windows_needs_update_for_privacy(is_private);
     }
 
-    pub(crate) fn download_open(&self, id: u64) {
-        let Some(item) = self.download_manager.get(DownloadId(id)) else {
+    pub(crate) fn download_open(&self, id: u64, is_private: bool) {
+        let item = if is_private {
+            self.private_download_manager.borrow().get(DownloadId(id))
+        } else {
+            self.download_manager.get(DownloadId(id))
+        };
+        let Some(item) = item else {
             return;
         };
         if let Err(error) = open_downloaded_file(&item.save_path) {
@@ -1577,8 +1835,13 @@ impl RunningAppState {
         }
     }
 
-    pub(crate) fn download_reveal(&self, id: u64) {
-        let Some(item) = self.download_manager.get(DownloadId(id)) else {
+    pub(crate) fn download_reveal(&self, id: u64, is_private: bool) {
+        let item = if is_private {
+            self.private_download_manager.borrow().get(DownloadId(id))
+        } else {
+            self.download_manager.get(DownloadId(id))
+        };
+        let Some(item) = item else {
             return;
         };
         if let Err(error) = reveal_in_file_manager(&item.save_path) {
@@ -1590,23 +1853,40 @@ impl RunningAppState {
     }
 
     pub(crate) fn download_retry(&self, id: u64, is_private: bool) {
-        let Some(item) = self.download_manager.get(DownloadId(id)) else {
+        let item = if is_private {
+            self.private_download_manager.borrow().get(DownloadId(id))
+        } else {
+            self.download_manager.get(DownloadId(id))
+        };
+        let Some(item) = item else {
             return;
         };
         match Url::parse(&item.url) {
-            Ok(url) => self.start_download(url, Some(item.filename), is_private),
+            Ok(url) => {
+                self.start_download(url, Some(item.filename), is_private);
+            },
             Err(error) => warn!("Could not retry download #{id} with invalid URL: {error}"),
         }
     }
 
-    pub(crate) fn download_remove(&self, id: u64) {
-        self.download_manager.remove(DownloadId(id));
-        self.mark_all_windows_needs_update();
+    pub(crate) fn download_remove(&self, id: u64, is_private: bool) {
+        if is_private {
+            self.private_download_manager
+                .borrow()
+                .remove(DownloadId(id));
+        } else {
+            self.download_manager.remove(DownloadId(id));
+        }
+        self.mark_windows_needs_update_for_privacy(is_private);
     }
 
-    pub(crate) fn download_clear_finished(&self) {
-        self.download_manager.clear_finished();
-        self.mark_all_windows_needs_update();
+    pub(crate) fn download_clear_finished(&self, is_private: bool) {
+        if is_private {
+            self.private_download_manager.borrow().clear_finished();
+        } else {
+            self.download_manager.clear_finished();
+        }
+        self.mark_windows_needs_update_for_privacy(is_private);
     }
 
     // -----------------------------------------------------------------------
@@ -1871,37 +2151,66 @@ impl RunningAppState {
         backwards: bool,
         reset: bool,
     ) {
+        let (prev_query, prev_case) = window.find_last_query();
+        let prev_webview = window.find_highlighted_webview();
         let (effective_query, effective_case) = if query.is_empty() && !reset {
-            let cached = self.find_last_query.borrow().clone();
-            if cached.0.is_empty() {
-                self.find_match_counts.set((0, 0));
+            if prev_query.is_empty() {
+                window.reset_find_state();
                 window.set_needs_update();
+                window.set_needs_repaint();
                 return;
             }
-            cached
+            (prev_query.clone(), prev_case)
         } else {
-            *self.find_last_query.borrow_mut() = (query.clone(), case_sensitive);
             (query, case_sensitive)
         };
 
         if effective_query.is_empty() {
-            self.clear_find_in_page(window, webview);
+            self.clear_find_in_page(window);
             return;
         }
+
+        window.clear_find_highlights_if_different(Some(webview.id()));
+
+        let needs_rebuild = reset
+            || prev_webview != Some(webview.id())
+            || prev_query != effective_query
+            || prev_case != effective_case;
+
+        window.set_find_last_query(effective_query.clone(), effective_case);
+        window.set_find_highlighted_webview(Some(webview.id()));
+        let generation = window.next_find_generation();
 
         let query_json =
             serde_json::to_string(&effective_query).unwrap_or_else(|_| "\"\"".to_owned());
         let script = format!(
-            "(function(q, cs, back, reset) {{\
+            "(function(q, cs, back, needsRebuild) {{\
                 try {{\
                     if (!document.body) return [0, 0];\
-                    var st = window.__timpimFind;\
                     function unwrapAll() {{\
                         var marks = document.querySelectorAll('mark.__timpim-find-hit');\
                         for (var i = 0; i < marks.length; i++) {{\
                             var m = marks[i];\
                             var p = m.parentNode;\
-                            if (p) {{ p.replaceChild(document.createTextNode(m.textContent || ''), m); p.normalize(); }}\
+                            if (!p) continue;\
+                            var text = m.textContent || '';\
+                            var sp = m.classList.contains('__timpim-find-sp');\
+                            var sn = m.classList.contains('__timpim-find-sn');\
+                            var prev = m.previousSibling;\
+                            var next = m.nextSibling;\
+                            if (sp && prev && prev.nodeType === 3) {{\
+                                prev.nodeValue = (prev.nodeValue || '') + text;\
+                                p.removeChild(m);\
+                                if (sn && next && next.nodeType === 3) {{\
+                                    prev.nodeValue = (prev.nodeValue || '') + (next.nodeValue || '');\
+                                    p.removeChild(next);\
+                                }}\
+                            }} else if (sn && next && next.nodeType === 3) {{\
+                                next.nodeValue = text + (next.nodeValue || '');\
+                                p.removeChild(m);\
+                            }} else {{\
+                                p.replaceChild(document.createTextNode(text), m);\
+                            }}\
                         }}\
                     }}\
                     function ensureStyle() {{\
@@ -1911,69 +2220,146 @@ impl RunningAppState {
                         s.textContent = 'mark.__timpim-find-hit{{background:#ffe066!important;color:#111!important;padding:0!important;margin:0!important;border-radius:2px!important;}}mark.__timpim-find-hit.__timpim-find-active{{background:#ff922b!important;color:#111!important;outline:1px solid #d9480f!important;}}';\
                         (document.head || document.documentElement).appendChild(s);\
                     }}\
-                    var needsRebuild = reset || !st || st.q !== q || st.cs !== cs || !st.hits || !st.hits.length || !st.hits[0].isConnected;\
-                    if (needsRebuild) {{\
+                    var hits = needsRebuild ? [] : Array.prototype.slice.call(document.querySelectorAll('mark.__timpim-find-hit'));\
+                    var activeIdx = -1;\
+                    if (needsRebuild || !hits.length) {{\
                         unwrapAll();\
                         ensureStyle();\
                         var needle = cs ? q : q.toLowerCase();\
                         var nlen = needle.length;\
-                        var skip = {{ SCRIPT:1, STYLE:1, NOSCRIPT:1, TEXTAREA:1, IFRAME:1, TEMPLATE:1 }};\
+                        if (!nlen) return [0, 0];\
+                        var skip = {{\
+                            SCRIPT:1, STYLE:1, NOSCRIPT:1, TEXTAREA:1, IFRAME:1, TEMPLATE:1,\
+                            SELECT:1, OPTION:1, OPTGROUP:1, INPUT:1, OBJECT:1, EMBED:1,\
+                            AUDIO:1, VIDEO:1, CANVAS:1, SVG:1, MATH:1\
+                        }};\
                         var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);\
                         var nodes = [];\
                         var node;\
                         while ((node = walker.nextNode())) {{\
                             var p = node.parentElement;\
-                            if (!p || skip[p.tagName] || p.classList.contains('__timpim-find-hit')) continue;\
+                            if (!p) continue;\
+                            if (p.namespaceURI !== 'http://www.w3.org/1999/xhtml') continue;\
+                            if (skip[p.tagName] || p.isContentEditable) continue;\
+                            if (p.closest && p.closest('[contenteditable]:not([contenteditable=\"false\"]), select, option')) continue;\
+                            if (p.classList && p.classList.contains('__timpim-find-hit')) continue;\
                             var val = node.nodeValue;\
                             if (!val) continue;\
                             var hay = cs ? val : val.toLowerCase();\
                             if (hay.indexOf(needle) !== -1) nodes.push(node);\
                         }}\
-                        var hits = [];\
+                        hits = [];\
                         var maxHits = 2000;\
                         for (var ni = 0; ni < nodes.length && hits.length < maxHits; ni++) {{\
                             var tn = nodes[ni];\
                             var txt = tn.nodeValue || '';\
                             var hay = cs ? txt : txt.toLowerCase();\
-                            var pos = 0;\
-                            var idx = hay.indexOf(needle, pos);\
-                            if (idx === -1) continue;\
+                            var matches = [];\
+                            if (cs || hay.length === txt.length) {{\
+                                var pos = 0;\
+                                var idx = hay.indexOf(needle, pos);\
+                                while (idx !== -1 && hits.length + matches.length < maxHits) {{\
+                                    matches.push([idx, idx + nlen]);\
+                                    pos = idx + nlen;\
+                                    idx = hay.indexOf(needle, pos);\
+                                }}\
+                            }} else {{\
+                                var map = [];\
+                                var fold = '';\
+                                for (var ci = 0; ci < txt.length; ) {{\
+                                    var cp = txt.codePointAt(ci);\
+                                    var chLen = cp > 0xFFFF ? 2 : 1;\
+                                    var low = txt.slice(ci, ci + chLen).toLowerCase();\
+                                    for (var k = 0; k < low.length; k++) map.push(ci);\
+                                    fold += low;\
+                                    ci += chLen;\
+                                }}\
+                                map.push(txt.length);\
+                                var fpos = 0;\
+                                var lastOrigEnd = 0;\
+                                var fidx = fold.indexOf(needle, fpos);\
+                                while (fidx !== -1 && hits.length + matches.length < maxHits) {{\
+                                    var fend = fidx + nlen;\
+                                    while (fend < fold.length && map[fend] === map[fend - 1]) fend++;\
+                                    var origStart = map[fidx];\
+                                    var origEnd = map[fend];\
+                                    if (origStart >= lastOrigEnd && origEnd > origStart) {{\
+                                        matches.push([origStart, origEnd]);\
+                                        lastOrigEnd = origEnd;\
+                                    }}\
+                                    fpos = fend > fidx ? fend : fidx + 1;\
+                                    fidx = fold.indexOf(needle, fpos);\
+                                }}\
+                            }}\
+                            if (!matches.length) continue;\
+                            var parent = tn.parentNode;\
+                            if (!parent) continue;\
+                            var origPos = 0;\
+                            var firstStart = matches[0][0];\
                             var frag = document.createDocumentFragment();\
-                            while (idx !== -1 && hits.length < maxHits) {{\
-                                if (idx > pos) frag.appendChild(document.createTextNode(txt.slice(pos, idx)));\
+                            var reusedTn = false;\
+                            if (firstStart > 0) {{\
+                                tn.nodeValue = txt.slice(0, firstStart);\
+                                origPos = firstStart;\
+                                reusedTn = true;\
+                            }}\
+                            for (var mi = 0; mi < matches.length; mi++) {{\
+                                var mStart = matches[mi][0];\
+                                var mEnd = matches[mi][1];\
+                                if (mStart > origPos) frag.appendChild(document.createTextNode(txt.slice(origPos, mStart)));\
+                                var sp = (mi > 0) || (firstStart > 0);\
+                                var sn = (mi === matches.length - 1 && mEnd < txt.length) || (mi < matches.length - 1 && matches[mi + 1][0] > mEnd);\
                                 var mark = document.createElement('mark');\
-                                mark.className = '__timpim-find-hit';\
-                                mark.textContent = txt.slice(idx, idx + nlen);\
+                                mark.className = '__timpim-find-hit' + (sp ? ' __timpim-find-sp' : '') + (sn ? ' __timpim-find-sn' : '');\
+                                mark.textContent = txt.slice(mStart, mEnd);\
                                 frag.appendChild(mark);\
                                 hits.push(mark);\
-                                pos = idx + nlen;\
-                                idx = hay.indexOf(needle, pos);\
+                                origPos = mEnd;\
                             }}\
-                            if (pos < txt.length) frag.appendChild(document.createTextNode(txt.slice(pos)));\
-                            if (tn.parentNode) tn.parentNode.replaceChild(frag, tn);\
+                            if (origPos < txt.length) {{\
+                                if (!reusedTn) {{\
+                                    tn.nodeValue = txt.slice(origPos);\
+                                    parent.insertBefore(frag, tn);\
+                                    reusedTn = true;\
+                                }} else {{\
+                                    frag.appendChild(document.createTextNode(txt.slice(origPos)));\
+                                }}\
+                            }}\
+                            if (reusedTn) {{\
+                                if (firstStart > 0) parent.insertBefore(frag, tn.nextSibling);\
+                            }} else {{\
+                                parent.replaceChild(frag, tn);\
+                            }}\
                         }}\
-                        st = {{ q: q, cs: cs, hits: hits, idx: hits.length ? (back ? hits.length - 1 : 0) : -1 }};\
-                        window.__timpimFind = st;\
+                        activeIdx = hits.length ? (back ? hits.length - 1 : 0) : -1;\
                     }} else {{\
-                        if (st.idx >= 0 && st.idx < st.hits.length) {{\
-                            st.hits[st.idx].classList.remove('__timpim-find-active');\
+                        for (var hi = 0; hi < hits.length; hi++) {{\
+                            if (hits[hi].classList.contains('__timpim-find-active')) {{\
+                                activeIdx = hi;\
+                                hits[hi].classList.remove('__timpim-find-active');\
+                                break;\
+                            }}\
                         }}\
-                        st.idx = (st.idx + (back ? -1 : 1) + st.hits.length) % st.hits.length;\
+                        activeIdx = activeIdx < 0 ? (back ? hits.length - 1 : 0) : (activeIdx + (back ? -1 : 1) + hits.length) % hits.length;\
                     }}\
-                    if (st.hits.length && st.idx >= 0) {{\
-                        var active = st.hits[st.idx];\
+                    if (hits.length && activeIdx >= 0) {{\
+                        var active = hits[activeIdx];\
                         active.classList.add('__timpim-find-active');\
                         try {{ active.scrollIntoView({{ block: 'center', inline: 'nearest' }}); }} catch (_) {{}}\
-                        return [st.idx + 1, st.hits.length];\
+                        return [activeIdx + 1, hits.length];\
                     }}\
                     return [0, 0];\
                 }} catch (_) {{ return [0, 0]; }}\
-            }})({query_json}, {effective_case}, {backwards}, {reset})"
+            }})({query_json}, {effective_case}, {backwards}, {needs_rebuild})"
         );
 
-        let counts = self.find_match_counts.clone();
+        let counts = window.find_match_counts_cell();
+        let gen_cell = window.find_request_generation_cell();
         let window_clone = window.clone();
         webview.evaluate_javascript(script, move |result| {
+            if gen_cell.get() != generation {
+                return;
+            }
             let parsed = match result {
                 Ok(JSValue::Array(items)) if items.len() == 2 => match (&items[0], &items[1]) {
                     (JSValue::Number(active), JSValue::Number(total)) => {
@@ -1985,27 +2371,19 @@ impl RunningAppState {
             };
             counts.set(parsed);
             window_clone.set_needs_update();
+            window_clone.set_needs_repaint();
         });
     }
 
-    pub(crate) fn clear_find_in_page(&self, window: &Rc<ServoShellWindow>, webview: &WebView) {
-        self.find_match_counts.set((0, 0));
-        *self.find_last_query.borrow_mut() = (String::new(), false);
-        let script = "(function() {\
-            try {\
-                var marks = document.querySelectorAll('mark.__timpim-find-hit');\
-                for (var i = 0; i < marks.length; i++) {\
-                    var m = marks[i];\
-                    var p = m.parentNode;\
-                    if (p) { p.replaceChild(document.createTextNode(m.textContent || ''), m); p.normalize(); }\
-                }\
-                var style = document.getElementById('__timpim-find-style');\
-                if (style && style.parentNode) style.parentNode.removeChild(style);\
-                window.__timpimFind = null;\
-            } catch (_) {}\
-        })()";
-        webview.evaluate_javascript(script, |_| {});
+    pub(crate) fn clear_find_in_page(&self, window: &Rc<ServoShellWindow>) {
+        if let Some(highlighted_id) = window.find_highlighted_webview()
+            && let Some(webview) = window.webview_by_id(highlighted_id)
+        {
+            webview.evaluate_javascript(CLEAR_FIND_IN_PAGE_JS, |_| {});
+        }
+        window.reset_find_state();
         window.set_needs_update();
+        window.set_needs_repaint();
     }
 
     /// Open an externally delivered URL (e.g. macOS `kAEGetURL`) in a new tab of a
@@ -2058,9 +2436,19 @@ impl RunningAppState {
 
         self.servo.spin_event_loop();
 
-        if self.downloads_dirty.swap(false, Ordering::AcqRel)
-            || self.update_status_dirty.swap(false, Ordering::AcqRel)
-        {
+        if self.biometric_reveal_dirty.swap(false, Ordering::AcqRel) {
+            self.poll_pending_biometric_reveal();
+        }
+
+        if self.downloads_dirty.swap(false, Ordering::AcqRel) {
+            self.mark_windows_needs_update_for_privacy(false);
+        }
+
+        if self.private_downloads_dirty.swap(false, Ordering::AcqRel) {
+            self.mark_windows_needs_update_for_privacy(true);
+        }
+
+        if self.update_status_dirty.swap(false, Ordering::AcqRel) {
             self.mark_all_windows_needs_update();
         }
 
@@ -2079,6 +2467,13 @@ impl RunningAppState {
         }
 
         self.close_empty_windows();
+
+        // Run a second update/repaint pass after interface commands so newly queued chrome
+        // updates (panel toggles, Find-in-Page, downloads, password prompts, tab switches)
+        // trigger a redraw immediately instead of parking in `ControlFlow::Wait`.
+        for window in self.windows.borrow().iter() {
+            window.update_and_request_repaint_if_necessary(self);
+        }
 
         // When no more windows are open, exit the application. Do not do this when
         // running WebDriver, which expects to keep running with no WebView open.
@@ -2326,13 +2721,13 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn notify_url_changed(&self, webview: WebView, url: Url) {
-        self.find_match_counts.set((0, 0));
         if !webview.is_private() {
             let title = webview.page_title().unwrap_or_default();
             self.history_store.record_visit(url.as_str(), &title, false);
             self.persist_session_if_non_empty();
         }
         if let Some(window) = self.maybe_window_for_webview(&webview) {
+            window.on_webview_navigated(webview.id());
             window.set_needs_update();
         }
     }
@@ -2348,16 +2743,20 @@ impl WebViewDelegate for RunningAppState {
             }
             self.persist_session_if_non_empty();
         }
-        self.window_for_webview(&webview).set_needs_update();
+        let window = self.window_for_webview(&webview);
+        window.set_needs_update();
+        window.set_needs_repaint();
     }
 
     fn request_download(&self, webview: WebView, request: DownloadRequest) {
-        let is_private = webview.is_private();
-        self.start_download(request.url, request.suggested_filename, is_private);
-        if !self.servoshell_preferences.headless {
-            self.downloads_panel_open.set(true);
+        let window = self.window_for_webview(&webview);
+        let is_private = webview.is_private() || window.is_private();
+        let tracked = self.start_download(request.url, request.suggested_filename, is_private);
+        if tracked && !self.servoshell_preferences.headless {
+            window.set_downloads_panel_open(true);
         }
-        self.window_for_webview(&webview).set_needs_update();
+        window.set_needs_update();
+        window.set_needs_repaint();
     }
 
     fn request_move_to(&self, webview: WebView, new_position: DeviceIntPoint) {
@@ -2381,19 +2780,20 @@ impl WebViewDelegate for RunningAppState {
 
     fn request_create_new(&self, parent_webview: WebView, request: CreateNewWebViewRequest) {
         let window = self.window_for_webview(&parent_webview);
+        let is_private = parent_webview.is_private() || window.is_private();
 
         // When WebDriver wants to open a new WebView, do this in a new window. Normally, servoshell
         // throttles WebViews that are hidden, but WebDriver expects all opened WebViews to stay
         // active. Using a separate window ensures this.
         if self.servoshell_preferences.webdriver_port.get().is_some() {
-            window.queue_user_interface_command(UserInterfaceCommand::NewWindow(
-                TopLevelWebViewCreationRequest::WithCreateRequest(request),
-            ));
+            window.queue_user_interface_command(UserInterfaceCommand::NewWindow {
+                creation_request: TopLevelWebViewCreationRequest::WithCreateRequest(request),
+                is_private,
+            });
             return;
         }
 
         let platform_window = window.platform_window();
-        let is_private = parent_webview.is_private() || window.is_private();
         #[allow(unused_mut)]
         let mut builder = request
             .builder(platform_window.rendering_context())
@@ -2485,7 +2885,8 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn notify_login_form_submitted(&self, webview: WebView, submission: LoginFormSubmission) {
-        if webview.is_private() {
+        let window = self.window_for_webview(&webview);
+        if webview.is_private() || window.is_private() {
             return;
         }
         // Headless test hook: save without showing the prompt.
@@ -2493,8 +2894,20 @@ impl WebViewDelegate for RunningAppState {
             self.store_credential(&submission);
             return;
         }
-        *self.pending_password_save.borrow_mut() = Some(submission);
-        self.window_for_webview(&webview).set_needs_update();
+        let previous_window_id = self
+            .pending_password_save
+            .borrow_mut()
+            .replace((window.id(), submission))
+            .map(|(owner_id, _)| owner_id);
+        if let Some(prev_id) = previous_window_id
+            && prev_id != window.id()
+            && let Some(prev_window) = self.window(prev_id)
+        {
+            prev_window.set_needs_update();
+            prev_window.set_needs_repaint();
+        }
+        window.set_needs_update();
+        window.set_needs_repaint();
     }
 
     fn request_password_credential(&self, webview: WebView, request: PasswordCredentialRequest) {
@@ -2512,8 +2925,10 @@ impl WebViewDelegate for RunningAppState {
             return;
         }
 
-        let silent_blocked = self.is_silent_access_blocked(&origin);
-        let can_answer_silently = !webview.is_private() && !silent_blocked && metas.len() == 1;
+        let window = self.window_for_webview(&webview);
+        let is_private = webview.is_private() || window.is_private();
+        let silent_blocked = self.is_silent_access_blocked(&origin, is_private);
+        let can_answer_silently = !is_private && !silent_blocked && metas.len() == 1;
 
         match request.mediation() {
             CredentialMediationRequirement::Silent => {
@@ -2557,6 +2972,7 @@ impl WebViewDelegate for RunningAppState {
                 let usernames: Vec<String> = metas.into_iter().map(|meta| meta.username).collect();
                 let previous = self.pending_credential_chooser.borrow_mut().replace(
                     PendingCredentialChooser {
+                        window_id: window.id(),
                         origin,
                         usernames,
                         request,
@@ -2564,17 +2980,34 @@ impl WebViewDelegate for RunningAppState {
                 );
                 if let Some(previous) = previous {
                     previous.request.answer(None);
+                    if previous.window_id != window.id()
+                        && let Some(prev_window) = self.window(previous.window_id)
+                    {
+                        prev_window.set_needs_update();
+                        prev_window.set_needs_repaint();
+                    }
                 }
-                self.window_for_webview(&webview).set_needs_update();
+                window.set_needs_update();
+                window.set_needs_repaint();
             },
         }
     }
 
     fn prevent_silent_credential_access(&self, webview: WebView, origin: String) {
+        let is_private = webview.is_private()
+            || self
+                .maybe_window_for_webview(&webview)
+                .is_some_and(|window| window.is_private());
+        if is_private {
+            self.private_silent_credential_access_prevented
+                .borrow_mut()
+                .insert(origin);
+            return;
+        }
         self.silent_credential_access_prevented
             .borrow_mut()
             .insert(origin.clone());
-        if !webview.is_private() && Self::password_vault_exists() {
+        if Self::password_vault_exists() {
             if let Some(Err(error)) =
                 self.with_password_vault(|vault| vault.set_silent_access_blocked(&origin, true))
             {
@@ -2689,5 +3122,245 @@ impl ServoDelegate for ServoShellServoDelegate {
         #[cfg(not(any(target_os = "android", target_env = "ohos")))]
         println!("{message}");
         log::log!(level.into(), "{message}");
+    }
+}
+
+fn save_data_url_download(url: Url, suggested_filename: Option<String>, downloads_dir: PathBuf) {
+    let run = move || {
+        let Some((mime_essence, bytes)) = decode_data_url(&url) else {
+            warn!("Could not decode data: URL download payload");
+            return;
+        };
+        let raw_name = suggested_filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                let ext = mime_guess::get_mime_extensions_str(&mime_essence)
+                    .and_then(|exts| exts.first().copied())
+                    .unwrap_or("bin");
+                format!("download.{ext}")
+            });
+        let reserved = match reserve_unique_destination(&downloads_dir, &raw_name) {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                warn!("Could not create file for data: URL download: {error}");
+                return;
+            },
+        };
+        let write_result = (|| -> std::io::Result<()> {
+            let mut writer = BufWriter::new(reserved.part_file);
+            writer.write_all(&bytes)?;
+            writer.flush()?;
+            let file = writer
+                .into_inner()
+                .map_err(|into_inner_err| into_inner_err.into_error())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&reserved.part_path, &reserved.final_path)?;
+            Ok(())
+        })();
+        match write_result {
+            Ok(()) => info!(
+                "Saved data: URL download to {}",
+                reserved.final_path.display()
+            ),
+            Err(error) => {
+                let _ = fs::remove_file(&reserved.part_path);
+                warn!("Could not write data: URL download: {error}");
+            },
+        }
+    };
+
+    if url.as_str().len() > INLINE_DATA_URL_WRITE_THRESHOLD {
+        if let Err(error) = std::thread::Builder::new()
+            .name("timpim-data-download".to_owned())
+            .spawn(run)
+        {
+            warn!("Could not spawn data: URL download worker thread: {error}");
+        }
+    } else {
+        run();
+    }
+}
+
+fn decode_data_url(url: &Url) -> Option<(String, Vec<u8>)> {
+    if url.scheme() != "data" {
+        return None;
+    }
+    let after_scheme = url.as_str().strip_prefix("data:")?;
+    let without_fragment = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let (meta, payload) = without_fragment.split_once(',')?;
+
+    let meta_trimmed = meta.trim();
+    let (mime_raw, is_base64) = match meta_trimmed.rsplit_once(';') {
+        Some((prefix, suffix)) if suffix.trim().eq_ignore_ascii_case("base64") => {
+            (prefix.trim(), true)
+        },
+        _ if meta_trimmed.eq_ignore_ascii_case("base64") => ("", true),
+        _ => (meta_trimmed, false),
+    };
+    let mime_essence = mime_raw
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("text/plain")
+        .to_ascii_lowercase();
+
+    let bytes = if is_base64 {
+        let max_encoded = MAX_DATA_URL_DOWNLOAD_BYTES.saturating_mul(4) / 3 + 16;
+        let unescaped = percent_decode_bytes(payload.as_bytes(), max_encoded)?;
+        decode_base64_forgiving(&unescaped, MAX_DATA_URL_DOWNLOAD_BYTES)?
+    } else {
+        percent_decode_bytes(payload.as_bytes(), MAX_DATA_URL_DOWNLOAD_BYTES)?
+    };
+    Some((mime_essence, bytes))
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_bytes(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        let byte = if input[i] == b'%' && i + 2 < input.len() {
+            if let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(input[i + 1]),
+                decode_hex_nibble(input[i + 2]),
+            ) {
+                i += 3;
+                (hi << 4) | lo
+            } else {
+                let b = input[i];
+                i += 1;
+                b
+            }
+        } else {
+            let b = input[i];
+            i += 1;
+            b
+        };
+        if out.len() >= max_bytes {
+            return None;
+        }
+        out.push(byte);
+    }
+    Some(out)
+}
+
+fn decode_base64_forgiving(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut filtered = Vec::new();
+    for &b in input {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C) {
+            continue;
+        }
+        if (filtered.len() / 4).saturating_mul(3) > max_bytes.saturating_add(3) {
+            return None;
+        }
+        filtered.push(b);
+    }
+    if filtered.len().is_multiple_of(4) {
+        if filtered.ends_with(b"==") {
+            filtered.truncate(filtered.len() - 2);
+        } else if filtered.ends_with(b"=") {
+            filtered.truncate(filtered.len() - 1);
+        }
+    }
+    if filtered.len() % 4 == 1 {
+        return None;
+    }
+
+    let decoded_len = (filtered.len() / 4).saturating_mul(3)
+        + match filtered.len() % 4 {
+            0 => 0,
+            2 => 1,
+            3 => 2,
+            _ => return None,
+        };
+    if decoded_len > max_bytes {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(decoded_len).ok()?;
+
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(b - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut chunks = filtered.chunks_exact(4);
+    for chunk in &mut chunks {
+        let v = (val(chunk[0])? << 18)
+            | (val(chunk[1])? << 12)
+            | (val(chunk[2])? << 6)
+            | val(chunk[3])?;
+        out.push(((v >> 16) & 0xFF) as u8);
+        out.push(((v >> 8) & 0xFF) as u8);
+        out.push((v & 0xFF) as u8);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        0 => {},
+        2 => {
+            let v = (val(rem[0])? << 18) | (val(rem[1])? << 12);
+            out.push(((v >> 16) & 0xFF) as u8);
+        },
+        3 => {
+            let v = (val(rem[0])? << 18) | (val(rem[1])? << 12) | (val(rem[2])? << 6);
+            out.push(((v >> 16) & 0xFF) as u8);
+            out.push(((v >> 8) & 0xFF) as u8);
+        },
+        _ => return None,
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod data_url_tests {
+    use url::Url;
+
+    use super::decode_data_url;
+
+    #[test]
+    fn decode_data_url_handles_base64_and_percent_encoded_payloads() {
+        let url = Url::parse("data:text/plain;charset=utf-8;base64,SGVsbG8gV29ybGQh").unwrap();
+        let (mime, bytes) = decode_data_url(&url).expect("valid base64 data url");
+        assert_eq!(mime, "text/plain");
+        assert_eq!(bytes, b"Hello World!");
+
+        let url = Url::parse("data:application/json,%7B%22ok%22%3Atrue%7D#ignored").unwrap();
+        let (mime, bytes) = decode_data_url(&url).expect("valid percent-encoded data url");
+        assert_eq!(mime, "application/json");
+        assert_eq!(bytes, br#"{"ok":true}"#);
+
+        let url = Url::parse("data:;base64,YQ").unwrap();
+        let (mime, bytes) = decode_data_url(&url).expect("valid unpadded base64");
+        assert_eq!(mime, "text/plain");
+        assert_eq!(bytes, b"a");
+    }
+
+    #[test]
+    fn decode_data_url_rejects_invalid_base64_and_non_data_schemes() {
+        let url = Url::parse("https://example.com/file.txt").unwrap();
+        assert!(decode_data_url(&url).is_none());
+
+        let url = Url::parse("data:text/plain;base64,!!!").unwrap();
+        assert!(decode_data_url(&url).is_none());
     }
 }

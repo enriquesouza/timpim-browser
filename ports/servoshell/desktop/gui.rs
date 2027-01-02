@@ -550,8 +550,8 @@ impl Gui {
                 .as_ref()
                 .and_then(|url| url.host_str().map(str::to_owned));
 
-            // Keep FindBar open state synchronized with RunningAppState before shortcut checks.
-            let find_bar_should_be_open = state.is_find_bar_open();
+            // Keep FindBar open state synchronized with this window before shortcut checks.
+            let find_bar_should_be_open = window.is_find_bar_open();
             if find_bar_should_be_open && !find_bar.open {
                 find_bar.open();
                 if !find_bar.query.is_empty() {
@@ -573,13 +573,9 @@ impl Gui {
                 handle_egui_chrome_shortcuts(ctx, window, find_bar);
             }
 
-            // Password manager: offer to save a credential from a submitted login form.
-            let pending_password = state
-                .pending_password_save
-                .borrow()
-                .as_ref()
-                .map(|submission| (submission.origin.clone(), submission.username.clone()));
-            if let Some((origin, username)) = pending_password {
+            // Password manager: offer to save a credential from a submitted login form
+            // only in the window where the form was submitted.
+            if let Some((origin, username)) = state.pending_password_save_for_window(window.id()) {
                 egui::Window::new("Save password?")
                     .collapsible(false)
                     .resizable(false)
@@ -604,8 +600,9 @@ impl Gui {
                     });
             }
 
-            // Password manager: modal account chooser for mediated multi-account credentials.
-            if let Some((origin, usernames)) = state.pending_credential_chooser() {
+            // Password manager: modal account chooser for mediated multi-account credentials,
+            // scoped to the window that initiated the request.
+            if let Some((origin, usernames)) = state.pending_credential_chooser(window.id()) {
                 let mut open = true;
                 let mut chosen: Option<Option<String>> = None;
                 egui::Window::new("Escolher conta salva")
@@ -857,15 +854,15 @@ impl Gui {
                                         );
                                     }
 
-                                    // Downloads toolbar badge
+                                    // Downloads toolbar badge (isolated per privacy mode)
                                     let downloads_btn = panels::download_toolbar_badge(
                                         ui,
-                                        state.active_downloads_count(),
+                                        state.active_downloads_count(is_private),
                                     );
                                     if downloads_btn.clicked() {
                                         window.queue_user_interface_command(
                                             UserInterfaceCommand::SetDownloadsPanelOpen(
-                                                !state.is_downloads_panel_open(),
+                                                !window.is_downloads_panel_open(),
                                             ),
                                         );
                                     }
@@ -1273,9 +1270,11 @@ impl Gui {
                                         let url = Url::parse("servo:newtab")
                                             .expect("'servo:newtab' should be valid");
                                         window.queue_user_interface_command(
-                                            UserInterfaceCommand::NewWindow(
-                                                TopLevelWebViewCreationRequest::WithUrl(url),
-                                            ),
+                                            UserInterfaceCommand::NewWindow {
+                                                creation_request:
+                                                    TopLevelWebViewCreationRequest::WithUrl(url),
+                                                is_private: false,
+                                            },
                                         );
                                     }
                                 },
@@ -1304,7 +1303,7 @@ impl Gui {
 
             // Render floating Find-in-Page bar over the top-right corner of the WebView.
             if find_bar.open {
-                let (active_match, total_matches) = state.find_match_counts();
+                let (active_match, total_matches) = window.find_match_counts();
                 find_bar.set_matches(active_match, total_matches);
                 let actions = find_bar.show(ctx, webview_rect);
                 pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
@@ -1345,10 +1344,10 @@ impl Gui {
                 pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
             }
 
-            let mut downloads_open = state.is_downloads_panel_open();
+            let mut downloads_open = window.is_downloads_panel_open();
             if downloads_open {
                 let entries: Vec<DownloadEntry> = state
-                    .downloads_snapshot()
+                    .downloads_snapshot(is_private)
                     .into_iter()
                     .map(download_item_to_entry)
                     .collect();

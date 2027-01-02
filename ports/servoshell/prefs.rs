@@ -189,9 +189,14 @@ pub fn default_cache_directory() -> Option<PathBuf> {
 }
 
 /// Get a Servo [`Preferences`] to use when initializing Servo by first reading the user
-/// preferences file and then overriding these preferences with the ones from the `--prefs-file`
-/// command-line argument, if given.
-fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Preferences {
+/// preferences file (`prefs.json`), optionally layering saved [`BrowserSettings`] when
+/// `<config_dir>/settings.json` exists on disk, and then overriding with any `--prefs-file`
+/// command-line arguments.
+fn get_preferences(
+    prefs_files: &[PathBuf],
+    config_dir: &Option<PathBuf>,
+    saved_browser_settings: Option<&BrowserSettings>,
+) -> Preferences {
     // Do not read any preferences files from the disk when testing as we do not want it
     // to throw off test results.
     if cfg!(test) {
@@ -213,6 +218,9 @@ fn get_preferences(prefs_files: &[PathBuf], config_dir: &Option<PathBuf>) -> Pre
 
     let mut preferences = Preferences::default();
     apply_preferences(&mut preferences, user_prefs_hash);
+    if let Some(browser_settings) = saved_browser_settings {
+        browser_settings.apply_to_servo_preferences(&mut preferences);
+    }
     for pref_file_path in prefs_files.iter() {
         apply_preferences(&mut preferences, read_prefs_file(pref_file_path))
     }
@@ -719,8 +727,6 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
                 fs::create_dir_all(config_dir).expect("Could not create config_dir");
             }
         });
-    let mut preferences = get_preferences(&cmd_args.prefs_file, &config_directory);
-
     let temporary_storage = cmd_args.temporary_storage;
     let persistent_config_dir = if temporary_storage || cfg!(test) {
         None
@@ -728,10 +734,14 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
         config_directory.clone()
     };
     let browser_settings = BrowserSettings::load(persistent_config_dir.as_deref());
-    if !cfg!(test) {
-        browser_settings.apply_to_servo_preferences(&mut preferences);
-        preferences.network_adblock_enabled = browser_settings.adblock_enabled;
-    }
+    let has_saved_settings = persistent_config_dir
+        .as_deref()
+        .is_some_and(|dir| dir.join("settings.json").is_file());
+    let mut preferences = get_preferences(
+        &cmd_args.prefs_file,
+        &config_directory,
+        has_saved_settings.then_some(&browser_settings),
+    );
 
     let (storage_directory, cache_directory) = if !temporary_storage {
         (default_storage_directory(), default_cache_directory())

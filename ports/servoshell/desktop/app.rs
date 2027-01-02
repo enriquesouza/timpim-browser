@@ -87,6 +87,7 @@ impl App {
             return;
         }
 
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut cold_start_urls = std::mem::take(&mut self.pending_open_urls);
         #[cfg(target_os = "macos")]
         if active_event_loop.is_some()

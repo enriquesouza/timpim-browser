@@ -539,7 +539,9 @@ impl HeadedWindow {
         let mut handled = true;
         ShortcutMatcher::from_event(key_event.event.clone())
             .shortcut(CMD_OR_CONTROL, 'W', || {
-                window.close_webview(active_webview.id());
+                window.queue_user_interface_command(UserInterfaceCommand::CloseWebView(
+                    active_webview.id(),
+                ));
             })
             .shortcut(Modifiers::CONTROL, Key::Named(NamedKey::F9), || {
                 active_webview.capture_webrender();
@@ -631,7 +633,7 @@ impl HeadedWindow {
                 ));
             })
             .optional_shortcut(
-                state.is_find_bar_open(),
+                window.is_find_bar_open(),
                 CMD_OR_CONTROL | Modifiers::SHIFT,
                 'G',
                 || {
@@ -646,7 +648,7 @@ impl HeadedWindow {
                     }
                 },
             )
-            .optional_shortcut(state.is_find_bar_open(), CMD_OR_CONTROL, 'G', || {
+            .optional_shortcut(window.is_find_bar_open(), CMD_OR_CONTROL, 'G', || {
                 let (query, case_sensitive) = self.gui.borrow().find_bar_state();
                 if !query.is_empty() {
                     window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
@@ -1154,12 +1156,14 @@ impl PlatformWindow for HeadedWindow {
         } else {
             base_title
         };
+        let mut title_changed = false;
         if title != *self.last_title.borrow() {
             self.winit_window.set_title(&title);
             *self.last_title.borrow_mut() = title;
+            title_changed = true;
         }
 
-        self.gui.borrow_mut().update_webview_data(window)
+        self.gui.borrow_mut().update_webview_data(window) || title_changed
     }
 
     fn request_repaint(&self, _: &ServoShellWindow) {
