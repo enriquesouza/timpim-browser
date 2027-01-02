@@ -12,7 +12,9 @@ use script_bindings::codegen::GenericBindings::NavigatorBinding::NavigatorMethod
 use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::id::{ServiceWorkerRegistrationId, WorkerId};
-use servo_constellation_traits::{ScopeThings, ServiceWorkerScriptSource, WorkerScriptLoadOrigin};
+use servo_constellation_traits::{
+    ScopeThings, ServiceWorkerScriptSource, WorkerScriptLoadOrigin, WorkerType,
+};
 use servo_url::ServoUrl;
 use uuid::Uuid;
 
@@ -185,7 +187,10 @@ impl ServiceWorkerRegistration {
         self.navigation_preload_enabled.set(flag)
     }
 
-    pub(crate) fn create_scope_things(global: &GlobalScope, script_url: ServoUrl) -> ScopeThings {
+    pub(crate) fn create_scope_things(
+        global: &GlobalScope,
+        script_url: ServoUrl,
+    ) -> Option<ScopeThings> {
         let worker_load_origin = WorkerScriptLoadOrigin {
             referrer_url: match global.get_referrer() {
                 Referrer::Client(url) => Some(url),
@@ -212,11 +217,12 @@ impl ServiceWorkerRegistration {
             webgl_chan,
         );
         let browsing_context_id = global.browsing_context_id();
-        let webview_id = global
-            .webview_id()
-            .expect("Service worker must have a WebViewId");
-        ScopeThings {
+        let webview_id = global.webview_id()?;
+        Some(ScopeThings {
             script_url,
+            // Register replaces this with options.type; update is normalized
+            // by the manager from the registration's persisted worker type.
+            worker_type: WorkerType::Classic,
             init,
             worker_load_origin,
             #[cfg(feature = "devtools")]
@@ -229,7 +235,7 @@ impl ServiceWorkerRegistration {
             // persisted copy for a restored registration; fetching stays
             // the default so current behaviour is unchanged.
             script_source: ServiceWorkerScriptSource::Fetch,
-        }
+        })
     }
 
     /// Reflect a worker state change in the installing/waiting/active slots.

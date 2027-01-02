@@ -166,16 +166,16 @@ use servo_config::{opts, pref};
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
-    IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, OpenWindowResult,
-    PaintMetricEvent,
+    IFrameSizeMsg, JobError, JobResult, LoadData, LogEntry, MessagePortMsg,
+    NavigateWindowClientResult, NavigationHistoryBehavior, OpenWindowResult, PaintMetricEvent,
     PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
     ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
-    ServiceWorkerAlgorithm, ServiceWorkerClientFrameType, ServiceWorkerClientInfo,
-    ServiceWorkerClientType,
-    ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
-    SessionHistoryTraversalRequest, SharedWorkerClientMessage, SharedWorkerConnect,
-    SharedWorkerManagerMessage, StructuredSerializedData, TargetSnapshotParams, TraversalDirection,
-    UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
+    ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerClientFrameType,
+    ServiceWorkerClientInfo, ServiceWorkerClientType, ServiceWorkerManagerFactory,
+    ServiceWorkerManagerMsg, ServiceWorkerMsg, SessionHistoryTraversalRequest,
+    SharedWorkerClientMessage, SharedWorkerConnect, SharedWorkerManagerMessage,
+    StructuredSerializedData, TargetSnapshotParams, TraversalDirection, UserContentManagerAction,
+    WindowSizeType, WorkerAnimationFrameTick,
 };
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
@@ -1098,7 +1098,8 @@ where
         // Only ask a manager that already exists for the origin: never
         // spawn one just to navigate. Any failure leaves the client
         // uncontrolled, exactly as before this query existed.
-        if !new_client_is_initial_about_blank &&
+        if !is_private &&
+            !new_client_is_initial_about_blank &&
             matches!(new_client_url.scheme(), "http" | "https") &&
             let Some(manager) = self.sw_managers.get(&new_client_url.origin()) &&
             manager
@@ -1405,7 +1406,9 @@ where
                     });
                 self.pipelines
                     .values()
-                    .filter(|pipeline| pipeline.url.origin() == origin)
+                    .filter(|pipeline| {
+                        !pipeline.event_loop.is_private() && pipeline.url.origin() == origin
+                    })
                     .for_each(|pipeline| {
                         if pipeline
                             .event_loop
@@ -1445,7 +1448,8 @@ where
                 self.pipelines
                     .values()
                     .filter(|pipeline| {
-                        pipeline.url.origin() == registration.scope_url.origin() &&
+                        !pipeline.event_loop.is_private() &&
+                            pipeline.url.origin() == registration.scope_url.origin() &&
                             pipeline
                                 .url
                                 .path()
@@ -1484,7 +1488,8 @@ where
                     );
                     return;
                 };
-                if pipeline.url.origin() == registration.scope_url.origin() &&
+                if !pipeline.event_loop.is_private() &&
+                    pipeline.url.origin() == registration.scope_url.origin() &&
                     pipeline
                         .url
                         .path()
@@ -1511,7 +1516,8 @@ where
                 self.pipelines
                     .values()
                     .filter(|pipeline| {
-                        pipeline.url.origin() == registration.scope_url.origin() &&
+                        !pipeline.event_loop.is_private() &&
+                            pipeline.url.origin() == registration.scope_url.origin() &&
                             pipeline
                                 .url
                                 .path()
@@ -1549,7 +1555,8 @@ where
                     .pipelines
                     .values()
                     .find(|pipeline| {
-                        pipeline.url.origin() == storage_key &&
+                        !pipeline.event_loop.is_private() &&
+                            pipeline.url.origin() == storage_key &&
                             format!("{}", pipeline.id) == id
                     })
                     .map(|pipeline| self.service_worker_client_info(pipeline));
@@ -1581,7 +1588,8 @@ where
                     self.pipelines
                         .values()
                         .filter(|pipeline| {
-                            pipeline.url.origin() == registration.scope_url.origin() &&
+                            !pipeline.event_loop.is_private() &&
+                                pipeline.url.origin() == registration.scope_url.origin() &&
                                 (include_uncontrolled ||
                                     pipeline
                                         .url
@@ -1613,7 +1621,8 @@ where
                     .pipelines
                     .values()
                     .find(|pipeline| {
-                        pipeline.url.origin() == registration.scope_url.origin()
+                        !pipeline.event_loop.is_private() &&
+                            pipeline.url.origin() == registration.scope_url.origin()
                     })
                     .map(|pipeline| pipeline.webview_id);
                 let new_webview_details = anchor_webview_id.and_then(|anchor_webview_id| {
@@ -1653,6 +1662,10 @@ where
                     warn!("DeliverClientMessage for unknown pipeline {pipeline_id}");
                     return;
                 };
+                if pipeline.event_loop.is_private() {
+                    warn!("Refusing DeliverClientMessage to private pipeline {pipeline_id}");
+                    return;
+                }
                 let origin = pipeline.url.origin();
                 self.send_message_to_pipeline(
                     pipeline_id,
@@ -1680,7 +1693,9 @@ where
                 // that is done by sending a message to the pipeline.
                 self.pipelines
                     .values()
-                    .filter(|pipeline| pipeline.url.origin() == origin)
+                    .filter(|pipeline| {
+                        !pipeline.event_loop.is_private() && pipeline.url.origin() == origin
+                    })
                     .for_each(|pipeline| {
                         if pipeline
                             .event_loop
@@ -1714,6 +1729,115 @@ where
                     error!(
                         "Failed to send ServiceWorkerUpdateFound to ServiceWorker manager: {error}"
                     );
+                }
+            },
+            ServiceWorkerManagerMsg::FocusWindowClient {
+                storage_key,
+                pipeline_id,
+                response_callback,
+            } => {
+                let target = self
+                    .pipelines
+                    .get(&pipeline_id)
+                    .filter(|pipeline| {
+                        !pipeline.event_loop.is_private() &&
+                            pipeline.url.origin() == storage_key &&
+                            self.browsing_contexts
+                                .get(&pipeline.browsing_context_id)
+                                .is_some_and(|ctx| ctx.pipeline_id == pipeline_id) &&
+                            self.get_activity(pipeline_id) != DocumentActivity::Inactive
+                    })
+                    .map(|pipeline| {
+                        (
+                            pipeline.webview_id,
+                            pipeline.browsing_context_id,
+                            self.service_worker_client_info(pipeline),
+                        )
+                    });
+                let focused_info = target.map(|(webview_id, browsing_context_id, info)| {
+                    self.focus_browsing_context(None, browsing_context_id);
+                    self.handle_set_has_system_focus(webview_id, true);
+                    info
+                });
+                if response_callback.send(focused_info).is_err() {
+                    warn!("Failed to send FocusWindowClient result to service worker.");
+                }
+            },
+            ServiceWorkerManagerMsg::NavigateWindowClient {
+                registration,
+                pipeline_id,
+                url,
+                response_callback,
+            } => {
+                let target = self.pipelines.get(&pipeline_id).and_then(|pipeline| {
+                    if pipeline.event_loop.is_private() ||
+                        pipeline.url.origin() != registration.scope_url.origin() ||
+                        !pipeline
+                            .url
+                            .path()
+                            .starts_with(registration.scope_url.path()) ||
+                        self.get_activity(pipeline_id) == DocumentActivity::Inactive
+                    {
+                        return None;
+                    }
+                    let ctx = self.browsing_contexts.get(&pipeline.browsing_context_id)?;
+                    if ctx.pipeline_id != pipeline_id {
+                        return None;
+                    }
+                    Some((
+                        pipeline.webview_id,
+                        ctx.parent_pipeline_id,
+                        self.service_worker_client_info(pipeline).frame_type,
+                    ))
+                });
+                let result = match target {
+                    None => NavigateWindowClientResult::Failed,
+                    Some((webview_id, parent_pipeline_id, frame_type)) => {
+                        let load_data = LoadData::new_for_new_unrelated_webview(url.clone());
+                        let new_pipeline_id = self.load_url(
+                            webview_id,
+                            pipeline_id,
+                            load_data,
+                            NavigationHistoryBehavior::Push,
+                            TargetSnapshotParams::default(),
+                        );
+                        match parent_pipeline_id {
+                            Some(parent_id) => {
+                                if !self.pipelines.contains_key(&parent_id) {
+                                    NavigateWindowClientResult::Failed
+                                } else if url.origin() == registration.scope_url.origin() {
+                                    NavigateWindowClientResult::Navigated(ServiceWorkerClientInfo {
+                                        id: format!("{pipeline_id}"),
+                                        pipeline_id,
+                                        url,
+                                        frame_type,
+                                    })
+                                } else {
+                                    NavigateWindowClientResult::CrossOrigin
+                                }
+                            },
+                            None => match new_pipeline_id {
+                                Some(new_pid) => {
+                                    if url.origin() == registration.scope_url.origin() {
+                                        NavigateWindowClientResult::Navigated(
+                                            ServiceWorkerClientInfo {
+                                                id: format!("{new_pid}"),
+                                                pipeline_id: new_pid,
+                                                url,
+                                                frame_type,
+                                            },
+                                        )
+                                    } else {
+                                        NavigateWindowClientResult::CrossOrigin
+                                    }
+                                },
+                                None => NavigateWindowClientResult::Failed,
+                            },
+                        }
+                    },
+                };
+                if response_callback.send(result).is_err() {
+                    warn!("Failed to send NavigateWindowClient result to service worker.");
                 }
             },
         }
@@ -2390,9 +2514,17 @@ where
             ScriptToConstellationMessage::ServiceWorkerAlgorithm(algorithm) => {
                 self.handle_serviceworker_algorithm(source_pipeline_id, algorithm);
             },
-            ScriptToConstellationMessage::ForwardDOMMessage(msg_vec, scope_url) => {
-                if let Some(mgr) = self.sw_managers.get(&scope_url.origin()) {
-                    let _ = mgr.send(ServiceWorkerMsg::ForwardDOMMessage(msg_vec, scope_url));
+            ScriptToConstellationMessage::ForwardDOMMessage(msg_vec, scope_url, worker_id) => {
+                if self
+                    .pipelines
+                    .get(&source_pipeline_id)
+                    .is_some_and(|pipeline| pipeline.event_loop.is_private())
+                {
+                    warn!("Refusing ForwardDOMMessage from private pipeline");
+                } else if let Some(mgr) = self.sw_managers.get(&scope_url.origin()) {
+                    let _ = mgr.send(ServiceWorkerMsg::ForwardDOMMessage(
+                        msg_vec, scope_url, worker_id,
+                    ));
                 } else {
                     warn!("Unable to forward DOMMessage for postMessage call");
                 }
@@ -3257,6 +3389,45 @@ where
             );
         }
 
+        // Isolate private browsing from public ServiceWorker managers and
+        // persistent registration storage.
+        if self
+            .pipelines
+            .get(&pipeline_id)
+            .is_some_and(|pipeline| pipeline.event_loop.is_private())
+        {
+            match algorithm {
+                ServiceWorkerAlgorithm::StartRegister(job) |
+                ServiceWorkerAlgorithm::Unregister(job) |
+                ServiceWorkerAlgorithm::Update(job) => {
+                    let _ = job.client.send(ServiceWorkerAlgorithmResult::Job(
+                        JobResult::RejectPromise(JobError::SecurityError),
+                    ));
+                },
+                ServiceWorkerAlgorithm::MatchServiceWorkerRegistration {
+                    result_handler, ..
+                } => {
+                    let _ = result_handler.send(
+                        ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistration(None),
+                    );
+                },
+                ServiceWorkerAlgorithm::MatchServiceWorkerRegistrationForReady {
+                    result_handler,
+                    ..
+                } => {
+                    let _ = result_handler.send(ServiceWorkerAlgorithmResult::MatchForReady(None));
+                },
+                ServiceWorkerAlgorithm::MatchServiceWorkerRegistrations {
+                    result_handler, ..
+                } => {
+                    let _ = result_handler.send(
+                        ServiceWorkerAlgorithmResult::MatchServiceWorkerRegistrations(Vec::new()),
+                    );
+                },
+            }
+            return;
+        }
+
         // This match is equivalent to Entry.or_insert_with but allows for early return.
         let sw_manager = match self.sw_managers.entry(origin.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -3338,7 +3509,10 @@ where
         .filter_map(|interested_id| self.pipelines.get(interested_id));
 
         for pipeline in interested {
-            if pipeline.id == pipeline_id || pipeline.url.origin() != origin {
+            if pipeline.id == pipeline_id ||
+                pipeline.url.origin() != origin ||
+                pipeline.event_loop.is_private() != source_pipeline.event_loop.is_private()
+            {
                 continue;
             }
 
@@ -3819,6 +3993,7 @@ where
         };
         let viewport_details = browsing_context.viewport_details;
         let pipeline_id = browsing_context.pipeline_id;
+        let is_private = browsing_context.is_private;
 
         let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
             return warn!("failed pipeline is missing");
@@ -3854,7 +4029,6 @@ where
             ..old_load_data.clone()
         };
 
-        let is_private = false;
         self.new_pipeline(
             new_pipeline_id,
             browsing_context_id,
@@ -4231,12 +4405,12 @@ where
             webview_id,
             viewport_details,
             user_content_manager_id,
+            is_private,
         }: NewWebViewDetails,
     ) -> PipelineId {
         let pipeline_id = PipelineId::new();
         let browsing_context_id = BrowsingContextId::from(webview_id);
         let load_data = LoadData::new_for_new_unrelated_webview(url);
-        let is_private = false;
 
         // Register this new top-level browsing context id as a webview and set
         // its focused browsing context to be itself.
@@ -4571,6 +4745,20 @@ where
         );
     }
 
+    fn reject_new_auxiliary_webview(
+        &self,
+        new_webview_id: WebViewId,
+        response_sender: &GenericSender<Option<AuxiliaryWebViewCreationResponse>>,
+    ) {
+        // The embedder has already built and registered this WebView. Close its
+        // handle as well as rejecting the script request.
+        self.constellation_to_embedder_proxy
+            .send(ConstellationToEmbedderMsg::WebViewClosed(
+                new_webview_id,
+            ));
+        let _ = response_sender.send(None);
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn handle_script_new_auxiliary(&mut self, load_info: AuxiliaryWebViewCreationRequest) {
         let AuxiliaryWebViewCreationRequest {
@@ -4602,6 +4790,7 @@ where
             webview_id: new_webview_id,
             viewport_details,
             user_content_manager_id,
+            is_private,
         } = match webview_id_receiver.recv() {
             Ok(Some(new_webview_details)) => new_webview_details,
             Ok(None) | Err(_) => {
@@ -4615,10 +4804,12 @@ where
             match self.pipelines.get(&opener_pipeline_id) {
                 Some(pipeline) => (pipeline.event_loop.clone(), pipeline.browsing_context_id),
                 None => {
-                    return warn!(
+                    warn!(
                         "{}: Auxiliary loaded url in closed iframe pipeline",
                         opener_pipeline_id
                     );
+                    self.reject_new_auxiliary_webview(new_webview_id, &response_sender);
+                    return;
                 },
             };
         let (is_opener_private, is_opener_secure, opener_upgrade_insecure_navigations_set) =
@@ -4629,12 +4820,24 @@ where
                     ctx.upgrade_insecure_navigations_set.clone(),
                 ),
                 None => {
-                    return warn!(
+                    warn!(
                         "{}: New auxiliary {} loaded in closed opener browsing context",
                         opener_browsing_context_id, new_browsing_context_id,
                     );
+                    self.reject_new_auxiliary_webview(new_webview_id, &response_sender);
+                    return;
                 },
             };
+
+        if is_private && !is_opener_private {
+            warn!(
+                "{}: Refusing private auxiliary webview opened by a public opener",
+                new_browsing_context_id
+            );
+            self.reject_new_auxiliary_webview(new_webview_id, &response_sender);
+            return;
+        }
+
         let new_pipeline_id = PipelineId::new();
         let target_snapshot_params = TargetSnapshotParams {
             sandboxing_flags: load_data.creation_sandboxing_flag_set,
@@ -4688,7 +4891,7 @@ where
             new_pipeline_id,
             None,
             viewport_details,
-            is_opener_private,
+            is_private || is_opener_private,
             is_opener_secure,
             opener_upgrade_insecure_navigations_set,
         );

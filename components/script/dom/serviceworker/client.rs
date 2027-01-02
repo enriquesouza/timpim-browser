@@ -104,6 +104,18 @@ impl Client {
         )
     }
 
+    pub(crate) fn swmanager_sender(&self) -> &GenericSender<ServiceWorkerMsg> {
+        &self.swmanager_sender
+    }
+
+    pub(crate) fn worker_id(&self) -> ServiceWorkerId {
+        self.worker_id
+    }
+
+    pub(crate) fn pipeline_id(&self) -> PipelineId {
+        self.pipeline_id
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
     fn post_message_impl(
         &self,

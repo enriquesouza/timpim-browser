@@ -183,7 +183,7 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
-        let callback = GenericCallback::new(move |message| {
+        let Ok(callback) = GenericCallback::new(move |message| {
             let Some(trusted_promise) = trusted_promise.take() else {
                 return error!("Callback for Clients.get called twice.");
             };
@@ -202,8 +202,11 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
                 let clients = response_listener.root();
                 clients.resolve_get_promise(cx, promise, client_info)
             }));
-        })
-        .expect("Could not create Clients.get callback");
+        }) else {
+            warn!("Failed to create Clients.get callback.");
+            promise.resolve_native(cx, &());
+            return promise;
+        };
         // If the lookup cannot even be started, fall back to the
         // not-found behavior and resolve with undefined.
         if self
@@ -239,7 +242,7 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
-        let callback = GenericCallback::new(move |message| {
+        let Ok(callback) = GenericCallback::new(move |message| {
             let Some(trusted_promise) = trusted_promise.take() else {
                 return error!("Callback for Clients.matchAll called twice.");
             };
@@ -258,8 +261,11 @@ impl ClientsMethods<crate::DomTypeHolder> for Clients {
                 let clients = response_listener.root();
                 clients.resolve_match_all_promise(cx, promise, client_infos)
             }));
-        })
-        .expect("Could not create Clients.matchAll callback");
+        }) else {
+            warn!("Failed to create Clients.matchAll callback.");
+            promise.resolve_native(cx, &Vec::<DomRoot<Client>>::new());
+            return promise;
+        };
         let client_type = match options.type_ {
             ClientType::Window => ServiceWorkerClientType::Window,
             ClientType::Worker => ServiceWorkerClientType::Worker,

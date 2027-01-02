@@ -82,10 +82,15 @@ impl FetchEvent {
     }
 
     /// Create the event for a fetch being handled by this worker.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         cx: &mut JSContext,
         worker: &ServiceWorkerGlobalScope,
         request: DomRoot<Request>,
+        client_id: DOMString,
+        resulting_client_id: DOMString,
+        replaces_client_id: DOMString,
+        handled: Option<TracedPromise>,
     ) -> DomRoot<Self> {
         Self::new_with_proto(
             cx,
@@ -93,12 +98,12 @@ impl FetchEvent {
             None,
             atom!("fetch"),
             false,
-            false,
+            true,
             request,
-            DOMString::new(),
-            DOMString::new(),
-            DOMString::new(),
-            None,
+            client_id,
+            resulting_client_id,
+            replaces_client_id,
+            handled,
         )
     }
 

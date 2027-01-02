@@ -144,7 +144,11 @@ impl ServiceWorker {
             data,
         };
         let _ = self.global().script_to_constellation_chan().send(
-            ScriptToConstellationMessage::ForwardDOMMessage(msg_vec, self.scope_url.clone()),
+            ScriptToConstellationMessage::ForwardDOMMessage(
+                msg_vec,
+                self.scope_url.clone(),
+                self.worker_id,
+            ),
         );
         Ok(())
     }

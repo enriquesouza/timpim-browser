@@ -24,9 +24,10 @@ use js::rust::HandleValue;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::image_cache::ImageCache;
 use net_traits::request::{
-    CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer, RequestBuilder,
+    CacheMode, CredentialsMode, Destination, InsecureRequestsPolicy, ParserMetadata, Referrer,
+    RequestBuilder, RequestClient, RequestMode,
 };
-use net_traits::{CustomResponse, CustomResponseMediator, ReferrerPolicy};
+use net_traits::{CustomResponse, CustomResponseMediator, Metadata, ReferrerPolicy};
 use rand::random;
 use script_bindings::interfaces::HasOrigin;
 use servo_base::generic_channel::{GenericReceiver, GenericSend, GenericSender, RoutedReceiver};
@@ -37,24 +38,29 @@ use servo_base::id::{
 use servo_config::pref;
 use servo_constellation_traits::{
     ScopeThings, ServiceWorkerMsg, ServiceWorkerScriptSource, StoredWorkerScript,
-    WorkerGlobalScopeInit, WorkerScriptLoadOrigin,
+    WorkerGlobalScopeInit, WorkerScriptLoadOrigin, WorkerType as ConstellationWorkerType,
 };
 use servo_url::{MutableOrigin, ServoUrl};
 use style::thread_state::{self, ThreadState};
+use uuid::Uuid;
 
 use crate::dom::abstractworker::WorkerScriptMsg;
 use crate::dom::abstractworkerglobalscope::{WorkerEventLoopMethods, run_worker_event_loop};
 use crate::dom::bindings::codegen::Bindings::ClientBinding::{ClientType, FrameType};
+use crate::dom::bindings::codegen::Bindings::EventBinding::EventMethods;
+use crate::dom::bindings::codegen::Bindings::RequestBinding::RequestMethods;
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding;
 use crate::dom::bindings::codegen::Bindings::ServiceWorkerGlobalScopeBinding::ServiceWorkerGlobalScopeMethods;
 use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
 use crate::dom::bindings::codegen::UnionTypes::ClientOrServiceWorkerOrMessagePort;
 use crate::dom::bindings::conversions::root_from_handlevalue;
+use crate::dom::bindings::error::Error;
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
-use crate::dom::bindings::trace::CustomTraceable;
+use crate::dom::bindings::trace::{CustomTraceable, RootedTraceableBox};
 use crate::dom::bindings::utils::define_all_exposed_interfaces;
 use crate::dom::client::Client;
 use crate::dom::csp::Violation;
@@ -67,6 +73,8 @@ use crate::dom::extendablemessageevent::ExtendableMessageEvent;
 use crate::dom::fetch::request::Request;
 use crate::dom::fetch::response::Response;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::headers::Guard;
+use crate::dom::html::htmlscriptelement::Script;
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::serviceworker::clients::Clients;
 use crate::dom::serviceworker::fetchevent::FetchEvent;
@@ -85,6 +93,10 @@ use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::{IntroductionType, Runtime, ThreadSafeJSContext};
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
+use crate::scripting::script_module::{
+    ModuleTree, fetch_a_module_script_graph_with_root_error,
+    fetch_inline_module_script_with_destination,
+};
 use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
 
 /// Messages used to control service worker event loop
@@ -102,6 +114,8 @@ pub(crate) enum ServiceWorkerScriptMsg {
     InstallEvent,
     /// Fire the activateevent on self
     ActivateEvent,
+    /// Fire updatefound after earlier queued events have had a chance to run.
+    ServiceWorkerUpdateFound(ServiceWorkerRegistrationId),
 }
 
 impl QueuedTaskConversion for ServiceWorkerScriptMsg {
@@ -176,9 +190,32 @@ impl CspViolationsProcessor for ServiceWorkerCspProcessor {
     fn process_csp_violations(&self, _cx: &mut JSContext, _violations: Vec<Violation>) {}
 }
 
+#[derive(MallocSizeOf)]
+struct PendingModuleFetch {
+    script_url: ServoUrl,
+    bytes: Vec<u8>,
+    metadata: Metadata,
+}
+
 #[dom_struct]
 pub(crate) struct ServiceWorkerGlobalScope {
     workerglobalscope: WorkerGlobalScope,
+
+    #[no_trace]
+    worker_type: WorkerType,
+
+    #[no_trace]
+    pending_script_messages: RefCell<Vec<ServiceWorkerScriptMsg>>,
+
+    #[no_trace]
+    #[ignore_malloc_size_of = "Pending service worker module fetch"]
+    pending_module_fetch: RefCell<Option<PendingModuleFetch>>,
+
+    #[no_trace]
+    module_evaluation_pending: Cell<bool>,
+
+    #[no_trace]
+    module_evaluation_reported: Cell<bool>,
 
     #[no_trace]
     task_queue: TaskQueue<ServiceWorkerScriptMsg>,
@@ -264,6 +301,191 @@ impl WorkerEventLoopMethods for ServiceWorkerGlobalScope {
     }
 }
 
+fn complete_module_script(
+    cx: &mut JSContext,
+    worker_scope: &DomRoot<WorkerGlobalScope>,
+    service_worker_scope: &DomRoot<ServiceWorkerGlobalScope>,
+    script_url: ServoUrl,
+    module_tree: Option<Rc<ModuleTree>>,
+) {
+    let Some(module) = module_tree else {
+        service_worker_scope.fail_module_evaluation();
+        return;
+    };
+    if module.has_rethrow_error() {
+        service_worker_scope.fail_module_evaluation();
+        return;
+    }
+
+    let fetched_script = module.take_fetched_script(cx.no_gc());
+    let callback_service_worker_scope = service_worker_scope.clone();
+    module.set_evaluation_callback(
+        cx.no_gc(),
+        Box::new(move |cx, result| match result {
+            Ok(()) => callback_service_worker_scope.finish_module_evaluation(cx),
+            Err(_) => callback_service_worker_scope.fail_module_evaluation(),
+        }),
+    );
+
+    let script = Script::Module(RootedTraceableBox::new(module));
+
+    // `on_complete` starts module evaluation, but its promise may still be
+    // pending. Keep the fetched response and queued messages until that
+    // promise fulfills; a rejection must not persist or release either one.
+    service_worker_scope.begin_module_evaluation(script_url, fetched_script);
+    worker_scope.on_complete(cx, Some(script));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_service_worker_module(
+    cx: &mut JSContext,
+    global_scope: &GlobalScope,
+    worker_scope: DomRoot<WorkerGlobalScope>,
+    service_worker_scope: DomRoot<ServiceWorkerGlobalScope>,
+    url: UrlWithBlobClaim,
+    request_client: RequestClient,
+    referrer: Referrer,
+    referrer_policy: ReferrerPolicy,
+    stored_fallback: Option<(ServoUrl, Vec<u8>)>,
+) {
+    let global_scope_root = DomRoot::from_ref(global_scope);
+    let script_url = url.url().clone();
+    let callback_worker_scope = worker_scope.clone();
+    let callback_service_worker_scope = service_worker_scope.clone();
+
+    let root_error_worker_scope = callback_worker_scope.clone();
+    let root_error_service_worker_scope = callback_service_worker_scope.clone();
+    let root_error_script_url = script_url.clone();
+    let root_error_fallback = stored_fallback.clone();
+    let root_error_global_scope = global_scope_root.clone();
+
+    fetch_a_module_script_graph_with_root_error(
+        cx,
+        global_scope,
+        url,
+        request_client,
+        Destination::ServiceWorker,
+        referrer,
+        referrer_policy,
+        CredentialsMode::Include,
+        Some(IntroductionType::WORKER),
+        move |cx| {
+            if let Some((url, bytes)) = root_error_fallback.as_ref() {
+                let source = String::from_utf8_lossy(bytes);
+                let worker_scope = root_error_worker_scope.clone();
+                let service_worker_scope = root_error_service_worker_scope.clone();
+                let script_url = root_error_script_url.clone();
+                // The inline loader retains another RootedTraceableBox in
+                // its completion closure until the async callback returns.
+                let _module = fetch_inline_module_script_with_destination(
+                    cx,
+                    &root_error_global_scope,
+                    source,
+                    url.clone(),
+                    ScriptFetchOptions {
+                        credentials_mode: CredentialsMode::Include,
+                        referrer_policy,
+                        ..Default::default()
+                    },
+                    1,
+                    Some(IntroductionType::WORKER),
+                    Destination::ServiceWorker,
+                    move |cx, module_tree| {
+                        complete_module_script(
+                            cx,
+                            &worker_scope,
+                            &service_worker_scope,
+                            script_url.clone(),
+                            module_tree,
+                        );
+                    },
+                );
+                return;
+            }
+            complete_module_script(
+                cx,
+                &root_error_worker_scope,
+                &root_error_service_worker_scope,
+                root_error_script_url.clone(),
+                None,
+            );
+        },
+        move |cx, module_tree| {
+            complete_module_script(
+                cx,
+                &callback_worker_scope,
+                &callback_service_worker_scope,
+                script_url.clone(),
+                module_tree,
+            );
+        },
+    );
+}
+
+fn cache_mode_from_headers(headers: &http::HeaderMap) -> CacheMode {
+    let mut mode = CacheMode::Default;
+    for value in headers.get_all(http::header::CACHE_CONTROL) {
+        let Ok(text) = value.to_str() else { continue };
+        for directive in text.split(',').map(|part| part.trim()) {
+            if directive.eq_ignore_ascii_case("no-store") {
+                return CacheMode::NoStore;
+            }
+            if directive.eq_ignore_ascii_case("only-if-cached") {
+                mode = CacheMode::OnlyIfCached;
+            } else if directive.eq_ignore_ascii_case("no-cache") ||
+                directive.eq_ignore_ascii_case("max-age=0")
+            {
+                mode = CacheMode::NoCache;
+            }
+        }
+    }
+    if mode == CacheMode::Default &&
+        headers
+            .get(http::header::PRAGMA)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("no-cache"))
+    {
+        return CacheMode::NoCache;
+    }
+    mode
+}
+
+fn request_mode_from_headers(headers: &http::HeaderMap) -> RequestMode {
+    match headers
+        .get("sec-fetch-mode")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim())
+    {
+        Some(m) if m.eq_ignore_ascii_case("navigate") => RequestMode::Navigate,
+        Some(m) if m.eq_ignore_ascii_case("same-origin") => RequestMode::SameOrigin,
+        Some(m) if m.eq_ignore_ascii_case("no-cors") => RequestMode::NoCors,
+        Some(m) if m.eq_ignore_ascii_case("cors") => RequestMode::CorsMode,
+        _ => RequestMode::CorsMode,
+    }
+}
+
+fn destination_from_headers(headers: &http::HeaderMap) -> Destination {
+    match headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim())
+    {
+        Some(d) if d.eq_ignore_ascii_case("document") => Destination::Document,
+        Some(d) if d.eq_ignore_ascii_case("iframe") => Destination::IFrame,
+        Some(d) if d.eq_ignore_ascii_case("script") => Destination::Script,
+        Some(d) if d.eq_ignore_ascii_case("style") => Destination::Style,
+        Some(d) if d.eq_ignore_ascii_case("image") => Destination::Image,
+        Some(d) if d.eq_ignore_ascii_case("font") => Destination::Font,
+        Some(d) if d.eq_ignore_ascii_case("audio") => Destination::Audio,
+        Some(d) if d.eq_ignore_ascii_case("video") => Destination::Video,
+        Some(d) if d.eq_ignore_ascii_case("worker") => Destination::Worker,
+        Some(d) if d.eq_ignore_ascii_case("sharedworker") => Destination::SharedWorker,
+        Some(d) if d.eq_ignore_ascii_case("serviceworker") => Destination::ServiceWorker,
+        Some(d) if d.eq_ignore_ascii_case("manifest") => Destination::Manifest,
+        _ => Destination::None,
+    }
+}
+
 impl ServiceWorkerGlobalScope {
     #[allow(clippy::too_many_arguments)]
     fn new_inherited(
@@ -284,6 +506,7 @@ impl ServiceWorkerGlobalScope {
         font_context: Arc<FontContext>,
         image_cache: Arc<dyn ImageCache>,
         worker_id: ServiceWorkerId,
+        worker_type: WorkerType,
     ) -> ServiceWorkerGlobalScope {
         ServiceWorkerGlobalScope {
             workerglobalscope: WorkerGlobalScope::new_inherited(
@@ -291,7 +514,7 @@ impl ServiceWorkerGlobalScope {
                 webview_id,
                 browsing_context_id,
                 DOMString::new(),
-                WorkerType::Classic, // FIXME(cybai): Should be provided from `Run Service Worker`
+                worker_type,
                 worker_url,
                 runtime,
                 from_devtools_receiver,
@@ -304,6 +527,11 @@ impl ServiceWorkerGlobalScope {
                 Some(ScriptEventLoopSender::ServiceWorker(own_sender.clone())),
                 image_cache.codec(),
             ),
+            worker_type,
+            pending_script_messages: RefCell::new(Vec::new()),
+            pending_module_fetch: RefCell::new(None),
+            module_evaluation_pending: Cell::new(false),
+            module_evaluation_reported: Cell::new(false),
             task_queue: TaskQueue::new(receiver),
             own_sender,
             time_out_port,
@@ -338,6 +566,7 @@ impl ServiceWorkerGlobalScope {
         image_cache: Arc<dyn ImageCache>,
         debugger_global: Option<&WorkerDebuggerGlobalScope>,
         worker_id: ServiceWorkerId,
+        worker_type: WorkerType,
         cx: &mut JSContext,
     ) -> DomRoot<ServiceWorkerGlobalScope> {
         let scope = Box::new(ServiceWorkerGlobalScope::new_inherited(
@@ -358,6 +587,7 @@ impl ServiceWorkerGlobalScope {
             font_context,
             image_cache,
             worker_id,
+            worker_type,
         ));
         let scope = ServiceWorkerGlobalScopeBinding::Wrap::<crate::DomTypeHolder>(
             cx,
@@ -389,9 +619,10 @@ impl ServiceWorkerGlobalScope {
         font_context: Arc<FontContext>,
         image_cache: Arc<dyn ImageCache>,
         worker_id: ServiceWorkerId,
-    ) -> JoinHandle<()> {
+    ) -> std::io::Result<JoinHandle<()>> {
         let ScopeThings {
             script_url,
+            worker_type,
             init,
             worker_load_origin,
             browsing_context_id,
@@ -400,6 +631,10 @@ impl ServiceWorkerGlobalScope {
             ..
         } = scope_things;
 
+        let worker_type = match worker_type {
+            ConstellationWorkerType::Classic => WorkerType::Classic,
+            ConstellationWorkerType::Module => WorkerType::Module,
+        };
         let serialized_worker_url = script_url.to_string();
         let origin = scope_url.origin();
         thread::Builder::new()
@@ -484,6 +719,7 @@ impl ServiceWorkerGlobalScope {
                     image_cache,
                     debugger_global_for_scope,
                     worker_id,
+                    worker_type,
                     cx,
                 );
 
@@ -515,121 +751,164 @@ impl ServiceWorkerGlobalScope {
                     },
                     _ => None,
                 };
-                let (url, source, to_store) = {
-                    let request = RequestBuilder::new(
-                        Some(webview_id),
-                        UrlWithBlobClaim::for_url(script_url.clone())
-                            .expect("blob URLs are rejected during registration"),
-                        referrer,
-                    )
-                    .destination(Destination::ServiceWorker)
-                    .credentials_mode(CredentialsMode::Include)
-                    .parser_metadata(ParserMetadata::NotParserInserted)
-                    .use_url_credentials(true)
-                    .pipeline_id(Some(pipeline_id))
-                    .referrer_policy(referrer_policy)
-                    // TODO: Use policy container from ScopeThings
-                    .policy_container(global_scope.policy_container())
-                    .origin(origin);
 
-                    let load_result = load_whole_resource(
-                        request,
-                        &resource_threads_sender,
-                        service_worker_global_scope.upcast(),
-                        &ServiceWorkerCspProcessor {},
+                if worker_type == WorkerType::Module {
+                    let request_client = global_scope.request_client(Some(cx.no_gc()));
+                    let Ok(url_with_blob_claim) = UrlWithBlobClaim::for_url(script_url.clone())
+                    else {
+                        error!(
+                            "Cannot load module service worker with invalid/blob URL {}",
+                            serialized_worker_url
+                        );
+                        service_worker_global_scope.fail_module_evaluation();
+                        global_scope.tear_down();
+                        worker_global_scope.clear_js_runtime();
+                        return;
+                    };
+                    fetch_service_worker_module(
                         cx,
+                        global_scope,
+                        DomRoot::from_ref(worker_global_scope),
+                        DomRoot::from_ref(&*service_worker_global_scope),
+                        url_with_blob_claim,
+                        request_client,
+                        referrer,
+                        referrer_policy,
+                        stored_fallback.clone(),
                     );
-                    match load_result {
-                        Err(_) => match stored_fallback {
-                            Some((url, bytes)) => (url, bytes, None),
-                            None => {
-                                error!("error loading script {}", serialized_worker_url);
-                                worker_global_scope.clear_js_runtime();
-                                return;
+                } else {
+                    let Ok(url_with_blob_claim) = UrlWithBlobClaim::for_url(script_url.clone())
+                    else {
+                        error!(
+                            "Cannot load service worker with invalid/blob URL {}",
+                            serialized_worker_url
+                        );
+                        worker_global_scope.close();
+                        global_scope.tear_down();
+                        worker_global_scope.clear_js_runtime();
+                        return;
+                    };
+                    let (url, source, to_store) = {
+                        let request = RequestBuilder::new(
+                            Some(webview_id),
+                            url_with_blob_claim,
+                            referrer,
+                        )
+                        .destination(Destination::ServiceWorker)
+                        .credentials_mode(CredentialsMode::Include)
+                        .parser_metadata(ParserMetadata::NotParserInserted)
+                        .use_url_credentials(true)
+                        .pipeline_id(Some(pipeline_id))
+                        .referrer_policy(referrer_policy)
+                        // TODO: Use policy container from ScopeThings
+                        .policy_container(global_scope.policy_container())
+                        .origin(origin);
+
+                        let load_result = load_whole_resource(
+                            request,
+                            &resource_threads_sender,
+                            service_worker_global_scope.upcast(),
+                            &ServiceWorkerCspProcessor {},
+                            cx,
+                        );
+                        match load_result {
+                            Err(_) => match stored_fallback {
+                                Some((url, bytes)) => (url, bytes, None),
+                                None => {
+                                    error!("error loading script {}", serialized_worker_url);
+                                    worker_global_scope.clear_js_runtime();
+                                    return;
+                                },
                             },
-                        },
-                        Ok((metadata, bytes, _)) => {
-                            // Prepare the copy to persist once this
-                            // script has actually run. Only 2xx
-                            // responses qualify: an error page must
-                            // never overwrite a good stored copy. The
-                            // send happens after evaluation, below.
-                            let raw_status = metadata.status.raw_code();
-                            let to_store = (200..300).contains(&raw_status).then(|| {
-                                let headers: Vec<(String, String)> = metadata
-                                    .headers
-                                    .as_deref()
-                                    .map(|headers| {
-                                        headers
-                                            .iter()
-                                            .map(|(name, value)| {
-                                                (
-                                                    name.as_str().to_owned(),
-                                                    value.to_str().unwrap_or_default().to_owned(),
-                                                )
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                                let content_type = headers
-                                    .iter()
-                                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-                                    .map(|(_, value)| value.clone());
-                                StoredWorkerScript {
-                                    script_url: script_url.clone(),
-                                    final_url: metadata.final_url.clone(),
-                                    bytes: bytes.clone(),
-                                    headers,
-                                    status_code: Some(raw_status),
-                                    content_type,
-                                }
-                            });
-                            (metadata.final_url, bytes, to_store)
-                        },
+                            Ok((metadata, bytes, _)) => {
+                                // Prepare the copy to persist once this
+                                // script has actually run. Only 2xx
+                                // responses qualify: an error page must
+                                // never overwrite a good stored copy. The
+                                // send happens after evaluation, below.
+                                let raw_status = metadata.status.raw_code();
+                                let to_store = (200..300).contains(&raw_status).then(|| {
+                                    let headers: Vec<(String, String)> = metadata
+                                        .headers
+                                        .as_deref()
+                                        .map(|headers| {
+                                            headers
+                                                .iter()
+                                                .map(|(name, value)| {
+                                                    (
+                                                        name.as_str().to_owned(),
+                                                        value
+                                                            .to_str()
+                                                            .unwrap_or_default()
+                                                            .to_owned(),
+                                                    )
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    let content_type = headers
+                                        .iter()
+                                        .find(|(name, _)| {
+                                            name.eq_ignore_ascii_case("content-type")
+                                        })
+                                        .map(|(_, value)| value.clone());
+                                    StoredWorkerScript {
+                                        script_url: script_url.clone(),
+                                        final_url: metadata.final_url.clone(),
+                                        bytes: bytes.clone(),
+                                        headers,
+                                        status_code: Some(raw_status),
+                                        content_type,
+                                    }
+                                });
+                                (metadata.final_url, bytes, to_store)
+                            },
+                        }
+                    };
+
+                    unsafe {
+                        // Handle interrupt requests
+                        JS_AddInterruptCallback(cx.raw_cx(), Some(interrupt_callback));
                     }
-                };
 
-                unsafe {
-                    // Handle interrupt requests
-                    JS_AddInterruptCallback(cx.raw_cx(), Some(interrupt_callback));
-                }
+                    {
+                        // TODO: use AutoWorkerReset as in dedicated worker?
+                        let mut realm = enter_auto_realm(cx, worker_global_scope);
+                        let mut realm = realm.current_realm();
+                        define_all_exposed_interfaces(&mut realm, global_scope);
 
-                {
-                    // TODO: use AutoWorkerReset as in dedicated worker?
-                    let mut realm = enter_auto_realm(cx, worker_global_scope);
-                    let mut realm = realm.current_realm();
-                    define_all_exposed_interfaces(&mut realm, global_scope);
-
-                    let script = global_scope.create_a_classic_script(
-                        &mut realm,
-                        String::from_utf8_lossy(&source),
-                        url,
-                        ScriptOptions::External,
-                        ScriptFetchOptions::default(),
-                        Some(IntroductionType::WORKER),
-                        1,
-                    );
-                    let ran = global_scope.run_a_classic_script(
-                        &mut realm,
-                        script,
-                        RethrowErrors::No,
-                        None, // return_value
-                    );
-                    // Persist only a script that actually ran: one
-                    // that failed to compile or threw would otherwise
-                    // be replayed from the stored copy forever.
-                    if ran.is_ok() {
-                        if let Some(stored) = to_store {
-                            if swmanager_sender_for_store
-                                .send(ServiceWorkerMsg::StoreFetchedScript {
-                                    scope_url: scope_url_for_store,
-                                    script: stored,
-                                })
-                                .is_err()
-                            {
-                                warn!(
-                                    "Failed to send fetched script to the service worker manager."
-                                );
+                        let script = global_scope.create_a_classic_script(
+                            &mut realm,
+                            String::from_utf8_lossy(&source),
+                            url,
+                            ScriptOptions::External,
+                            ScriptFetchOptions::default(),
+                            Some(IntroductionType::WORKER),
+                            1,
+                        );
+                        let ran = global_scope.run_a_classic_script(
+                            &mut realm,
+                            script,
+                            RethrowErrors::No,
+                            None, // return_value
+                        );
+                        // Persist only a script that actually ran: one
+                        // that failed to compile or threw would otherwise
+                        // be replayed from the stored copy forever.
+                        if ran.is_ok() {
+                            if let Some(stored) = to_store {
+                                if swmanager_sender_for_store
+                                    .send(ServiceWorkerMsg::StoreFetchedScript {
+                                        scope_url: scope_url_for_store,
+                                        script: stored,
+                                        worker_type: ConstellationWorkerType::Classic,
+                                    })
+                                    .is_err()
+                                {
+                                    warn!(
+                                        "Failed to send fetched script to the service worker manager."
+                                    );
+                                }
                             }
                         }
                     }
@@ -655,10 +934,16 @@ impl ServiceWorkerGlobalScope {
                     CommonScriptMsg::CollectReports,
                 );
 
+                // Ensure any buffered fetch responses fall through cleanly and
+                // an unreported module evaluation failure rejects its job.
+                service_worker_global_scope.drain_pending_fetch_responses();
+                if worker_type == WorkerType::Module {
+                    service_worker_global_scope.report_module_evaluation_if_needed(false);
+                }
+
                 global_scope.tear_down();
                 worker_global_scope.clear_js_runtime();
             })
-            .expect("Thread spawning failed")
     }
 
     fn handle_mixed_message(&self, msg: MixedMessage, cx: &mut JSContext) -> bool {
@@ -676,8 +961,15 @@ impl ServiceWorkerGlobalScope {
             MixedMessage::Control(ServiceWorkerControlMsg::ServiceWorkerUpdateFound(
                 registration_id,
             )) => {
-                self.upcast::<GlobalScope>()
-                    .fire_update_found(cx, registration_id);
+                if self
+                    .own_sender
+                    .send(ServiceWorkerScriptMsg::ServiceWorkerUpdateFound(
+                        registration_id,
+                    ))
+                    .is_err()
+                {
+                    warn!("Failed to queue service worker update found event.");
+                }
             },
             MixedMessage::Timer => {},
         }
@@ -689,7 +981,159 @@ impl ServiceWorkerGlobalScope {
         false
     }
 
+    fn begin_module_evaluation(
+        &self,
+        script_url: ServoUrl,
+        fetched_script: Option<(Vec<u8>, Metadata)>,
+    ) {
+        *self.pending_module_fetch.borrow_mut() =
+            fetched_script.map(|(bytes, metadata)| PendingModuleFetch {
+                script_url,
+                bytes,
+                metadata,
+            });
+        self.module_evaluation_pending.set(true);
+    }
+
+    pub(crate) fn is_module_evaluation_pending(&self) -> bool {
+        self.module_evaluation_pending.get()
+    }
+
+    fn report_module_evaluation_if_needed(&self, succeeded: bool) {
+        if self.module_evaluation_reported.replace(true) {
+            return;
+        }
+        if self
+            .swmanager_sender
+            .send(ServiceWorkerMsg::ModuleEvaluationFinished {
+                worker_id: self.worker_id,
+                succeeded,
+            })
+            .is_err()
+        {
+            warn!("Failed to report module evaluation result to the service worker manager.");
+        }
+    }
+
+    fn drain_pending_fetch_responses(&self) {
+        let pending = std::mem::take(&mut *self.pending_script_messages.borrow_mut());
+        for msg in pending {
+            if let ServiceWorkerScriptMsg::Response(mediator) = msg {
+                let _ = mediator.response_chan.send(None);
+            }
+        }
+    }
+
+    pub(crate) fn finish_module_evaluation(&self, cx: &mut JSContext) {
+        let pending_fetch = self.pending_module_fetch.borrow_mut().take();
+        // Notify the manager that evaluation succeeded BEFORE sending
+        // StoreFetchedScript so the registration's worker_type/worker slots
+        // are updated before the stored script check runs.
+        self.report_module_evaluation_if_needed(true);
+        if let Some(pending) = pending_fetch {
+            self.store_fetched_module_script(pending.script_url, pending.bytes, pending.metadata);
+        }
+        self.module_evaluation_pending.set(false);
+        self.run_pending_script_messages(cx);
+    }
+
+    pub(crate) fn fail_module_evaluation(&self) {
+        self.pending_module_fetch.borrow_mut().take();
+        self.drain_pending_fetch_responses();
+        self.report_module_evaluation_if_needed(false);
+        // Keep the gate closed so a rejected evaluation, including a rejected
+        // top-level await, cannot release queued messages.
+        self.upcast::<WorkerGlobalScope>().close();
+    }
+
+    fn store_fetched_module_script(
+        &self,
+        script_url: ServoUrl,
+        bytes: Vec<u8>,
+        metadata: Metadata,
+    ) {
+        let raw_status = metadata.status.raw_code();
+        if !(200..300).contains(&raw_status) {
+            return;
+        }
+        let headers: Vec<(String, String)> = metadata
+            .headers
+            .as_deref()
+            .map(|headers| {
+                headers
+                    .iter()
+                    .map(|(name, value)| {
+                        (
+                            name.as_str().to_owned(),
+                            value.to_str().unwrap_or_default().to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let content_type = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.clone());
+        let worker_type = if self.worker_type == WorkerType::Module {
+            ConstellationWorkerType::Module
+        } else {
+            ConstellationWorkerType::Classic
+        };
+        let stored = StoredWorkerScript {
+            script_url,
+            final_url: metadata.final_url.clone(),
+            bytes,
+            headers,
+            status_code: Some(raw_status),
+            content_type,
+        };
+        if self
+            .swmanager_sender
+            .send(ServiceWorkerMsg::StoreFetchedScript {
+                scope_url: self.scope_url.clone(),
+                script: stored,
+                worker_type,
+            })
+            .is_err()
+        {
+            warn!("Failed to send fetched module script to the service worker manager.");
+        }
+    }
+
+    fn run_pending_script_messages(&self, cx: &mut JSContext) {
+        let pending = std::mem::take(&mut *self.pending_script_messages.borrow_mut());
+        for msg in pending {
+            self.handle_script_event(msg, cx);
+        }
+    }
+
     fn handle_script_event(&self, msg: ServiceWorkerScriptMsg, cx: &mut JSContext) {
+        // Common worker tasks (networking responses for module script fetching,
+        // timers, and fetch/IDB callbacks needed by top-level await) and
+        // WakeUp must ALWAYS run immediately; only service-worker lifecycle /
+        // external events wait until module evaluation completes.
+        match msg {
+            ServiceWorkerScriptMsg::CommonWorker(WorkerScriptMsg::Common(common_msg)) => {
+                self.upcast::<WorkerGlobalScope>()
+                    .process_event(common_msg, cx);
+                return;
+            },
+            ServiceWorkerScriptMsg::WakeUp => return,
+            other => {
+                if self.worker_type == WorkerType::Module &&
+                    (self.is_module_evaluation_pending() ||
+                        !self.upcast::<WorkerGlobalScope>().is_execution_ready())
+                {
+                    self.pending_script_messages.borrow_mut().push(other);
+                    return;
+                }
+                self.dispatch_script_event(other, cx);
+            },
+        }
+    }
+
+    fn dispatch_script_event(&self, msg: ServiceWorkerScriptMsg, cx: &mut JSContext) {
         match msg {
             ServiceWorkerScriptMsg::CommonWorker(WorkerScriptMsg::DOMMessage(msg)) => {
                 let scope = self.upcast::<WorkerGlobalScope>();
@@ -733,6 +1177,10 @@ impl ServiceWorkerGlobalScope {
             },
             ServiceWorkerScriptMsg::Response(mediator) => {
                 self.handle_fetch_request(cx, mediator);
+            },
+            ServiceWorkerScriptMsg::ServiceWorkerUpdateFound(registration_id) => {
+                self.upcast::<GlobalScope>()
+                    .fire_update_found(cx, registration_id);
             },
             ServiceWorkerScriptMsg::WakeUp => {},
             ServiceWorkerScriptMsg::SetNetworkOnlineState(online) => {
@@ -785,15 +1233,41 @@ impl ServiceWorkerGlobalScope {
             let _ = mediator.response_chan.send(None);
             return;
         };
-        // Keep the referrer and referrer policy the networking layer determined
-        // for the request, so `FetchEvent.request` is faithful and a
-        // `fetch(event.request)` issued by the worker sends the right referrer.
+        // Keep the referrer, referrer policy, cache mode, request mode,
+        // destination, headers, and integrity metadata faithful on
+        // `FetchEvent.request`, so inspection and `fetch(event.request)`
+        // preserve request semantics.
+        let request_mode = request_mode_from_headers(&mediator.headers);
+        let destination = destination_from_headers(&mediator.headers);
+        let cache_mode = cache_mode_from_headers(&mediator.headers);
+        let is_navigation = request_mode == RequestMode::Navigate ||
+            matches!(destination, Destination::Document | Destination::IFrame);
         let mut builder =
             RequestBuilder::new(global.webview_id(), url_claim, mediator.referrer.clone());
         builder.method = mediator.method.clone();
         builder.headers = mediator.headers.clone();
         builder.referrer_policy = mediator.referrer_policy;
+        builder.cache_mode = cache_mode;
+        builder.mode = request_mode;
+        builder.destination = destination;
+        builder.credentials_mode = if is_navigation {
+            CredentialsMode::Include
+        } else {
+            CredentialsMode::CredentialsSameOrigin
+        };
+        if let Some(integrity) = mediator
+            .headers
+            .get("x-request-integrity")
+            .and_then(|v| v.to_str().ok())
+        {
+            builder.integrity_metadata = integrity.to_owned();
+        }
+        builder.pipeline_id = Some(global.pipeline_id());
+
         let request = Request::from_net_request(cx, global, None, builder.build(), None);
+        let dom_headers = request.Headers(cx);
+        dom_headers.set_headers(mediator.headers.clone());
+        dom_headers.set_guard(Guard::Immutable);
         if let Some(body) = mediator.body.clone() {
             if request.set_body_bytes(cx, body).is_err() {
                 let _ = mediator.response_chan.send(None);
@@ -801,26 +1275,68 @@ impl ServiceWorkerGlobalScope {
             }
         }
 
-        let event = FetchEvent::new(cx, self, request);
+        let stable_client_id = format!("{}", global.pipeline_id());
+        let same_origin_referrer = match &mediator.referrer {
+            Referrer::ReferrerUrl(url) | Referrer::Client(url) => {
+                url.origin() == self.scope_url.origin()
+            },
+            Referrer::NoReferrer => false,
+        };
+        let (client_id, resulting_client_id) = if is_navigation {
+            let initiating = if same_origin_referrer {
+                DOMString::from(stable_client_id)
+            } else {
+                DOMString::new()
+            };
+            (initiating, DOMString::from(Uuid::new_v4().to_string()))
+        } else {
+            (DOMString::from(stable_client_id), DOMString::new())
+        };
+
+        let handled = Promise::new(cx, global);
+        let event = FetchEvent::new(
+            cx,
+            self,
+            request,
+            client_id,
+            resulting_client_id,
+            DOMString::new(),
+            Some(handled.to_traced()),
+        );
         event.set_accepting_respond_with(true);
         event.upcast::<Event>().dispatch(cx, self.upcast(), false);
         event.set_accepting_respond_with(false);
 
         let Some(promise) = event.take_respond_with_promise() else {
-            // The worker did not call respondWith: fall through to network.
+            // The worker did not call respondWith: settle `handled` and fall
+            // through to network.
+            let mut realm = enter_auto_realm(cx, global);
+            let cx = &mut realm.current_realm();
+            if event.upcast::<Event>().DefaultPrevented() {
+                handled.reject_error(
+                    cx,
+                    Error::Type(c"FetchEvent was canceled without respondWith".to_owned()),
+                );
+            } else {
+                handled.resolve_native(cx, &());
+            }
             let _ = mediator.response_chan.send(None);
             return;
         };
         let reject_mediator = mediator.clone();
+        let resolve_handled = TrustedPromise::new(&handled);
+        let reject_handled = TrustedPromise::new(&handled);
         let promise = promise.root(cx);
         let handler = PromiseNativeHandler::new(
             cx,
             global,
             Some(Box::new(FetchEventResolveHandler {
                 mediator: RefCell::new(Some(mediator)),
+                handled: RefCell::new(Some(resolve_handled)),
             })),
             Some(Box::new(FetchEventRejectHandler {
                 mediator: reject_mediator,
+                handled: RefCell::new(Some(reject_handled)),
             })),
         );
         let mut realm = enter_auto_realm(cx, global);
@@ -936,7 +1452,6 @@ impl HasOrigin for ServiceWorkerGlobalScope {
     }
 }
 
-#[derive(MallocSizeOf)]
 struct PendingFetchResponse {
     mediator: CustomResponseMediator,
     headers: http::HeaderMap,
@@ -946,18 +1461,34 @@ struct PendingFetchResponse {
     /// `document.referrer` (e.g. after a redirect the worker followed).
     referrer: Option<ServoUrl>,
     referrer_policy: ReferrerPolicy,
+    handled: Option<TrustedPromise>,
 }
 
 impl PendingFetchResponse {
-    fn send(self, body: Vec<u8>) {
+    fn send(self, cx: &mut JSContext, body: Vec<u8>) {
         let _ = self.mediator.response_chan.send(Some(
             CustomResponse::new(self.headers, self.raw_status, body)
                 .with_referrer(self.referrer, self.referrer_policy),
         ));
+        if let Some(handled) = self.handled {
+            let promise = handled.root(cx);
+            let global = promise.global();
+            let mut realm = enter_auto_realm(cx, &*global);
+            promise.resolve_native(&mut realm.current_realm(), &());
+        }
     }
 
-    fn fail(self) {
+    fn fail(self, cx: &mut JSContext) {
         let _ = self.mediator.response_chan.send(None);
+        if let Some(handled) = self.handled {
+            let promise = handled.root(cx);
+            let global = promise.global();
+            let mut realm = enter_auto_realm(cx, &*global);
+            promise.reject_error(
+                &mut realm.current_realm(),
+                Error::Type(c"Failed to read response body for FetchEvent".to_owned()),
+            );
+        }
     }
 }
 
@@ -968,17 +1499,33 @@ impl PendingFetchResponse {
 struct FetchEventResolveHandler {
     #[no_trace]
     mediator: RefCell<Option<CustomResponseMediator>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "TrustedPromise"]
+    handled: RefCell<Option<TrustedPromise>>,
 }
 
 impl Callback for FetchEventResolveHandler {
     fn callback(&self, cx: &mut CurrentRealm, value: HandleValue) {
-        let mediator = self.mediator.take().expect("The handler runs once");
+        let Some(mediator) = self.mediator.take() else {
+            return;
+        };
+        let handled = self.handled.take();
+        let reject_invalid = |cx: &mut CurrentRealm, handled: Option<TrustedPromise>| {
+            if let Some(handled) = handled {
+                handled.root(cx).reject_error(
+                    cx,
+                    Error::Type(c"Invalid response passed to FetchEvent.respondWith".to_owned()),
+                );
+            }
+        };
         let Ok(response) = root_from_handlevalue::<Response>(cx, value) else {
             let _ = mediator.response_chan.send(None);
+            reject_invalid(cx, handled);
             return;
         };
         let Ok((snapshot, cloned_body, _opaque_body)) = response.for_cache(cx) else {
             let _ = mediator.response_chan.send(None);
+            reject_invalid(cx, handled);
             return;
         };
         // A status that is not a valid HTTP code (0, for `Response.error()`) cannot
@@ -986,6 +1533,7 @@ impl Callback for FetchEventResolveHandler {
         // load fall through to the network, instead of taking the process down.
         let Some(status) = snapshot.status.try_code() else {
             let _ = mediator.response_chan.send(None);
+            reject_invalid(cx, handled);
             return;
         };
         let pending = PendingFetchResponse {
@@ -997,27 +1545,28 @@ impl Callback for FetchEventResolveHandler {
             ),
             referrer: snapshot.referrer.clone(),
             referrer_policy: snapshot.referrer_policy,
+            handled,
         };
         let Some(stream) = cloned_body else {
-            pending.send(Vec::new());
+            pending.send(cx, Vec::new());
             return;
         };
         let Ok(reader) = stream.acquire_default_reader(cx) else {
-            pending.fail();
+            pending.fail(cx);
             return;
         };
         let pending = Rc::new(Cell::new(Some(pending)));
         let pending_on_error = Rc::clone(&pending);
         reader.read_all_bytes(
             cx,
-            Rc::new(move |_cx, bytes| {
+            Rc::new(move |cx, bytes| {
                 if let Some(pending) = pending.take() {
-                    pending.send(bytes);
+                    pending.send(cx, bytes);
                 }
             }),
-            Rc::new(move |_cx, _reason| {
+            Rc::new(move |cx, _reason| {
                 if let Some(pending) = pending_on_error.take() {
-                    pending.fail();
+                    pending.fail(cx);
                 }
             }),
         );
@@ -1031,10 +1580,19 @@ impl Callback for FetchEventResolveHandler {
 struct FetchEventRejectHandler {
     #[no_trace]
     mediator: CustomResponseMediator,
+    #[no_trace]
+    #[ignore_malloc_size_of = "TrustedPromise"]
+    handled: RefCell<Option<TrustedPromise>>,
 }
 
 impl Callback for FetchEventRejectHandler {
-    fn callback(&self, _cx: &mut CurrentRealm, _reason: HandleValue) {
+    fn callback(&self, cx: &mut CurrentRealm, _reason: HandleValue) {
         let _ = self.mediator.response_chan.send(None);
+        if let Some(handled) = self.handled.take() {
+            handled.root(cx).reject_error(
+                cx,
+                Error::Type(c"FetchEvent.respondWith promise rejected".to_owned()),
+            );
+        }
     }
 }

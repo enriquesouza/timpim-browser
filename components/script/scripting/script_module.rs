@@ -41,7 +41,7 @@ use net_traits::mime_classifier::MimeClassifier;
 use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{
     CredentialsMode, Destination, ParserMetadata, Referrer, RequestBuilder, RequestClient,
-    RequestId, RequestMode,
+    RequestId, RequestMode, ServiceWorkersMode,
 };
 use net_traits::{FetchMetadata, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming};
 use script_bindings::cell::DomRefCell;
@@ -64,6 +64,7 @@ use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlscriptelement::substitute_with_local_script;
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::promisenativehandler::Callback;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::types::{
     DedicatedWorkerGlobalScope, SharedWorkerGlobalScope, WorkerGlobalScope, WorkletGlobalScope,
 };
@@ -129,11 +130,20 @@ impl Clone for RethrowError {
 
 pub(crate) type ModuleRequest = (ServoUrl, ModuleType);
 
+pub(crate) type ModuleEvaluationCallback =
+    Box<dyn FnOnce(&mut JSContext, Result<(), RethrowError>)>;
+
 #[derive(JSTraceable)]
 pub(crate) enum ModuleStatus {
     #[expect(clippy::type_complexity)]
     Fetching(#[no_trace] Vec<Box<dyn FnOnce(&mut JSContext, Option<Rc<ModuleTree>>)>>),
     Loaded(Rc<ModuleTree>),
+}
+
+#[derive(MallocSizeOf)]
+struct FetchedModuleScript {
+    bytes: Vec<u8>,
+    metadata: Metadata,
 }
 
 #[derive(Default, JSTraceable, MallocSizeOf)]
@@ -146,6 +156,14 @@ pub(crate) struct ModuleTree {
     parse_error: DomRefCell<Option<Heap<JSVal>>>,
     #[ignore_malloc_size_of = "mozjs"]
     rethrow_error: DomRefCell<Option<Heap<JSVal>>>,
+    /// Response data retained only for a top-level service worker fetch.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Fetched module response"]
+    fetched_script: DomRefCell<Option<Box<FetchedModuleScript>>>,
+    /// Called after the module evaluation promise fulfills or rejects.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Module evaluation callback"]
+    evaluation_callback: DomRefCell<Option<ModuleEvaluationCallback>>,
 }
 
 impl ModuleTree {
@@ -188,6 +206,38 @@ impl ModuleTree {
 
     pub(crate) fn has_rethrow_error(&self) -> bool {
         self.rethrow_error.borrow().is_some()
+    }
+
+    pub(crate) fn set_evaluation_callback(
+        &self,
+        no_gc: &NoGC,
+        callback: ModuleEvaluationCallback,
+    ) {
+        *self.evaluation_callback.safe_borrow_mut(no_gc) = Some(callback);
+    }
+
+    pub(crate) fn take_evaluation_callback(
+        &self,
+        no_gc: &NoGC,
+    ) -> Option<ModuleEvaluationCallback> {
+        self.evaluation_callback.safe_borrow_mut(no_gc).take()
+    }
+
+    fn set_fetched_script(&self, no_gc: &NoGC, bytes: Vec<u8>, metadata: Metadata) {
+        *self.fetched_script.safe_borrow_mut(no_gc) =
+            Some(Box::new(FetchedModuleScript { bytes, metadata }));
+    }
+
+    /// Take the response data once, when the service worker finishes loading
+    /// the module graph, so a cached module is not persisted repeatedly.
+    pub(crate) fn take_fetched_script(&self, no_gc: &NoGC) -> Option<(Vec<u8>, Metadata)> {
+        self.fetched_script
+            .safe_borrow_mut(no_gc)
+            .take()
+            .map(|fetched| {
+                let FetchedModuleScript { bytes, metadata } = *fetched;
+                (bytes, metadata)
+            })
     }
 
     #[expect(unsafe_code)]
@@ -413,6 +463,8 @@ struct ModuleContext {
     introduction_type: Option<&'static CStr>,
     /// <https://html.spec.whatwg.org/multipage/#policy-container>
     policy_container: Option<Arc<PolicyContainer>>,
+    /// Whether this is the root fetch that a service worker should persist.
+    store_fetched_script: bool,
 }
 
 impl FetchResponseListener for ModuleContext {
@@ -483,6 +535,11 @@ impl FetchResponseListener for ModuleContext {
         }
 
         let metadata = self.metadata.take().unwrap();
+        let fetched_metadata = if self.store_fetched_script {
+            Some(metadata.clone())
+        } else {
+            None
+        };
 
         // The processResponseConsumeBody steps defined inside
         // [run a worker](https://html.spec.whatwg.org/multipage/#run-a-worker)
@@ -570,6 +627,10 @@ impl FetchResponseListener for ModuleContext {
                 ));
             },
             _ => {},
+        }
+
+        if let (Some(module), Some(metadata)) = (module_script.as_ref(), fetched_metadata) {
+            module.set_fetched_script(cx.no_gc(), self.data.to_vec(), metadata);
         }
 
         let callbacks = global.with_module_map(|module_map| {
@@ -900,6 +961,65 @@ pub(crate) fn fetch_a_module_script_graph(
     );
 }
 
+/// Fetch a module graph and distinguish a failure of the root fetch from a
+/// failure while fetching or linking its descendants.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn fetch_a_module_script_graph_with_root_error(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    url: UrlWithBlobClaim,
+    fetch_client: RequestClient,
+    destination: Destination,
+    referrer: Referrer,
+    referrer_policy: ReferrerPolicy,
+    credentials_mode: CredentialsMode,
+    introduction_type: Option<&'static CStr>,
+    on_root_error: impl FnOnce(&mut JSContext) + 'static,
+    on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + Clone + 'static,
+) {
+    let global_scope = DomRoot::from_ref(global);
+
+    let options = ScriptFetchOptions {
+        integrity_metadata: String::new(),
+        credentials_mode,
+        cryptographic_nonce: String::new(),
+        parser_metadata: ParserMetadata::NotParserInserted,
+        referrer_policy,
+        fetch_priority: Default::default(),
+        render_blocking: false,
+    };
+
+    fetch_a_single_module_script(
+        cx,
+        url,
+        fetch_client.clone(),
+        global,
+        destination,
+        options,
+        referrer,
+        None,
+        true,
+        introduction_type,
+        move |cx, module_tree| {
+            let Some(module) = module_tree else {
+                // Only the root fetch uses this callback. In particular, a
+                // descendant rejection must reach on_complete instead.
+                on_root_error(cx);
+                return;
+            };
+
+            fetch_the_descendants_and_link_module_script(
+                cx,
+                &global_scope,
+                module,
+                fetch_client,
+                destination,
+                on_complete,
+            );
+        },
+    );
+}
+
 /// <https://html.spec.whatwg.org/multipage/#fetch-a-module-script-tree>
 pub(crate) fn fetch_an_external_module_script(
     cx: &mut JSContext,
@@ -1016,6 +1136,32 @@ pub(crate) fn fetch_inline_module_script(
     introduction_type: Option<&'static CStr>,
     on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + Clone + 'static,
 ) -> RootedTraceableBox<Rc<ModuleTree>> {
+    fetch_inline_module_script_with_destination(
+        cx,
+        global,
+        module_script_text,
+        url,
+        options,
+        line_number,
+        introduction_type,
+        Destination::Script,
+        on_complete,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+/// Fetch an inline module script graph using the destination for its descendants.
+pub(crate) fn fetch_inline_module_script_with_destination(
+    cx: &mut JSContext,
+    global: &GlobalScope,
+    module_script_text: Cow<'_, str>,
+    url: ServoUrl,
+    options: ScriptFetchOptions,
+    line_number: u32,
+    introduction_type: Option<&'static CStr>,
+    destination: Destination,
+    on_complete: impl FnOnce(&mut JSContext, Option<Rc<ModuleTree>>) + Clone + 'static,
+) -> RootedTraceableBox<Rc<ModuleTree>> {
     let mut realm = enter_auto_realm(cx, global);
     let cx = &mut realm.current_realm();
 
@@ -1030,15 +1176,24 @@ pub(crate) fn fetch_inline_module_script(
         line_number,
         introduction_type,
     ));
+
+    // Keep another root in the asynchronous completion closure. It remains
+    // alive until on_complete returns, even if the caller drops its root.
+    let callback_script = Rc::new(RootedTraceableBox::new(Rc::clone(&*script)));
+    let on_complete = move |cx, module_tree| {
+        let _keep_alive = callback_script.clone();
+        on_complete(cx, module_tree);
+    };
+
     let fetch_client = global.request_client(Some(cx.no_gc()));
 
-    // Step 2. Fetch the descendants of and link script, given settingsObject, "script", and onComplete.
+    // Step 2. Fetch the descendants of and link script, given settingsObject, destination, and onComplete.
     fetch_the_descendants_and_link_module_script(
         cx,
         global,
         script.clone(),
         fetch_client,
-        Destination::Script,
+        destination,
         on_complete,
     );
 
@@ -1158,7 +1313,11 @@ pub(crate) fn fetch_a_single_module_script(
     // Step 10. If destination is "worker", "sharedworker", or "serviceworker", and isTopLevel is true,
     // then set request's mode to "same-origin".
     let mode = match destination {
-        Destination::Worker | Destination::SharedWorker if is_top_level => RequestMode::SameOrigin,
+        Destination::Worker | Destination::SharedWorker | Destination::ServiceWorker
+            if is_top_level =>
+        {
+            RequestMode::SameOrigin
+        },
         _ => RequestMode::CorsMode,
     };
 
@@ -1175,7 +1334,7 @@ pub(crate) fn fetch_a_single_module_script(
     // TODO Step 11. Set request's initiator type to "script".
 
     // Step 12. Set up the module script request given request and options.
-    let request = RequestBuilder::new(global.webview_id(), url, referrer)
+    let mut request = RequestBuilder::new(global.webview_id(), url, referrer)
         .destination(destination)
         .parser_metadata(options.parser_metadata)
         .integrity_metadata(options.integrity_metadata.clone())
@@ -1186,6 +1345,12 @@ pub(crate) fn fetch_a_single_module_script(
         .client(fetch_client)
         .pipeline_id(Some(global.pipeline_id()));
 
+    // A service worker's own script and imported modules must not be
+    // intercepted by a service worker.
+    if global.is::<ServiceWorkerGlobalScope>() {
+        request = request.service_workers_mode(ServiceWorkersMode::None);
+    }
+
     let context = ModuleContext {
         data: BytesMut::new(),
         metadata: None,
@@ -1194,6 +1359,7 @@ pub(crate) fn fetch_a_single_module_script(
         status: Ok(()),
         introduction_type,
         policy_container,
+        store_fetched_script: is_top_level && global.is::<ServiceWorkerGlobalScope>(),
     };
 
     let task_source = global.task_manager().networking_task_source().to_sendable();

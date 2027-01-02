@@ -101,6 +101,19 @@ pub struct OpenWindowResult {
     pub pipeline_id: PipelineId,
 }
 
+/// Outcome of <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum NavigateWindowClientResult {
+    /// The window client was navigated to a same-origin URL; resolve with
+    /// a new `WindowClient` for this snapshot.
+    Navigated(ServiceWorkerClientInfo),
+    /// The window client was navigated to a cross-origin URL; resolve with `null`.
+    CrossOrigin,
+    /// The client could not be navigated (closed, inactive, or not controlled);
+    /// reject with `TypeError`.
+    Failed,
+}
+
 /// Messages sent from the service worker manager to the constellation.
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ServiceWorkerManagerMsg {
@@ -188,6 +201,28 @@ pub enum ServiceWorkerManagerMsg {
         client_type: ServiceWorkerClientType,
         /// Where to send the matching clients.
         callback: GenericCallback<Vec<ServiceWorkerClientInfo>>,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-focus>
+    FocusWindowClient {
+        /// The storage key of the requesting worker's registration; only
+        /// clients with a matching storage key may be focused.
+        storage_key: ImmutableOrigin,
+        /// The pipeline of the window client being focused.
+        pipeline_id: PipelineId,
+        /// Callback receiving the updated client info on success, or `None`
+        /// if the client cannot be focused.
+        response_callback: GenericCallback<Option<ServiceWorkerClientInfo>>,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>
+    NavigateWindowClient {
+        /// The registration whose active worker requested the navigation.
+        registration: ServiceWorkerRegistrationInfo,
+        /// The pipeline of the window client being navigated.
+        pipeline_id: PipelineId,
+        /// The already parsed target URL.
+        url: ServoUrl,
+        /// Callback receiving the outcome of the navigation.
+        response_callback: GenericCallback<NavigateWindowClientResult>,
     },
 }
 
@@ -386,6 +421,17 @@ pub enum ServiceWorkerScriptSource {
     FetchWithStoredFallback(StoredWorkerScript),
 }
 
+/// The script type used by a service worker.
+///
+/// This is kept in the constellation traits crate instead of reusing the
+/// script bindings enum, which would introduce a cyclic crate dependency.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
+pub enum WorkerType {
+    #[default]
+    Classic,
+    Module,
+}
+
 /// Entities required to spawn service workers
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
 pub struct ScopeThings {
@@ -410,6 +456,9 @@ pub struct ScopeThings {
     /// carries persisted bytes for a failed fetch.
     #[serde(default)]
     pub script_source: ServiceWorkerScriptSource,
+    /// The classic or module script loader to use for this worker.
+    #[serde(default)]
+    pub worker_type: WorkerType,
 }
 
 /// Message that gets passed to service worker scope on postMessage
@@ -447,7 +496,7 @@ pub enum ServiceWorkerMsg {
     /// Timeout message sent by active service workers
     Timeout(ServoUrl),
     /// Message sent by constellation to forward to a running service worker
-    ForwardDOMMessage(DOMMessage, ServoUrl),
+    ForwardDOMMessage(DOMMessage, ServoUrl, ServiceWorkerId),
     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
     /// A service worker posted a message to one of its `Client` objects.
     ForwardWorkerMessage {
@@ -489,6 +538,27 @@ pub enum ServiceWorkerMsg {
     StoreFetchedScript {
         scope_url: ServoUrl,
         script: StoredWorkerScript,
+        /// The loader that produced these bytes and metadata.
+        worker_type: WorkerType,
+    },
+    /// Internal notification from a module service worker scope once its
+    /// asynchronous module graph fetch/link/evaluation has settled.
+    ModuleEvaluationFinished {
+        worker_id: ServiceWorkerId,
+        succeeded: bool,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-focus>
+    FocusWindowClient {
+        worker_id: ServiceWorkerId,
+        pipeline_id: PipelineId,
+        response_callback: GenericCallback<Option<ServiceWorkerClientInfo>>,
+    },
+    /// <https://w3c.github.io/ServiceWorker/#dom-windowclient-navigate>
+    NavigateWindowClient {
+        worker_id: ServiceWorkerId,
+        pipeline_id: PipelineId,
+        url: ServoUrl,
+        response_callback: GenericCallback<NavigateWindowClientResult>,
     },
     /// Exit the service worker manager
     Exit,
@@ -1104,7 +1174,7 @@ pub enum ScriptToConstellationMessage {
     PipelineExited,
     /// Send messages from postMessage calls from serviceworker
     /// to constellation for storing in service worker manager
-    ForwardDOMMessage(DOMMessage, ServoUrl),
+    ForwardDOMMessage(DOMMessage, ServoUrl, ServiceWorkerId),
     /// Notifies the constellation about media session events
     /// (i.e. when there is metadata for the active media session, playback state changes...).
     MediaSessionEvent(PipelineId, MediaSessionEvent),

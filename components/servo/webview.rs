@@ -148,10 +148,18 @@ pub(crate) struct WebViewInner {
     back_forward_list_index: usize,
     /// The current opened context menu.
     open_context_menu: Cell<Option<EmbedderControlId>>,
+    /// Whether this WebView was created in private browsing mode.
+    is_private: bool,
+    /// Set when Constellation has already closed this WebView. This prevents
+    /// `Drop` from sending a second `CloseWebView` after local cleanup.
+    closed_by_constellation: Cell<bool>,
 }
 
 impl Drop for WebViewInner {
     fn drop(&mut self) {
+        if self.closed_by_constellation.replace(true) {
+            return;
+        }
         self.servo
             .constellation_proxy()
             .send(EmbedderToConstellationMessage::CloseWebView(self.id));
@@ -200,6 +208,8 @@ impl WebView {
             back_forward_list_index: 0,
             user_content_manager: builder.user_content_manager.clone(),
             open_context_menu: Default::default(),
+            is_private: builder.is_private,
+            closed_by_constellation: Cell::new(false),
         })));
 
         let viewport_details = webview.viewport_details();
@@ -224,6 +234,7 @@ impl WebView {
             webview_id: webview.id(),
             viewport_details,
             user_content_manager_id,
+            is_private: builder.is_private,
         };
 
         // There are two possibilities here. Either the WebView is a new toplevel
@@ -300,6 +311,26 @@ impl WebView {
 
     pub(crate) fn weak_handle(&self) -> Weak<RefCell<WebViewInner>> {
         Rc::downgrade(&self.0)
+    }
+
+    /// Whether this [`WebView`] is in private browsing mode.
+    pub fn is_private(&self) -> bool {
+        self.inner().is_private
+    }
+
+    /// Release the Servo-side resources after Constellation has closed a WebView.
+    /// The embedder may still hold a handle, so this also marks the handle as closed
+    /// to make the eventual `Drop` a no-op instead of closing it a second time.
+    pub(crate) fn close_from_constellation(&self) {
+        let already_closed = self.inner().closed_by_constellation.replace(true);
+        if already_closed {
+            return;
+        }
+
+        let servo = self.servo();
+        servo.webviews_mut().remove(&self.id());
+        servo.paint_mut().remove_webview(self.id());
+        servo.run_pending_paint_callbacks();
     }
 
     /// Get the [`WebViewDelegate`] associated with this [`WebView`].
@@ -1199,6 +1230,7 @@ pub struct WebViewBuilder {
     rendering_context: Rc<dyn RenderingContext>,
     delegate: Rc<dyn WebViewDelegate>,
     url: Option<Url>,
+    is_private: bool,
     hidpi_scale_factor: Scale<f32, DeviceIndependentPixel, DevicePixel>,
     create_new_webview_responder: Option<AutomaticResponder<Option<NewWebViewDetails>>>,
     user_content_manager: Option<Rc<UserContentManager>>,
@@ -1218,6 +1250,7 @@ impl WebViewBuilder {
             servo: servo.clone(),
             rendering_context,
             url: None,
+            is_private: false,
             hidpi_scale_factor: Scale::new(1.0),
             delegate: Rc::new(DefaultWebViewDelegate),
             create_new_webview_responder: None,
@@ -1249,6 +1282,12 @@ impl WebViewBuilder {
     /// Set the initial URL to load in the [`WebView`] being created.
     pub fn url(mut self, url: Url) -> Self {
         self.url = Some(url);
+        self
+    }
+
+    /// Set whether the [`WebView`] being created is in private browsing mode.
+    pub fn is_private(mut self, is_private: bool) -> Self {
+        self.is_private = is_private;
         self
     }
 

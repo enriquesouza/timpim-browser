@@ -33,7 +33,9 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::fetch::headers::extract_mime_type_as_dataurl_mime;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{CredentialsMode, Referrer, RequestBuilder, RequestId, RequestMode};
+use net_traits::request::{
+    CredentialsMode, Referrer, RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
+};
 use net_traits::{
     FetchMetadata, FilteredMetadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
     trim_http_whitespace,
@@ -74,6 +76,7 @@ use crate::dom::progressevent::ProgressEvent;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::servoparser::html::HtmlSerialize;
 use crate::dom::stream::readablestream::ReadableStream;
+use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::window::Window;
 use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::dom::xmlhttprequesteventtarget::XMLHttpRequestEventTarget;
@@ -773,6 +776,11 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
             .use_url_credentials(use_url_credentials)
             .with_global_scope(&global)
             .referrer_policy(self.referrer_policy);
+
+        // A service worker must not intercept its own XHR requests.
+        if global.is::<ServiceWorkerGlobalScope>() {
+            request = request.service_workers_mode(ServiceWorkersMode::None);
+        }
 
         // step 4 (second half)
         if let Some(content_type) = content_type {

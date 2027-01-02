@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::ffi::CStr;
 use std::rc::Rc;
 
@@ -19,7 +20,7 @@ use js::offthread::CompilationResult;
 use js::panic::maybe_resume_unwind;
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{
-    Compile1, ConvertFrontendErrorsToRuntimeErrors, InstantiateGlobalStencil,
+    Compile1, ConvertFrontendErrorsToRuntimeErrors, InstantiateGlobalStencil, IsPromiseObject,
     JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate, ModuleEvaluate,
     ThrowOnModuleEvaluationFailure,
 };
@@ -37,12 +38,12 @@ use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::error::{Error, ErrorResult, report_pending_exception};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::promise::Promise;
+use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::promisenativehandler::{Callback, PromiseNativeHandler};
 use crate::dom::window::Window;
 use crate::realms::enter_auto_realm;
 use crate::scripting::fetching_options::{BaseScript, ScriptFetchOptions};
-use crate::scripting::script_module::{ModuleTree, RethrowError};
+use crate::scripting::script_module::{ModuleEvaluationCallback, ModuleTree, RethrowError};
 use crate::unminify::{ScriptSource, unminify_js};
 
 /// Options that were used when creating a script.
@@ -346,43 +347,95 @@ impl GlobalScope {
 
         // Step 4. Prepare to run script given settings.
         run_a_script::<DomTypeHolder, _, _>(cx, self, |cx| {
+            let mut evaluation_callback = module_tree.take_evaluation_callback(cx.no_gc());
+
             // Step 6. If script's error to rethrow is not null, then set evaluationPromise to a
             // promise rejected with script's error to rethrow.
             if let Some(exception) = module_tree.rethrow_error() {
-                let evaluation_promise = Promise::new_rejected(cx, self, exception.handle());
-                let handler = PromiseNativeHandler::new(
-                    cx,
-                    self,
-                    None,
-                    Some(Box::new(ReportErrorRejectionHandler)),
-                );
-                evaluation_promise.append_native_handler(cx, &handler);
+                if let Some(callback) = evaluation_callback.take() {
+                    reject_module_evaluation(cx, self, &module_tree, Some(callback), exception);
+                } else {
+                    let evaluation_promise =
+                        Promise::new_rejected(cx, self, exception.handle());
+                    let handler = PromiseNativeHandler::new(
+                        cx,
+                        self,
+                        None,
+                        Some(Box::new(ReportErrorRejectionHandler)),
+                    );
+                    evaluation_promise.append_native_handler(cx, &handler);
+                }
                 return;
             }
 
             // Step 7.1. Otherwise: Let record be script's record.
-            let record = module_tree.record().unwrap();
+            let Some(record) = module_tree.record() else {
+                if let Some(callback) = evaluation_callback.take() {
+                    fail_module_evaluation(cx, self, &module_tree, Some(callback));
+                    return;
+                }
+                unreachable!("Module script without record or rethrow error");
+            };
 
             // Step 7.2. Set evaluationPromise to record.Evaluate().
             rooted!(&in(cx) let mut rval = UndefinedValue());
             let ok = unsafe { ModuleEvaluate(cx, record.handle(), rval.handle_mut()) };
-            assert!(ok, "module evaluation failed");
+            if !ok {
+                if let Some(callback) = evaluation_callback.take() {
+                    fail_module_evaluation(cx, self, &module_tree, Some(callback));
+                    return;
+                }
+                assert!(ok, "module evaluation failed");
+            }
 
             rooted!(&in(cx) let mut evaluation_promise = std::ptr::null_mut::<JSObject>());
             if rval.is_object() {
                 evaluation_promise.set(rval.to_object());
             }
 
-            // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise
-            // with reason, report an exception given by reason for script's settings object's
-            // global object.
-            unsafe {
-                ThrowOnModuleEvaluationFailure(
+            if let Some(callback) = evaluation_callback {
+                if !rval.is_object() {
+                    fail_module_evaluation(cx, self, &module_tree, Some(callback));
+                    return;
+                }
+
+                rooted!(&in(cx) let evaluation_promise_object = rval.to_object());
+                if !unsafe { IsPromiseObject(evaluation_promise_object.handle()) } {
+                    fail_module_evaluation(cx, self, &module_tree, Some(callback));
+                    return;
+                }
+
+                let rooted_evaluation_promise =
+                    Promise::new_with_js_promise(cx, evaluation_promise_object.handle());
+                // Step 8. If preventErrorReporting is false, then upon rejection of
+                // evaluationPromise with reason, report an exception given by reason for
+                // script's settings object's global object.
+                unsafe {
+                    ThrowOnModuleEvaluationFailure(
+                        cx,
+                        rooted_evaluation_promise.promise_obj(),
+                        ModuleErrorBehaviour::ReportModuleErrorsAsync,
+                    )
+                };
+                append_module_evaluation_callback(
                     cx,
-                    evaluation_promise.handle(),
-                    ModuleErrorBehaviour::ReportModuleErrorsAsync,
-                )
-            };
+                    self,
+                    &rooted_evaluation_promise,
+                    &module_tree,
+                    callback,
+                );
+            } else {
+                // Step 8. If preventErrorReporting is false, then upon rejection of evaluationPromise
+                // with reason, report an exception given by reason for script's settings object's
+                // global object.
+                unsafe {
+                    ThrowOnModuleEvaluationFailure(
+                        cx,
+                        evaluation_promise.handle(),
+                        ModuleErrorBehaviour::ReportModuleErrorsAsync,
+                    )
+                };
+            }
         });
     }
 
@@ -466,4 +519,94 @@ impl Callback for ReportErrorRejectionHandler {
         JS_SetPendingException(cx, v, ExceptionStackBehavior::Capture);
         report_pending_exception(cx);
     }
+}
+
+#[derive(JSTraceable, MallocSizeOf)]
+struct ModuleEvaluationHandler {
+    #[ignore_malloc_size_of = "Rooted module tree"]
+    module_tree: RootedTraceableBox<Rc<ModuleTree>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Module evaluation callback"]
+    callback: Rc<RefCell<Option<ModuleEvaluationCallback>>>,
+    #[no_trace]
+    rejected: bool,
+}
+
+impl Callback for ModuleEvaluationHandler {
+    fn callback(&self, cx: &mut CurrentRealm, v: HandleValue) {
+        let callback = self.callback.borrow_mut().take();
+        let Some(callback) = callback else {
+            return;
+        };
+
+        if self.rejected {
+            let error = RethrowError::new(Heap::boxed(v.get()));
+            self.module_tree.set_rethrow_error(cx.no_gc(), v);
+            callback(cx, Err(error));
+        } else {
+            callback(cx, Ok(()));
+        }
+    }
+}
+
+fn append_module_evaluation_callback(
+    cx: &mut CurrentRealm,
+    global: &GlobalScope,
+    evaluation_promise: &RootedPromise,
+    module_tree: &RootedTraceableBox<Rc<ModuleTree>>,
+    callback: ModuleEvaluationCallback,
+) {
+    let callback = Rc::new(RefCell::new(Some(callback)));
+    let fulfilled = ModuleEvaluationHandler {
+        module_tree: RootedTraceableBox::new(Rc::clone(&**module_tree)),
+        callback: Rc::clone(&callback),
+        rejected: false,
+    };
+    let rejected = ModuleEvaluationHandler {
+        module_tree: RootedTraceableBox::new(Rc::clone(&**module_tree)),
+        callback,
+        rejected: true,
+    };
+    let handler = PromiseNativeHandler::new(
+        cx,
+        global,
+        Some(Box::new(fulfilled)),
+        Some(Box::new(rejected)),
+    );
+    evaluation_promise.append_native_handler(cx, &handler);
+}
+
+fn reject_module_evaluation(
+    cx: &mut CurrentRealm,
+    global: &GlobalScope,
+    module_tree: &RootedTraceableBox<Rc<ModuleTree>>,
+    callback: Option<ModuleEvaluationCallback>,
+    exception: RethrowError,
+) {
+    let evaluation_promise = Promise::new_rejected(cx, global, exception.handle());
+    let handler = PromiseNativeHandler::new(
+        cx,
+        global,
+        None,
+        Some(Box::new(ReportErrorRejectionHandler)),
+    );
+    evaluation_promise.append_native_handler(cx, &handler);
+
+    if let Some(callback) = callback {
+        append_module_evaluation_callback(cx, global, &evaluation_promise, module_tree, callback);
+    }
+}
+
+fn fail_module_evaluation(
+    cx: &mut CurrentRealm,
+    global: &GlobalScope,
+    module_tree: &RootedTraceableBox<Rc<ModuleTree>>,
+    callback: Option<ModuleEvaluationCallback>,
+) {
+    let exception = if JS_IsExceptionPending(cx) {
+        RethrowError::from_pending_exception(cx)
+    } else {
+        RethrowError::new(Heap::boxed(UndefinedValue()))
+    };
+    reject_module_evaluation(cx, global, module_tree, callback, exception);
 }

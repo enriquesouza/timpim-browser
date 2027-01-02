@@ -978,7 +978,8 @@ impl ServoInner {
             },
             ConstellationToEmbedderMsg::WebViewClosed(webview_id) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
-                    webview.delegate().notify_closed(webview);
+                    webview.delegate().notify_closed(webview.clone());
+                    webview.close_from_constellation();
                 }
             },
             ConstellationToEmbedderMsg::FinishJavaScriptEvaluation(evaluation_id, result) => {

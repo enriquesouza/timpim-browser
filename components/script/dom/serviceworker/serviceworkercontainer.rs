@@ -17,7 +17,7 @@ use servo_base::id::ServiceWorkerId;
 use servo_constellation_traits::{
     Job, JobError, JobResult, JobResultValue, JobType, ScriptToConstellationMessage,
     ServiceWorkerAlgorithm, ServiceWorkerAlgorithmResult, ServiceWorkerRegistrationInfo,
-    StructuredSerializedData,
+    StructuredSerializedData, WorkerType as ConstellationWorkerType,
 };
 use servo_url::{ImmutableOrigin, ServoUrl};
 
@@ -325,7 +325,9 @@ impl ServiceWorkerContainer {
         };
         let mut client_url = global.creation_url();
         client_url.set_fragment(None);
-        let result_handler = self.setup_callback();
+        let Some(result_handler) = self.setup_callback() else {
+            return;
+        };
         if global
             .script_to_constellation_chan()
             .send(ScriptToConstellationMessage::ServiceWorkerAlgorithm(
@@ -438,19 +440,20 @@ impl ServiceWorkerContainer {
     fn get_or_setup_callback(
         &self,
         promise: &RootedPromise,
-    ) -> GenericCallback<ServiceWorkerAlgorithmResult> {
+    ) -> Option<GenericCallback<ServiceWorkerAlgorithmResult>> {
+        let callback = self.setup_callback()?;
         self.pending_algorithm_results
             .borrow_mut()
             .push_back(promise.to_traced());
-        self.setup_callback()
+        Some(callback)
     }
 
     /// The shared result callback, without queueing a pending promise.
     /// Used by the ready lookup, whose promise lives in `ready_promise`
     /// and must not enter the FIFO consumed by job/match results.
-    fn setup_callback(&self) -> GenericCallback<ServiceWorkerAlgorithmResult> {
+    fn setup_callback(&self) -> Option<GenericCallback<ServiceWorkerAlgorithmResult>> {
         if let Some(cb) = self.callback.borrow_mut().as_ref() {
-            return cb.clone();
+            return Some(cb.clone());
         }
 
         let global = self.global();
@@ -460,7 +463,7 @@ impl ServiceWorkerContainer {
             .task_manager()
             .dom_manipulation_task_source()
             .to_sendable();
-        let callback = GenericCallback::new(move |message| {
+        let Ok(callback) = GenericCallback::new(move |message| {
             let response_listener = response_listener.clone();
             let response = match message {
                 Ok(inner) => inner,
@@ -475,12 +478,14 @@ impl ServiceWorkerContainer {
                 let container = response_listener.root();
                 container.handle_algorithm_result(cx, response)
             }));
-        })
-        .expect("Could not create callback");
+        }) else {
+            error!("Could not create ServiceWorkerContainer callback.");
+            return None;
+        };
 
         *self.callback.borrow_mut() = Some(callback.clone());
 
-        callback
+        Some(callback)
     }
 
     /// Continuation for
@@ -494,7 +499,13 @@ impl ServiceWorkerContainer {
         promise: &RootedPromise,
     ) {
         let global = self.global();
-        let result_handler = self.get_or_setup_callback(promise);
+        let Some(result_handler) = self.get_or_setup_callback(promise) else {
+            promise.reject_error(
+                cx,
+                Error::Type(c"Failed to unregister a ServiceWorker".to_owned()),
+            );
+            return;
+        };
 
         // Step 3: Let job be the result of running Create Job with unregister,
         // registration’s storage key, registration’s scope url, null, promise,
@@ -542,16 +553,28 @@ impl ServiceWorkerContainer {
         promise: &RootedPromise,
     ) {
         let global = self.global();
-        let result_handler = self.get_or_setup_callback(promise);
-
         // Let job be the result of running Create Job with update,
         // registration’s storage key, registration’s scope url,
         // registration’s script url, promise, and this’s relevant
         // settings object.
         // Note: unlike unregister, an update job spawns a worker scope,
         // so it must carry scope things (as register does).
-        let scope_things =
-            ServiceWorkerRegistration::create_scope_things(&global, script_url.clone());
+        let Some(scope_things) =
+            ServiceWorkerRegistration::create_scope_things(&global, script_url.clone())
+        else {
+            promise.reject_error(
+                cx,
+                Error::Type(c"Failed to update a ServiceWorker".to_owned()),
+            );
+            return;
+        };
+        let Some(result_handler) = self.get_or_setup_callback(promise) else {
+            promise.reject_error(
+                cx,
+                Error::Type(c"Failed to update a ServiceWorker".to_owned()),
+            );
+            return;
+        };
         let job = Job::create_job(
             JobType::Update,
             scope,
@@ -626,7 +649,7 @@ impl ServiceWorkerContainer {
         script_url: Option<ServoUrl>,
         promise: &RootedPromise,
         referrer: ServoUrl,
-        _worker_type: WorkerType,
+        worker_type: WorkerType,
         _update_via_cache: ServiceWorkerUpdateViaCache,
     ) {
         // Step 1. Set scriptURL to the result of running
@@ -645,7 +668,11 @@ impl ServiceWorkerContainer {
 
         // Step 3. If scopeURL is null, set scopeURL to the result of
         // parsing the string "./" with scriptURL.
-        let scope_url = scope_url.unwrap_or_else(|| script_url.join("./").unwrap());
+        let scope_url = scope_url.unwrap_or_else(|| {
+            script_url
+                .join("./")
+                .unwrap_or_else(|_| script_url.clone())
+        });
 
         // Step 4. Set scopeURL to the result of running
         // Validate and Normalize a Service Worker URL with scopeURL.
@@ -667,17 +694,31 @@ impl ServiceWorkerContainer {
                 realm,
                 Error::Type(c"Failed to obtain a storage key".to_owned()),
             );
-            // Note: pop the promise we just pushed,
-            // since we will not get a result back to handle it.
-            self.pending_algorithm_results.borrow_mut().pop_back();
             return;
         };
 
         // Step 7. Let job be the result of running Create Job with register,
         // storage key, scopeURL, scriptURL, promise, and client.
-        let result_handler = self.get_or_setup_callback(promise);
-        let scope_things =
-            ServiceWorkerRegistration::create_scope_things(client, script_url.clone());
+        let Some(mut scope_things) =
+            ServiceWorkerRegistration::create_scope_things(client, script_url.clone())
+        else {
+            promise.reject_error(
+                realm,
+                Error::Type(c"Failed to register a ServiceWorker".to_owned()),
+            );
+            return;
+        };
+        scope_things.worker_type = match worker_type {
+            WorkerType::Classic => ConstellationWorkerType::Classic,
+            WorkerType::Module => ConstellationWorkerType::Module,
+        };
+        let Some(result_handler) = self.get_or_setup_callback(promise) else {
+            promise.reject_error(
+                realm,
+                Error::Type(c"Failed to register a ServiceWorker".to_owned()),
+            );
+            return;
+        };
         let job = Job::create_job(
             JobType::Register,
             scope_url,
@@ -689,8 +730,8 @@ impl ServiceWorkerContainer {
             storage_key,
         );
 
-        // Step 8. Set job’s worker type to workerType.
-        // TODO
+        // Step 8. Set job’s worker type to workerType. This is carried by
+        // `scope_things` so it reaches the service worker manager.
 
         // Step 9. Set job’s update via cache mode to updateViaCache.
         // TODO
@@ -839,7 +880,13 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
             return promise;
         }
 
-        let result_handler = self.get_or_setup_callback(&promise);
+        let Some(result_handler) = self.get_or_setup_callback(&promise) else {
+            promise.reject_error(
+                realm,
+                Error::Type(c"Failed to send MatchServiceWorkerRegistration algorithm".to_owned()),
+            );
+            return promise;
+        };
 
         // Step 8: Run the following substeps in parallel:
         // Note: continues in parallel in the service worker manager,
@@ -885,7 +932,13 @@ impl ServiceWorkerContainerMethods<crate::DomTypeHolder> for ServiceWorkerContai
             return promise;
         };
 
-        let result_handler = self.get_or_setup_callback(&promise);
+        let Some(result_handler) = self.get_or_setup_callback(&promise) else {
+            promise.reject_error(
+                realm,
+                Error::Type(c"Failed to send MatchServiceWorkerRegistrations algorithm".to_owned()),
+            );
+            return promise;
+        };
 
         // Step 4: Run the following substeps in parallel:
         // Note: continues in parallel in the service worker manager,
