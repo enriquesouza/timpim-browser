@@ -14,24 +14,28 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{error, warn};
 use redb::{
-    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
+    ConcurrencyMode, Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError,
+    TableDefinition,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 /// Name of the redb database file inside `<config_dir>`.
 const REDB_FILE_NAME: &str = "bookmarks.redb";
-/// Staging file used during one-time migration from `favorites.json`.
+/// Prefix for PID-unique staging files used during one-time migration from `favorites.json`.
 const MIGRATING_FILE_NAME: &str = "bookmarks.redb.migrating";
 /// Legacy favorites JSON file (`Vec<String>` of URLs) read once during migration.
 const LEGACY_FAVORITES_FILE_NAME: &str = "favorites.json";
 /// Bounded cache cap (4 MiB) so the store does not claim redb's 1 GiB default.
 const CACHE_SIZE: usize = 4 * 1024 * 1024;
+
+static MIGRATING_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Default folder assigned when no explicit folder is provided.
 pub const DEFAULT_FOLDER: &str = "Bookmarks Bar";
@@ -466,8 +470,8 @@ fn open_or_create_on_disk(config_dir: &Path) -> Result<Database, redb::Error> {
     }
 
     // Discard any zero-byte leftover from an interrupted creation so redb
-    // initialization and cross-platform rename behave cleanly.
-    if db_path.exists() {
+    // initialization and atomic publication behave cleanly.
+    if std::fs::metadata(&db_path).is_ok_and(|metadata| metadata.len() == 0) {
         let _ = std::fs::remove_file(&db_path);
     }
 
@@ -486,23 +490,73 @@ fn open_in_memory() -> Result<Database, redb::Error> {
     Ok(db)
 }
 
+fn preferred_concurrency_mode() -> ConcurrencyMode {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        ConcurrencyMode::MultiWriter
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        ConcurrencyMode::ExclusiveWriter
+    }
+}
+
+fn is_concurrency_mode_unsupported(error: &DatabaseError) -> bool {
+    match error {
+        DatabaseError::Storage(StorageError::Unsupported) => true,
+        DatabaseError::Storage(StorageError::Io(io_error)) => {
+            io_error.kind() == io::ErrorKind::Unsupported
+        },
+        _ => false,
+    }
+}
+
 fn create_new_redb(path: &Path) -> Result<Database, redb::Error> {
+    let preferred = preferred_concurrency_mode();
     let mut builder = Database::builder();
     builder.set_cache_size(CACHE_SIZE);
-    let db = builder.create(path)?;
+    builder.set_concurrency_mode(preferred);
+    let db = match builder.create(path) {
+        Ok(db) => db,
+        Err(error)
+            if preferred != ConcurrencyMode::ExclusiveWriter
+                && is_concurrency_mode_unsupported(&error) =>
+        {
+            warn!(
+                "Multi-writer redb mode unsupported for {}; falling back to ExclusiveWriter: {error}",
+                path.display()
+            );
+            builder.set_concurrency_mode(ConcurrencyMode::ExclusiveWriter);
+            builder.create(path)?
+        },
+        Err(error) => return Err(error.into()),
+    };
     ensure_schema(&db)?;
     Ok(db)
 }
 
 fn open_existing_redb(path: &Path) -> Result<Database, redb::Error> {
+    let preferred = preferred_concurrency_mode();
+
     // Verify checksum integrity read-only first so a cleanly closed database
     // pays no unnecessary write+fsync and a corrupted file is rejected before
     // opening read-write. Unclean databases requiring crash recovery fall
     // through to the writable open below.
     let mut ro_builder = Database::builder();
     ro_builder.set_cache_size(CACHE_SIZE);
+    ro_builder.set_concurrency_mode(preferred);
     ro_builder.set_check_integrity_on_open(true);
-    match ro_builder.open_read_only(path) {
+    let ro_result = match ro_builder.open_read_only(path) {
+        Err(error)
+            if preferred != ConcurrencyMode::ExclusiveWriter
+                && is_concurrency_mode_unsupported(&error) =>
+        {
+            ro_builder.set_concurrency_mode(ConcurrencyMode::ExclusiveWriter);
+            ro_builder.open_read_only(path)
+        },
+        other => other,
+    };
+    match ro_result {
         Ok(read_only) => {
             let _ = read_only.close();
         },
@@ -514,7 +568,22 @@ fn open_existing_redb(path: &Path) -> Result<Database, redb::Error> {
 
     let mut builder = Database::builder();
     builder.set_cache_size(CACHE_SIZE);
-    let db = builder.open(path)?;
+    builder.set_concurrency_mode(preferred);
+    let db = match builder.open(path) {
+        Ok(db) => db,
+        Err(error)
+            if preferred != ConcurrencyMode::ExclusiveWriter
+                && is_concurrency_mode_unsupported(&error) =>
+        {
+            warn!(
+                "Multi-writer redb mode unsupported for {}; falling back to ExclusiveWriter: {error}",
+                path.display()
+            );
+            builder.set_concurrency_mode(ConcurrencyMode::ExclusiveWriter);
+            builder.open(path)?
+        },
+        Err(error) => return Err(error.into()),
+    };
     ensure_schema(&db)?;
     Ok(db)
 }
@@ -537,19 +606,24 @@ fn ensure_schema(db: &Database) -> Result<(), redb::Error> {
     Ok(())
 }
 
-/// Migrate a legacy `favorites.json` (`Vec<String>` of URLs) into a staging redb
-/// database and atomically rename it to `db_path`. The legacy `favorites.json`
-/// file is read-only and never modified or deleted.
+/// Migrate a legacy `favorites.json` (`Vec<String>` of URLs) into a PID-unique
+/// staging redb database and publish it to `db_path` without clobbering any
+/// concurrently created database. The legacy `favorites.json` file is read-only
+/// and never modified or deleted.
 fn migrate_legacy_favorites(legacy_path: &Path, db_path: &Path) -> Result<Database, redb::Error> {
-    let legacy_urls = read_legacy_favorites(legacy_path);
-    let staging_path = db_path
+    let legacy_urls = read_legacy_favorites(legacy_path)?;
+    let parent = db_path
         .parent()
-        .map(|parent| parent.join(MIGRATING_FILE_NAME))
-        .unwrap_or_else(|| PathBuf::from(MIGRATING_FILE_NAME));
-
-    if staging_path.exists() {
-        let _ = std::fs::remove_file(&staging_path);
-    }
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let staging_path = loop {
+        let seq = MIGRATING_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{MIGRATING_FILE_NAME}.{pid}.{seq}"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            break candidate;
+        }
+    };
 
     let build_result = (|| -> Result<(), redb::Error> {
         let db = create_new_redb(&staging_path)?;
@@ -589,28 +663,36 @@ fn migrate_legacy_favorites(legacy_path: &Path, db_path: &Path) -> Result<Databa
         return Err(error);
     }
 
-    if let Err(error) = std::fs::rename(&staging_path, db_path) {
-        let _ = std::fs::remove_file(&staging_path);
-        return Err(error.into());
+    match std::fs::hard_link(&staging_path, db_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&staging_path);
+        },
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // Another process published `db_path` concurrently; preserve it.
+            let _ = std::fs::remove_file(&staging_path);
+        },
+        Err(_) => {
+            // Fallback for filesystems without hard-link support (e.g. FAT32/exFAT):
+            // avoid clobbering a concurrently created `db_path`.
+            if has_usable_file(db_path) {
+                let _ = std::fs::remove_file(&staging_path);
+            } else if let Err(rename_err) = std::fs::rename(&staging_path, db_path) {
+                let _ = std::fs::remove_file(&staging_path);
+                return Err(rename_err.into());
+            }
+        },
     }
 
     open_existing_redb(db_path)
 }
 
-/// Read legacy `favorites.json` (`Vec<String>` of URLs) tolerantly:
-/// invalid JSON logs a warning and yields an empty list; invalid or duplicate
-/// URLs are skipped while preserving insertion order.
-fn read_legacy_favorites(path: &Path) -> Vec<String> {
-    let contents = match std::fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(error) => {
-            warn!(
-                "Could not read legacy favorites file {}: {error}; starting empty",
-                path.display()
-            );
-            return Vec::new();
-        },
-    };
+/// Read legacy `favorites.json` (`Vec<String>` of URLs):
+/// - Propagates I/O read errors so transient failures do not publish an empty
+///   `bookmarks.redb` that permanently suppresses migration.
+/// - Tolerates malformed JSON by logging a warning and yielding an empty list.
+/// - Skips invalid or duplicate URLs while preserving insertion order.
+fn read_legacy_favorites(path: &Path) -> io::Result<Vec<String>> {
+    let contents = std::fs::read_to_string(path)?;
     let raw_urls = match serde_json::from_str::<Vec<String>>(&contents) {
         Ok(urls) => urls,
         Err(error) => {
@@ -618,7 +700,7 @@ fn read_legacy_favorites(path: &Path) -> Vec<String> {
                 "Could not parse legacy favorites file {}: {error}; starting empty",
                 path.display()
             );
-            return Vec::new();
+            return Ok(Vec::new());
         },
     };
 
@@ -639,7 +721,7 @@ fn read_legacy_favorites(path: &Path) -> Vec<String> {
             },
         }
     }
-    normalized
+    Ok(normalized)
 }
 
 fn read_all_entries(db: &Database) -> Result<Vec<BookmarkEntry>, redb::Error> {
@@ -783,7 +865,7 @@ fn unix_now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::PathBuf;
 
     use super::*;
 
@@ -971,13 +1053,81 @@ mod tests {
             assert!(store.remove("https://servo.org").unwrap());
         }
 
-        assert!(!dir.path().join(MIGRATING_FILE_NAME).exists());
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|entry| !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(MIGRATING_FILE_NAME))
+        );
 
         let reopened = BookmarkStore::open(Some(dir.path()));
         let entries = reopened.entries();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].url, "https://example.com/docs");
         assert!(legacy_path.exists());
+    }
+
+    #[test]
+    fn legacy_read_io_error_does_not_publish_empty_bookmarks_db() {
+        let dir = TestDir::new("legacy-io-error");
+        let legacy_path = dir.path().join(LEGACY_FAVORITES_FILE_NAME);
+        // Creating a directory at `favorites.json` forces an I/O read error
+        // portably even when running as root.
+        std::fs::create_dir(&legacy_path).unwrap();
+
+        assert!(read_legacy_favorites(&legacy_path).is_err());
+
+        // `open` falls back to in-memory without publishing an empty `bookmarks.redb`
+        // that would permanently suppress migration on a subsequent run.
+        let _store = BookmarkStore::open(Some(dir.path()));
+        assert!(!dir.path().join(REDB_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn migrate_does_not_clobber_concurrently_published_database() {
+        let dir = TestDir::new("migrate-no-clobber");
+        let db_path = dir.path().join(REDB_FILE_NAME);
+        let legacy_path = dir.path().join(LEGACY_FAVORITES_FILE_NAME);
+
+        {
+            let existing = BookmarkStore::open(Some(dir.path()));
+            assert!(
+                existing
+                    .add("https://already-published.example", "Existing", None)
+                    .unwrap()
+            );
+        }
+
+        std::fs::write(&legacy_path, r#"["https://legacy-only.example"]"#).unwrap();
+
+        // Calling `migrate_legacy_favorites` directly when `db_path` already exists
+        // must preserve the existing database rather than replacing it.
+        let db = migrate_legacy_favorites(&legacy_path, &db_path).expect("open existing db");
+        let entries = read_all_entries(&db).expect("read entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, "https://already-published.example/");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn multi_writer_allows_concurrent_store_handles() {
+        let dir = TestDir::new("multi-writer");
+        let first = BookmarkStore::open(Some(dir.path()));
+        assert!(first.add("https://first.example", "First", None).unwrap());
+
+        let second = BookmarkStore::open(Some(dir.path()));
+        assert!(second.is_bookmarked("https://first.example"));
+        assert!(
+            second
+                .add("https://second.example", "Second", None)
+                .unwrap()
+        );
+
+        assert!(first.is_bookmarked("https://second.example"));
+        assert_eq!(first.entries().len(), 2);
     }
 
     #[test]

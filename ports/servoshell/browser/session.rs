@@ -9,9 +9,10 @@
 //! a truncated file. Recently closed tabs are kept in an in-memory bounded ring
 //! buffer of [`MAX_CLOSED_TABS`] entries for `Cmd+Shift+T` / `Ctrl+Shift+T`.
 //!
-//! Privacy invariant: private windows and sensitive/non-restorable URLs
-//! (`about:blank`, `about:passwords`, `javascript:`, `blob:`, empty strings)
-//! are never written to `session.json` or recorded in `closed_tabs`.
+//! Privacy invariant: private windows and non-allowlisted or credential-bearing
+//! URLs (`about:*`, `data:`, `javascript:`, `blob:`, `view-source:`, embedded
+//! `user:pass@` URLs, or invalid URLs) are never written to `session.json` or
+//! recorded in `closed_tabs`.
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -240,58 +241,30 @@ impl SessionStore {
 /// Return `true` if `url` is allowed to be stored in `session.json` or
 /// `closed_tabs`.
 ///
-/// Rejects empty strings, `javascript:` URLs, `blob:` URLs, `about:blank`,
-/// `about:passwords`, and private-browsing internal `about:` pages regardless
-/// of ASCII casing, whitespace, query parameters, or fragments.
+/// Uses an explicit scheme allowlist after [`Url::parse`]: only `http`/`https`
+/// URLs with a host and `file` URLs without embedded username/password
+/// credentials or ASCII control characters are persistable. Rejects all
+/// `about:`, `data:`, `javascript:`, `blob:`, `view-source:`, other schemes,
+/// and invalid URLs.
 pub fn is_persistable_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_ascii_control()) {
         return false;
     }
 
-    // Fast raw-string defense against ASCII control/tab/newline obfuscation
-    // such as `"java\tscript:alert(1)"` or malformed `"javascript:"` strings.
-    let collapsed: String = trimmed
-        .chars()
-        .filter(|ch| !ch.is_ascii_control())
-        .collect();
-    let lower = collapsed.to_ascii_lowercase();
-    if lower.starts_with("javascript:") || lower.starts_with("blob:") {
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return false;
+    };
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
-    if let Some(about_rest) = lower.strip_prefix("about:") {
-        let target = about_rest
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim_matches('/');
-        if matches!(
-            target,
-            "blank" | "passwords" | "private" | "privatebrowsing" | "incognito"
-        ) {
-            return false;
-        }
-    }
 
-    if let Ok(parsed) = Url::parse(trimmed) {
-        match parsed.scheme() {
-            "javascript" | "blob" => return false,
-            "about" => {
-                let target = parsed.path().trim_matches('/');
-                if target.eq_ignore_ascii_case("blank")
-                    || target.eq_ignore_ascii_case("passwords")
-                    || target.eq_ignore_ascii_case("private")
-                    || target.eq_ignore_ascii_case("privatebrowsing")
-                    || target.eq_ignore_ascii_case("incognito")
-                {
-                    return false;
-                }
-            },
-            _ => {},
-        }
+    match parsed.scheme() {
+        "http" | "https" => parsed.has_host(),
+        "file" => true,
+        _ => false,
     }
-
-    true
 }
 
 fn sanitize_windows(windows: Vec<SavedWindow>) -> Vec<SavedWindow> {
@@ -353,10 +326,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(SESSION_FILENAME);
-    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let pid = std::process::id();
 
-    let write_result = (|| -> io::Result<()> {
+    let (tmp_path, mut file) = loop {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -364,19 +338,31 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&tmp_path)?;
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+
+    let write_result = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
         Ok(())
     })();
+    drop(file);
 
-    if write_result.is_err() {
+    if let Err(error) = write_result {
         let _ = fs::remove_file(&tmp_path);
+        return Err(error);
     }
 
-    write_result
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -683,5 +669,61 @@ mod tests {
 
         // Clearing an already-cleared session is idempotent.
         store.clear_session().expect("second clear is ok");
+    }
+
+    #[test]
+    fn allowlist_rejects_disallowed_schemes_credentials_and_invalid_urls() {
+        // Allowed schemes
+        assert!(is_persistable_url("https://alugue.io/salas"));
+        assert!(is_persistable_url("http://localhost:8080/health"));
+        assert!(is_persistable_url("  file:///tmp/page.html  "));
+
+        // Rejected schemes, credentials, control chars, and invalid URLs
+        for blocked in [
+            "",
+            "   ",
+            "not-a-url",
+            "https://",
+            "about:blank",
+            "about:crash",
+            "about:newtab",
+            "about:passwords",
+            "data:text/html,<h1>Hi</h1>",
+            "javascript:alert(1)",
+            "blob:https://example.com/1234",
+            "view-source:https://example.com/",
+            "view-source:about:passwords",
+            "ftp://example.com/file.zip",
+            "https://user:pass@example.com/secret",
+            "https://token@example.com/api",
+            "https://:pass@example.com/",
+            "https://example.com/\nfoo",
+        ] {
+            assert!(
+                !is_persistable_url(blocked),
+                "expected {blocked:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_write_retries_past_existing_temp_file() {
+        let dir = TestDir::new("atomic-retry");
+        let target = dir.path().join(SESSION_FILENAME);
+        let pid = std::process::id();
+
+        // Pre-create the next several temp paths that `atomic_write` could try
+        // to simulate stale files left behind by a recycled PID.
+        let base_seq = TEMP_FILE_COUNTER.load(Ordering::Relaxed);
+        for offset in 0..4 {
+            let stale = dir.path().join(format!(
+                ".{SESSION_FILENAME}.{pid}.{}.tmp",
+                base_seq + offset
+            ));
+            fs::write(&stale, b"stale").expect("create stale temp file");
+        }
+
+        atomic_write(&target, br#"{"ok":true}"#).expect("atomic write should skip stale temp");
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"ok":true}"#);
     }
 }

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,6 +56,9 @@ const MAX_HISTORY_ITEMS: usize = 1_000;
 /// Per-request timeout when waiting for HTTP response headers.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum idle time waiting for the next body chunk before failing a stalled download.
+const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Buffer size for streaming chunks to disk.
 const WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -73,7 +76,11 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Shared background Tokio runtime used when `start_download` is called from a
 /// non-Tokio thread (such as the desktop `winit` UI event loop).
-static DOWNLOAD_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+///
+/// Stored in a `Mutex<Option<_>>` so [`shutdown`] can stop the worker threads
+/// cleanly before process exit (required on macOS where `deinit(true)` waits
+/// until `thread_count == 1`).
+static DOWNLOAD_RUNTIME: Mutex<Option<tokio::runtime::Runtime>> = Mutex::new(None);
 
 type DownloadHttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Empty<Bytes>>;
 
@@ -587,6 +594,11 @@ impl DownloadManager {
                         next_url.scheme()
                     ));
                 }
+                if is_insecure_redirect_downgrade(current_url.scheme(), next_url.scheme()) {
+                    return DownloadOutcome::Failed(
+                        "Blocked insecure redirect downgrade from https to http".to_string(),
+                    );
+                }
                 current_url = next_url;
                 redirect_count += 1;
                 continue;
@@ -672,12 +684,25 @@ impl DownloadManager {
                 break;
             }
 
-            let next_frame = match race_cancel(cancel_flag, cancel_notify, body.frame()).await {
+            let next_frame = match race_cancel(
+                cancel_flag,
+                cancel_notify,
+                tokio::time::timeout(CHUNK_IDLE_TIMEOUT, body.frame()),
+            )
+            .await
+            {
                 None => {
                     was_cancelled = true;
                     break;
                 },
-                Some(frame) => frame,
+                Some(Err(_elapsed)) => {
+                    stream_error = Some(format!(
+                        "Download stalled (no data received for {}s)",
+                        CHUNK_IDLE_TIMEOUT.as_secs()
+                    ));
+                    break;
+                },
+                Some(Ok(frame)) => frame,
             };
 
             let Some(frame_result) = next_frame else {
@@ -1016,7 +1041,7 @@ pub fn part_path_for(final_path: &Path) -> PathBuf {
 pub fn unique_destination_path(dir: &Path, filename: &str) -> PathBuf {
     let clean = sanitize_filename(filename);
     let first = dir.join(&clean);
-    if !first.exists() && !part_path_for(&first).exists() {
+    if !path_entry_exists(&first) && !path_entry_exists(&part_path_for(&first)) {
         return first;
     }
 
@@ -1024,7 +1049,7 @@ pub fn unique_destination_path(dir: &Path, filename: &str) -> PathBuf {
     for index in 1..=MAX_COLLISION_ATTEMPTS {
         let numbered = format_numbered_filename(stem, ext, index);
         let candidate = dir.join(&numbered);
-        if !candidate.exists() && !part_path_for(&candidate).exists() {
+        if !path_entry_exists(&candidate) && !path_entry_exists(&part_path_for(&candidate)) {
             return candidate;
         }
     }
@@ -1082,7 +1107,7 @@ pub fn reserve_unique_destination(dir: &Path, filename: &str) -> io::Result<Rese
             format_numbered_filename(stem, ext, index)
         };
         let final_path = dir.join(&candidate_name);
-        if final_path.exists() {
+        if path_entry_exists(&final_path) {
             continue;
         }
         let part_path = part_path_for(&final_path);
@@ -1094,7 +1119,7 @@ pub fn reserve_unique_destination(dir: &Path, filename: &str) -> io::Result<Rese
             Ok(part_file) => {
                 // Re-check final_path in case another process finalized it between
                 // our existence check and `create_new`.
-                if final_path.exists() {
+                if path_entry_exists(&final_path) {
                     drop(part_file);
                     let _ = fs::remove_file(&part_path);
                     continue;
@@ -1227,19 +1252,18 @@ pub fn should_download_url(url: &Url) -> bool {
 }
 
 /// Reveals a downloaded file in the platform's native file manager
-/// (`open -R <path>` on macOS, `xdg-open <parent>` on Linux, `explorer /select,<path>` on Windows).
+/// (`/usr/bin/open -R <path>` on macOS, `xdg-open <parent>` on Linux,
+/// `explorer /select,<path>` on Windows).
 pub fn reveal_in_file_manager(path: &Path) -> io::Result<()> {
     let target = safe_command_path(path);
 
     #[cfg(target_os = "macos")]
     {
         if target.exists() {
-            Command::new("open").arg("-R").arg(&target).spawn()?;
-            return Ok(());
+            return run_macos_open(Command::new("/usr/bin/open").arg("-R").arg(&target), "-R");
         }
         if let Some(parent) = target.parent().filter(|parent| parent.exists()) {
-            Command::new("open").arg(parent).spawn()?;
-            return Ok(());
+            return run_macos_open(Command::new("/usr/bin/open").arg(parent), "parent");
         }
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -1260,8 +1284,7 @@ pub fn reveal_in_file_manager(path: &Path) -> io::Result<()> {
                 format!("Directory does not exist: {}", dir.display()),
             ));
         }
-        Command::new("xdg-open").arg(dir).spawn()?;
-        return Ok(());
+        return spawn_and_reap(Command::new("xdg-open").arg(dir));
     }
 
     #[cfg(target_os = "windows")]
@@ -1269,12 +1292,10 @@ pub fn reveal_in_file_manager(path: &Path) -> io::Result<()> {
         if target.exists() {
             let mut arg = OsString::from("/select,");
             arg.push(&target);
-            Command::new("explorer").arg(arg).spawn()?;
-            return Ok(());
+            return spawn_and_reap(Command::new("explorer").arg(arg));
         }
         if let Some(parent) = target.parent().filter(|parent| parent.exists()) {
-            Command::new("explorer").arg(parent).spawn()?;
-            return Ok(());
+            return spawn_and_reap(Command::new("explorer").arg(parent));
         }
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -1293,7 +1314,8 @@ pub fn reveal_in_file_manager(path: &Path) -> io::Result<()> {
 }
 
 /// Opens a downloaded file with the platform's default application
-/// (`open <path>` on macOS, `xdg-open <path>` on Linux, `explorer <path>` on Windows).
+/// (`/usr/bin/open <path>` on macOS, `xdg-open <path>` on Linux,
+/// `explorer <path>` on Windows).
 pub fn open_downloaded_file(path: &Path) -> io::Result<()> {
     let target = safe_command_path(path);
     if !target.exists() {
@@ -1305,21 +1327,18 @@ pub fn open_downloaded_file(path: &Path) -> io::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg(&target).spawn()?;
-        return Ok(());
+        return run_macos_open(Command::new("/usr/bin/open").arg(&target), "file");
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Command::new("xdg-open").arg(&target).spawn()?;
-        return Ok(());
+        return spawn_and_reap(Command::new("xdg-open").arg(&target));
     }
 
     #[cfg(target_os = "windows")]
     {
         // Invoke explorer.exe directly rather than `cmd /C start` to avoid shell parsing.
-        Command::new("explorer").arg(&target).spawn()?;
-        return Ok(());
+        return spawn_and_reap(Command::new("explorer").arg(&target));
     }
 
     #[cfg(not(any(target_os = "macos", unix, target_os = "windows")))]
@@ -1330,6 +1349,47 @@ pub fn open_downloaded_file(path: &Path) -> io::Result<()> {
             "open_downloaded_file is not supported on this platform",
         ))
     }
+}
+
+/// Shut down the shared background download Tokio runtime so its worker threads
+/// exit cleanly before process teardown (e.g. macOS `deinit`).
+pub fn shutdown() {
+    let runtime = {
+        let mut guard = DOWNLOAD_RUNTIME
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take()
+    };
+    if let Some(runtime) = runtime {
+        runtime.shutdown_timeout(Duration::from_secs(2));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_open(cmd: &mut Command, action_desc: &str) -> io::Result<()> {
+    let status = cmd.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "/usr/bin/open {action_desc} failed (status: {status})"
+        )))
+    }
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), target_os = "windows"))]
+fn spawn_and_reap(cmd: &mut Command) -> io::Result<()> {
+    let mut child = cmd.spawn()?;
+    if let Err(err) = std::thread::Builder::new()
+        .name("timpim-open-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+    {
+        warn!("Could not spawn child reaper thread ({err}); waiting synchronously");
+        let _ = child.wait();
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,22 +1420,23 @@ fn spawn_download_future<F>(fut: F) -> Result<(), String>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let rt = DOWNLOAD_RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
+    let mut guard = DOWNLOAD_RUNTIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        let created = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("timpim-downloads")
             .enable_all()
             .build()
-            .map_err(|err| format!("Failed to start download runtime: {err}"))
-    });
-
-    match rt {
-        Ok(runtime) => {
-            runtime.spawn(fut);
-            Ok(())
-        },
-        Err(err) => Err(err.clone()),
+            .map_err(|err| format!("Failed to start download runtime: {err}"))?;
+        *guard = Some(created);
     }
+    guard
+        .as_ref()
+        .expect("download runtime initialized above")
+        .spawn(fut);
+    Ok(())
 }
 
 /// Races `fut` against an `AtomicBool` + `Notify` cancellation signal without requiring
@@ -1415,6 +1476,15 @@ fn is_allowed_scheme(scheme: &str) -> bool {
     matches!(scheme, "http" | "https")
 }
 
+fn is_insecure_redirect_downgrade(from_scheme: &str, to_scheme: &str) -> bool {
+    from_scheme.eq_ignore_ascii_case("https") && to_scheme.eq_ignore_ascii_case("http")
+}
+
+/// Returns `true` if any directory entry exists at `path`, including dangling symlinks.
+fn path_entry_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
 fn is_redirect_status(status: StatusCode) -> bool {
     matches!(
         status,
@@ -1427,7 +1497,7 @@ fn is_redirect_status(status: StatusCode) -> bool {
 }
 
 fn download_user_agent() -> String {
-    format!("timpim/{}", env!("CARGO_PKG_VERSION"))
+    format!("timpim/{}", crate::TIMPIM_VERSION)
 }
 
 fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
@@ -1509,7 +1579,7 @@ fn finalize_part_file(part_path: &Path, desired_final_path: &Path) -> io::Result
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
                 // Hard links may be unsupported on FAT32/exFAT or certain sandboxes.
-                if candidate.exists() {
+                if path_entry_exists(&candidate) {
                     continue;
                 }
                 fs::rename(part_path, &candidate)?;
@@ -1546,11 +1616,14 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
             TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let temp_path = path.with_file_name(temp_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
             Ok(file) => break (temp_path, file),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(err),
@@ -2494,7 +2567,60 @@ mod tests {
         mgr.remove(rem_id);
         assert!(mgr.list().is_empty());
 
+        // Shut down the background runtime cleanly and verify idempotence.
+        shutdown();
+        assert!(DOWNLOAD_RUNTIME.lock().unwrap().is_none());
+        shutdown();
+
         let _ = fs::remove_dir_all(&config_dir);
         let _ = fs::remove_dir_all(&downloads_dir);
+    }
+
+    #[test]
+    fn download_user_agent_and_https_downgrade_checks() {
+        assert_eq!(
+            download_user_agent(),
+            format!("timpim/{}", crate::TIMPIM_VERSION)
+        );
+        assert!(is_insecure_redirect_downgrade("https", "http"));
+        assert!(is_insecure_redirect_downgrade("HTTPS", "HTTP"));
+        assert!(!is_insecure_redirect_downgrade("https", "https"));
+        assert!(!is_insecure_redirect_downgrade("http", "https"));
+        assert!(!is_insecure_redirect_downgrade("http", "http"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn downloads_json_permissions_and_dangling_symlink_protection() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = unique_test_dir("unix-perms-symlink");
+        let history_path = dir.join("downloads.json");
+        atomic_write_json(&history_path, &Vec::<DownloadItem>::new()).expect("write json");
+        let mode = fs::metadata(&history_path)
+            .expect("stat downloads.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "downloads.json must be 0600 on Unix");
+
+        // A dangling symlink at the desired destination must not be overwritten.
+        let dangling = dir.join("report.pdf");
+        symlink(dir.join("nonexistent-target.pdf"), &dangling).expect("create dangling symlink");
+        assert!(!dangling.exists());
+        assert!(path_entry_exists(&dangling));
+
+        assert_eq!(
+            unique_destination_path(&dir, "report.pdf"),
+            dir.join("report (1).pdf")
+        );
+        let reserved = reserve_unique_destination(&dir, "report.pdf").expect("reserve");
+        assert_eq!(reserved.filename, "report (1).pdf");
+        drop(reserved.part_file);
+        let committed = finalize_part_file(&reserved.part_path, &dangling).expect("finalize");
+        assert_eq!(committed, dir.join("report (1).pdf"));
+        assert!(fs::symlink_metadata(&dangling).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

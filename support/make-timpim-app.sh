@@ -65,6 +65,9 @@ done
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 dest="${dest:-$HOME/Applications}"
+case "$dest" in
+	-*) dest="./$dest" ;;
+esac
 app="$dest/timpim.app"
 entitlements="$root/support/macos/Servo.entitlements"
 binary="$root/target/timpim/servoshell"
@@ -82,7 +85,7 @@ if [ ! -f "$entitlements" ]; then
 	exit 1
 fi
 
-version="$("$binary" --version 2>/dev/null | sed -n 's/^Version: timpim \([0-9.]*\).*/\1/p')"
+version="$("$binary" --version 2>/dev/null | sed -n 's/^Version: timpim \([0-9][0-9.]*\).*/\1/p')"
 if [ -z "$version" ]; then
 	echo "could not read the timpim version from $binary" >&2
 	exit 1
@@ -209,7 +212,7 @@ else
 	echo "ad-hoc signing requires TIMPIM_LOCAL=1" >&2
 	exit 1
 fi
-codesign --verify --strict "$staged_app"
+codesign --verify --deep --strict "$staged_app"
 
 notary_profile="${TIMPIM_NOTARY_PROFILE:-timpim-notary}"
 if [ "$notarize" -eq 1 ]; then

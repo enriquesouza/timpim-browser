@@ -358,6 +358,12 @@ fn parse_github_release_for_platform(
     target_os: &str,
     target_arch: &str,
 ) -> UpdateStatus {
+    if parse_semver(current_version).is_none() {
+        return UpdateStatus::Error(format!(
+            "current version '{current_version}' is not valid SemVer"
+        ));
+    }
+
     let release: GitHubRelease = match serde_json::from_str(json) {
         Ok(parsed) => parsed,
         Err(error) => return UpdateStatus::Error(format!("invalid release JSON: {error}")),
@@ -402,6 +408,7 @@ fn parse_github_release_for_platform(
             extract_sha256_from_notes(
                 &release_notes,
                 selected_asset.map(|asset| asset.name.as_str()),
+                &release.assets,
             )
         });
 
@@ -432,26 +439,25 @@ fn select_platform_asset<'a>(
             continue;
         }
 
+        let mentions_macos = lower.contains("macos")
+            || lower.contains("darwin")
+            || lower.contains("osx")
+            || lower.ends_with(".dmg")
+            || lower.ends_with(".pkg");
+        let mentions_linux = lower.contains("linux")
+            || lower.ends_with(".appimage")
+            || lower.ends_with(".deb")
+            || lower.ends_with(".rpm");
+        let mentions_windows = lower.contains("windows")
+            || lower.contains("win64")
+            || lower.contains("win32")
+            || lower.ends_with(".msi")
+            || lower.ends_with(".exe");
+
         let os_match = match target_os {
-            "macos" => {
-                lower.contains("macos")
-                    || lower.contains("darwin")
-                    || lower.ends_with(".dmg")
-                    || lower.ends_with(".pkg")
-            },
-            "linux" => {
-                lower.contains("linux")
-                    || lower.ends_with(".appimage")
-                    || lower.ends_with(".deb")
-                    || lower.ends_with(".tar.gz")
-                    || lower.ends_with(".tar.xz")
-            },
-            "windows" => {
-                lower.contains("windows")
-                    || lower.contains("win64")
-                    || lower.ends_with(".msi")
-                    || lower.ends_with(".exe")
-            },
+            "macos" => mentions_macos && !mentions_linux && !mentions_windows,
+            "linux" => mentions_linux && !mentions_macos && !mentions_windows,
+            "windows" => mentions_windows && !mentions_macos && !mentions_linux,
             _ => false,
         };
 
@@ -459,15 +465,39 @@ fn select_platform_asset<'a>(
             continue;
         }
 
-        let arch_match = match target_arch {
-            "aarch64" => lower.contains("arm64") || lower.contains("aarch64"),
-            "x86_64" => {
-                lower.contains("x86_64") || lower.contains("amd64") || lower.contains("x64")
+        let mentions_arm64 = lower.contains("arm64") || lower.contains("aarch64");
+        let mentions_x86_64 =
+            lower.contains("x86_64") || lower.contains("amd64") || lower.contains("x64");
+        let mentions_other_arch = lower.contains("i686")
+            || lower.contains("i386")
+            || lower.contains("armv7")
+            || lower.contains("riscv64")
+            || lower.contains("ppc64")
+            || lower.contains("s390x")
+            || (!mentions_x86_64 && lower.contains("x86"));
+        let is_universal = lower.contains("universal");
+
+        let (arch_match, conflicting_arch) = match target_arch {
+            "aarch64" => (mentions_arm64, mentions_x86_64 || mentions_other_arch),
+            "x86_64" => (mentions_x86_64, mentions_arm64 || mentions_other_arch),
+            other => {
+                let exact = lower.contains(other);
+                let other_known = mentions_arm64 || mentions_x86_64 || mentions_other_arch;
+                (exact, !exact && other_known)
             },
-            other => lower.contains(other),
         };
 
-        let score = if arch_match { 2 } else { 1 };
+        if conflicting_arch && !is_universal {
+            continue;
+        }
+
+        let score = if arch_match {
+            3
+        } else if is_universal {
+            2
+        } else {
+            1
+        };
         if best.is_none_or(|(best_score, _)| score > best_score) {
             best = Some((score, asset));
         }
@@ -496,7 +526,11 @@ fn normalize_sha256_hex(raw: &str) -> Option<String> {
     Some(out)
 }
 
-fn extract_sha256_from_notes(notes: &str, asset_name: Option<&str>) -> Option<String> {
+fn extract_sha256_from_notes(
+    notes: &str,
+    asset_name: Option<&str>,
+    all_assets: &[GitHubAsset],
+) -> Option<String> {
     if let Some(name) = asset_name {
         let lower_name = name.to_ascii_lowercase();
         for line in notes.lines() {
@@ -506,11 +540,32 @@ fn extract_sha256_from_notes(notes: &str, asset_name: Option<&str>) -> Option<St
                 return Some(hex);
             }
         }
+        // Skip untargeted fallback when the release has multiple assets so a
+        // digest belonging to a different OS/arch is never attached to `name`.
+        if all_assets.len() > 1 {
+            return None;
+        }
+    } else if !all_assets.is_empty() {
+        // Falling back to `html_url` when assets exist for other platforms:
+        // do not attach another platform's digest to the release webpage URL.
+        return None;
     }
+
+    let other_asset_names: Vec<String> = all_assets
+        .iter()
+        .map(|asset| asset.name.to_ascii_lowercase())
+        .filter(|name| asset_name.is_none_or(|selected| !selected.eq_ignore_ascii_case(name)))
+        .collect();
 
     let mut candidate: Option<String> = None;
     for line in notes.lines() {
         let lower = line.to_ascii_lowercase();
+        if other_asset_names
+            .iter()
+            .any(|other| !other.is_empty() && lower.contains(other.as_str()))
+        {
+            continue;
+        }
         if (lower.contains("sha256") || lower.contains("sha-256"))
             && let Some(hex) = find_sha256_token_in_line(line)
         {
@@ -559,13 +614,21 @@ pub async fn check_for_updates_at(url: &str, current_version: &str) -> UpdateSta
     check_for_updates_url(parsed, current_version).await
 }
 
+fn format_user_agent(current_version: &str) -> Result<String, String> {
+    let parsed = parse_semver(current_version)
+        .ok_or_else(|| format!("current version '{current_version}' is not valid SemVer"))?;
+    Ok(format!(
+        "timpim/{}.{}.{}",
+        parsed.major, parsed.minor, parsed.patch
+    ))
+}
+
 async fn check_for_updates_url(initial_url: Url, current_version: &str) -> UpdateStatus {
-    match tokio::time::timeout(
-        UPDATE_TIMEOUT,
-        fetch_release_json(initial_url, current_version),
-    )
-    .await
-    {
+    let user_agent = match format_user_agent(current_version) {
+        Ok(ua) => ua,
+        Err(error) => return UpdateStatus::Error(error),
+    };
+    match tokio::time::timeout(UPDATE_TIMEOUT, fetch_release_json(initial_url, &user_agent)).await {
         Ok(Ok(body)) => parse_github_release(&body, current_version),
         Ok(Err(error)) => UpdateStatus::Error(error),
         Err(_) => UpdateStatus::Error(format!(
@@ -575,7 +638,7 @@ async fn check_for_updates_url(initial_url: Url, current_version: &str) -> Updat
     }
 }
 
-async fn fetch_release_json(mut current_url: Url, current_version: &str) -> Result<String, String> {
+async fn fetch_release_json(mut current_url: Url, user_agent: &str) -> Result<String, String> {
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
@@ -593,16 +656,13 @@ async fn fetch_release_json(mut current_url: Url, current_version: &str) -> Resu
         .pool_timer(TokioTimer::new())
         .build(https);
 
-    let clean_ver = current_version.trim().trim_start_matches(['v', 'V']);
-    let user_agent = format!("timpim/{clean_ver}");
-
     for _hop in 0..=MAX_REDIRECTS {
         validate_https_url(current_url.as_str())?;
 
         let request = Request::builder()
             .method(Method::GET)
             .uri(current_url.as_str())
-            .header(header::USER_AGENT, user_agent.as_str())
+            .header(header::USER_AGENT, user_agent)
             .header(header::ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .body(Empty::<Bytes>::new())
@@ -865,5 +925,157 @@ mod tests {
         assert!(!verify_sha256(b"abc", "ba7816bf"));
         assert!(!verify_sha256(b"abc", &"z".repeat(64)));
         assert!(!verify_sha256(b"abc", ""));
+    }
+
+    #[test]
+    fn platform_selection_excludes_wrong_os_tarballs_and_conflicting_arch() {
+        let payload = r#"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/enriquesouza/timpim/releases/tag/v0.3.0",
+            "assets": [
+                {
+                    "name": "timpim-0.3.0-macos-arm64.tar.gz",
+                    "browser_download_url": "https://github.com/enriquesouza/timpim/releases/download/v0.3.0/timpim-0.3.0-macos-arm64.tar.gz"
+                },
+                {
+                    "name": "timpim-0.3.0-source.tar.gz",
+                    "browser_download_url": "https://github.com/enriquesouza/timpim/releases/download/v0.3.0/timpim-0.3.0-source.tar.gz"
+                },
+                {
+                    "name": "timpim-0.3.0-macos-x86_64.dmg",
+                    "browser_download_url": "https://github.com/enriquesouza/timpim/releases/download/v0.3.0/timpim-0.3.0-macos-x86_64.dmg"
+                },
+                {
+                    "name": "timpim-0.3.0-linux-x86_64.tar.gz",
+                    "browser_download_url": "https://github.com/enriquesouza/timpim/releases/download/v0.3.0/timpim-0.3.0-linux-x86_64.tar.gz"
+                }
+            ]
+        }"#;
+
+        // Linux aarch64 must NOT select macOS arm64 tarball, source tarball, or Linux x86_64.
+        let linux_arm = parse_github_release_for_platform(payload, "0.2.0", "linux", "aarch64");
+        assert!(matches!(
+            linux_arm,
+            UpdateStatus::Available { download_url, .. }
+                if download_url == "https://github.com/enriquesouza/timpim/releases/tag/v0.3.0"
+        ));
+
+        // Linux x86_64 selects the matching Linux x86_64 tarball.
+        let linux_x64 = parse_github_release_for_platform(payload, "0.2.0", "linux", "x86_64");
+        assert!(matches!(
+            linux_x64,
+            UpdateStatus::Available { download_url, .. }
+                if download_url.ends_with("timpim-0.3.0-linux-x86_64.tar.gz")
+        ));
+
+        // macOS aarch64 rejects x86_64-only DMG and falls back to html_url.
+        let mac_only_x64 = r#"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/enriquesouza/timpim/releases/tag/v0.3.0",
+            "assets": [
+                {
+                    "name": "timpim-0.3.0-macos-x86_64.dmg",
+                    "browser_download_url": "https://github.com/enriquesouza/timpim/releases/download/v0.3.0/timpim-0.3.0-macos-x86_64.dmg"
+                }
+            ]
+        }"#;
+        let mac_arm_fallback =
+            parse_github_release_for_platform(mac_only_x64, "0.2.0", "macos", "aarch64");
+        assert!(matches!(
+            mac_arm_fallback,
+            UpdateStatus::Available { download_url, .. }
+                if download_url == "https://github.com/enriquesouza/timpim/releases/tag/v0.3.0"
+        ));
+
+        // Universal macOS asset is accepted on both aarch64 and x86_64.
+        let mac_universal = r#"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/enriquesouza/timpim/releases/tag/v0.3.0",
+            "assets": [
+                {
+                    "name": "timpim-0.3.0-macos-universal.dmg",
+                    "browser_download_url": "https://github.com/enriquesouza/timpim/releases/download/v0.3.0/timpim-0.3.0-macos-universal.dmg"
+                }
+            ]
+        }"#;
+        let mac_arm_uni =
+            parse_github_release_for_platform(mac_universal, "0.2.0", "macos", "aarch64");
+        assert!(matches!(
+            mac_arm_uni,
+            UpdateStatus::Available { download_url, .. }
+                if download_url.ends_with("timpim-0.3.0-macos-universal.dmg")
+        ));
+    }
+
+    #[test]
+    fn notes_sha256_fallback_skips_other_assets_and_current_version_is_validated() {
+        let other_sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        // Multi-asset release: notes only mention SHA256 for Linux, not macOS.
+        let multi_asset_payload = format!(
+            r#"{{
+                "tag_name": "v0.3.0",
+                "html_url": "https://github.com/enriquesouza/timpim/releases/tag/v0.3.0",
+                "body": "SHA256: `{other_sha}`",
+                "assets": [
+                    {{
+                        "name": "timpim-0.3.0-macos-arm64.dmg",
+                        "browser_download_url": "https://github.com/enriquesouza/timpim/releases/download/v0.3.0/timpim-0.3.0-macos-arm64.dmg"
+                    }},
+                    {{
+                        "name": "timpim-0.3.0-linux-x86_64.AppImage",
+                        "browser_download_url": "https://github.com/enriquesouza/timpim/releases/download/v0.3.0/timpim-0.3.0-linux-x86_64.AppImage"
+                    }}
+                ]
+            }}"#
+        );
+        let mac_status =
+            parse_github_release_for_platform(&multi_asset_payload, "0.2.0", "macos", "aarch64");
+        assert!(matches!(
+            mac_status,
+            UpdateStatus::Available { sha256: None, .. }
+        ));
+
+        // Single-asset release: untargeted SHA256 in notes still applies.
+        let single_asset_payload = format!(
+            r#"{{
+                "tag_name": "v0.3.0",
+                "html_url": "https://github.com/enriquesouza/timpim/releases/tag/v0.3.0",
+                "body": "SHA-256: `{other_sha}`",
+                "assets": [
+                    {{
+                        "name": "timpim-0.3.0-macos-arm64.dmg",
+                        "browser_download_url": "https://github.com/enriquesouza/timpim/releases/download/v0.3.0/timpim-0.3.0-macos-arm64.dmg"
+                    }}
+                ]
+            }}"#
+        );
+        let single_status =
+            parse_github_release_for_platform(&single_asset_payload, "0.2.0", "macos", "aarch64");
+        assert!(matches!(
+            single_status,
+            UpdateStatus::Available { sha256: Some(ref hex), .. } if hex.as_str() == other_sha
+        ));
+
+        // Invalid current_version returns UpdateStatus::Error up front.
+        assert!(matches!(
+            parse_github_release(&single_asset_payload, "timpim 0.2.0 (Servo 0.9.0-abc)"),
+            UpdateStatus::Error(_)
+        ));
+        assert_eq!(
+            format_user_agent("v0.2.0-rc.1+build.4"),
+            Ok("timpim/0.2.0".to_owned())
+        );
+        assert!(format_user_agent("timpim 0.2.0 (Servo 0.9.0)").is_err());
+
+        let fut = pin!(check_for_updates_at(
+            "https://example.com/latest.json",
+            "timpim 0.2.0 (Servo 0.9.0)"
+        ));
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(
+            fut.poll(&mut cx),
+            Poll::Ready(UpdateStatus::Error(_))
+        ));
     }
 }

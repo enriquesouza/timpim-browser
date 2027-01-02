@@ -7,8 +7,9 @@
 //! History lives in `<config_dir>/history.redb` (with an automatic in-memory fallback
 //! when `config_dir` is `None` or the on-disk database cannot be opened). Visits from
 //! private browsing windows (`is_private == true`) and non-navigable internal/inline
-//! schemes (`about:`, `data:`, `javascript:`, `blob:`) are strictly ignored and never
-//! touch the database.
+//! schemes (`about:`, `data:`, `javascript:`, `blob:`, `view-source:`) are strictly
+//! ignored and never touch the database, and embedded URL credentials are stripped
+//! before storing.
 
 use std::collections::HashMap;
 use std::io;
@@ -17,7 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{error, warn};
 use redb::{
-    Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
+    ConcurrencyMode, Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError,
+    TableDefinition,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -100,7 +102,8 @@ impl HistoryStore {
     /// Record a navigation visit to `url`.
     ///
     /// Strictly skips recording when `is_private` is `true` or when `url` is
-    /// invalid or uses a non-recordable scheme (`about:`, `data:`, `javascript:`, `blob:`).
+    /// invalid or uses a non-recordable scheme (`about:`, `data:`, `javascript:`,
+    /// `blob:`, `view-source:`), and strips any embedded URL credentials.
     pub fn record_visit(&self, url: &str, title: &str, is_private: bool) {
         self.record_visit_at(url, title, is_private, unix_now_ms());
     }
@@ -572,7 +575,7 @@ fn open_or_create_on_disk(config_dir: &Path) -> Result<Database, redb::Error> {
         return open_existing_redb(&db_path);
     }
 
-    if db_path.exists() {
+    if std::fs::metadata(&db_path).is_ok_and(|metadata| metadata.len() == 0) {
         let _ = std::fs::remove_file(&db_path);
     }
     create_new_redb(&db_path)
@@ -586,19 +589,69 @@ fn open_in_memory() -> Result<Database, redb::Error> {
     Ok(db)
 }
 
+fn preferred_concurrency_mode() -> ConcurrencyMode {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        ConcurrencyMode::MultiWriter
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        ConcurrencyMode::ExclusiveWriter
+    }
+}
+
+fn is_concurrency_mode_unsupported(error: &DatabaseError) -> bool {
+    match error {
+        DatabaseError::Storage(StorageError::Unsupported) => true,
+        DatabaseError::Storage(StorageError::Io(io_error)) => {
+            io_error.kind() == io::ErrorKind::Unsupported
+        },
+        _ => false,
+    }
+}
+
 fn create_new_redb(path: &Path) -> Result<Database, redb::Error> {
+    let preferred = preferred_concurrency_mode();
     let mut builder = Database::builder();
     builder.set_cache_size(CACHE_SIZE);
-    let db = builder.create(path)?;
+    builder.set_concurrency_mode(preferred);
+    let db = match builder.create(path) {
+        Ok(db) => db,
+        Err(error)
+            if preferred != ConcurrencyMode::ExclusiveWriter
+                && is_concurrency_mode_unsupported(&error) =>
+        {
+            warn!(
+                "Multi-writer redb mode unsupported for {}; falling back to ExclusiveWriter: {error}",
+                path.display()
+            );
+            builder.set_concurrency_mode(ConcurrencyMode::ExclusiveWriter);
+            builder.create(path)?
+        },
+        Err(error) => return Err(error.into()),
+    };
     ensure_schema(&db)?;
     Ok(db)
 }
 
 fn open_existing_redb(path: &Path) -> Result<Database, redb::Error> {
+    let preferred = preferred_concurrency_mode();
+
     let mut ro_builder = Database::builder();
     ro_builder.set_cache_size(CACHE_SIZE);
+    ro_builder.set_concurrency_mode(preferred);
     ro_builder.set_check_integrity_on_open(true);
-    match ro_builder.open_read_only(path) {
+    let ro_result = match ro_builder.open_read_only(path) {
+        Err(error)
+            if preferred != ConcurrencyMode::ExclusiveWriter
+                && is_concurrency_mode_unsupported(&error) =>
+        {
+            ro_builder.set_concurrency_mode(ConcurrencyMode::ExclusiveWriter);
+            ro_builder.open_read_only(path)
+        },
+        other => other,
+    };
+    match ro_result {
         Ok(read_only) => {
             let _ = read_only.close();
         },
@@ -610,7 +663,22 @@ fn open_existing_redb(path: &Path) -> Result<Database, redb::Error> {
 
     let mut builder = Database::builder();
     builder.set_cache_size(CACHE_SIZE);
-    let db = builder.open(path)?;
+    builder.set_concurrency_mode(preferred);
+    let db = match builder.open(path) {
+        Ok(db) => db,
+        Err(error)
+            if preferred != ConcurrencyMode::ExclusiveWriter
+                && is_concurrency_mode_unsupported(&error) =>
+        {
+            warn!(
+                "Multi-writer redb mode unsupported for {}; falling back to ExclusiveWriter: {error}",
+                path.display()
+            );
+            builder.set_concurrency_mode(ConcurrencyMode::ExclusiveWriter);
+            builder.open(path)?
+        },
+        Err(error) => return Err(error.into()),
+    };
     ensure_schema(&db)?;
     Ok(db)
 }
@@ -635,24 +703,45 @@ fn has_usable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0)
 }
 
+fn strip_credentials(parsed: &mut Url) -> bool {
+    if !parsed.username().is_empty() {
+        let _ = parsed.set_username("");
+    }
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(None);
+    }
+    parsed.username().is_empty() && parsed.password().is_none()
+}
+
 fn normalize_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    Url::parse(trimmed).ok().map(|parsed| parsed.to_string())
+    let mut parsed = Url::parse(trimmed).ok()?;
+    if !strip_credentials(&mut parsed) {
+        return None;
+    }
+    Some(parsed.to_string())
 }
 
 /// Normalize `raw` if it is a valid URL eligible for browsing history.
 ///
-/// Rejects `about:`, `data:`, `javascript:`, and `blob:` schemes.
+/// Rejects `about:`, `data:`, `javascript:`, `blob:`, and `view-source:` schemes,
+/// and strips embedded username/password credentials before storing.
 fn recordable_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let parsed = Url::parse(trimmed).ok()?;
-    if matches!(parsed.scheme(), "about" | "data" | "javascript" | "blob") {
+    let mut parsed = Url::parse(trimmed).ok()?;
+    if matches!(
+        parsed.scheme(),
+        "about" | "data" | "javascript" | "blob" | "view-source"
+    ) {
+        return None;
+    }
+    if !strip_credentials(&mut parsed) {
         return None;
     }
     Some(parsed.to_string())
@@ -740,9 +829,54 @@ mod tests {
         store.record_visit("data:text/html,<h1>Hi</h1>", "Inline", false);
         store.record_visit("javascript:alert(1)", "JS", false);
         store.record_visit("blob:https://example.com/1234", "Blob", false);
+        store.record_visit("view-source:about:passwords", "View Source", false);
+        store.record_visit(
+            "VIEW-SOURCE:https://example.com/",
+            "View Source Upper",
+            false,
+        );
         store.record_visit("not-a-url", "Invalid", false);
 
         assert!(store.recent(50).is_empty());
+
+        // Embedded credentials must be stripped before storing in history or omnibox.
+        store.record_visit(
+            "https://alice:s3cr3t@cred.example/dashboard?tab=1",
+            "Dashboard",
+            false,
+        );
+        store.update_title(
+            "https://alice:s3cr3t@cred.example/dashboard?tab=1",
+            "Updated Dashboard",
+            false,
+        );
+        store.record_visit("https://token-only@token.example/api", "API", false);
+
+        let recent = store.recent(10);
+        assert_eq!(recent.len(), 2);
+        for entry in &recent {
+            assert!(!entry.url.contains("alice"));
+            assert!(!entry.url.contains("s3cr3t"));
+            assert!(!entry.url.contains("token-only"));
+        }
+        assert!(recent.iter().any(|entry| {
+            entry.url == "https://cred.example/dashboard?tab=1"
+                && entry.title == "Updated Dashboard"
+        }));
+        assert!(
+            recent
+                .iter()
+                .any(|entry| entry.url == "https://token.example/api")
+        );
+        let suggestions = store.suggest_omnibox("cred.example", &[], 5);
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].url, "https://cred.example/dashboard?tab=1");
+        assert!(
+            store
+                .delete_url("https://alice:s3cr3t@cred.example/dashboard?tab=1")
+                .unwrap()
+        );
+        assert!(store.delete_url("https://token.example/api").unwrap());
 
         store.record_visit("https://public.example", "Public", false);
         // Private title update must never overwrite a public entry's title.
@@ -750,6 +884,23 @@ mod tests {
         let recent = store.recent(10);
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].title, "Public");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn multi_writer_allows_concurrent_history_handles() {
+        let dir = TestDir::new("multi-writer");
+        let first = HistoryStore::open(Some(dir.path()));
+        first.record_visit_at("https://first.example", "First", false, 1_000);
+
+        let second = HistoryStore::open(Some(dir.path()));
+        assert_eq!(second.recent(10).len(), 1);
+        second.record_visit_at("https://second.example", "Second", false, 2_000);
+
+        let recent = first.recent(10);
+        assert_eq!(recent.len(), 2);
+        assert_eq!(recent[0].url, "https://second.example/");
+        assert_eq!(recent[1].url, "https://first.example/");
     }
 
     #[test]

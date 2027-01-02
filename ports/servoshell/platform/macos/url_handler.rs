@@ -98,11 +98,15 @@ impl UrlQueue {
     fn enqueue(&self, url: Url) {
         let callback = {
             let mut state = self.lock();
-            if state.pending.len() >= MAX_PENDING_URLS {
-                state.pending.pop_front();
+            if let Some(callback) = state.callback.clone() {
+                Some(callback)
+            } else {
+                if state.pending.len() >= MAX_PENDING_URLS {
+                    state.pending.pop_front();
+                }
+                state.pending.push_back(url.clone());
+                None
             }
-            state.pending.push_back(url.clone());
-            state.callback.clone()
         };
         // Invoke outside the mutex so a callback that drains the queue or swaps
         // the callback cannot deadlock.
@@ -322,8 +326,9 @@ pub fn uninstall_url_event_handler() {
     *slot = None;
 }
 
-/// Validate `raw`, push it into the thread-safe pending URL queue, and invoke
-/// the registered wakeup callback (if any). Returns `None` if rejected.
+/// Validate `raw` and either dispatch it to the registered wakeup callback or
+/// push it into the thread-safe pending URL queue when no callback is installed.
+/// Returns `None` if rejected.
 pub fn enqueue_raw_url(raw: &str) -> Option<Url> {
     global_queue().enqueue_raw(raw)
 }
@@ -331,10 +336,12 @@ pub fn enqueue_raw_url(raw: &str) -> Option<Url> {
 /// Register or clear the wakeup callback invoked whenever a valid external URL
 /// arrives.
 ///
-/// Incoming URLs are pushed into the pending queue before the callback runs
-/// (with the queue mutex released beforehand), so callers may either consume
-/// the `Url` directly in the callback or wake their event loop and call
-/// [`take_pending_urls`].
+/// When a callback is registered, incoming URLs are delivered directly to the
+/// callback (with the queue mutex released beforehand) without also being
+/// buffered in the pending queue, preserving exactly-once handoff with
+/// [`set_url_callback_and_drain`]. When no callback is registered, URLs are
+/// buffered in the bounded pending queue until drained via [`take_pending_urls`]
+/// or [`pop_pending_url`].
 pub fn set_url_callback(callback: Option<UrlCallback>) {
     global_queue().set_callback(callback);
 }
@@ -450,9 +457,7 @@ mod tests {
 
     use url::Url;
 
-    use super::{
-        MAX_PENDING_URLS, UrlQueue, parse_incoming_url, reveal_in_finder,
-    };
+    use super::{MAX_PENDING_URLS, UrlQueue, parse_incoming_url, reveal_in_finder};
 
     #[test]
     fn accepts_http_https_and_file_urls() {
@@ -531,8 +536,9 @@ mod tests {
         let received_for_cb = Arc::clone(&received);
         let queue_for_cb = Arc::clone(&queue);
         queue.set_callback(Some(Arc::new(move |url| {
-            // Draining inside the callback must not deadlock.
-            let _ = queue_for_cb.take_pending();
+            // Draining inside the callback must not deadlock and must not see
+            // the live-dispatched URL duplicated in `pending`.
+            assert!(queue_for_cb.take_pending().is_empty());
             received_for_cb.lock().unwrap().push(url);
         })));
 
@@ -548,6 +554,7 @@ mod tests {
         let seen = received.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].as_str(), "https://timpim.app/welcome");
+        assert!(queue.take_pending().is_empty());
     }
 
     #[test]
@@ -572,6 +579,8 @@ mod tests {
         let warm = warm_received.lock().unwrap();
         assert_eq!(warm.len(), 1);
         assert_eq!(warm[0].as_str(), "https://warm.example/3");
+        // Warm URLs delivered to the callback must not linger in `pending`.
+        assert!(queue.take_pending().is_empty());
     }
 
     #[test]

@@ -81,7 +81,7 @@ impl SearchEngine {
                 if template.is_empty() {
                     return SearchEngine::DuckDuckGo.search_url(query);
                 }
-                if template.contains("%s") {
+                let candidate = if template.contains("%s") {
                     template.replace("%s", &encoded)
                 } else if template.contains("{query}") {
                     template.replace("{query}", &encoded)
@@ -94,6 +94,14 @@ impl SearchEngine {
                     format!("{template}&q={encoded}")
                 } else {
                     format!("{template}?q={encoded}")
+                };
+                if let Ok(parsed) = Url::parse(&candidate)
+                    && matches!(parsed.scheme(), "https" | "http")
+                    && parsed.has_host()
+                {
+                    candidate
+                } else {
+                    SearchEngine::DuckDuckGo.search_url(query)
                 }
             },
         }
@@ -258,9 +266,11 @@ impl BrowserSettings {
     }
 
     /// Apply the engine-level toggles in [`BrowserSettings`] to a Servo
-    /// [`servo::Preferences`] struct (`accessibility_enabled`,
-    /// `media_hardware_video_decoding_enabled`, and `media_rust_player_enabled`).
+    /// [`servo::Preferences`] struct (`network_adblock_enabled`,
+    /// `accessibility_enabled`, `media_hardware_video_decoding_enabled`, and
+    /// `media_rust_player_enabled`).
     pub fn apply_to_servo_preferences(&self, prefs: &mut servo::Preferences) {
+        prefs.network_adblock_enabled = self.adblock_enabled;
         prefs.accessibility_enabled = self.accessibility_enabled;
         prefs.media_hardware_video_decoding_enabled = self.hardware_video_decode;
         prefs.media_rust_player_enabled = self.rust_media_player;
@@ -268,10 +278,33 @@ impl BrowserSettings {
 
     fn sanitize(&mut self) {
         self.default_zoom_percent = clamp_zoom_percent(self.default_zoom_percent);
-        if self.home_page.trim().is_empty() {
-            self.home_page = "about:blank".to_owned();
+        self.home_page = sanitize_home_page(&self.home_page);
+    }
+}
+
+fn sanitize_home_page(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_ascii_control()) {
+        return "about:blank".to_owned();
+    }
+    if let Ok(parsed) = Url::parse(trimmed) {
+        match parsed.scheme() {
+            "http" | "https" if parsed.has_host() => return trimmed.to_owned(),
+            "file" => return trimmed.to_owned(),
+            "about" => {
+                let target = parsed.path().trim_matches('/');
+                if parsed.query().is_none()
+                    && parsed.fragment().is_none()
+                    && (target.eq_ignore_ascii_case("blank")
+                        || target.eq_ignore_ascii_case("newtab"))
+                {
+                    return format!("about:{}", target.to_ascii_lowercase());
+                }
+            },
+            _ => {},
         }
     }
+    "about:blank".to_owned()
 }
 
 /// Percent-encode a search query component according to RFC 3986 unreserved
@@ -476,10 +509,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(SETTINGS_FILENAME);
-    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let pid = std::process::id();
 
-    let write_result = (|| -> io::Result<()> {
+    let (tmp_path, mut file) = loop {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -487,19 +521,31 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&tmp_path)?;
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+
+    let write_result = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)?;
         Ok(())
     })();
+    drop(file);
 
-    if write_result.is_err() {
+    if let Err(error) = write_result {
         let _ = fs::remove_file(&tmp_path);
+        return Err(error);
     }
 
-    write_result
+    if let Err(error) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -768,12 +814,66 @@ mod tests {
         assert_eq!(no_custom_downloads.default_zoom_percent, MAX_ZOOM_PERCENT);
 
         let mut prefs = servo::Preferences::default();
+        no_custom_downloads.adblock_enabled = false;
         no_custom_downloads.accessibility_enabled = true;
         no_custom_downloads.hardware_video_decode = false;
         no_custom_downloads.rust_media_player = true;
         no_custom_downloads.apply_to_servo_preferences(&mut prefs);
+        assert!(!prefs.network_adblock_enabled);
         assert!(prefs.accessibility_enabled);
         assert!(!prefs.media_hardware_video_decoding_enabled);
         assert!(prefs.media_rust_player_enabled);
+
+        no_custom_downloads.adblock_enabled = true;
+        no_custom_downloads.apply_to_servo_preferences(&mut prefs);
+        assert!(prefs.network_adblock_enabled);
+    }
+
+    #[test]
+    fn custom_search_url_and_home_page_validate_schemes() {
+        // Direct callers of `search_url` must never receive unsafe schemes or invalid URLs.
+        for bad_template in [
+            "javascript:alert(%s)",
+            "file:///etc/passwd?q=%s",
+            "data:text/html,%s",
+            "https://",
+            "not-a-url",
+        ] {
+            assert_eq!(
+                SearchEngine::Custom(bad_template.to_owned()).search_url("rust"),
+                "https://duckduckgo.com/?q=rust",
+                "expected {bad_template:?} to fall back to DuckDuckGo"
+            );
+        }
+        assert_eq!(
+            SearchEngine::Custom("http://localhost:8080/search?q=%s".to_owned()).search_url("rust"),
+            "http://localhost:8080/search?q=rust"
+        );
+
+        let dir = TestDir::new("home-page-sanitize");
+        for (raw, expected) in [
+            ("https://alugue.io/", "https://alugue.io/"),
+            (
+                "  http://localhost:3000/home  ",
+                "http://localhost:3000/home",
+            ),
+            ("file:///tmp/start.html", "file:///tmp/start.html"),
+            ("about:blank", "about:blank"),
+            ("  ABOUT:NEWTAB  ", "about:newtab"),
+            ("about:crash", "about:blank"),
+            ("about:passwords", "about:blank"),
+            ("javascript:alert(1)", "about:blank"),
+            ("data:text/html,<script>alert(1)</script>", "about:blank"),
+            ("https://", "about:blank"),
+            ("not a url", "about:blank"),
+        ] {
+            let json = serde_json::json!({ "home_page": raw }).to_string();
+            fs::write(dir.path().join(SETTINGS_FILENAME), json).expect("write home_page json");
+            let loaded = BrowserSettings::load(Some(dir.path()));
+            assert_eq!(
+                loaded.home_page, expected,
+                "unexpected home_page for {raw:?}"
+            );
+        }
     }
 }
