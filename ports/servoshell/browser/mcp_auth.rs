@@ -1933,7 +1933,7 @@ fn build_login_fill_js_inner(
     let mid1 = ";\n    const LOGIN_PASS = ";
     let mid2 = ";\n    const LOGIN_TOTP = ";
     let mid3 = ";\n    const SHOULD_SUBMIT = ";
-    let body = format!(
+    let mut body = format!(
         r#";
 {SHARED_DOM_CORE_JS}
     if (detectCaptcha()) {{
@@ -2168,7 +2168,7 @@ pub fn build_totp_fill_js_redacted(totp_code: &RedactedSecret, submit: bool) -> 
   try {
     const TOTP_CODE = "#;
     let mid = ";\n    const SHOULD_SUBMIT = ";
-    let body = format!(
+    let mut body = format!(
         r#";
 {SHARED_DOM_CORE_JS}
     if (detectCaptcha()) {{
@@ -2531,7 +2531,7 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     idx
 }
 
-fn truncate_json_result(mut json_str: String) -> String {
+fn truncate_json_result(json_str: String) -> String {
     if json_str.len() <= MAX_AUTH_RESULT_BYTES {
         return json_str;
     }
@@ -2539,17 +2539,18 @@ fn truncate_json_result(mut json_str: String) -> String {
     if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&json_str) {
         map.insert("truncated".to_owned(), Value::Bool(true));
         map.insert("original_bytes".to_owned(), json!(original_bytes));
-        if let Some(Value::Array(elements)) = map.get_mut("elements") {
+        if let Some(Value::Array(mut elements)) = map.remove("elements") {
             while elements.len() > 1 {
                 let next_len = (elements.len() * 3 / 4).min(elements.len() - 1);
                 elements.truncate(next_len);
-                if let Ok(candidate) = serde_json::to_string(&Value::Object(map.clone()))
+                map.insert("elements".to_owned(), Value::Array(elements.clone()));
+                if let Ok(candidate) = serde_json::to_string(&map)
                     && candidate.len() <= MAX_AUTH_RESULT_BYTES
                 {
                     return candidate;
                 }
             }
-            elements.clear();
+            map.insert("elements".to_owned(), Value::Array(Vec::new()));
         }
         if let Ok(candidate) = serde_json::to_string(&Value::Object(map))
             && candidate.len() <= MAX_AUTH_RESULT_BYTES
