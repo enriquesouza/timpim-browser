@@ -777,7 +777,7 @@ mod tests {
         );
 
         // Mid-row parser error must not leak or retain partial row fields.
-        let mut parser = CsvStreamParser::new("bad\"trailing,secret-pw\n");
+        let mut parser = CsvStreamParser::new("secret-pw,\"bad\"trailing\n");
         assert!(matches!(parser.next_record(), Some(ParsedRow::Malformed)));
 
         #[cfg(unix)]
