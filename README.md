@@ -15,35 +15,33 @@ below.
 
 ## Feature status
 
-This table separates what has been built and measured from what landed in code
-in the 02/01/2027 pure-Rust default-browser wave (and is being wired into
-`servoshell` and the engine before build and test verification) and what
-remains absent or off by default.
+This table reflects what has been built, wired, and verified as of
+02/01/2027 (pure-Rust default-browser wave + C/C++ elimination wave;
+signed 132 MB Apple Silicon `timpim.app` built with zero Homebrew/GStreamer
+dylibs) alongside what remains absent or off by default.
 
 | Feature | In code | Default | Status |
 |---|---|---|---|
 | Local-network guard (`components/lan_guard`) | Yes | On | Built, tested, fuzzed, Kani + Lean 4 proofs |
-| `redb 5.0.1` engine storage (vault, WebStorage, registry, IndexedDB, disk cache) | Yes | On (`cache.redb` off) | Built and tested (`01/01/2027`); `rusqlite` kept for one-time migration |
-| Pure-Rust HTTP `zstd` (`ruzstd 0.9`) | Yes | On | Built and tested (`01/01/2027`, `dae750c1abc`); `zstd-sys` removed |
-| GPU Canvas 2D (`vello_gpu`, Metal) & AVIF / partial JXL | Yes | On | Built and measured (`30–31/12/2026`); JXL wide-gamut/animation partial |
-| Rust audio decode (Symphonia), cpal sink, device monitor, macOS capture | Yes | On | Built; ear test for cpal and macOS capture permission run still pending |
-| Hardware video decode (`vtdec_hw` via GStreamer on macOS) | Yes | On | Built and measured; zero-copy IOSurface presentation still open |
-| Pure-Rust `RustPlayer` + `servo-media-demux` (progressive MP4 H.264 + AAC-LC) | Yes | **Off** | Hardened (`19badc90aee`, `02/01/2027`), opt-in via `media_rust_player_enabled` / `about:settings`; post-hardening test run pending; GStreamer stays fallback |
-| Service Worker & Cache API (+ C1–C5 fixes & panic removal) | Yes | On | Baseline measured `31/12/2026`; C1–C5 & panic fixes in code (`488df588b4f`), WPT re-run pending after Wave 2 wiring |
-| Built-in pure-Rust Ad & Tracker Blocker (`components/net/adblock.rs`) | Yes | On | Wired in `http_fetch` (`5f48a6ebfa4`, `network_adblock_enabled`); cosmetic CSS & UI controls wiring in Wave 2; post-build check pending |
-| Password Manager (`password-vault.redb`, `navigator.credentials`) | Yes | On | Core save/autofill/`about:passwords` built; `PasswordCredential(form)`, persistent `preventSilentAccess`, chooser API & signed-`.app` Touch ID gate in code (`77be855f231`), UI wiring in Wave 2 & signed-app verification pending |
-| Private Browsing Mode (`Cmd+Shift+N`) | Partial | Opt-in window | Engine `is_private` + Constellation SW/`StorageEvent` isolation in code (`488df588b4f`); net-layer SW & `BroadcastChannel` isolation + chrome UI wiring in Wave 2; verification pending |
-| Pure-Rust `redb` Bookmarks (`bookmarks.redb`) & History (`history.redb`) | Yes | Wired in Wave 2 | Standalone stores in code (`0d279348e38`); `servoshell` wiring + build/runtime verification in progress |
-| Session Restore (`session.json`), Settings (`about:settings`), Auto-Updater | Yes | Wired in Wave 2 | Standalone modules in code (`e9ad37c5137`); `servoshell` wiring + build/runtime verification in progress |
-| Pure-Rust Streaming Downloads Manager (`about:downloads`) | Yes | Wired in Wave 2 | Standalone manager in code (`e5d883721fb`); engine download hooks + UI wiring in Wave 2; verification pending |
-| Pure-Rust MV3 Content-Script Extensions & UserScripts (`about:extensions`) | Yes | Wired in Wave 2 | Standalone runtime in code (`d247fed9510`); `servoshell` wiring + verification in progress (content scripts/CSS + basic `chrome.storage.local`/`chrome.runtime` only) |
-| macOS Default Browser (`kAEGetURL`, LaunchServices, `--notarize`, `--dmg`) | Yes | Wired in Wave 2 | `url_handler.rs`, `Info.plist`, and `make-timpim-app.sh` in code (`f8516f9958f`); event-loop wiring in Wave 2; notarization requires Apple credentials |
-| Pure-Rust `egui` chrome panels (`about:*`, Find `Cmd+F`, Omnibox, Print PDF `Cmd+P`, context menu) | Yes | Wired in Wave 2 | 8 panel modules in code (`292ba21b2a3`); `gui.rs`/`headed_window.rs`/`dialog.rs` wiring + build verification in progress |
-| WebRTC (`str0m` backend) | Sketch | **Off** | Backend compiled in, `dom_webrtc_enabled` off; data channels only, untested against peers |
+| `redb 5.0.1` engine & shell storage (vault, WebStorage, registry, IndexedDB, disk cache, bookmarks, history) | Yes | On (`cache.redb` off) | Built and verified (`02/01/2027`); `libsqlite3-sys`/`rusqlite` removed from default builds (legacy migration opt-in behind `legacy-sqlite-migration`) |
+| Pure-Rust HTTP `zstd` (`ruzstd 0.9`) & SIMD `zlib-rs` (`flate2 1.2` + `libz-rs-sys 0.6`) | Yes | On | Built and verified (`02/01/2027`); `zstd-sys` and macOS `libz-sys` removed |
+| GPU Canvas 2D (`vello_gpu`, Metal) & AVIF / partial JXL | Yes | On | Built and verified (`servo-avif` 8/8); JXL wide-gamut/animation partial |
+| Pure-Rust `naga 31.0.1` WebGL GLSL validator & translator (`components/script/dom/webgl/naga_translator.rs`) | Yes | On | Built and verified (`naga_translator` 21/21 + live macOS GL 4.1 Core smoke test); C++ `mozangle` removed from `servo-script` |
+| Pure-Rust `servo-media-rust` backend (`VideoToolbox` H.264/HEVC/VP9/AV1, `rav1d` AV1, `servo-media-demux` MP4/WebM/fMP4, W3C MSE, Symphonia, `cpal`, AVFoundation) | Yes | On | Default media backend (`media-rust`); 51/51 macOS tests + 40/40 demux tests passed; GStreamer & GLib removed from default builds (Opus decode still unimplemented in Symphonia 0.6) |
+| Service Worker & Cache API (+ C1–C5 fixes & panic removal) | Yes | On | Built and wired (`02/01/2027`); full `/service-workers/` WPT re-run still pending |
+| Built-in pure-Rust Ad & Tracker Blocker + `Sec-GPC: 1` (`components/net/adblock.rs`) | Yes | On | Built, wired (network + cosmetic CSS + UI shield + DuckDuckGo default search) and verified (`servo-net` 19/19) |
+| Password Manager (`password-vault.redb`, `navigator.credentials`, Touch ID) | Yes | On | Built, wired (`PasswordCredential(form)`, persistent `preventSilentAccess`, chooser & macOS `LocalAuthentication` Touch ID) and verified (`servo-passwords` 15/15) |
+| Private Browsing Mode (`Cmd+Shift+N`) | Yes | Opt-in window | Built and wired across engine, Constellation, net SW/BroadcastChannel, private downloads/credentials & tinted chrome |
+| Pure-Rust `redb` Bookmarks (`bookmarks.redb`), History (`history.redb`), Session Restore, Settings (`about:settings`), Auto-Updater | Yes | On | Built, wired and verified (`servoshell` 98/98 + live `bookmarks.redb`/`history.redb` creation) |
+| Pure-Rust Streaming Downloads Manager (`about:downloads`) | Yes | On | Built, wired (engine `RequestDownload`, `<a download>`, `blob:`/`data:`, HTTP/S streaming) and verified (`servoshell` 98/98) |
+| Pure-Rust MV3 Content-Script Extensions & UserScripts (`about:extensions`) | Yes | On | Built, wired (Rust-side URL gating + isolated CSS/IIFE + `chrome.storage.local`/`chrome.runtime`) and verified (`servoshell` 98/98) |
+| macOS Default Browser (`kAEGetURL`, LaunchServices, `--notarize`, `--dmg`) | Yes | On | Built, wired, tested (`url_handler` 7/7) and Developer-ID signed (`timpim.app`); notarization requires Apple credentials |
+| Pure-Rust `egui` chrome panels (`about:*`, Find `Cmd+F`, Omnibox, Print PDF `Cmd+P`, context menu) | Yes | On | Built, wired and verified (`servoshell` 98/98) |
+| WebRTC (`str0m` with pure-Rust `str0m-rust-crypto`) | Sketch | **Off** | Built and tested (`servo-webrtc` 6/6, `str0m-aws-lc-rs` removed), `dom_webrtc_enabled` off; data channels only |
 | Multiprocess mode (`-M`) | Upstream | **Off** | Single-process stays the default |
 | Incremental layout | Upstream | — | Tracks upstream Servo; relayout is still full-document |
 | DRM / Widevine / EME | **No** | — | Absent in upstream Servo and here |
-| Pure-Rust JS engine | **No** | — | SpiderMonkey (C++) stays for JIT performance |
+| Pure-Rust JS engine | **No** | — | SpiderMonkey (C++) stays isolated for JIT performance |
 
 ## What it changes
 
@@ -280,13 +278,13 @@ apart from Servo's. The current version is 0.2.0, and the user agent says
 The author holds the browser to the most demanding sites, and it is not there
 yet. Known gaps, among others:
 
-- the 02/01/2027 default-browser pure-Rust feature wave (adblocker,
-  bookmarks/history, session/settings/updater, downloads, MV3
-  content-script extensions, macOS default-browser handler, private
-  browsing, password-manager upgrades, hardened `RustPlayer`, Service
-  Worker C1–C5 fixes, and new `egui` panels) has landed in code with Wave 2
-  wiring in progress and has not yet completed a post-wiring release build,
-  unit/WPT run, and signed-`.app` verification;
+- the 02/01/2027 default-browser pure-Rust wave and C/C++ elimination wave
+  (zero-GStreamer `servo-media-rust`, pure-Rust `naga` WebGL, SIMD `zlib-rs`,
+  `redb`-only default storage, pure-Rust `str0m` WebRTC crypto, adblocker +
+  `Sec-GPC`, bookmarks/history/session/settings/updater/downloads/extensions,
+  private browsing, Touch ID passwords, and signed `timpim.app`) are built and
+  unit/smoke verified, while full upstream WPT re-runs and real-world site
+  endurance testing remain ongoing;
 - Service Worker and Cache API are in, but not finished. The last full
   `/service-workers/` measurement on 31/12/2026 recorded 342 tests: 252
   ended as expected, 74 timed out, 12 ended in a cleanup error, and one
@@ -296,11 +294,13 @@ yet. Known gaps, among others:
   fixes landed in code on 01–02/01/2027 and have not been re-measured on
   the full suite yet; request bodies in intercepted fetches, Static Router,
   and stored worker scripts remain unimplemented;
-- SpiderMonkey remains C++ (needed for JIT speed — no pure-Rust JS engine
+- SpiderMonkey remains C++ (isolated for JIT speed — no pure-Rust JS engine
   is browser-ready);
-- GStreamer remains the default video player and required fallback for
-  VP9, Opus, WebM, HEVC, AV1, fragmented MP4, and MSE; `RustPlayer` covers
-  progressive MP4 (H.264 + AAC-LC) only and stays off by default;
+- `servo-media-rust` is now the default zero-GStreamer media backend on macOS
+  (VideoToolbox H.264/HEVC/VP9/AV1, `rav1d` AV1, MP4/WebM/fMP4 demuxers, W3C
+  MSE, Symphonia audio, `cpal`, AVFoundation), while Opus audio decoding
+  (unimplemented in Symphonia 0.6) and hardware video decode on non-macOS
+  targets remain open;
 - no DRM, EME, or Widevine support (absent in upstream Servo and here);
 - incremental layout tracks upstream Servo; layout is still all-or-nothing;
 - MV3 extensions support unpacked content scripts, CSS injection, and a
