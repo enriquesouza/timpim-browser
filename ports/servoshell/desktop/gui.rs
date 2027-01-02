@@ -19,14 +19,16 @@ use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dpi::PhysicalSize;
+use egui::containers::menu::{MenuButton, MenuConfig};
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
-    Button, FontDefinitions, Id, Key, Label, LayerId, Modifiers, Order, PaintCallback, Panel, Role,
-    Vec2, WidgetInfo,
+    Align2, Button, Color32, CornerRadius, EventFilter, FontDefinitions, Id, Key, Label, LayerId,
+    Margin, Modifiers, Order, PaintCallback, Panel, PopupCloseBehavior, Pos2, RichText, Role, Vec2,
+    WidgetInfo,
 };
 #[cfg(any(
     target_os = "windows",
@@ -54,8 +56,22 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
 
+use crate::browser::bookmarks::BookmarkEntry;
+use crate::browser::downloads::{DownloadItem, DownloadState};
+use crate::browser::extensions::{ExtensionKind, InstalledExtension};
+use crate::browser::history::HistoryEntry;
+use crate::browser::settings::{BrowserSettings, SearchEngine, StartupBehavior};
+use crate::browser::updater::UpdateStatus;
 use crate::desktop::event_loop::AppEvent;
 use crate::desktop::headed_window::{self, TOOLTIP_DELAY};
+use crate::desktop::panels::{
+    self, BookmarkAction, BookmarkItem, BookmarksBar, BookmarksManagerWindow, DownloadAction,
+    DownloadEntry, DownloadStatus, DownloadsPanel, ExtensionAction, ExtensionItem,
+    ExtensionKindView, ExtensionsPanel, FindAction, FindBar, HistoryAction, HistoryItem,
+    HistoryPanel, OmniboxAction, OmniboxDropdown, OmniboxSuggestionItem, PanelAction,
+    SearchEngineChoice, SettingsAction, SettingsPanel, SettingsTab, SettingsViewModel,
+    StartupBehaviorChoice, SuggestionKind, UpdateStateView,
+};
 use crate::desktop::webview_widget::WebViewWidget;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
 use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
@@ -112,6 +128,19 @@ pub struct Gui {
     /// focus, so that application focus can be re-set to the [`WebViewWidget`] once the application
     /// regains system focus.
     webview_widget_focused: bool,
+
+    bookmarks_bar: BookmarksBar,
+    bookmarks_manager: BookmarksManagerWindow,
+    history_panel: HistoryPanel,
+    downloads_panel: DownloadsPanel,
+    find_bar: FindBar,
+    settings_panel: SettingsPanel,
+    extensions_panel: ExtensionsPanel,
+    omnibox: OmniboxDropdown,
+
+    /// Set by keyboard shortcuts (e.g. `Cmd+L`) while the webview had focus so the address bar
+    /// grabs focus and selects its contents on the next UI pass.
+    location_focus_requested: bool,
 }
 
 fn truncate_with_ellipsis(input: &str, max_length: usize) -> String {
@@ -153,8 +182,8 @@ fn load_cjk_fonts(font_candidates: &[(&str, &str)]) -> FontDefinitions {
         }
     }
 
-    if !loaded_font_names.is_empty() &&
-        let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional)
+    if !loaded_font_names.is_empty()
+        && let Some(proportional) = fonts.families.get_mut(&FontFamily::Proportional)
     {
         proportional.append(&mut loaded_font_names);
     }
@@ -305,7 +334,33 @@ impl Gui {
             sent_webview_accesskit_trees: Default::default(),
             pending_accesskit_updates: vec![],
             webview_widget_focused: false,
+            bookmarks_bar: BookmarksBar::new(),
+            bookmarks_manager: BookmarksManagerWindow::new(),
+            history_panel: HistoryPanel::new(),
+            downloads_panel: DownloadsPanel::new(),
+            find_bar: FindBar::new(),
+            settings_panel: SettingsPanel::new(),
+            extensions_panel: ExtensionsPanel::new(),
+            omnibox: OmniboxDropdown::new(),
+            location_focus_requested: false,
         }
+    }
+
+    /// Request keyboard focus on the address bar on the next UI pass.
+    pub(crate) fn request_location_focus(&mut self) {
+        self.location_focus_requested = true;
+        self.webview_widget_focused = false;
+    }
+
+    /// Open and focus the Find-in-Page bar on the next UI pass.
+    pub(crate) fn focus_find_bar(&mut self) {
+        self.find_bar.open();
+        self.webview_widget_focused = false;
+    }
+
+    /// Return the current Find-in-Page `(query, case_sensitive)` state for keyboard shortcuts.
+    pub(crate) fn find_bar_state(&self) -> (String, bool) {
+        (self.find_bar.query.clone(), self.find_bar.case_sensitive)
     }
 
     /// See [`webview_widget_focused`](#structfield.webview_widget_focused)
@@ -332,12 +387,32 @@ impl Gui {
         self.toolbar_height
     }
 
-    /// Return true iff the given position is over the egui toolbar.
+    /// Return true iff the given position is over a floating egui overlay (`Window`, `Area`,
+    /// `Popup`, dropdown, or modal) or egui is currently holding an active pointer drag.
+    pub(crate) fn is_over_egui_overlay(
+        &self,
+        position: Point2D<f32, DeviceIndependentPixel>,
+    ) -> bool {
+        let egui_ctx = &self.context.egui_ctx;
+        if egui_ctx.egui_is_using_pointer() {
+            return true;
+        }
+        let pos = Pos2::new(position.x, position.y);
+        egui_ctx.layer_id_at(pos).is_some_and(|layer| {
+            matches!(
+                layer.order,
+                Order::Middle | Order::Foreground | Order::Debug
+            )
+        })
+    }
+
+    /// Return true iff the given position is over the egui toolbar (including the bookmarks
+    /// bar and tab strip) or any active floating panel, dropdown, popup, or modal window.
     pub(crate) fn is_in_egui_toolbar_rect(
         &self,
         position: Point2D<f32, DeviceIndependentPixel>,
     ) -> bool {
-        position.y < self.toolbar_height.get()
+        position.y < self.toolbar_height.get() || self.is_over_egui_overlay(position)
     }
 
     /// Create a frameless button with square sizing, as used in the toolbar.
@@ -448,12 +523,55 @@ impl Gui {
             location,
             location_dirty,
             favicon_textures,
+            bookmarks_bar,
+            bookmarks_manager,
+            history_panel,
+            downloads_panel,
+            find_bar,
+            settings_panel,
+            extensions_panel,
+            omnibox,
+            location_focus_requested,
             ..
         } = self;
 
         let winit_window = headed_window.winit_window();
         context.run(winit_window, |ctx| {
             load_pending_favicons(ctx, window, favicon_textures);
+
+            let current_settings = state.browser_settings();
+            let is_private = window.is_private();
+            let active_webview_for_chrome = window.active_webview();
+            let active_url = active_webview_for_chrome
+                .as_ref()
+                .and_then(|webview| webview.url());
+            let active_url_str = active_url.as_ref().map(Url::to_string);
+            let active_host = active_url
+                .as_ref()
+                .and_then(|url| url.host_str().map(str::to_owned));
+
+            // Keep FindBar open state synchronized with RunningAppState before shortcut checks.
+            let find_bar_should_be_open = state.is_find_bar_open();
+            if find_bar_should_be_open && !find_bar.open {
+                find_bar.open();
+                if !find_bar.query.is_empty() {
+                    window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
+                        query: find_bar.query.clone(),
+                        case_sensitive: find_bar.case_sensitive,
+                        backwards: false,
+                        reset: true,
+                    });
+                }
+            } else if !find_bar_should_be_open && find_bar.open {
+                find_bar.close();
+            }
+
+            // When an egui widget (e.g. FindBar, location bar, panel search) has keyboard focus,
+            // egui_winit consumes KeyboardInput events before HeadedWindow sees them. Handle
+            // non-editing chrome shortcuts here so Cmd+G / Cmd+Shift+G / Cmd+F / etc. still work.
+            if ctx.egui_wants_keyboard_input() {
+                handle_egui_chrome_shortcuts(ctx, window, find_bar);
+            }
 
             // Password manager: offer to save a credential from a submitted login form.
             let pending_password = state
@@ -484,6 +602,52 @@ impl Gui {
                             }
                         });
                     });
+            }
+
+            // Password manager: modal account chooser for mediated multi-account credentials.
+            if let Some((origin, usernames)) = state.pending_credential_chooser() {
+                let mut open = true;
+                let mut chosen: Option<Option<String>> = None;
+                egui::Window::new("Escolher conta salva")
+                    .id(Id::unique("password_credential_chooser"))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .default_width(340.0)
+                    .show(ctx, |ui| {
+                        ui.label(format!("Escolha qual conta usar em {origin}:"));
+                        ui.add_space(8.0);
+                        for username in &usernames {
+                            let label = if username.trim().is_empty() {
+                                "(sem nome de usuário)"
+                            } else {
+                                username.as_str()
+                            };
+                            let btn = Button::new(RichText::new(label).strong())
+                                .min_size(Vec2::new(ui.available_width(), 28.0));
+                            if ui.add(btn).clicked() {
+                                chosen = Some(Some(username.clone()));
+                            }
+                            ui.add_space(4.0);
+                        }
+                        ui.separator();
+                        ui.add_space(4.0);
+                        if ui.button("Cancelar").clicked() ||
+                            ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                        {
+                            chosen = Some(None);
+                        }
+                    });
+                if let Some(selection) = chosen {
+                    window.queue_user_interface_command(
+                        UserInterfaceCommand::SelectPasswordCredential(selection),
+                    );
+                } else if !open {
+                    window.queue_user_interface_command(
+                        UserInterfaceCommand::SelectPasswordCredential(None),
+                    );
+                }
             }
 
             // Password manager: the about:passwords window (list, reveal, delete).
@@ -536,18 +700,59 @@ impl Gui {
                 }
             }
 
+            let mut pending_panel_actions: Vec<PanelAction> = Vec::new();
+            let mut cached_bookmarks: Option<Vec<BookmarkItem>> = None;
+            let mut location_rect: Option<egui::Rect> = None;
+            let mut location_has_focus = false;
+            let mut omnibox_items: Option<Vec<OmniboxSuggestionItem>> = None;
+
             // TODO: While in fullscreen add some way to mitigate the increased phishing risk
             // when not displaying the URL bar: https://github.com/servo/servo/issues/32443
             // Show toolbar unless fullscreen is from document (web API)
             if !headed_window.is_fullscreen_from_document() {
-                let frame = egui::Frame::default()
-                    .fill(ctx.style().visuals.window_fill)
-                    .inner_margin(4.0);
+                let toolbar_fill = if is_private {
+                    if ctx.style().visuals.dark_mode {
+                        Color32::from_rgb(36, 22, 62)
+                    } else {
+                        Color32::from_rgb(237, 233, 254)
+                    }
+                } else {
+                    ctx.style().visuals.window_fill
+                };
+
+                let frame = egui::Frame::default().fill(toolbar_fill).inner_margin(4.0);
                 Panel::top("toolbar").frame(frame).show(ctx, |ui| {
                     ui.allocate_ui_with_layout(
                         ui.available_size(),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
+                            if is_private {
+                                let badge_bg = if ui.visuals().dark_mode {
+                                    Color32::from_rgb(109, 40, 217)
+                                } else {
+                                    Color32::from_rgb(76, 29, 149)
+                                };
+                                egui::Frame::new()
+                                    .fill(badge_bg)
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new("Privada")
+                                                    .small()
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .selectable(false),
+                                        )
+                                        .on_hover_text(
+                                            "Janela privada — histórico, cookies e sessão não são salvos",
+                                        );
+                                    });
+                                ui.add_space(4.0);
+                            }
+
                             let back_button =
                                 ui.add_enabled(self.can_go_back, Gui::toolbar_button("⏴"));
                             back_button.widget_info(|| {
@@ -607,6 +812,30 @@ impl Gui {
                                 ui.available_size(),
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    // Compact main menu (☰)
+                                    let (menu_response, _) =
+                                        MenuButton::from_button(Gui::toolbar_button("☰"))
+                                            .config(MenuConfig::new().close_behavior(
+                                                PopupCloseBehavior::CloseOnClickOutside,
+                                            ))
+                                            .ui(ui, |ui| {
+                                                render_toolbar_menu(
+                                                    ui,
+                                                    window,
+                                                    &current_settings,
+                                                    active_webview_for_chrome
+                                                        .as_ref()
+                                                        .map(|wv| wv.page_zoom())
+                                                        .unwrap_or(1.0),
+                                                );
+                                            });
+                                    menu_response.widget_info(|| {
+                                        let mut info = WidgetInfo::new(Role::Button);
+                                        info.label = Some("Menu principal".into());
+                                        info
+                                    });
+                                    menu_response.on_hover_text("Menu principal");
+
                                     let mut experimental_preferences_enabled =
                                         state.experimental_preferences_enabled();
                                     let prefs_toggle = ui
@@ -628,7 +857,242 @@ impl Gui {
                                         );
                                     }
 
+                                    // Downloads toolbar badge
+                                    let downloads_btn = panels::download_toolbar_badge(
+                                        ui,
+                                        state.active_downloads_count(),
+                                    );
+                                    if downloads_btn.clicked() {
+                                        window.queue_user_interface_command(
+                                            UserInterfaceCommand::SetDownloadsPanelOpen(
+                                                !state.is_downloads_panel_open(),
+                                            ),
+                                        );
+                                    }
+
+                                    // Adblock shield button (🛡 N)
+                                    let total_blocked = state.adblock_total_blocked();
+                                    let host_blocked = active_host
+                                        .as_deref()
+                                        .map(|host| state.adblock_blocked_for_host(host))
+                                        .unwrap_or(0);
+                                    let displayed_blocked = if host_blocked > 0 {
+                                        host_blocked
+                                    } else {
+                                        total_blocked
+                                    };
+                                    let shield_color = if current_settings.adblock_enabled {
+                                        if ui.visuals().dark_mode {
+                                            Color32::from_rgb(74, 222, 128)
+                                        } else {
+                                            Color32::from_rgb(21, 128, 61)
+                                        }
+                                    } else {
+                                        ui.visuals().weak_text_color()
+                                    };
+                                    let shield_btn = ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(format!("🛡 {displayed_blocked}"))
+                                                    .small()
+                                                    .color(shield_color),
+                                            )
+                                            .frame(false)
+                                            .min_size(Vec2::new(28.0, 20.0)),
+                                        )
+                                        .on_hover_ui(|ui| {
+                                            let status = if current_settings.adblock_enabled {
+                                                "Bloqueador ativo"
+                                            } else {
+                                                "Bloqueador pausado"
+                                            };
+                                            ui.label(RichText::new(status).strong());
+                                            if let Some(host) = active_host.as_deref() {
+                                                ui.label(format!(
+                                                    "{host}: {host_blocked} bloqueado(s)"
+                                                ));
+                                            }
+                                            ui.label(format!(
+                                                "Sessão: {total_blocked} bloqueado(s)"
+                                            ));
+                                            ui.label(
+                                                RichText::new(
+                                                    "Clique: alternar · Shift+clique: configurações · Botão direito: opções do site",
+                                                )
+                                                .small()
+                                                .weak(),
+                                            );
+                                        });
+                                    shield_btn.widget_info(|| {
+                                        let mut info = WidgetInfo::new(Role::Button);
+                                        info.label = Some(format!(
+                                            "Bloqueador de anúncios ({displayed_blocked})"
+                                        ));
+                                        info.selected = Some(current_settings.adblock_enabled);
+                                        info
+                                    });
+                                    if shield_btn.clicked() {
+                                        if ui.input(|i| i.modifiers.shift) {
+                                            settings_panel.active_tab = SettingsTab::Privacy;
+                                            window.queue_user_interface_command(
+                                                UserInterfaceCommand::SetSettingsPanelOpen(true),
+                                            );
+                                        } else {
+                                            window.queue_user_interface_command(
+                                                UserInterfaceCommand::ToggleAdblock,
+                                            );
+                                        }
+                                    }
+                                    shield_btn.context_menu(|ui| {
+                                        let toggle_label = if current_settings.adblock_enabled {
+                                            "Pausar bloqueador de anúncios"
+                                        } else {
+                                            "Ativar bloqueador de anúncios"
+                                        };
+                                        if ui.button(toggle_label).clicked() {
+                                            window.queue_user_interface_command(
+                                                UserInterfaceCommand::ToggleAdblock,
+                                            );
+                                            ui.close();
+                                        }
+                                        if let Some(host) = active_host.as_deref() &&
+                                            ui.button(format!("Alternar bloqueio em {host}"))
+                                                .clicked()
+                                        {
+                                            window.queue_user_interface_command(
+                                                UserInterfaceCommand::ToggleAdblockForHost(
+                                                    host.to_owned(),
+                                                ),
+                                            );
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Configurações de privacidade...").clicked() {
+                                            settings_panel.active_tab = SettingsTab::Privacy;
+                                            window.queue_user_interface_command(
+                                                UserInterfaceCommand::SetSettingsPanelOpen(true),
+                                            );
+                                            ui.close();
+                                        }
+                                    });
+
+                                    // Resettable zoom pill ("110%") when active zoom != 100%
+                                    let active_zoom = active_webview_for_chrome
+                                        .as_ref()
+                                        .map(|webview| webview.page_zoom())
+                                        .unwrap_or(1.0);
+                                    let zoom_percent = (active_zoom * 100.0).round() as i32;
+                                    if zoom_percent != 100 {
+                                        let reset_shortcut = if cfg!(target_os = "macos") {
+                                            "⌘0"
+                                        } else {
+                                            "Ctrl+0"
+                                        };
+                                        let zoom_pill = ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(format!("{zoom_percent}%"))
+                                                        .small(),
+                                                )
+                                                .corner_radius(CornerRadius::same(10))
+                                                .min_size(Vec2::new(40.0, 20.0)),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Zoom da página ({zoom_percent}%) — clique para redefinir para 100% ({reset_shortcut})"
+                                            ));
+                                        zoom_pill.widget_info(|| {
+                                            let mut info = WidgetInfo::new(Role::Button);
+                                            info.label =
+                                                Some(format!("Redefinir zoom ({zoom_percent}%)"));
+                                            info
+                                        });
+                                        if zoom_pill.clicked() {
+                                            window.queue_user_interface_command(
+                                                UserInterfaceCommand::ZoomReset,
+                                            );
+                                        }
+                                    }
+
+                                    // Star bookmark button (★ / ☆)
+                                    let is_bookmarked = active_url_str
+                                        .as_deref()
+                                        .is_some_and(|url| state.is_url_bookmarked(url));
+                                    let star_shortcut = if cfg!(target_os = "macos") {
+                                        "⌘D"
+                                    } else {
+                                        "Ctrl+D"
+                                    };
+                                    let star_text = if is_bookmarked {
+                                        let gold = if ui.visuals().dark_mode {
+                                            Color32::from_rgb(251, 191, 36)
+                                        } else {
+                                            Color32::from_rgb(217, 119, 6)
+                                        };
+                                        RichText::new("★").color(gold)
+                                    } else {
+                                        RichText::new("☆")
+                                    };
+                                    let star_button = ui
+                                        .add_enabled(
+                                            active_url_str.is_some(),
+                                            Button::new(star_text)
+                                                .frame(false)
+                                                .min_size(Vec2::new(20.0, 20.0)),
+                                        )
+                                        .on_hover_text(if is_bookmarked {
+                                            format!("Remover favorito ({star_shortcut})")
+                                        } else {
+                                            format!("Adicionar página aos favoritos ({star_shortcut})")
+                                        });
+                                    star_button.widget_info(|| {
+                                        let mut info = WidgetInfo::new(Role::Button);
+                                        info.label = Some(if is_bookmarked {
+                                            "Remover favorito".into()
+                                        } else {
+                                            "Adicionar favorito".into()
+                                        });
+                                        info.selected = Some(is_bookmarked);
+                                        info
+                                    });
+                                    if star_button.clicked() {
+                                        window.queue_user_interface_command(
+                                            UserInterfaceCommand::ToggleBookmarkCurrent,
+                                        );
+                                    }
+
+                                    // Address bar + pre-TextEdit omnibox keyboard handling
                                     let location_id = egui::Id::unique("location_input");
+                                    let location_had_focus =
+                                        ui.ctx().memory(|memory| memory.has_focus(location_id));
+
+                                    // Dismiss the omnibox dropdown on Escape even if egui's
+                                    // begin_pass already surrendered TextEdit focus.
+                                    if omnibox.open &&
+                                        ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                                    {
+                                        omnibox.dismiss();
+                                    }
+
+                                    let mut handled_omnibox_submit = false;
+                                    if omnibox.open && location_had_focus {
+                                        let suggestions = build_omnibox_items(
+                                            state,
+                                            location,
+                                            &current_settings.search_engine,
+                                        );
+                                        if let Some(action) = omnibox.handle_keyboard(
+                                            ui.ctx(),
+                                            location_had_focus,
+                                            &suggestions,
+                                        ) {
+                                            if matches!(action, OmniboxAction::Select { .. }) {
+                                                handled_omnibox_submit = true;
+                                            }
+                                            pending_panel_actions.push(action.into());
+                                        }
+                                        omnibox_items = Some(suggestions);
+                                    }
+
                                     let location_field = ui.add_sized(
                                         ui.available_size(),
                                         egui::TextEdit::singleline(location)
@@ -636,49 +1100,141 @@ impl Gui {
                                             .hint_text("Search or enter address"),
                                     );
 
+                                    if omnibox.open && location_field.has_focus() {
+                                        ui.ctx().memory_mut(|memory| {
+                                            memory.set_focus_lock_filter(
+                                                location_id,
+                                                EventFilter {
+                                                    horizontal_arrows: true,
+                                                    vertical_arrows: true,
+                                                    escape: true,
+                                                    tab: false,
+                                                },
+                                            );
+                                        });
+                                    }
+
                                     if location_field.changed() {
                                         *location_dirty = true;
+                                        omnibox.open();
+                                        omnibox_items = Some(build_omnibox_items(
+                                            state,
+                                            location,
+                                            &current_settings.search_engine,
+                                        ));
                                     }
-                                    // Handle adddress bar shortcut.
-                                    if ui.input(|i| {
+
+                                    // Handle address bar focus shortcut (Cmd+L / Alt+D).
+                                    let focus_shortcut = ui.input_mut(|i| {
                                         if cfg!(target_os = "macos") {
-                                            i.clone().consume_key(Modifiers::COMMAND, Key::L)
+                                            i.consume_key(Modifiers::COMMAND, Key::L)
                                         } else {
-                                            i.clone().consume_key(Modifiers::COMMAND, Key::L) ||
-                                                i.clone().consume_key(Modifiers::ALT, Key::D)
+                                            i.consume_key(Modifiers::COMMAND, Key::L) ||
+                                                i.consume_key(Modifiers::ALT, Key::D)
                                         }
-                                    }) {
+                                    });
+                                    if std::mem::take(location_focus_requested) || focus_shortcut {
                                         // The focus request immediately makes gained_focus return true.
                                         location_field.request_focus();
-                                    }
-                                    // Select address bar text when it's focused (click or shortcut).
-                                    if location_field.gained_focus() &&
-                                        let Some(mut state) =
+                                        if let Some(mut edit_state) =
                                             TextEditState::load(ui.ctx(), location_id)
-                                    {
-                                        // Select the whole input.
-                                        state.cursor.set_char_range(Some(CCursorRange::two(
-                                            CCursor::new(0),
-                                            CCursor::new(location.len()),
-                                        )));
-                                        state.store(ui.ctx(), location_id);
+                                        {
+                                            let char_count = location.chars().count();
+                                            edit_state.cursor.set_char_range(Some(
+                                                CCursorRange::two(
+                                                    CCursor::new(0),
+                                                    CCursor::new(char_count),
+                                                ),
+                                            ));
+                                            edit_state.store(ui.ctx(), location_id);
+                                        }
+                                        omnibox.open();
                                     }
-                                    // Navigate to address when enter is pressed in the address bar.
-                                    if location_field.lost_focus() &&
-                                        ui.input(|i| i.clone().key_pressed(Key::Enter))
+
+                                    // Select address bar text when it's focused (click or shortcut).
+                                    if location_field.gained_focus() {
+                                        if let Some(mut edit_state) =
+                                            TextEditState::load(ui.ctx(), location_id)
+                                        {
+                                            let char_count = location.chars().count();
+                                            edit_state.cursor.set_char_range(Some(
+                                                CCursorRange::two(
+                                                    CCursor::new(0),
+                                                    CCursor::new(char_count),
+                                                ),
+                                            ));
+                                            edit_state.store(ui.ctx(), location_id);
+                                        }
+                                        omnibox.open();
+                                    }
+
+                                    // Cmd+Enter opens the resolved omnibox URL in a new tab.
+                                    if !handled_omnibox_submit &&
+                                        location_field.has_focus() &&
+                                        ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter))
                                     {
+                                        let target_url = state.resolve_omnibox_url(location);
+                                        omnibox.dismiss();
+                                        *location_dirty = false;
+                                        handled_omnibox_submit = true;
                                         window.queue_user_interface_command(
-                                            UserInterfaceCommand::Go(location.clone()),
+                                            UserInterfaceCommand::OpenUrlInNewTab(target_url),
                                         );
                                     }
+
+                                    // Navigate to address when Enter is pressed in the address bar.
+                                    if !handled_omnibox_submit &&
+                                        location_field.lost_focus() &&
+                                        ui.input(|i| i.key_pressed(Key::Enter))
+                                    {
+                                        let cmd_down = ui.input(|i| i.modifiers.command);
+                                        omnibox.dismiss();
+                                        *location_dirty = false;
+                                        if cmd_down {
+                                            let target_url = state.resolve_omnibox_url(location);
+                                            window.queue_user_interface_command(
+                                                UserInterfaceCommand::OpenUrlInNewTab(target_url),
+                                            );
+                                        } else {
+                                            window.queue_user_interface_command(
+                                                UserInterfaceCommand::Go(location.clone()),
+                                            );
+                                        }
+                                    }
+
+                                    if omnibox.open && ui.input(|i| i.key_pressed(Key::Tab)) {
+                                        omnibox.dismiss();
+                                    }
+
+                                    location_rect = Some(location_field.rect);
+                                    location_has_focus = location_field.has_focus();
                                 },
                             );
                         },
                     );
                 });
 
+                // Collapsible Bookmarks Bar directly under the main toolbar.
+                let mut top_chrome_max_y = 0.0_f32;
+                if current_settings.show_bookmarks_bar {
+                    let items = cached_bookmarks.get_or_insert_with(|| {
+                        state
+                            .bookmarks_snapshot()
+                            .into_iter()
+                            .map(bookmark_entry_to_item)
+                            .collect()
+                    });
+                    let bar_output = bookmarks_bar.show(ctx, items);
+                    top_chrome_max_y = top_chrome_max_y.max(bar_output.response.rect.max.y);
+                    pending_panel_actions
+                        .extend(bar_output.actions.into_iter().map(PanelAction::from));
+                }
+
                 // A simple Tab header strip
-                let outer = Panel::top("tabs").show(ctx, |ui| {
+                let tabs_frame = egui::Frame::default()
+                    .fill(toolbar_fill)
+                    .inner_margin(Margin::symmetric(4, 2));
+                let outer = Panel::top("tabs").frame(tabs_frame).show(ctx, |ui| {
                     // Add scroll for overflowing tabs
                     egui::ScrollArea::horizontal()
                         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -727,15 +1283,114 @@ impl Gui {
                         })
                 });
 
-                *toolbar_height = Length::new(outer.response.rect.max.y);
+                *toolbar_height = Length::new(outer.response.rect.max.y.max(top_chrome_max_y));
             } else {
                 *toolbar_height = Length::default();
+                omnibox.dismiss();
             }
 
             // If the top parts of the GUI changed size, then update the size of the WebView and also
             // the size of its RenderingContext.
             let webview_rect = ctx.available_rect_before_wrap();
-            headed_window.for_each_active_dialog(window, |dialog| dialog.update(ctx, webview_rect));
+
+            // Render Omnibox dropdown floating beneath the location TextEdit.
+            if omnibox.open && let Some(anchor_rect) = location_rect {
+                let suggestions = omnibox_items.get_or_insert_with(|| {
+                    build_omnibox_items(state, location, &current_settings.search_engine)
+                });
+                let actions = omnibox.show(ctx, anchor_rect, location_has_focus, suggestions);
+                pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
+            }
+
+            // Render floating Find-in-Page bar over the top-right corner of the WebView.
+            if find_bar.open {
+                let (active_match, total_matches) = state.find_match_counts();
+                find_bar.set_matches(active_match, total_matches);
+                let actions = find_bar.show(ctx, webview_rect);
+                pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
+            }
+
+            // Render open browser chrome windows (about:bookmarks, about:history, about:downloads,
+            // about:settings, about:extensions).
+            let mut bookmarks_manager_open = state.is_bookmarks_manager_open();
+            if bookmarks_manager_open {
+                let items = cached_bookmarks.get_or_insert_with(|| {
+                    state
+                        .bookmarks_snapshot()
+                        .into_iter()
+                        .map(bookmark_entry_to_item)
+                        .collect()
+                });
+                let current_page_owned = active_webview_for_chrome.as_ref().and_then(|webview| {
+                    webview
+                        .url()
+                        .map(|url| (url.to_string(), webview.page_title().unwrap_or_default()))
+                });
+                let current_page = current_page_owned
+                    .as_ref()
+                    .map(|(url, title)| (url.as_str(), title.as_str()));
+                let actions =
+                    bookmarks_manager.show(ctx, &mut bookmarks_manager_open, items, current_page);
+                pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
+            }
+
+            let mut history_open = state.is_history_panel_open();
+            if history_open {
+                let entries: Vec<HistoryItem> = state
+                    .history_recent(500)
+                    .into_iter()
+                    .map(history_entry_to_item)
+                    .collect();
+                let actions = history_panel.show(ctx, &mut history_open, &entries);
+                pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
+            }
+
+            let mut downloads_open = state.is_downloads_panel_open();
+            if downloads_open {
+                let entries: Vec<DownloadEntry> = state
+                    .downloads_snapshot()
+                    .into_iter()
+                    .map(download_item_to_entry)
+                    .collect();
+                let actions = downloads_panel.show(ctx, &mut downloads_open, &entries);
+                pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
+            }
+
+            let mut settings_open = state.is_settings_panel_open();
+            if settings_open {
+                let view_model = build_settings_view_model(state, &current_settings);
+                let actions = settings_panel.show(ctx, &mut settings_open, &view_model);
+                pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
+            }
+
+            let mut extensions_open = state.is_extensions_panel_open();
+            if extensions_open {
+                let items: Vec<ExtensionItem> = state
+                    .extensions_snapshot()
+                    .into_iter()
+                    .map(installed_extension_to_item)
+                    .collect();
+                let actions = extensions_panel.show(ctx, &mut extensions_open, &items);
+                pending_panel_actions.extend(actions.into_iter().map(PanelAction::from));
+            }
+
+            dispatch_panel_actions(
+                pending_panel_actions,
+                state,
+                window,
+                &current_settings,
+                location,
+                location_dirty,
+                find_bar,
+            );
+
+            let mut dialog_commands = Vec::new();
+            headed_window.for_each_active_dialog(window, |dialog| {
+                dialog.update(ctx, webview_rect, &mut dialog_commands)
+            });
+            for command in dialog_commands {
+                window.queue_user_interface_command(command);
+            }
 
             // Some other widget may have claimed focus on this tick, so detect if the currently
             // focused egui widget is still a WebView.
@@ -979,10 +1634,10 @@ impl Gui {
         //       because logical OR would short-circuit if any of the functions return true.
         //       We want to ensure that all functions are called. The "bitwise OR" operator
         //       does not short-circuit.
-        self.update_load_status(window) |
-            self.update_location_in_toolbar(window) |
-            self.update_status_text(window) |
-            self.update_can_go_back_and_forward(window)
+        self.update_load_status(window)
+            | self.update_location_in_toolbar(window)
+            | self.update_status_text(window)
+            | self.update_can_go_back_and_forward(window)
     }
 
     /// Returns true if a redraw is required after handling the provided event.
@@ -1073,5 +1728,671 @@ fn load_pending_favicons(
         // We don't need the handle anymore but we can't drop it either since that would cause
         // the texture to be freed.
         texture_cache.insert(id, (handle, texture));
+    }
+}
+
+fn handle_egui_chrome_shortcuts(
+    ctx: &egui::Context,
+    window: &ServoShellWindow,
+    find_bar: &mut FindBar,
+) {
+    let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+
+    if find_bar.open
+        && !find_bar.query.is_empty()
+        && ctx.input_mut(|i| i.consume_key(cmd_shift, Key::G))
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
+            query: find_bar.query.clone(),
+            case_sensitive: find_bar.case_sensitive,
+            backwards: true,
+            reset: false,
+        });
+    } else if find_bar.open
+        && !find_bar.query.is_empty()
+        && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::G))
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
+            query: find_bar.query.clone(),
+            case_sensitive: find_bar.case_sensitive,
+            backwards: false,
+            reset: false,
+        });
+    } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+        find_bar.open();
+        window.queue_user_interface_command(UserInterfaceCommand::SetFindBarOpen(true));
+    } else if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::B)) {
+        window.queue_user_interface_command(UserInterfaceCommand::ToggleBookmarksBar);
+    } else if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::J)) {
+        window.queue_user_interface_command(UserInterfaceCommand::SetDownloadsPanelOpen(true));
+    } else if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::N)) {
+        window.queue_user_interface_command(UserInterfaceCommand::NewPrivateWindow);
+    } else if ctx.input_mut(|i| i.consume_key(cmd_shift, Key::T)) {
+        window.queue_user_interface_command(UserInterfaceCommand::ReopenClosedTab);
+    } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
+        window.queue_user_interface_command(UserInterfaceCommand::ToggleBookmarkCurrent);
+    } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Y)) {
+        window.queue_user_interface_command(UserInterfaceCommand::SetHistoryPanelOpen(true));
+    } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P)) {
+        window.queue_user_interface_command(UserInterfaceCommand::PrintPage);
+    } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+        window.queue_user_interface_command(UserInterfaceCommand::SetSettingsPanelOpen(true));
+    }
+}
+
+fn render_toolbar_menu(
+    ui: &mut egui::Ui,
+    window: &ServoShellWindow,
+    settings: &BrowserSettings,
+    active_zoom: f32,
+) {
+    ui.set_min_width(248.0);
+    let mac = cfg!(target_os = "macos");
+    let sc = |mac_str: &'static str, other_str: &'static str| {
+        if mac { mac_str } else { other_str }
+    };
+
+    if ui
+        .add(Button::new("Nova janela privada").shortcut_text(sc("⌘⇧N", "Ctrl+Shift+N")))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::NewPrivateWindow);
+        ui.close();
+    }
+    if ui
+        .add(Button::new("Reabrir aba fechada").shortcut_text(sc("⌘⇧T", "Ctrl+Shift+T")))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::ReopenClosedTab);
+        ui.close();
+    }
+
+    ui.separator();
+
+    if ui
+        .add(Button::new("Favoritos").shortcut_text("about:bookmarks"))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::SetBookmarksManagerOpen(true));
+        ui.close();
+    }
+    let bar_label = if settings.show_bookmarks_bar {
+        "✓ Barra de favoritos"
+    } else {
+        "Barra de favoritos"
+    };
+    if ui
+        .add(Button::new(bar_label).shortcut_text(sc("⌘⇧B", "Ctrl+Shift+B")))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::ToggleBookmarksBar);
+        ui.close();
+    }
+    if ui
+        .add(Button::new("Histórico").shortcut_text(sc("⌘Y", "Ctrl+Y")))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::SetHistoryPanelOpen(true));
+        ui.close();
+    }
+    if ui
+        .add(Button::new("Downloads").shortcut_text(sc("⌘⇧J", "Ctrl+Shift+J")))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::SetDownloadsPanelOpen(true));
+        ui.close();
+    }
+    if ui
+        .add(Button::new("Extensões").shortcut_text("about:extensions"))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::SetExtensionsPanelOpen(true));
+        ui.close();
+    }
+    if ui
+        .add(Button::new("Senhas").shortcut_text("about:passwords"))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::Go("about:passwords".into()));
+        ui.close();
+    }
+
+    ui.separator();
+
+    ui.horizontal(|ui| {
+        ui.label("Zoom");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("+")
+                .on_hover_text("Aumentar zoom")
+                .clicked()
+            {
+                window.queue_user_interface_command(UserInterfaceCommand::ZoomIn);
+            }
+            let pct = (active_zoom * 100.0).round() as i32;
+            if ui
+                .small_button(format!("{pct}%"))
+                .on_hover_text("Redefinir zoom para 100%")
+                .clicked()
+            {
+                window.queue_user_interface_command(UserInterfaceCommand::ZoomReset);
+            }
+            if ui
+                .small_button("−")
+                .on_hover_text("Diminuir zoom")
+                .clicked()
+            {
+                window.queue_user_interface_command(UserInterfaceCommand::ZoomOut);
+            }
+        });
+    });
+
+    ui.separator();
+
+    if ui
+        .add(Button::new("Localizar na página").shortcut_text(sc("⌘F", "Ctrl+F")))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::SetFindBarOpen(true));
+        ui.close();
+    }
+    if ui
+        .add(Button::new("Imprimir / Salvar PDF").shortcut_text(sc("⌘P", "Ctrl+P")))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::PrintPage);
+        ui.close();
+    }
+    if ui.add(Button::new("Ver código-fonte")).clicked() {
+        window.queue_user_interface_command(UserInterfaceCommand::ViewPageSource);
+        ui.close();
+    }
+
+    ui.separator();
+
+    if ui
+        .add(Button::new("Configurações").shortcut_text(sc("⌘,", "Ctrl+,")))
+        .clicked()
+    {
+        window.queue_user_interface_command(UserInterfaceCommand::SetSettingsPanelOpen(true));
+        ui.close();
+    }
+}
+
+fn build_omnibox_items(
+    state: &RunningAppState,
+    query: &str,
+    search_engine: &SearchEngine,
+) -> Vec<OmniboxSuggestionItem> {
+    let mut items: Vec<OmniboxSuggestionItem> = state
+        .omnibox_suggestions(query, panels::omnibox::MAX_OMNIBOX_SUGGESTIONS)
+        .into_iter()
+        .map(|suggestion| OmniboxSuggestionItem {
+            kind: if suggestion.is_bookmark {
+                SuggestionKind::Bookmark
+            } else {
+                SuggestionKind::History
+            },
+            title: suggestion.title,
+            url: suggestion.url,
+            subtitle: None,
+        })
+        .collect();
+
+    let trimmed = query.trim();
+    if !trimmed.is_empty()
+        && !trimmed.contains("://")
+        && !trimmed.starts_with("about:")
+        && !trimmed.starts_with("servo:")
+    {
+        if items.len() >= panels::omnibox::MAX_OMNIBOX_SUGGESTIONS {
+            items.truncate(panels::omnibox::MAX_OMNIBOX_SUGGESTIONS - 1);
+        }
+        items.push(OmniboxSuggestionItem {
+            kind: SuggestionKind::Search,
+            title: trimmed.to_owned(),
+            url: search_engine.search_url(trimmed),
+            subtitle: Some(format!("Pesquisar no {}", search_engine.label())),
+        });
+    }
+
+    items
+}
+
+fn bookmark_entry_to_item(entry: BookmarkEntry) -> BookmarkItem {
+    BookmarkItem {
+        id: entry.id,
+        url: entry.url,
+        title: entry.title,
+        folder: entry.folder,
+    }
+}
+
+fn history_entry_to_item(entry: HistoryEntry) -> HistoryItem {
+    HistoryItem {
+        url: entry.url,
+        title: entry.title,
+        visit_count: entry.visit_count,
+        last_visited_ms: entry.last_visited_ms,
+    }
+}
+
+fn download_item_to_entry(item: DownloadItem) -> DownloadEntry {
+    let status = match item.state {
+        DownloadState::InProgress => DownloadStatus::InProgress,
+        DownloadState::Completed => DownloadStatus::Completed,
+        DownloadState::Failed(reason) => DownloadStatus::Failed(reason),
+        DownloadState::Cancelled => DownloadStatus::Cancelled,
+    };
+    DownloadEntry {
+        id: item.id.0,
+        filename: item.filename,
+        url: item.url,
+        save_path: item.save_path,
+        received_bytes: item.received_bytes,
+        total_bytes: item.total_bytes,
+        status,
+        started_at_ms: item.started_at_ms,
+    }
+}
+
+fn installed_extension_to_item(ext: InstalledExtension) -> ExtensionItem {
+    let kind = match ext.kind {
+        ExtensionKind::WebExtensionMv3 => ExtensionKindView::WebExtensionMv3,
+        ExtensionKind::UserScript => ExtensionKindView::UserScript,
+    };
+    let script_count = ext
+        .content_scripts
+        .iter()
+        .map(|rule| rule.js.len() + rule.css.len())
+        .sum::<usize>()
+        .max(ext.content_scripts.len());
+    ExtensionItem {
+        id: ext.id,
+        name: ext.name,
+        version: ext.version,
+        description: ext.description,
+        kind,
+        enabled: ext.enabled,
+        script_count,
+        permissions: ext.permissions,
+    }
+}
+
+fn build_settings_view_model(
+    state: &RunningAppState,
+    settings: &BrowserSettings,
+) -> SettingsViewModel {
+    let search_engine = match &settings.search_engine {
+        SearchEngine::Google => SearchEngineChoice::Google,
+        SearchEngine::DuckDuckGo => SearchEngineChoice::DuckDuckGo,
+        SearchEngine::Kagi => SearchEngineChoice::Kagi,
+        SearchEngine::Brave => SearchEngineChoice::Brave,
+        SearchEngine::Perplexity => SearchEngineChoice::Perplexity,
+        SearchEngine::Custom(template) => SearchEngineChoice::Custom(template.clone()),
+    };
+    let startup_behavior = match settings.startup_behavior {
+        StartupBehavior::RestoreSession => StartupBehaviorChoice::RestoreSession,
+        StartupBehavior::HomePage => StartupBehaviorChoice::HomePage,
+        StartupBehavior::BlankPage => StartupBehaviorChoice::NewTab,
+    };
+    let update_status = match state.update_status() {
+        UpdateStatus::Idle => UpdateStateView::Idle,
+        UpdateStatus::Checking => UpdateStateView::Checking,
+        UpdateStatus::UpToDate { current } => UpdateStateView::UpToDate { current },
+        UpdateStatus::Available {
+            version,
+            download_url,
+            release_notes,
+            sha256: _,
+        } => UpdateStateView::Available {
+            version,
+            download_url,
+            release_notes,
+        },
+        UpdateStatus::Error(message) => UpdateStateView::Error(message),
+    };
+
+    SettingsViewModel {
+        is_default_browser: state.is_default_browser_cached(),
+        search_engine,
+        startup_behavior,
+        home_page: settings.home_page.clone(),
+        show_bookmarks_bar: settings.show_bookmarks_bar,
+        default_zoom_percent: settings.default_zoom_percent,
+        adblock_enabled: settings.adblock_enabled,
+        adblock_blocked_session: state.adblock_total_blocked(),
+        hardware_video_decode: settings.hardware_video_decode,
+        rust_media_player: settings.rust_media_player,
+        accessibility_enabled: settings.accessibility_enabled,
+        auto_check_updates: settings.auto_check_updates,
+        current_version: crate::VERSION.to_owned(),
+        update_status,
+    }
+}
+
+fn dispatch_panel_actions(
+    actions: Vec<PanelAction>,
+    state: &RunningAppState,
+    window: &ServoShellWindow,
+    current_settings: &BrowserSettings,
+    location: &mut String,
+    location_dirty: &mut bool,
+    find_bar: &FindBar,
+) {
+    if actions.is_empty() {
+        return;
+    }
+
+    let mut updated_settings = current_settings.clone();
+    let mut settings_modified = false;
+
+    for action in actions {
+        match action {
+            PanelAction::Bookmark(bookmark_action) => match bookmark_action {
+                BookmarkAction::Open { url, in_new_tab } => {
+                    if in_new_tab {
+                        let parsed =
+                            Url::parse(&url).unwrap_or_else(|_| state.resolve_omnibox_url(&url));
+                        window.queue_user_interface_command(UserInterfaceCommand::OpenUrlInNewTab(
+                            parsed,
+                        ));
+                    } else {
+                        *location = url.clone();
+                        *location_dirty = false;
+                        window.queue_user_interface_command(UserInterfaceCommand::Go(url));
+                    }
+                },
+                BookmarkAction::AddCurrentPage { folder } => {
+                    if let Some(webview) = window.active_webview()
+                        && let Some(url) = webview.url()
+                    {
+                        let url_str = url.to_string();
+                        let title = webview
+                            .page_title()
+                            .filter(|title| !title.trim().is_empty())
+                            .unwrap_or_else(|| url_str.clone());
+                        window.queue_user_interface_command(UserInterfaceCommand::BookmarkAdd {
+                            url: url_str.clone(),
+                            title,
+                        });
+                        if let Some(folder) = folder
+                            && !folder.trim().is_empty()
+                        {
+                            window.queue_user_interface_command(
+                                UserInterfaceCommand::BookmarkMoveToFolder {
+                                    url: url_str,
+                                    folder,
+                                },
+                            );
+                        }
+                    }
+                },
+                BookmarkAction::Rename { url, new_title } => {
+                    window.queue_user_interface_command(UserInterfaceCommand::BookmarkRename {
+                        url,
+                        new_title,
+                    });
+                },
+                BookmarkAction::Remove { url } => {
+                    window.queue_user_interface_command(UserInterfaceCommand::BookmarkRemove(url));
+                },
+                BookmarkAction::MoveToFolder { url, folder } => {
+                    window.queue_user_interface_command(
+                        UserInterfaceCommand::BookmarkMoveToFolder { url, folder },
+                    );
+                },
+                BookmarkAction::ExportHtml => {
+                    window.queue_user_interface_command(UserInterfaceCommand::BookmarkExportHtml);
+                },
+                BookmarkAction::CloseManager => {
+                    window.queue_user_interface_command(
+                        UserInterfaceCommand::SetBookmarksManagerOpen(false),
+                    );
+                },
+            },
+            PanelAction::History(history_action) => match history_action {
+                HistoryAction::Open { url, in_new_tab } => {
+                    if in_new_tab {
+                        let parsed =
+                            Url::parse(&url).unwrap_or_else(|_| state.resolve_omnibox_url(&url));
+                        window.queue_user_interface_command(UserInterfaceCommand::OpenUrlInNewTab(
+                            parsed,
+                        ));
+                    } else {
+                        *location = url.clone();
+                        *location_dirty = false;
+                        window.queue_user_interface_command(UserInterfaceCommand::Go(url));
+                    }
+                },
+                HistoryAction::DeleteUrl { url } => {
+                    window
+                        .queue_user_interface_command(UserInterfaceCommand::HistoryDeleteUrl(url));
+                },
+                HistoryAction::ClearData { range } => {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|duration| duration.as_millis() as u64)
+                        .unwrap_or(0);
+                    match range.cutoff_ms(now_ms) {
+                        Some(cutoff_ms) => {
+                            window.queue_user_interface_command(
+                                UserInterfaceCommand::HistoryClearSince(cutoff_ms),
+                            );
+                        },
+                        None => {
+                            window.queue_user_interface_command(
+                                UserInterfaceCommand::HistoryClearAll,
+                            );
+                        },
+                    }
+                },
+                HistoryAction::Close => {
+                    window.queue_user_interface_command(UserInterfaceCommand::SetHistoryPanelOpen(
+                        false,
+                    ));
+                },
+            },
+            PanelAction::Download(download_action) => match download_action {
+                DownloadAction::Cancel { id } => {
+                    window.queue_user_interface_command(UserInterfaceCommand::DownloadCancel(id));
+                },
+                DownloadAction::OpenFile { id, .. } => {
+                    window.queue_user_interface_command(UserInterfaceCommand::DownloadOpen(id));
+                },
+                DownloadAction::RevealInFinder { id, .. } => {
+                    window.queue_user_interface_command(UserInterfaceCommand::DownloadReveal(id));
+                },
+                DownloadAction::Retry { id, .. } => {
+                    window.queue_user_interface_command(UserInterfaceCommand::DownloadRetry(id));
+                },
+                DownloadAction::Remove { id } => {
+                    window.queue_user_interface_command(UserInterfaceCommand::DownloadRemove(id));
+                },
+                DownloadAction::ClearFinished => {
+                    window
+                        .queue_user_interface_command(UserInterfaceCommand::DownloadClearFinished);
+                },
+                DownloadAction::Close => {
+                    window.queue_user_interface_command(
+                        UserInterfaceCommand::SetDownloadsPanelOpen(false),
+                    );
+                },
+            },
+            PanelAction::Find(find_action) => match find_action {
+                FindAction::QueryChanged {
+                    query,
+                    case_sensitive,
+                } => {
+                    if query.is_empty() {
+                        window.queue_user_interface_command(UserInterfaceCommand::ClearFindInPage);
+                    } else {
+                        window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
+                            query,
+                            case_sensitive,
+                            backwards: false,
+                            reset: true,
+                        });
+                    }
+                },
+                FindAction::FindNext => {
+                    if !find_bar.query.is_empty() {
+                        window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
+                            query: find_bar.query.clone(),
+                            case_sensitive: find_bar.case_sensitive,
+                            backwards: false,
+                            reset: false,
+                        });
+                    }
+                },
+                FindAction::FindPrevious => {
+                    if !find_bar.query.is_empty() {
+                        window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
+                            query: find_bar.query.clone(),
+                            case_sensitive: find_bar.case_sensitive,
+                            backwards: true,
+                            reset: false,
+                        });
+                    }
+                },
+                FindAction::Close => {
+                    window.queue_user_interface_command(UserInterfaceCommand::ClearFindInPage);
+                    window
+                        .queue_user_interface_command(UserInterfaceCommand::SetFindBarOpen(false));
+                },
+            },
+            PanelAction::Settings(settings_action) => match settings_action {
+                SettingsAction::SetAsDefaultBrowser => {
+                    window.queue_user_interface_command(UserInterfaceCommand::SetAsDefaultBrowser);
+                },
+                SettingsAction::SetSearchEngine(choice) => {
+                    updated_settings.search_engine = match choice {
+                        SearchEngineChoice::Google => SearchEngine::Google,
+                        SearchEngineChoice::DuckDuckGo => SearchEngine::DuckDuckGo,
+                        SearchEngineChoice::Kagi => SearchEngine::Kagi,
+                        SearchEngineChoice::Brave => SearchEngine::Brave,
+                        SearchEngineChoice::Perplexity => SearchEngine::Perplexity,
+                        SearchEngineChoice::Custom(template) => SearchEngine::Custom(template),
+                    };
+                    settings_modified = true;
+                },
+                SettingsAction::SetStartupBehavior(choice) => {
+                    updated_settings.startup_behavior = match choice {
+                        StartupBehaviorChoice::RestoreSession => StartupBehavior::RestoreSession,
+                        StartupBehaviorChoice::HomePage => StartupBehavior::HomePage,
+                        StartupBehaviorChoice::NewTab => StartupBehavior::BlankPage,
+                    };
+                    settings_modified = true;
+                },
+                SettingsAction::SetHomePage(home_page) => {
+                    updated_settings.home_page = home_page;
+                    settings_modified = true;
+                },
+                SettingsAction::SetShowBookmarksBar(show) => {
+                    updated_settings.show_bookmarks_bar = show;
+                    settings_modified = true;
+                },
+                SettingsAction::SetDefaultZoomPercent(percent) => {
+                    updated_settings.default_zoom_percent = percent;
+                    settings_modified = true;
+                },
+                SettingsAction::SetAdblockEnabled(enabled) => {
+                    updated_settings.adblock_enabled = enabled;
+                    settings_modified = true;
+                },
+                SettingsAction::OpenPrivateWindow => {
+                    window.queue_user_interface_command(UserInterfaceCommand::NewPrivateWindow);
+                },
+                SettingsAction::OpenClearHistory => {
+                    window.queue_user_interface_command(UserInterfaceCommand::SetHistoryPanelOpen(
+                        true,
+                    ));
+                },
+                SettingsAction::OpenPasswords => {
+                    window.queue_user_interface_command(UserInterfaceCommand::Go(
+                        "about:passwords".into(),
+                    ));
+                },
+                SettingsAction::SetHardwareVideoDecode(enabled) => {
+                    updated_settings.hardware_video_decode = enabled;
+                    settings_modified = true;
+                },
+                SettingsAction::SetRustMediaPlayer(enabled) => {
+                    updated_settings.rust_media_player = enabled;
+                    settings_modified = true;
+                },
+                SettingsAction::SetAccessibilityEnabled(enabled) => {
+                    updated_settings.accessibility_enabled = enabled;
+                    settings_modified = true;
+                },
+                SettingsAction::SetAutoCheckUpdates(enabled) => {
+                    updated_settings.auto_check_updates = enabled;
+                    settings_modified = true;
+                },
+                SettingsAction::CheckForUpdates => {
+                    window.queue_user_interface_command(UserInterfaceCommand::CheckForUpdates);
+                },
+                SettingsAction::OpenUpdateUrl(url) => {
+                    if let Ok(parsed) = Url::parse(&url) {
+                        window.queue_user_interface_command(UserInterfaceCommand::OpenUrlInNewTab(
+                            parsed,
+                        ));
+                    } else {
+                        window.queue_user_interface_command(UserInterfaceCommand::Go(url));
+                    }
+                },
+                SettingsAction::Close => {
+                    window.queue_user_interface_command(
+                        UserInterfaceCommand::SetSettingsPanelOpen(false),
+                    );
+                },
+            },
+            PanelAction::Extension(extension_action) => match extension_action {
+                ExtensionAction::SetEnabled { id, enabled } => {
+                    window.queue_user_interface_command(
+                        UserInterfaceCommand::ExtensionSetEnabled { id, enabled },
+                    );
+                },
+                ExtensionAction::Uninstall { id } => {
+                    window
+                        .queue_user_interface_command(UserInterfaceCommand::ExtensionUninstall(id));
+                },
+                ExtensionAction::InstallFromPicker => {
+                    window.queue_user_interface_command(
+                        UserInterfaceCommand::ExtensionInstallFromPicker,
+                    );
+                },
+                ExtensionAction::ReloadAll => {
+                    window.queue_user_interface_command(UserInterfaceCommand::ExtensionReloadAll);
+                },
+                ExtensionAction::Close => {
+                    window.queue_user_interface_command(
+                        UserInterfaceCommand::SetExtensionsPanelOpen(false),
+                    );
+                },
+            },
+            PanelAction::Omnibox(omnibox_action) => match omnibox_action {
+                OmniboxAction::Select {
+                    url, in_new_tab, ..
+                } => {
+                    if in_new_tab {
+                        let parsed =
+                            Url::parse(&url).unwrap_or_else(|_| state.resolve_omnibox_url(&url));
+                        window.queue_user_interface_command(UserInterfaceCommand::OpenUrlInNewTab(
+                            parsed,
+                        ));
+                    } else {
+                        *location = url.clone();
+                        *location_dirty = false;
+                        window.queue_user_interface_command(UserInterfaceCommand::Go(url));
+                    }
+                },
+                OmniboxAction::Dismiss => {},
+            },
+        }
+    }
+
+    if settings_modified {
+        window.queue_user_interface_command(UserInterfaceCommand::ApplySettings(updated_settings));
     }
 }

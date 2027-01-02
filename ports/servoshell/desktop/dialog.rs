@@ -13,13 +13,14 @@ use log::{error, warn};
 use rfd::AsyncFileDialog;
 use servo::{
     AlertDialog, AuthenticationRequest, BluetoothDeviceSelectionRequest, ColorPicker,
-    ConfirmDialog, ContextMenu, ContextMenuItem, DeviceIntRect, EmbedderControlId, FilePicker,
-    PermissionRequest, PromptDialog, RgbColor, SelectElement, SelectElementOption,
-    SelectElementOptionOrOptgroup, SimpleDialog,
+    ConfirmDialog, ContextMenu, ContextMenuAction, ContextMenuItem, DeviceIntRect,
+    EmbedderControlId, FilePicker, PermissionRequest, PromptDialog, RgbColor, SelectElement,
+    SelectElementOption, SelectElementOptionOrOptgroup, SimpleDialog,
 };
 use winit::window::Window as WinitWindow;
 
 use crate::desktop::event_loop::RepaintEventLoopWaker;
+use crate::running_app_state::UserInterfaceCommand;
 
 /// The minimum width of many UI elements including dialog boxes and menus,
 /// for the sake of consistency.
@@ -160,7 +161,15 @@ impl Dialog {
     }
 
     /// Returns false if the dialog has been closed, or true otherwise.
-    pub fn update(&mut self, ctx: &egui::Context, webview_rect: egui::Rect) -> bool {
+    ///
+    /// Any embedder-level [`UserInterfaceCommand`]s triggered by the dialog (for example,
+    /// custom items in [`Dialog::ContextMenu`]) are appended to `commands`.
+    pub(crate) fn update(
+        &mut self,
+        ctx: &egui::Context,
+        webview_rect: egui::Rect,
+        commands: &mut Vec<UserInterfaceCommand>,
+    ) -> bool {
         enum DialogAction {
             Dismiss,
             Submit,
@@ -215,8 +224,8 @@ impl Dialog {
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Close").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Close").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 is_open = false;
                             }
@@ -241,13 +250,13 @@ impl Dialog {
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Ok").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            if ui.button("Ok").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 dialog_action = DialogAction::Submit;
                             }
-                            if ui.button("Cancel").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Cancel").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 dialog_action = DialogAction::Dismiss;
                             }
@@ -284,14 +293,14 @@ impl Dialog {
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Ok").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            if ui.button("Ok").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 prompt_dialog.set_current_value(&prompt_text);
                                 dialog_action = DialogAction::Submit;
                             }
-                            if ui.button("Cancel").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Cancel").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 dialog_action = DialogAction::Dismiss;
                             }
@@ -353,16 +362,16 @@ impl Dialog {
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Sign in").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            if ui.button("Sign in").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 let request =
                                     request.take().expect("non-None until dialog is closed");
                                 request.authenticate(username.clone(), password.clone());
                                 is_open = false;
                             }
-                            if ui.button("Cancel").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Cancel").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 is_open = false;
                             }
@@ -380,16 +389,16 @@ impl Dialog {
                         ui,
                         |_ui| {},
                         |ui| {
-                            if ui.button("Allow").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            if ui.button("Allow").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 let request =
                                     request.take().expect("non-None until dialog is closed");
                                 request.allow();
                                 is_open = false;
                             }
-                            if ui.button("Deny").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Deny").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 let request =
                                     request.take().expect("non-None until dialog is closed");
@@ -443,9 +452,9 @@ impl Dialog {
                             let has_selected_device = request.as_ref().is_some_and(|request| {
                                 request.devices().get(*selected_device_index).is_some()
                             });
-                            if ui.add_enabled(has_selected_device, ok_button).clicked() ||
-                                (has_selected_device &&
-                                    ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            if ui.add_enabled(has_selected_device, ok_button).clicked()
+                                || (has_selected_device
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                             {
                                 let request =
                                     request.take().expect("non-None until dialog is closed");
@@ -455,8 +464,8 @@ impl Dialog {
                                 }
                                 is_open = false;
                             }
-                            if ui.button("Cancel").clicked() ||
-                                ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            if ui.button("Cancel").clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
                             {
                                 let request =
                                     request.take().expect("non-None until dialog is closed");
@@ -597,8 +606,8 @@ impl Dialog {
 
                         ui.add_space(10.);
 
-                        if ui.button("Dismiss").clicked() ||
-                            ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        if ui.button("Dismiss").clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
                         {
                             ui.close();
                             prompt.select(None);
@@ -625,14 +634,22 @@ impl Dialog {
                     return false;
                 };
                 let mut selected_action = None;
+                let mut selected_command = None;
                 let rect =
                     Self::webview_rect_to_egui_rect(ctx, webview_rect, context_menu.position());
+                let element_info = context_menu.element_info().clone();
                 let is_open = show_popup(
                     ctx,
                     Id::unique("context-menu"),
                     rect,
                     MINIMUM_UI_ELEMENT_WIDTH,
                     |ui| {
+                        style_context_menu_ui(ui);
+
+                        let mut emitted_link_private = false;
+                        let mut emitted_link_save = false;
+                        let mut emitted_image_save = false;
+
                         for item in context_menu.items() {
                             match item {
                                 ContextMenuItem::Item {
@@ -640,38 +657,61 @@ impl Dialog {
                                     action,
                                     enabled,
                                 } => {
-                                    let (color, sense) = match enabled {
-                                        true => (ui.visuals().strong_text_color(), Sense::click()),
-                                        false => (ui.visuals().weak_text_color(), Sense::empty()),
-                                    };
-
-                                    {
-                                        let panel_fill = ui.visuals().panel_fill;
-                                        let style = ui.style_mut();
-                                        let widgets = &mut style.visuals.widgets;
-
-                                        widgets.inactive.weak_bg_fill = panel_fill;
-                                        widgets.inactive.bg_fill = panel_fill;
-
-                                        // Disable stroke for all button types in the menu.
-                                        widgets.active.bg_stroke = Stroke::NONE;
-                                        widgets.inactive.bg_stroke = Stroke::NONE;
-                                        widgets.hovered.bg_stroke = Stroke::NONE;
-                                        widgets.noninteractive.bg_stroke = Stroke::NONE;
-                                    }
-
-                                    let button = Button::new(RichText::new(label).color(color))
-                                        .sense(sense)
-                                        .corner_radius(CornerRadius::ZERO)
-                                        .wrap_mode(egui::TextWrapMode::Extend)
-                                        .min_size(Vec2 {
-                                            x: MINIMUM_UI_ELEMENT_WIDTH,
-                                            y: 0.0,
-                                        });
-
-                                    if ui.add(button).clicked() {
+                                    let display_label = relabel_context_menu_item(*action, label);
+                                    if context_menu_button(ui, display_label, *enabled).clicked() {
                                         selected_action = Some(*action);
                                         ui.close();
+                                    }
+
+                                    if *action == ContextMenuAction::OpenLinkInNewWebView
+                                        && let Some(link_url) = element_info.link_url.as_ref()
+                                    {
+                                        emitted_link_private = true;
+                                        if context_menu_button(
+                                            ui,
+                                            "Open Link in Private Window",
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            selected_command =
+                                                Some(UserInterfaceCommand::OpenUrlInPrivateWindow(
+                                                    link_url.clone(),
+                                                ));
+                                            ui.close();
+                                        }
+                                    }
+
+                                    if *action == ContextMenuAction::CopyLink
+                                        && let Some(link_url) = element_info.link_url.as_ref()
+                                    {
+                                        emitted_link_save = true;
+                                        if context_menu_button(ui, "Save Link As...", true)
+                                            .clicked()
+                                        {
+                                            selected_command =
+                                                Some(UserInterfaceCommand::StartDownload {
+                                                    url: link_url.clone(),
+                                                    suggested_filename: None,
+                                                });
+                                            ui.close();
+                                        }
+                                    }
+
+                                    if *action == ContextMenuAction::CopyImageLink
+                                        && let Some(image_url) = element_info.image_url.as_ref()
+                                    {
+                                        emitted_image_save = true;
+                                        if context_menu_button(ui, "Save Image As...", true)
+                                            .clicked()
+                                        {
+                                            selected_command =
+                                                Some(UserInterfaceCommand::StartDownload {
+                                                    url: image_url.clone(),
+                                                    suggested_filename: None,
+                                                });
+                                            ui.close();
+                                        }
                                     }
                                 },
                                 ContextMenuItem::Separator => {
@@ -679,14 +719,80 @@ impl Dialog {
                                 },
                             }
                         }
+
+                        // Ensure link/image embedder actions appear even if the native item list
+                        // omits the corresponding anchor/image action.
+                        let has_unemitted_link = element_info.link_url.is_some()
+                            && (!emitted_link_private || !emitted_link_save);
+                        let has_unemitted_image =
+                            element_info.image_url.is_some() && !emitted_image_save;
+                        if has_unemitted_link || has_unemitted_image {
+                            ui.separator();
+                            if let Some(link_url) = element_info.link_url.as_ref() {
+                                if !emitted_link_private
+                                    && context_menu_button(ui, "Open Link in Private Window", true)
+                                        .clicked()
+                                {
+                                    selected_command =
+                                        Some(UserInterfaceCommand::OpenUrlInPrivateWindow(
+                                            link_url.clone(),
+                                        ));
+                                    ui.close();
+                                }
+                                if !emitted_link_save
+                                    && context_menu_button(ui, "Save Link As...", true).clicked()
+                                {
+                                    selected_command = Some(UserInterfaceCommand::StartDownload {
+                                        url: link_url.clone(),
+                                        suggested_filename: None,
+                                    });
+                                    ui.close();
+                                }
+                            }
+                            if let Some(image_url) = element_info.image_url.as_ref()
+                                && !emitted_image_save
+                                && context_menu_button(ui, "Save Image As...", true).clicked()
+                            {
+                                selected_command = Some(UserInterfaceCommand::StartDownload {
+                                    url: image_url.clone(),
+                                    suggested_filename: None,
+                                });
+                                ui.close();
+                            }
+                        }
+
+                        ui.separator();
+
+                        if context_menu_button(ui, "Bookmark Page", true).clicked() {
+                            selected_command = Some(UserInterfaceCommand::ToggleBookmarkCurrent);
+                            ui.close();
+                        }
+                        if context_menu_button(ui, "Print / Save PDF...", true).clicked() {
+                            selected_command = Some(UserInterfaceCommand::PrintPage);
+                            ui.close();
+                        }
+                        if context_menu_button(ui, "View Page Source", true).clicked() {
+                            selected_command = Some(UserInterfaceCommand::ViewPageSource);
+                            ui.close();
+                        }
                     },
                 );
 
-                if let Some(action) = selected_action &&
-                    let Some(context_menu) = menu.take()
+                if let Some(action) = selected_action
+                    && let Some(context_menu) = menu.take()
                 {
                     context_menu.select(action);
                     return false;
+                }
+                if let Some(command) = selected_command {
+                    if let Some(context_menu) = menu.take() {
+                        context_menu.dismiss();
+                    }
+                    commands.push(command);
+                    return false;
+                }
+                if !is_open && let Some(context_menu) = menu.take() {
+                    context_menu.dismiss();
                 }
                 is_open
             },
@@ -732,6 +838,46 @@ fn make_dialog_label(message: &str, ui: &mut egui::Ui, input_text: Option<&mut S
         frame.content_ui.text_edit_singleline(input_text);
     }
     frame.end(ui);
+}
+
+fn style_context_menu_ui(ui: &mut egui::Ui) {
+    let panel_fill = ui.visuals().panel_fill;
+    let style = ui.style_mut();
+    let widgets = &mut style.visuals.widgets;
+
+    widgets.inactive.weak_bg_fill = panel_fill;
+    widgets.inactive.bg_fill = panel_fill;
+
+    // Disable stroke for all button types in the menu.
+    widgets.active.bg_stroke = Stroke::NONE;
+    widgets.inactive.bg_stroke = Stroke::NONE;
+    widgets.hovered.bg_stroke = Stroke::NONE;
+    widgets.noninteractive.bg_stroke = Stroke::NONE;
+}
+
+fn context_menu_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let (color, sense) = if enabled {
+        (ui.visuals().strong_text_color(), Sense::click())
+    } else {
+        (ui.visuals().weak_text_color(), Sense::empty())
+    };
+    let button = Button::new(RichText::new(label).color(color))
+        .sense(sense)
+        .corner_radius(CornerRadius::ZERO)
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .min_size(Vec2 {
+            x: MINIMUM_UI_ELEMENT_WIDTH,
+            y: 0.0,
+        });
+    ui.add(button)
+}
+
+fn relabel_context_menu_item<'a>(action: ContextMenuAction, label: &'a str) -> &'a str {
+    match action {
+        ContextMenuAction::OpenLinkInNewWebView => "Open Link in New Tab",
+        ContextMenuAction::OpenImageInNewView => "Open Image in New Tab",
+        _ => label,
+    }
 }
 
 fn show_popup(

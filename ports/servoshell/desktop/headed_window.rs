@@ -374,8 +374,8 @@ impl HeadedWindow {
             // For the url case, we can only set the winit cursor with the event loop.
             Cursor::Image(custom_cursor) => {
                 // If the cursor matches the current cached custom cursor, use that.
-                if let Some(cached_custom_cursor) = &*self.current_custom_cursor.borrow() &&
-                    cached_custom_cursor.id == custom_cursor.id()
+                if let Some(cached_custom_cursor) = &*self.current_custom_cursor.borrow()
+                    && cached_custom_cursor.id == custom_cursor.id()
                 {
                     return self.set_winit_window_cursor(cached_custom_cursor.cursor.clone());
                 }
@@ -608,6 +608,9 @@ impl HeadedWindow {
                     window.activate_webview_by_index((index + len - 1) % len);
                 }
             })
+            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'T', || {
+                window.queue_user_interface_command(UserInterfaceCommand::ReopenClosedTab);
+            })
             .shortcut(CMD_OR_CONTROL, 'T', || {
                 let url = Url::parse("servo:newtab")
                     .expect("Should be able to unconditionally parse 'servo:newtab' as URL");
@@ -616,8 +619,73 @@ impl HeadedWindow {
                     TopLevelWebViewCreationRequest::WithUrl(url),
                 );
             })
+            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'N', || {
+                window.queue_user_interface_command(UserInterfaceCommand::NewPrivateWindow);
+            })
+            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'B', || {
+                window.queue_user_interface_command(UserInterfaceCommand::ToggleBookmarksBar);
+            })
+            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'J', || {
+                window.queue_user_interface_command(UserInterfaceCommand::SetDownloadsPanelOpen(
+                    true,
+                ));
+            })
+            .optional_shortcut(
+                state.is_find_bar_open(),
+                CMD_OR_CONTROL | Modifiers::SHIFT,
+                'G',
+                || {
+                    let (query, case_sensitive) = self.gui.borrow().find_bar_state();
+                    if !query.is_empty() {
+                        window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
+                            query,
+                            case_sensitive,
+                            backwards: true,
+                            reset: false,
+                        });
+                    }
+                },
+            )
+            .optional_shortcut(state.is_find_bar_open(), CMD_OR_CONTROL, 'G', || {
+                let (query, case_sensitive) = self.gui.borrow().find_bar_state();
+                if !query.is_empty() {
+                    window.queue_user_interface_command(UserInterfaceCommand::FindInPage {
+                        query,
+                        case_sensitive,
+                        backwards: false,
+                        reset: false,
+                    });
+                }
+            })
+            .shortcut(CMD_OR_CONTROL, 'D', || {
+                window.queue_user_interface_command(UserInterfaceCommand::ToggleBookmarkCurrent);
+            })
+            .shortcut(CMD_OR_CONTROL, 'Y', || {
+                window
+                    .queue_user_interface_command(UserInterfaceCommand::SetHistoryPanelOpen(true));
+            })
+            .shortcut(CMD_OR_CONTROL, 'F', || {
+                self.gui.borrow_mut().focus_find_bar();
+                window.queue_user_interface_command(UserInterfaceCommand::SetFindBarOpen(true));
+            })
+            .shortcut(CMD_OR_CONTROL, 'P', || {
+                window.queue_user_interface_command(UserInterfaceCommand::PrintPage);
+            })
+            .shortcut(CMD_OR_CONTROL, ',', || {
+                window
+                    .queue_user_interface_command(UserInterfaceCommand::SetSettingsPanelOpen(true));
+            })
+            .shortcut(CMD_OR_CONTROL, 'L', || {
+                self.gui.borrow_mut().request_location_focus();
+            })
+            .optional_shortcut(cfg!(not(target_os = "macos")), Modifiers::ALT, 'D', || {
+                self.gui.borrow_mut().request_location_focus();
+            })
             .shortcut(CMD_OR_CONTROL, 'Q', || state.schedule_exit())
             .otherwise(|| handled = false);
+        if handled && key_event.event.state == KeyState::Down {
+            self.winit_window.request_redraw();
+        }
         handled
     }
 
@@ -652,7 +720,7 @@ impl HeadedWindow {
     pub(crate) fn for_each_active_dialog(
         &self,
         window: &ServoShellWindow,
-        callback: impl Fn(&mut Dialog) -> bool,
+        mut callback: impl FnMut(&mut Dialog) -> bool,
     ) {
         let Some(active_webview) = window.active_webview() else {
             return;
@@ -709,8 +777,8 @@ impl HeadedWindow {
         // Handle resize events first, so that any subsequent redrawing draws onto a buffer of the
         // correct size.
         let mut resized = false;
-        if let WindowEvent::Resized(new_inner_size) = event &&
-            self.inner_size.get() != new_inner_size
+        if let WindowEvent::Resized(new_inner_size) = event
+            && self.inner_size.get() != new_inner_size
         {
             self.inner_size.set(new_inner_size);
             self.window_rendering_context.resize(new_inner_size);
@@ -826,22 +894,29 @@ impl HeadedWindow {
                 // forwarded to Gui (above). This is because egui needs to know when
                 // the mouse is moving in other parts of the view in order to properly
                 // hide tooltips.
-                if let WindowEvent::CursorMoved { .. } = event &&
-                    !should_forward_mouse_event_to_egui()
-                {
-                    consumed = false;
+                if let WindowEvent::CursorMoved { .. } = event {
+                    if !should_forward_mouse_event_to_egui() {
+                        consumed = false;
+                    } else if self
+                        .last_mouse_position
+                        .get()
+                        .is_some_and(|point| self.gui.borrow().is_over_egui_overlay(point))
+                    {
+                        consumed = true;
+                    } else {
+                        consumed = response.consumed;
+                    }
                 } else if matches!(
                     event,
                     WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
-                ) && !should_forward_mouse_event_to_egui()
-                {
+                ) {
                     // Fork (alugue-main): egui 0.38's `is_pointer_over_egui` falls back
                     // to true when `root_ui_available_rect` is not yet recorded, so it
-                    // can claim every click and the webview never receives it (real
-                    // user clicks dead everywhere; WebDriver synthetic clicks bypass
-                    // egui and work). Below the toolbar is web content — do not trust
-                    // egui's consumed verdict for button/wheel events there.
-                    consumed = false;
+                    // can claim every click and the webview never receives it. Conversely,
+                    // over active chrome (toolbar, bookmarks bar, dialogs, floating panels,
+                    // FindBar, Omnibox, popup menus) we must always consume mouse/wheel
+                    // events so clicks and scrolling never leak through to the webview.
+                    consumed = should_forward_mouse_event_to_egui();
                 } else {
                     consumed = response.consumed;
                 }
@@ -1065,7 +1140,7 @@ impl PlatformWindow for HeadedWindow {
     }
 
     fn update_user_interface_state(&self, _: &RunningAppState, window: &ServoShellWindow) -> bool {
-        let title = window
+        let base_title = window
             .active_webview()
             .and_then(|webview| {
                 webview
@@ -1074,6 +1149,11 @@ impl PlatformWindow for HeadedWindow {
                     .or_else(|| webview.url().map(|url| url.to_string()))
             })
             .unwrap_or_else(|| INITIAL_WINDOW_TITLE.to_string());
+        let title = if window.is_private() {
+            format!("{base_title} — Privada")
+        } else {
+            base_title
+        };
         if title != *self.last_title.borrow() {
             self.winit_window.set_title(&title);
             *self.last_title.borrow_mut() = title;
@@ -1101,8 +1181,8 @@ impl PlatformWindow for HeadedWindow {
         let new_outer_size =
             new_outer_size.clamp(MIN_WINDOW_INNER_SIZE + decoration_size, screen_size * 2);
 
-        if outer_size.width == new_outer_size.width as u32 &&
-            outer_size.height == new_outer_size.height as u32
+        if outer_size.width == new_outer_size.width as u32
+            && outer_size.height == new_outer_size.height as u32
         {
             return Some(new_outer_size);
         }
@@ -1254,13 +1334,16 @@ impl PlatformWindow for HeadedWindow {
 
         ShortcutMatcher::from_event(keyboard_event.event)
             .shortcut(CMD_OR_CONTROL, '=', || {
-                webview.set_page_zoom(webview.page_zoom() + 0.1);
+                webview.set_page_zoom((webview.page_zoom() + 0.1).clamp(0.25, 3.0));
             })
             .shortcut(CMD_OR_CONTROL, '+', || {
-                webview.set_page_zoom(webview.page_zoom() + 0.1);
+                webview.set_page_zoom((webview.page_zoom() + 0.1).clamp(0.25, 3.0));
+            })
+            .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, '+', || {
+                webview.set_page_zoom((webview.page_zoom() + 0.1).clamp(0.25, 3.0));
             })
             .shortcut(CMD_OR_CONTROL, '-', || {
-                webview.set_page_zoom(webview.page_zoom() - 0.1);
+                webview.set_page_zoom((webview.page_zoom() - 0.1).clamp(0.25, 3.0));
             })
             .shortcut(CMD_OR_CONTROL, '0', || {
                 webview.set_page_zoom(1.0);
