@@ -237,29 +237,55 @@ pub fn is_mp4(data: &[u8]) -> bool {
     data.len() >= 8 && &data[4..8] == b"ftyp"
 }
 
+fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let bytes: [u8; 4] = data.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn read_be_u64(data: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let bytes: [u8; 8] = data.get(offset..end)?.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
+}
+
+/// Whether a 4-byte top-level box type consists of printable ASCII bytes
+/// (ISOBMFF / QuickTime top-level fourccs are always printable ASCII).
+fn is_plausible_box_type(kind: &[u8]) -> bool {
+    kind.len() == 4 && kind.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+}
+
 /// Whether `data` contains a top-level box of the given type, by
 /// walking box headers (so type bytes inside `mdat` never match).
 /// Malformed sizes stop the walk; `mp4parse` reports those.
 fn has_top_level_box(data: &[u8], kind: &[u8; 4]) -> bool {
     let mut offset = 0usize;
-    while data.len() - offset >= 8 {
-        let size32 = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap());
+    while data.len().saturating_sub(offset) >= 8 {
+        let Some(size32) = read_be_u32(data, offset) else {
+            break;
+        };
         if &data[offset + 4..offset + 8] == kind {
             return true;
         }
+        let remaining = data.len() - offset;
         let (size, header) = match size32 {
-            1 if data.len() - offset >= 16 => (
-                u64::from_be_bytes(data[offset + 8..offset + 16].try_into().unwrap()),
-                16usize,
-            ),
-            1 => break,
-            0 => ((data.len() - offset) as u64, 8usize),
-            size => (u64::from(size), 8usize),
+            1 => match read_be_u64(data, offset + 8) {
+                Some(size64) => (size64, 16u64),
+                None => break,
+            },
+            0 => (remaining as u64, 8u64),
+            size => (u64::from(size), 8u64),
         };
-        if size < header as u64 || size > (data.len() - offset) as u64 {
+        if size < header || size > remaining as u64 {
             break;
         }
-        offset += size as usize;
+        let Ok(step) = usize::try_from(size) else {
+            break;
+        };
+        let Some(next) = offset.checked_add(step) else {
+            break;
+        };
+        offset = next;
     }
     false
 }
@@ -271,16 +297,19 @@ fn leading_ftyp_len(data: &[u8], limit: usize) -> usize {
     if limit < 8 || data.len() < 8 || &data[4..8] != b"ftyp" {
         return 0;
     }
-    let size32 = u32::from_be_bytes(data[0..4].try_into().unwrap());
+    let Some(size32) = read_be_u32(data, 0) else {
+        return 0;
+    };
     let (size, header) = match size32 {
-        1 if limit >= 16 && data.len() >= 16 => {
-            (u64::from_be_bytes(data[8..16].try_into().unwrap()), 16u64)
+        1 if limit >= 16 => match read_be_u64(data, 8) {
+            Some(size64) => (size64, 16u64),
+            None => return 0,
         },
         1 => return 0,
         size => (u64::from(size), 8u64),
     };
     if size >= header && size <= limit as u64 {
-        size as usize
+        usize::try_from(size).unwrap_or(0)
     } else {
         0
     }
@@ -288,49 +317,69 @@ fn leading_ftyp_len(data: &[u8], limit: usize) -> usize {
 
 /// Walk the top-level boxes of `data` looking for a `moov` box whose
 /// complete payload is already buffered. Returns the `(start, end)`
-/// byte offsets of the box (header included), or `None` while the
+/// byte offsets of the box (header included), or `Ok(None)` while the
 /// `moov` has not arrived in full — including the case where the
 /// buffer still ends inside an earlier box (e.g. `mdat`), because the
 /// walk cannot know what lies past it yet.
 ///
-/// A top-level box with size 0 means "until end of file", so nothing
-/// after it can be located before the whole file has arrived.
-fn find_complete_moov(data: &[u8]) -> Option<(usize, usize)> {
+/// Rejects obviously non-MP4 / corrupted top-level headers immediately
+/// (non-printable box type, `size < header`, or size overflow) and
+/// fragmented MP4 (`moof`) so streaming callers do not buffer megabytes
+/// of non-MP4 or fragmented input before falling back.
+///
+/// A top-level box with size 0 means "until end of file": while
+/// streaming (`allow_eof_zero_size == false`) nothing after it can be
+/// located, whereas in [`Mp4Demuxer::finish`] (`allow_eof_zero_size == true`)
+/// a trailing `moov` with size 0 is bounded by `data.len()`.
+fn find_complete_moov(data: &[u8], allow_eof_zero_size: bool) -> Result<Option<(usize, usize)>> {
     let mut offset = 0usize;
     while data.len().saturating_sub(offset) >= 8 {
-        let size32 = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap());
+        let Some(size32) = read_be_u32(data, offset) else {
+            return Ok(None);
+        };
         let kind = &data[offset + 4..offset + 8];
+        if !is_plausible_box_type(kind) {
+            return Err(DemuxError::Malformed("invalid top-level box type"));
+        }
+        if kind == b"moof" {
+            return Err(DemuxError::Unsupported("fragmented MP4 (moof present)"));
+        }
         let (size, header) = match size32 {
             1 => {
-                if data.len() - offset < 16 {
-                    return None;
-                }
-                (
-                    u64::from_be_bytes(data[offset + 8..offset + 16].try_into().unwrap()),
-                    16u64,
-                )
+                let Some(size64) = read_be_u64(data, offset + 8) else {
+                    return Ok(None);
+                };
+                (size64, 16u64)
             },
-            // "Extends to end of file": no later top-level box can be
-            // located by walking headers.
-            0 => return None,
+            0 => {
+                if allow_eof_zero_size && kind == b"moov" {
+                    return Ok(Some((offset, data.len())));
+                }
+                // "Extends to end of file": no later top-level box can be
+                // located by walking headers.
+                return Ok(None);
+            },
             size => (u64::from(size), 8u64),
         };
         if size < header {
-            return None;
+            return Err(DemuxError::Malformed("invalid top-level box size"));
         }
-        let end = (offset as u64).checked_add(size)?;
+        let end = (offset as u64)
+            .checked_add(size)
+            .ok_or(DemuxError::Malformed("top-level box size overflows"))?;
         if end > data.len() as u64 {
             // This box (possibly the `moov` itself) is not buffered in
             // full yet; wait for more bytes.
-            return None;
+            return Ok(None);
         }
-        let end = end as usize;
+        let end = usize::try_from(end)
+            .map_err(|_| DemuxError::Malformed("top-level box size overflows"))?;
         if kind == b"moov" {
-            return Some((offset, end));
+            return Ok(Some((offset, end)));
         }
         offset = end;
     }
-    None
+    Ok(None)
 }
 
 /// Parse `moov` (plus the leading `ftyp`, when present) out of `data`.
@@ -345,9 +394,19 @@ fn parse_moov_prefix(
     moov_end: usize,
 ) -> Result<mp4parse::MediaContext> {
     let ftyp_len = leading_ftyp_len(data, moov_start);
-    let mut prefix = Vec::with_capacity(ftyp_len + (moov_end - moov_start));
+    let moov_len = moov_end.saturating_sub(moov_start);
+    let mut prefix = Vec::with_capacity(ftyp_len.saturating_add(moov_len));
     prefix.extend_from_slice(&data[..ftyp_len]);
     prefix.extend_from_slice(&data[moov_start..moov_end]);
+    // ISO 14496-12 §4.2 allows a final top-level box to declare size 0
+    // ("extends to end of file"), which `mp4parse::read_mp4` does not
+    // accept directly. When `finish()` supplies the known EOF extent,
+    // materialize the exact box size in the temporary parse buffer.
+    if moov_len >= 8 && read_be_u32(&prefix, ftyp_len) == Some(0) {
+        if let Ok(len32) = u32::try_from(moov_len) {
+            prefix[ftyp_len..ftyp_len + 4].copy_from_slice(&len32.to_be_bytes());
+        }
+    }
     let mut cursor = Cursor::new(prefix.as_slice());
     mp4parse::read_mp4(&mut cursor).map_err(|e| DemuxError::Parse(format!("{e:?}")))
 }
@@ -357,6 +416,9 @@ fn parse_moov_prefix(
 /// file the caller has handed us so far; it caps how many samples the
 /// tables may expand to (see [`sample_budget`]).
 fn build_parsed(context: mp4parse::MediaContext, buffered: usize) -> Result<Parsed> {
+    if context.mvex.is_some() {
+        return Err(DemuxError::Unsupported("fragmented MP4 (mvex present)"));
+    }
     if !context.psshs.is_empty() {
         return Err(DemuxError::Unsupported("encrypted content (pssh present)"));
     }
@@ -472,10 +534,16 @@ impl Mp4Demuxer {
     ///   sample tables claiming more samples than the buffered bytes
     ///   allow (see [`sample_budget`]).
     pub fn try_parse(&mut self) -> Result<bool> {
+        if has_top_level_box(&self.buffer, b"moof") {
+            self.parsed = None;
+            return Err(DemuxError::Unsupported(
+                "fragmented MP4 (moof present)",
+            ));
+        }
         if self.parsed.is_some() {
             return Ok(true);
         }
-        let Some((moov_start, moov_end)) = find_complete_moov(&self.buffer) else {
+        let Some((moov_start, moov_end)) = find_complete_moov(&self.buffer, false)? else {
             return Ok(false);
         };
         let context = parse_moov_prefix(&self.buffer, moov_start, moov_end)?;
@@ -486,20 +554,29 @@ impl Mp4Demuxer {
     /// Parse everything pushed so far. For "faststart" files this is
     /// equivalent to [`try_parse`]; for files with `moov` at the end
     /// the whole file must have been pushed first (as before).
-    /// Fragmented input (`moof` present) is rejected as unsupported.
+    /// Fragmented input (`moof` or `mvex` present) is rejected as
+    /// unsupported.
     ///
     /// [`try_parse`]: Mp4Demuxer::try_parse
     pub fn finish(&mut self) -> Result<()> {
         // Fragmented files carry their samples in `moof` segments,
-        // not in the `stbl` tables this demuxer expands; mp4parse
-        // does not surface the `mvex`/`trex` boxes, so sniff the
-        // top-level box sequence directly.
+        // not in the `stbl` tables this demuxer expands; sniff the
+        // top-level box sequence directly so `moof` is caught even
+        // when `mvex` is absent or arrived after `moov`.
         if has_top_level_box(&self.buffer, b"moof") {
+            self.parsed = None;
             return Err(DemuxError::Unsupported(
                 "fragmented MP4 (moof present)",
             ));
         }
         if self.try_parse()? {
+            return Ok(());
+        }
+        // A final `moov` box with size 0 ("extends to end of file") can now
+        // be bounded because the entire file is buffered.
+        if let Some((moov_start, moov_end)) = find_complete_moov(&self.buffer, true)? {
+            let context = parse_moov_prefix(&self.buffer, moov_start, moov_end)?;
+            self.parsed = Some(build_parsed(context, self.buffer.len())?);
             return Ok(());
         }
         // The top-level walk did not find a complete `moov` (truncated
@@ -572,8 +649,10 @@ impl Mp4Demuxer {
     fn sample_data(&self, info: SampleInfo) -> Result<Sample<'_>> {
         let start = usize::try_from(info.offset)
             .map_err(|_| DemuxError::Malformed("sample offset does not fit in memory"))?;
+        let size = usize::try_from(info.size)
+            .map_err(|_| DemuxError::Malformed("sample size does not fit in memory"))?;
         let end = start
-            .checked_add(info.size as usize)
+            .checked_add(size)
             .ok_or(DemuxError::Malformed("sample range overflows"))?;
         let data = self.buffer.get(start..end).ok_or(DemuxError::Malformed(
             "sample lies outside the buffered data",
@@ -680,9 +759,17 @@ impl Mp4Demuxer {
         if samples.is_empty() || info.timescale == 0 {
             return Ok(None);
         }
-        // Target in media timescale units, computed in u128 so long
-        // files at fine timescales cannot overflow.
-        let target = (time.as_nanos() * u128::from(info.timescale) / 1_000_000_000) as i64;
+        // Target in media timescale units, split into whole seconds and
+        // sub-second nanoseconds so `(Duration::MAX, u64::MAX)` cannot
+        // overflow `u128`, and saturating into `i64::MAX` so seeks past the
+        // end land on the last sync sample instead of wrapping negative.
+        let timescale = u128::from(info.timescale);
+        let secs_units = u128::from(time.as_secs()).checked_mul(timescale);
+        let subsec_units = u128::from(time.subsec_nanos()) * timescale / 1_000_000_000;
+        let target = secs_units
+            .and_then(|units| units.checked_add(subsec_units))
+            .and_then(|units| i64::try_from(units).ok())
+            .unwrap_or(i64::MAX);
         let first_sync = samples.iter().position(|s| s.is_sync);
         let mut candidate = first_sync;
         for (index, sample) in samples.iter().enumerate() {
@@ -741,12 +828,16 @@ fn build_track_info(index: usize, track: &mp4parse::Track, sample_count: usize) 
         },
         Some(mp4parse::SampleEntry::Unknown) | None => {},
     }
-    if width == 0 {
+    if width == 0 || height == 0 {
         if let Some(tkhd) = &track.tkhd {
             // mp4parse surfaces `tkhd` dimensions as raw 16.16 fixed
             // point; the sample entry above is preferred when present.
-            width = tkhd.width >> 16;
-            height = tkhd.height >> 16;
+            if width == 0 {
+                width = tkhd.width >> 16;
+            }
+            if height == 0 {
+                height = tkhd.height >> 16;
+            }
         }
     }
     let codec_config = match description {
@@ -862,6 +953,7 @@ fn validate_chunk_tables(runs: &[(u32, u32)], chunk_count: usize, total: u64) ->
         }
     }
     let chunk_count = chunk_count as u64;
+    let end_sentinel = chunk_count.saturating_add(1);
     let mut covered: u64 = 0;
     for (run_index, &(first_chunk, per_chunk)) in runs.iter().enumerate() {
         if covered >= total {
@@ -870,7 +962,7 @@ fn validate_chunk_tables(runs: &[(u32, u32)], chunk_count: usize, total: u64) ->
         let next_first = runs
             .get(run_index + 1)
             .map(|run| u64::from(run.0))
-            .unwrap_or(chunk_count + 1);
+            .unwrap_or(end_sentinel);
         let first_chunk = u64::from(first_chunk);
         let per_chunk = u64::from(per_chunk);
         // A run whose chunk range is empty (it starts past `stco`, or
@@ -887,7 +979,9 @@ fn validate_chunk_tables(runs: &[(u32, u32)], chunk_count: usize, total: u64) ->
             ))?;
         let needed = (total - covered).min(samples_in_run);
         let needed_chunks = needed.div_ceil(per_chunk);
-        let last_chunk = first_chunk + needed_chunks - 1;
+        let last_chunk = first_chunk
+            .checked_add(needed_chunks.saturating_sub(1))
+            .ok_or(DemuxError::Malformed("chunk offset out of range"))?;
         if last_chunk > chunk_count {
             return Err(DemuxError::Malformed("chunk offset out of range"));
         }
@@ -984,14 +1078,17 @@ fn build_samples(track: &mp4parse::Track, budget: usize) -> Result<Vec<SampleInf
         }
     }
 
-    // Sync samples (`stss`, 1-based and sorted); absent box = all sync.
+    // Sync samples (`stss`, 1-based); absent box = all sync. Sort and dedup
+    // defensively because `mp4parse` does not enforce ordering on `stss`.
     // Copying the box payload is bounded by the parsed `moov` bytes.
     let has_sync_box = track.stss.is_some();
-    let sync_samples: Vec<u32> = track
+    let mut sync_samples: Vec<u32> = track
         .stss
         .as_ref()
         .map(|stss| stss.samples.iter().copied().collect())
         .unwrap_or_default();
+    sync_samples.sort_unstable();
+    sync_samples.dedup();
 
     // Single forward pass: the only allocation proportional to `total`
     // is the result itself (40 bytes per `SampleInfo`).
@@ -1076,9 +1173,15 @@ fn build_samples(track: &mp4parse::Track, budget: usize) -> Result<Vec<SampleInf
             let next_first = runs
                 .get(run_index + 1)
                 .map(|run| u64::from(run.0))
-                .unwrap_or(chunk_count + 1);
+                .unwrap_or(chunk_count.saturating_add(1));
             let next_chunk = chunk_index + 1;
             if next_first <= u64::from(first_chunk) || next_chunk as u64 >= next_first {
+                run_index += 1;
+                continue;
+            }
+            if per_chunk == 0 {
+                let skip_to = next_first.saturating_sub(1).min(chunk_count) as usize;
+                chunk_index = chunk_index.max(skip_to);
                 run_index += 1;
                 continue;
             }
@@ -1806,5 +1909,164 @@ mod tests {
             demuxer.metadata().expect("metadata").duration,
             Some(Duration::from_nanos(33_219_954))
         );
+    }
+
+    #[test]
+    fn sample_index_at_time_saturates_without_overflow_for_large_durations() {
+        let demuxer = Mp4Demuxer::from_bytes(FIXTURE).expect("fixture parses");
+        // Previously `(Duration::MAX.as_nanos() * timescale) / 1e9` overflowed
+        // u128 in debug builds and wrapped to a negative i64 in release builds,
+        // jumping back to sample 0 instead of the last sync sample.
+        assert_eq!(demuxer.sample_index_at_time(0, Duration::MAX), Ok(Some(1)));
+        assert_eq!(
+            demuxer.sample_index_at_time(0, Duration::from_secs(u64::MAX / 2)),
+            Ok(Some(1))
+        );
+
+        let test_1s = Mp4Demuxer::from_bytes(TEST_1S).expect("test-1s parses");
+        let last_video_sync = test_1s
+            .sample_index_at_time(0, Duration::MAX)
+            .expect("no error")
+            .expect("sync sample exists");
+        assert!(
+            test_1s
+                .sample_at(0, last_video_sync)
+                .expect("sample")
+                .expect("exists")
+                .info
+                .is_sync
+        );
+        // Must match seeking to a far-future but non-overflowing timestamp.
+        assert_eq!(
+            test_1s.sample_index_at_time(0, Duration::from_secs(10_000)),
+            Ok(Some(last_video_sync))
+        );
+    }
+
+    #[test]
+    fn try_parse_rejects_non_mp4_and_corrupt_box_headers_immediately() {
+        // WebM EBML header (non-printable box type bytes 4..8).
+        let mut webm = Mp4Demuxer::new();
+        webm.push(&[0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81, 0x01, 0x42]);
+        assert!(matches!(
+            webm.try_parse(),
+            Err(DemuxError::Malformed("invalid top-level box type"))
+        ));
+
+        // Ogg capture pattern (bytes 4..8 contain NUL/version bytes).
+        let mut ogg = Mp4Demuxer::new();
+        ogg.push(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00");
+        assert!(matches!(
+            ogg.try_parse(),
+            Err(DemuxError::Malformed("invalid top-level box type"))
+        ));
+
+        // Invalid top-level box size smaller than 8-byte header.
+        let mut tiny = Mp4Demuxer::new();
+        tiny.push(&[0, 0, 0, 4, b'f', b't', b'y', b'p']);
+        assert!(matches!(
+            tiny.try_parse(),
+            Err(DemuxError::Malformed("invalid top-level box size"))
+        ));
+
+        // 64-bit largesize box whose `offset + size` overflows u64.
+        let mut overflow = Mp4Demuxer::new();
+        overflow.push(&[0, 0, 0, 8, b'f', b'r', b'e', b'e']);
+        let mut bad_box = Vec::new();
+        bad_box.extend_from_slice(&1u32.to_be_bytes());
+        bad_box.extend_from_slice(b"mdat");
+        bad_box.extend_from_slice(&u64::MAX.to_be_bytes());
+        overflow.push(&bad_box);
+        assert!(matches!(
+            overflow.try_parse(),
+            Err(DemuxError::Malformed("top-level box size overflows"))
+        ));
+    }
+
+    #[test]
+    fn try_parse_rejects_fragmented_init_segment_with_mvex_before_moof() {
+        let fragmented = include_bytes!("../../../tests/wpt/tests/media-source/mp4/test.mp4");
+        let moof_pos = find_box(fragmented, b"moof") - 4;
+        // Feed only the init segment (`ftyp` + `moov` containing `mvex`),
+        // before any `moof` arrives: incremental `try_parse` must still reject
+        // it instead of accepting it as progressive.
+        let mut demuxer = Mp4Demuxer::new();
+        demuxer.push(&fragmented[..moof_pos]);
+        assert!(!demuxer.is_ready());
+        assert!(matches!(
+            demuxer.try_parse(),
+            Err(DemuxError::Unsupported("fragmented MP4 (mvex present)"))
+        ));
+    }
+
+    #[test]
+    fn moov_at_end_with_zero_eof_box_size_parses_in_finish() {
+        let mut eof_moov = TEST_1S.to_vec();
+        // `TEST_1S` has `moov` at offset 11465..13932; set its 32-bit size to
+        // 0 ("extends to end of file", ISO 14496-12 §4.2).
+        let moov_size_at = 11_465;
+        assert_eq!(&eof_moov[moov_size_at + 4..moov_size_at + 8], b"moov");
+        patch_u32(&mut eof_moov, moov_size_at, 0);
+
+        let mut demuxer = Mp4Demuxer::new();
+        demuxer.push(&eof_moov);
+        // Streaming cannot assume EOF before `finish()`.
+        assert!(!demuxer.is_ready());
+        assert_eq!(demuxer.try_parse(), Ok(false));
+
+        demuxer
+            .finish()
+            .expect("zero-sized trailing moov parses at finish");
+        let tracks = demuxer.tracks().expect("tracks");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].sample_count, 31);
+        assert_eq!(tracks[1].sample_count, 45);
+    }
+
+    #[test]
+    fn unsorted_stss_still_marks_all_sync_samples() {
+        let mut patched =
+            include_bytes!("../../../tests/wpt/tests/media/white.mp4").to_vec();
+        let stss = find_box(&patched, b"stss");
+        // stss body: version/flags (4) + entry_count (4) + u32 entries.
+        let count = u32::from_be_bytes(patched[stss + 8..stss + 12].try_into().unwrap()) as usize;
+        assert!(count >= 2, "white.mp4 stss should have multiple sync samples");
+        let entries_at = stss + 12;
+        let first = u32::from_be_bytes(patched[entries_at..entries_at + 4].try_into().unwrap());
+        let second =
+            u32::from_be_bytes(patched[entries_at + 4..entries_at + 8].try_into().unwrap());
+        assert!(first < second);
+        // Swap the first two stss entries so the box is out of order.
+        patch_u32(&mut patched, entries_at, second);
+        patch_u32(&mut patched, entries_at + 4, first);
+
+        let demuxer = Mp4Demuxer::from_bytes(&patched).expect("unsorted stss still parses");
+        assert!(
+            demuxer
+                .sample_at(0, (first - 1) as usize)
+                .expect("sample")
+                .expect("exists")
+                .info
+                .is_sync
+        );
+        assert!(
+            demuxer
+                .sample_at(0, (second - 1) as usize)
+                .expect("sample")
+                .expect("exists")
+                .info
+                .is_sync
+        );
+    }
+
+    #[test]
+    fn validate_chunk_tables_handles_zero_samples_per_chunk_runs() {
+        // Leading empty-chunk run followed by a valid run covering 2 samples.
+        assert!(validate_chunk_tables(&[(1, 0), (2, 2)], 2, 2).is_ok());
+        // All-zero runs cannot cover any samples.
+        assert!(matches!(
+            validate_chunk_tables(&[(1, 0)], 2, 1),
+            Err(DemuxError::Malformed("chunk tables do not cover every sample"))
+        ));
     }
 }

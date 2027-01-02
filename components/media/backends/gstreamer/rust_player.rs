@@ -39,7 +39,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -73,9 +73,6 @@ const MAX_DECISION_INPUT_SIZE: u64 = 32 * 1024 * 1024;
 /// start of the file. A `moov` that has not appeared by then makes the player
 /// fall back to GStreamer.
 const MAX_MOOV_PREFIX: usize = 4 * 1024 * 1024;
-/// Chunk size used to replay the already buffered bytes into the GStreamer
-/// fallback.
-const FALLBACK_REPLAY_CHUNK_SIZE: usize = 1024 * 1024;
 /// How much decoded audio is kept queued ahead of the output device.
 const AUDIO_QUEUE_SECONDS: f64 = 0.5;
 /// Hard cap for the audio queue (seconds).
@@ -108,6 +105,249 @@ const AUDIO_INIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// cap only exists so a resampler stuck producing output (or reporting the
 /// same input consumed) cannot spin this worker forever.
 const MAX_RESAMPLER_DRAINS: usize = 32;
+/// Playback-rate range for which audio is resampled and played (matching
+/// standard browser behaviour). Outside this range video continues on the
+/// wall clock while audio is silenced rather than pushing extreme ratios into
+/// `speexdsp_resampler`.
+const MIN_AUDIO_PLAYBACK_RATE: f64 = 0.0625;
+const MAX_AUDIO_PLAYBACK_RATE: f64 = 16.0;
+/// Safe sample-rate and ratio bounds for `speexdsp_resampler` (whose
+/// `State::new` panics on zero rates/channels and overflows `u32` filter/table
+/// arithmetic on extreme ratios).
+const MIN_RESAMPLE_RATE: usize = 1;
+const MAX_RESAMPLE_RATE: usize = 1_000_000;
+const MAX_RESAMPLE_RATIO: usize = 64;
+const MAX_RESAMPLE_CHANNELS: usize = 8;
+/// Maximum input slice fed to a single `process_float` call so
+/// `input.len() as u32` inside `speexdsp_resampler` can never truncate.
+const MAX_RESAMPLER_INPUT_CHUNK: usize = 65_536;
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn rate_supports_audio(rate: f64) -> bool {
+    rate.is_finite() && (MIN_AUDIO_PLAYBACK_RATE..=MAX_AUDIO_PLAYBACK_RATE).contains(&rate)
+}
+
+fn validate_resample_params(
+    channels: usize,
+    in_rate: usize,
+    out_rate: usize,
+) -> Result<(), &'static str> {
+    if channels == 0 || channels > MAX_RESAMPLE_CHANNELS {
+        return Err("unsupported channel count for resampler");
+    }
+    if !(MIN_RESAMPLE_RATE..=MAX_RESAMPLE_RATE).contains(&in_rate)
+        || !(MIN_RESAMPLE_RATE..=MAX_RESAMPLE_RATE).contains(&out_rate)
+    {
+        return Err("sample rate out of safe resampler range");
+    }
+    let (lo, hi) = if in_rate <= out_rate {
+        (in_rate, out_rate)
+    } else {
+        (out_rate, in_rate)
+    };
+    if hi.div_ceil(lo) > MAX_RESAMPLE_RATIO {
+        return Err("resampling ratio exceeds safe bound");
+    }
+    Ok(())
+}
+
+/// Panic-free wrapper over `speexdsp_resampler::State`.
+///
+/// Uses one mono resampler per channel (always passing channel index `0`):
+/// - avoids an upstream `speexdsp-resampler 0.1.0` bug where multi-channel
+///   `speex_resampler_process_native` reads channel 0's filter memory for
+///   every channel;
+/// - tracks `(channels, in_rate, out_rate)` together so mid-stream channel
+///   count changes rebuild cleanly instead of panicking on an out-of-bounds
+///   channel index;
+/// - validates all parameters up front (since `State::new` panics on bad
+///   arguments despite returning `Result`) and never passes an empty input
+///   slice to `process_float`.
+struct AudioResampler {
+    states: Vec<speexdsp_resampler::State>,
+    channels: usize,
+    in_rate: usize,
+    out_rate: usize,
+    has_processed: bool,
+}
+
+impl AudioResampler {
+    fn new(channels: usize, in_rate: usize, out_rate: usize) -> Result<Self, &'static str> {
+        validate_resample_params(channels, in_rate, out_rate)?;
+        let mut states = Vec::with_capacity(channels);
+        for _ in 0..channels {
+            let state = speexdsp_resampler::State::new(1, in_rate, out_rate, RESAMPLER_QUALITY)
+                .map_err(|_| "speexdsp_resampler creation failed")?;
+            states.push(state);
+        }
+        Ok(Self {
+            states,
+            channels,
+            in_rate,
+            out_rate,
+            has_processed: false,
+        })
+    }
+
+    fn matches(&self, channels: usize, in_rate: usize, out_rate: usize) -> bool {
+        self.channels == channels && self.in_rate == in_rate && self.out_rate == out_rate
+    }
+
+    fn reset(&mut self) {
+        for state in &mut self.states {
+            state.reset();
+        }
+        self.has_processed = false;
+    }
+
+    fn process_channel(
+        state: &mut speexdsp_resampler::State,
+        input: &[f32],
+        in_rate: usize,
+        out_rate: usize,
+        scratch: &mut [f32],
+    ) -> Result<Vec<f32>, &'static str> {
+        if input.is_empty() || scratch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let capacity = input
+            .len()
+            .saturating_mul(out_rate)
+            .checked_div(in_rate)
+            .unwrap_or(0)
+            .saturating_add(512);
+        let mut out = Vec::with_capacity(capacity.min(1_048_576));
+        let mut offset = 0usize;
+        let mut dry_rounds = 0usize;
+        while offset < input.len() {
+            let end = offset
+                .saturating_add(MAX_RESAMPLER_INPUT_CHUNK)
+                .min(input.len());
+            let slice = &input[offset..end];
+            // `process_float` panics on an empty input slice ("Empty input
+            // slice is not allowed"); guard explicitly before calling it.
+            if slice.is_empty() {
+                break;
+            }
+            match state.process_float(0, slice, scratch) {
+                Ok((consumed, produced)) => {
+                    let produced = produced.min(scratch.len());
+                    out.extend_from_slice(&scratch[..produced]);
+                    offset = offset.saturating_add(consumed.min(slice.len()));
+                    if consumed == 0 && produced == 0 {
+                        // No input taken and no output written: stop instead
+                        // of spinning forever.
+                        break;
+                    }
+                    if consumed == 0 {
+                        dry_rounds += 1;
+                        if dry_rounds > MAX_RESAMPLER_DRAINS {
+                            log::warn!(
+                                "rust player: resampler produced output without consuming \
+                                 input for {MAX_RESAMPLER_DRAINS} rounds; dropping the rest \
+                                 of the packet"
+                            );
+                            break;
+                        }
+                    } else {
+                        dry_rounds = 0;
+                    }
+                },
+                Err(_) => return Err("speexdsp_resampler process_float failed"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resample planar audio. Empty planes produce empty output planes without
+    /// ever passing an empty slice to `speexdsp_resampler::State::process_float`.
+    fn process_planar(&mut self, planes: &[Vec<f32>]) -> Result<Vec<Vec<f32>>, &'static str> {
+        if planes.len() != self.states.len() {
+            return Err("resampler channel count mismatch");
+        }
+        let mut out_planes = Vec::with_capacity(planes.len());
+        let mut scratch = vec![0.0f32; 8192];
+        let mut any_non_empty = false;
+        for (state, plane) in self.states.iter_mut().zip(planes.iter()) {
+            if plane.is_empty() {
+                out_planes.push(Vec::new());
+                continue;
+            }
+            any_non_empty = true;
+            let out =
+                Self::process_channel(state, plane, self.in_rate, self.out_rate, &mut scratch)?;
+            out_planes.push(out);
+        }
+        if any_non_empty {
+            self.has_processed = true;
+        }
+        Ok(out_planes)
+    }
+
+    /// Drain samples held in the resampler's filter memory at EOS by feeding a
+    /// non-empty silent tail matching the filter input latency, then reset so
+    /// repeated flushes are safe no-ops.
+    fn flush_eos(&mut self) -> Result<Vec<Vec<f32>>, &'static str> {
+        if !self.has_processed || self.states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let latency = self.states[0].get_input_latency().clamp(1, 4096);
+        let silence = vec![0.0f32; latency];
+        let mut scratch = vec![0.0f32; 8192];
+        let mut out_planes = Vec::with_capacity(self.states.len());
+        for state in &mut self.states {
+            let out =
+                Self::process_channel(state, &silence, self.in_rate, self.out_rate, &mut scratch)?;
+            out_planes.push(out);
+        }
+        self.reset();
+        Ok(out_planes)
+    }
+}
+
+/// Whether an AAC `ES_Descriptor` / `AudioSpecificConfig` describes plain
+/// AAC-LC (the only AAC profile Symphonia decodes). Rejects HE-AAC/SBR,
+/// HE-AACv2/PS and non-LC profiles so they fall back to GStreamer.
+fn is_aac_lc_config(
+    audio_object_type: Option<u16>,
+    extended_audio_object_type: Option<u16>,
+    asc: &[u8],
+) -> bool {
+    if extended_audio_object_type.is_some() {
+        return false;
+    }
+    if audio_object_type != Some(2) {
+        return false;
+    }
+    if asc.len() < 2 {
+        return false;
+    }
+    // Check explicit backwards-compatible SBR signaling (ISO 14496-3 §1.6.2.1):
+    // 2-byte AAC-LC GA config (`freq_idx != 0x0f`, `ch_cfg != 0`,
+    // `dependsOnCoreCoder == 0`) followed by syncExtensionType `0x2b7` +
+    // extensionAudioObjectType `5` (`0x56 0xe5`) and `sbrPresentFlag == 1`.
+    let aot = asc[0] >> 3;
+    let freq_idx = ((asc[0] & 0x07) << 1) | (asc[1] >> 7);
+    let ch_cfg = (asc[1] >> 3) & 0x0f;
+    let depends_on_core = (asc[1] >> 1) & 0x01;
+    if aot == 2
+        && freq_idx != 0x0f
+        && ch_cfg != 0
+        && depends_on_core == 0
+        && asc.len() >= 5
+        && asc[2] == 0x56
+        && asc[3] == 0xe5
+        && (asc[4] & 0x80) != 0
+    {
+        return false;
+    }
+    true
+}
 
 /// Scale a track timestamp (`cts`/`dts`, in media timescale units) to
 /// microseconds, clamped to `>= 0` (edit lists are not applied).
@@ -125,7 +365,7 @@ fn units_to_us(units: u64, timescale: u64) -> i64 {
         return 0;
     }
     let value = u128::from(units) * 1_000_000 / u128::from(timescale);
-    value.min(i128::MAX as u128) as i64
+    value.min(i64::MAX as u128) as i64
 }
 
 /// Edit-list offset in microseconds: the track's first edit entry starts at
@@ -225,11 +465,11 @@ fn push_audio_planes(out: Option<&AudioOutput>, planes: &[Vec<f32>]) {
     };
     let dst_channels = out.channels.max(1);
     let src_channels = planes.len();
-    let frames = planes.first().map_or(0, |plane| plane.len());
+    let frames = planes.iter().map(Vec::len).max().unwrap_or(0);
     if src_channels == 0 || frames == 0 {
         return;
     }
-    let mut interleaved = Vec::with_capacity(frames * dst_channels);
+    let mut interleaved = Vec::with_capacity(frames.saturating_mul(dst_channels));
     for frame in 0..frames {
         for channel in 0..dst_channels {
             let value = if src_channels == 1 {
@@ -239,7 +479,7 @@ fn push_audio_planes(out: Option<&AudioOutput>, planes: &[Vec<f32>]) {
             } else {
                 0.0
             };
-            interleaved.push(value);
+            interleaved.push(if value.is_finite() { value } else { 0.0 });
         }
     }
     out.push(&interleaved);
@@ -276,6 +516,7 @@ struct AudioOutput {
     control: Sender<AudioControl>,
     thread: Option<JoinHandle<()>>,
     playing: bool,
+    wedged: bool,
 }
 
 /// Pick an F32 output config, preferring the source sample rate and falling
@@ -345,7 +586,7 @@ fn run_audio_thread(
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
                     let volume = f32::from_bits(callback_shared.volume_bits.load(Ordering::Relaxed));
                     let muted = callback_shared.muted.load(Ordering::Relaxed);
-                    let mut queue = callback_shared.queue.lock().unwrap();
+                    let mut queue = lock_or_recover(&callback_shared.queue);
                     let mut played_frames = 0u64;
                     for frame in data.chunks_mut(channels) {
                         let mut had_data = false;
@@ -441,6 +682,7 @@ impl AudioOutput {
             control: control_tx,
             thread: Some(handle),
             playing: false,
+            wedged: false,
         })
     }
 
@@ -457,20 +699,20 @@ impl AudioOutput {
     }
 
     fn queued_frames(&self) -> usize {
-        self.shared.queue.lock().unwrap().len() / self.channels.max(1)
+        lock_or_recover(&self.shared.queue).len() / self.channels.max(1)
     }
 
     fn push(&self, samples: &[f32]) {
         let cap = (self.channels.max(1) as f64 * self.sample_rate as f64 * AUDIO_QUEUE_CAP_SECONDS)
             as usize;
-        let mut queue = self.shared.queue.lock().unwrap();
+        let mut queue = lock_or_recover(&self.shared.queue);
         if queue.len() < cap {
             queue.extend(samples.iter().copied());
         }
     }
 
     fn clear(&self) {
-        self.shared.queue.lock().unwrap().clear();
+        lock_or_recover(&self.shared.queue).clear();
         self.reset_frames_played();
     }
 
@@ -489,15 +731,23 @@ impl AudioOutput {
         if self.playing {
             return true;
         }
+        if self.wedged {
+            return false;
+        }
         let (reply_tx, reply_rx) = mpsc::channel();
         let started = if self.control.send(AudioControl::Play(reply_tx)).is_ok() {
-            match reply_rx.recv() {
+            match reply_rx.recv_timeout(AUDIO_INIT_TIMEOUT) {
                 Ok(Ok(())) => true,
                 Ok(Err(err)) => {
                     log::warn!("RustPlayer cpal play failed: {err}");
                     false
                 },
-                Err(_) => false,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    log::warn!("RustPlayer cpal play timed out");
+                    self.wedged = true;
+                    false
+                },
+                Err(mpsc::RecvTimeoutError::Disconnected) => false,
             }
         } else {
             false
@@ -510,9 +760,16 @@ impl AudioOutput {
         if !self.playing {
             return;
         }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        if self.control.send(AudioControl::Pause(reply_tx)).is_ok() {
-            let _ = reply_rx.recv();
+        if !self.wedged {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if self.control.send(AudioControl::Pause(reply_tx)).is_ok() {
+                if let Err(mpsc::RecvTimeoutError::Timeout) =
+                    reply_rx.recv_timeout(AUDIO_INIT_TIMEOUT)
+                {
+                    log::warn!("RustPlayer cpal pause timed out");
+                    self.wedged = true;
+                }
+            }
         }
         self.playing = false;
     }
@@ -522,7 +779,9 @@ impl Drop for AudioOutput {
     fn drop(&mut self) {
         let _ = self.control.send(AudioControl::Shutdown);
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            if !self.wedged {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -588,7 +847,7 @@ impl Shared {
     }
 
     fn wait_timeout(&self, timeout: Duration) {
-        let guard = self.inner.lock().unwrap();
+        let guard = lock_or_recover(&self.inner);
         let (_guard, _) = self
             .cond
             .wait_timeout(guard, timeout)
@@ -634,9 +893,7 @@ struct AudioState {
     params: AudioCodecParameters,
     decoder: Box<dyn AudioDecoder>,
     eos: bool,
-    resampler: Option<speexdsp_resampler::State>,
-    /// `(in_rate, out_rate)` the current resampler was created for.
-    resampler_rates: (usize, usize),
+    resampler: Option<AudioResampler>,
     /// Leading decoded audio before this timestamp (the edit-list start or a
     /// seek target) is trimmed.
     drop_before_us: i64,
@@ -644,6 +901,7 @@ struct AudioState {
 
 struct WorkerInit {
     demuxer: Mp4Demuxer,
+    metadata: Metadata,
     video: VideoState,
     audio: Option<AudioState>,
     audio_out: Option<AudioOutput>,
@@ -684,7 +942,7 @@ struct RustEngine {
 
 impl RustEngine {
     fn emit(&self, event: PlayerEvent) {
-        let _ = self.observer.lock().unwrap().send(event);
+        let _ = lock_or_recover(&self.observer).send(event);
     }
 
     fn position_us(&mut self) -> i64 {
@@ -695,22 +953,26 @@ impl RustEngine {
             return self.base_pos_us;
         }
         let audio_eos = self.audio.as_ref().map(|audio| audio.eos);
-        let audio_clock = match &self.audio_out {
-            Some(audio_out) if audio_out.is_playing() => {
-                let played = audio_out.frames_played() as f64;
-                let audio_us = self.base_pos_us as f64 +
-                    played * 1_000_000.0 * self.rate / audio_out.sample_rate as f64;
-                // The audio track can end before the last video frame's PTS.
-                // Once the device has drained the audio queue the audio clock
-                // would freeze and that frame would never become due; let the
-                // wall clock carry the tail so it is presented and EOS fires.
-                // The tail is anchored once, at the instant the queue drains,
-                // so the hand-over from the audio clock to the wall clock does
-                // not jump by drift accumulated while the audio was playing.
-                let drained = audio_eos == Some(true) && audio_out.queued_frames() == 0;
-                Some((audio_us, drained))
-            },
-            _ => None,
+        let audio_clock = if rate_supports_audio(self.rate) {
+            match &self.audio_out {
+                Some(audio_out) if audio_out.is_playing() => {
+                    let played = audio_out.frames_played() as f64;
+                    let audio_us = self.base_pos_us as f64 +
+                        played * 1_000_000.0 * self.rate / audio_out.sample_rate as f64;
+                    // The audio track can end before the last video frame's PTS.
+                    // Once the device has drained the audio queue the audio clock
+                    // would freeze and that frame would never become due; let the
+                    // wall clock carry the tail so it is presented and EOS fires.
+                    // The tail is anchored once, at the instant the queue drains,
+                    // so the hand-over from the audio clock to the wall clock does
+                    // not jump by drift accumulated while the audio was playing.
+                    let drained = audio_eos == Some(true) && audio_out.queued_frames() == 0;
+                    Some((audio_us, drained))
+                },
+                _ => None,
+            }
+        } else {
+            None
         };
         if let Some((audio_us, drained)) = audio_clock {
             if drained {
@@ -729,13 +991,13 @@ impl RustEngine {
             return audio_us as i64;
         }
         let elapsed_us = self.wall_epoch.elapsed().as_micros() as f64;
-        self.base_pos_us + (elapsed_us * self.rate) as i64
+        self.base_pos_us.saturating_add((elapsed_us * self.rate) as i64)
     }
 
     fn emit_position(&mut self) {
         let mut pos_us = self.position_us().max(0);
-        if let Some(duration) = self.shared.inner.lock().unwrap().duration {
-            let max_us = (duration.as_secs_f64() * 1_000_000.0) as i64;
+        if let Some(duration) = lock_or_recover(&self.shared.inner).duration {
+            let max_us = i64::try_from(duration.as_micros()).unwrap_or(i64::MAX);
             if pos_us > max_us {
                 pos_us = max_us;
             }
@@ -756,7 +1018,7 @@ impl RustEngine {
 
     fn update_buffered(&mut self, eos: bool) {
         let buffered_len = self.demuxer.buffered_len();
-        let mut c = self.shared.inner.lock().unwrap();
+        let mut c = lock_or_recover(&self.shared.inner);
         let stored_duration = c.duration;
         let Some(duration) = stored_duration else {
             c.buffered_end_secs = 0.0;
@@ -782,7 +1044,7 @@ impl RustEngine {
         c.buffered_end_secs = end;
     }
 
-    fn perform_seek(&mut self, time: f64) {
+    fn perform_seek(&mut self, time: f64, emit_seek_done: bool) {
         let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
         let target_us = (time * 1_000_000.0).round() as i64;
         // `Duration::from_secs_f64` panics on overflow (e.g. a huge finite
@@ -829,6 +1091,7 @@ impl RustEngine {
             Err(err) => {
                 log::warn!("rust player: H264 decoder re-creation on seek failed: {err}");
                 self.video.eos = true;
+                self.video.flushed = true;
                 self.emit(PlayerEvent::Error(format!("H264 decoder: {err}")));
             },
         }
@@ -850,8 +1113,20 @@ impl RustEngine {
                 resampler.reset();
             }
         }
-        if let Some(out) = &self.audio_out {
+        let mut drop_audio_out = false;
+        if let Some(out) = &mut self.audio_out {
             out.clear();
+            // If playback was active and audio output was paused at EOS (or
+            // during an unsupported playback rate), resume it now.
+            if self.playing && rate_supports_audio(self.rate) && !out.play() {
+                log::warn!(
+                    "rust player: audio output failed to restart on seek; continuing without sound"
+                );
+                drop_audio_out = true;
+            }
+        }
+        if drop_audio_out {
+            self.audio_out = None;
         }
 
         self.base_pos_us = target_us;
@@ -864,19 +1139,26 @@ impl RustEngine {
         // compares it against its own `currentSeekPosition`). While paused
         // defer it until the preroll frame has been rendered, so a `seeked`
         // handler that reads the video sees the new frame (GStreamer's
-        // pipeline prerolls before reporting seek-done).
-        if self.playing {
-            self.pending_seek_event = None;
-            self.emit(PlayerEvent::SeekDone(time));
-            self.emit_position();
-        } else {
-            self.pending_seek_event = Some(time);
+        // pipeline prerolls before reporting seek-done). Internal re-anchors
+        // (such as playback-rate changes) pass `emit_seek_done = false` so
+        // they never emit a spurious `SeekDone`.
+        if emit_seek_done {
+            if self.playing {
+                self.pending_seek_event = None;
+                self.emit(PlayerEvent::SeekDone(time));
+                self.emit_position();
+            } else {
+                self.pending_seek_event = Some(time);
+            }
         }
     }
 
     fn decode_audio(&mut self, eos: bool) -> bool {
+        if !rate_supports_audio(self.rate) {
+            return false;
+        }
         let mut did_work = false;
-        let rate = self.rate.max(0.01);
+        let rate = self.rate;
         loop {
             let (out_rate, ahead_frames) = match self.audio_out.as_ref() {
                 Some(out) => {
@@ -918,7 +1200,12 @@ impl RustEngine {
                     );
                     match audio.decoder.decode(&packet) {
                         Ok(buffer) => {
-                            let src_rate = buffer.spec().rate();
+                            let spec_rate = buffer.spec().rate();
+                            let src_rate = if spec_rate > 0 {
+                                spec_rate
+                            } else {
+                                audio.sample_rate
+                            };
                             let mut planes: Vec<Vec<f32>> = Vec::new();
                             buffer.copy_to_vecs_planar(&mut planes);
                             Some((src_rate, planes, pts_us, dur_us))
@@ -938,11 +1225,35 @@ impl RustEngine {
                     if eos {
                         audio.eos = true;
                         log::warn!("rust player: audio track truncated at end of stream");
+                        if let Some(resampler) = audio.resampler.as_mut() {
+                            match resampler.flush_eos() {
+                                Ok(tail) if !tail.is_empty() => {
+                                    push_audio_planes(self.audio_out.as_ref(), &tail);
+                                    did_work = true;
+                                },
+                                Ok(_) => {},
+                                Err(err) => {
+                                    log::warn!("rust player: audio resampler EOS drain failed: {err}");
+                                },
+                            }
+                        }
                     }
                     break;
                 },
                 Ok(NextSample::End) => {
                     audio.eos = true;
+                    if let Some(resampler) = audio.resampler.as_mut() {
+                        match resampler.flush_eos() {
+                            Ok(tail) if !tail.is_empty() => {
+                                push_audio_planes(self.audio_out.as_ref(), &tail);
+                                did_work = true;
+                            },
+                            Ok(_) => {},
+                            Err(err) => {
+                                log::warn!("rust player: audio resampler EOS drain failed: {err}");
+                            },
+                        }
+                    }
                     break;
                 },
                 Err(err) => {
@@ -966,8 +1277,10 @@ impl RustEngine {
                 continue;
             }
             if pts_us < audio.drop_before_us {
-                let trim = (audio.drop_before_us.saturating_sub(pts_us) as u128 * src_rate as u128 /
-                    1_000_000) as usize;
+                let trim_u128 = audio.drop_before_us.saturating_sub(pts_us) as u128 *
+                    u128::from(src_rate) /
+                    1_000_000;
+                let trim = usize::try_from(trim_u128).unwrap_or(usize::MAX);
                 if trim > 0 {
                     for plane in planes.iter_mut() {
                         let count = trim.min(plane.len());
@@ -975,111 +1288,56 @@ impl RustEngine {
                     }
                 }
             }
-            audio.drop_before_us = 0;
 
             let src_channels = planes.len();
-            if src_channels == 0 || planes[0].is_empty() {
+            if src_channels == 0 || planes.iter().all(Vec::is_empty) {
                 continue;
             }
+            // Clear the trim target only once we actually produce non-empty
+            // audio past it, so a completely drained packet cannot let a
+            // following pre-target packet through untrimmed.
+            audio.drop_before_us = 0;
+
             let in_rate = src_rate as usize;
+            if in_rate == 0 {
+                continue;
+            }
 
             // Resample to the rate the device must consume at: device rate /
             // playback rate. (`rate != 1.0` therefore changes pitch; this
             // first slice has no time-stretch.)
-            let resampled: Vec<Vec<f32>>;
-            if in_rate == out_rate {
-                if audio.resampler.is_some() {
-                    audio.resampler = None;
-                    audio.resampler_rates = (0, 0);
-                }
-                resampled = planes;
+            let resampled = if in_rate == out_rate {
+                audio.resampler = None;
+                planes
             } else {
-                if audio.resampler.is_none() || audio.resampler_rates != (in_rate, out_rate) {
-                    match speexdsp_resampler::State::new(
-                        src_channels,
-                        in_rate,
-                        out_rate,
-                        RESAMPLER_QUALITY,
-                    ) {
-                        Ok(state) => {
-                            audio.resampler = Some(state);
-                            audio.resampler_rates = (in_rate, out_rate);
-                        },
-                        Err(_) => {
-                            log::warn!("rust player: resampler creation failed");
+                let needs_new = !audio
+                    .resampler
+                    .as_ref()
+                    .is_some_and(|r| r.matches(src_channels, in_rate, out_rate));
+                if needs_new {
+                    match AudioResampler::new(src_channels, in_rate, out_rate) {
+                        Ok(resampler) => audio.resampler = Some(resampler),
+                        Err(err) => {
+                            log::warn!(
+                                "rust player: resampler creation failed \
+                                 (channels={src_channels}, {in_rate}->{out_rate}): {err}"
+                            );
                             audio.resampler = None;
-                            audio.resampler_rates = (0, 0);
+                            continue;
                         },
                     }
                 }
-                if let Some(state) = audio.resampler.as_mut() {
-                    let mut out_planes: Vec<Vec<f32>> = Vec::with_capacity(src_channels);
-                    let mut scratch = vec![0.0f32; 8192];
-                    let mut failed = false;
-                    for (channel, plane) in planes.iter().enumerate() {
-                        let capacity = plane.len() * out_rate / in_rate.max(1) + 512;
-                        let mut out: Vec<f32> = Vec::with_capacity(capacity);
-                        let mut offset = 0usize;
-                        let mut dry_rounds = 0usize;
-                        loop {
-                            // `process_float` panics on an empty input slice
-                            // ("Empty input slice is not allowed"), so stop as
-                            // soon as the whole packet has been fed in. Any
-                            // samples still held by the resampler's filter
-                            // memory stay there for the next packet; nothing
-                            // already produced is lost.
-                            if offset >= plane.len() {
-                                break;
-                            }
-                            match state.process_float(channel, &plane[offset..], &mut scratch) {
-                                Ok((consumed, produced)) => {
-                                    offset += consumed;
-                                    out.extend_from_slice(&scratch[..produced]);
-                                    if consumed == 0 && produced == 0 {
-                                        // No input taken and no output written:
-                                        // stop instead of spinning forever.
-                                        break;
-                                    }
-                                    if consumed == 0 {
-                                        // Output came out while the input was
-                                        // left untouched (the resampler drained
-                                        // its internal buffer or filled the
-                                        // scratch space). Retry with the same
-                                        // input, but bound the number of such
-                                        // rounds.
-                                        dry_rounds += 1;
-                                        if dry_rounds > MAX_RESAMPLER_DRAINS {
-                                            log::warn!(
-                                                "rust player: resampler produced output without \
-                                                 consuming input for {MAX_RESAMPLER_DRAINS} \
-                                                 rounds; dropping the rest of the packet"
-                                            );
-                                            break;
-                                        }
-                                    } else {
-                                        dry_rounds = 0;
-                                    }
-                                },
-                                Err(_) => {
-                                    failed = true;
-                                    break;
-                                },
-                            }
-                        }
-                        if failed {
-                            break;
-                        }
-                        out_planes.push(out);
-                    }
-                    if failed {
-                        log::warn!("rust player: audio resampling failed for a packet");
+                let Some(resampler) = audio.resampler.as_mut() else {
+                    continue;
+                };
+                match resampler.process_planar(&planes) {
+                    Ok(out_planes) => out_planes,
+                    Err(err) => {
+                        log::warn!("rust player: audio resampling failed for a packet: {err}");
                         continue;
-                    }
-                    resampled = out_planes;
-                } else {
-                    resampled = planes;
+                    },
                 }
-            }
+            };
 
             push_audio_planes(self.audio_out.as_ref(), &resampled);
         }
@@ -1097,7 +1355,7 @@ impl RustEngine {
             }
             let last_dts_us = self.video.last_dts_us;
             let pos_us = self.position_us();
-            if last_dts_us >= 0 && last_dts_us > pos_us + VIDEO_LOOKAHEAD_US {
+            if last_dts_us >= 0 && last_dts_us > pos_us.saturating_add(VIDEO_LOOKAHEAD_US) {
                 break;
             }
             let track = self.video.track;
@@ -1177,20 +1435,28 @@ impl RustEngine {
             did_work = true;
             // The frame just before a seek target covers that target until the
             // next frame starts; keep it even if the target is farther ahead
-            // than the late-frame tolerance (low frame rates).
+            // than the late-frame tolerance (low frame rates). Also keep the
+            // final frame of the stream so a slow decode never drops the end.
             let covering = frame.pts_us < self.video.drop_before_us;
-            if !covering && frame.pts_us < pos_us - LATE_FRAME_TOLERANCE_US {
+            let is_last = self.video.eos && self.video.flushed && self.video.queue.is_empty();
+            if !covering && !is_last && frame.pts_us < pos_us.saturating_sub(LATE_FRAME_TOLERANCE_US)
+            {
                 // Too late to be useful; drop it to keep A/V sync.
                 continue;
             }
             let Some(renderer) = self.renderer.as_ref() else {
                 continue;
             };
+            let (Ok(width), Ok(height)) = (i32::try_from(frame.width), i32::try_from(frame.height))
+            else {
+                continue;
+            };
+            if width <= 0 || height <= 0 {
+                continue;
+            }
             let buffer = Arc::new(RawFrameBuffer(Arc::new(frame.data)));
-            if let Some(video_frame) =
-                VideoFrame::new(frame.width as i32, frame.height as i32, buffer)
-            {
-                renderer.lock().unwrap().render(video_frame);
+            if let Some(video_frame) = VideoFrame::new(width, height, buffer) {
+                lock_or_recover(renderer).render(video_frame);
                 self.emit(PlayerEvent::VideoFrameUpdated);
             }
         }
@@ -1210,14 +1476,14 @@ impl RustEngine {
             did_work = true;
         }
         let first_pts = self.video.queue.first().map(|frame| frame.pts_us);
-        let ready = match first_pts {
-            Some(pts_us) => {
-                pts_us <= pos_us ||
-                    self.video.queue.len() >= VIDEO_QUEUE_MAX_FRAMES ||
-                    (self.video.eos && self.video.flushed)
-            },
-            None => self.video.eos && self.video.flushed,
-        };
+        // Only consider the seek target covered once we have decoded a frame at
+        // or past `pos_us`, filled the reorder queue, or flushed through EOS.
+        // Checking only `first_pts <= pos_us` would fire `SeekDone` early with
+        // an intermediate cover frame while still waiting for network bytes.
+        let reached_target = self.video.queue.iter().any(|frame| frame.pts_us >= pos_us);
+        let ready = reached_target ||
+            self.video.queue.len() >= VIDEO_QUEUE_MAX_FRAMES ||
+            (self.video.eos && self.video.flushed);
         if ready {
             if let Some(pts_us) = first_pts {
                 // Present the frame covering `pos_us`. If decoding starts
@@ -1241,6 +1507,9 @@ impl RustEngine {
         if !self.video.eos || !self.video.flushed || !self.video.queue.is_empty() {
             return false;
         }
+        if !rate_supports_audio(self.rate) {
+            return true;
+        }
         match (&self.audio, &self.audio_out) {
             (Some(audio), Some(out)) => audio.eos && out.queued_frames() == 0,
             // No audio track, or no audio device to play it through: only
@@ -1253,7 +1522,7 @@ impl RustEngine {
         loop {
             // Snapshot controls and take pending work.
             let (stopped, paused, rate, muted, volume, eos, seek_request, chunks) = {
-                let mut c = self.shared.inner.lock().unwrap();
+                let mut c = lock_or_recover(&self.shared.inner);
                 let chunks = std::mem::take(&mut c.pending_data);
                 let seek_request = c.seek_request.take();
                 (
@@ -1285,8 +1554,19 @@ impl RustEngine {
                 } else {
                     self.base_pos_us
                 };
+                let had_audio_rate = rate_supports_audio(self.rate);
+                let has_audio_rate = rate_supports_audio(rate);
                 self.rate = rate;
-                if self.playing || (self.audio.is_some() && self.audio_out.is_some()) {
+                if !has_audio_rate {
+                    if let Some(out) = &mut self.audio_out {
+                        out.pause();
+                        out.clear();
+                    }
+                    self.rebase(pos_us);
+                } else if self.playing ||
+                    (self.audio.is_some() && self.audio_out.is_some()) ||
+                    !had_audio_rate
+                {
                     // Re-anchor decoders and clock at the current position:
                     // audio already queued was resampled for the old rate and
                     // would desynchronise A/V if left playing. While paused
@@ -1294,14 +1574,14 @@ impl RustEngine {
                     // output, because resuming would otherwise play the
                     // queued audio at the old ratio first.
                     let pos_secs = pos_us.max(0) as f64 / 1_000_000.0;
-                    self.perform_seek(pos_secs);
+                    self.perform_seek(pos_secs, false);
                 } else {
                     self.rebase(pos_us);
                 }
             }
 
             if let Some(time) = seek_request {
-                self.perform_seek(time);
+                self.perform_seek(time, true);
             }
 
             // Play / pause transition.
@@ -1310,20 +1590,22 @@ impl RustEngine {
                 if want_playing {
                     let pos_us = self.base_pos_us;
                     self.rebase(pos_us);
-                    let audio_started = match &mut self.audio_out {
-                        Some(out) => out.play(),
-                        None => true,
-                    };
-                    if !audio_started {
-                        // Without a running device the audio clock never
-                        // advances and the queue never drains, so the tail of
-                        // the video would never be presented and EOS would
-                        // never fire: drop the output and continue on the
-                        // wall clock.
-                        log::warn!(
-                            "rust player: audio output failed to start; continuing without sound"
-                        );
-                        self.audio_out = None;
+                    if rate_supports_audio(self.rate) {
+                        let audio_started = match &mut self.audio_out {
+                            Some(out) => out.play(),
+                            None => true,
+                        };
+                        if !audio_started {
+                            // Without a running device the audio clock never
+                            // advances and the queue never drains, so the tail of
+                            // the video would never be presented and EOS would
+                            // never fire: drop the output and continue on the
+                            // wall clock.
+                            log::warn!(
+                                "rust player: audio output failed to start; continuing without sound"
+                            );
+                            self.audio_out = None;
+                        }
                     }
                     self.emit(PlayerEvent::StateChanged(PlaybackState::Playing));
                 } else {
@@ -1352,6 +1634,11 @@ impl RustEngine {
                 continue;
             }
 
+            if self.eos_emitted {
+                self.shared.wait_timeout(WORKER_WAIT);
+                continue;
+            }
+
             let mut did_work = had_chunks;
             if self.decode_audio(eos) {
                 did_work = true;
@@ -1369,22 +1656,23 @@ impl RustEngine {
                 self.emit_position();
             }
 
+            if self.media_finished() {
+                if let Some(out) = &mut self.audio_out {
+                    out.pause();
+                }
+                self.eos_emitted = true;
+                self.emit_position();
+                self.emit(PlayerEvent::EndOfStream);
+                // GstPlay also transitions to Stopped when it reaches the
+                // end of the stream.
+                self.emit(PlayerEvent::StateChanged(PlaybackState::Stopped));
+                self.shared.wait_timeout(WORKER_WAIT);
+                continue;
+            }
+
             if self.last_position_emit.elapsed() >= POSITION_EVENT_INTERVAL {
                 self.emit_position();
                 self.last_position_emit = Instant::now();
-            }
-
-            if self.media_finished() {
-                if !self.eos_emitted {
-                    self.eos_emitted = true;
-                    self.emit_position();
-                    self.emit(PlayerEvent::EndOfStream);
-                    // GstPlay also transitions to Stopped when it reaches the
-                    // end of the stream.
-                    self.emit(PlayerEvent::StateChanged(PlaybackState::Stopped));
-                }
-                self.shared.wait_timeout(WORKER_WAIT);
-                continue;
             }
 
             if did_work {
@@ -1399,6 +1687,7 @@ impl RustEngine {
 fn run_worker(init: WorkerInit) {
     let WorkerInit {
         demuxer,
+        metadata,
         video,
         audio,
         audio_out,
@@ -1406,10 +1695,13 @@ fn run_worker(init: WorkerInit) {
         observer,
         shared,
     } = init;
-    let (paused, rate) = {
-        let c = shared.inner.lock().unwrap();
-        (c.paused, c.playback_rate)
+    let (stopped, paused, rate) = {
+        let c = lock_or_recover(&shared.inner);
+        (c.stopped, c.paused, c.playback_rate)
     };
+    if stopped {
+        return;
+    }
     let mut engine = RustEngine {
         demuxer,
         video,
@@ -1432,7 +1724,16 @@ fn run_worker(init: WorkerInit) {
         last_position_emit: Instant::now(),
         eos_emitted: false,
     };
-    if !paused {
+    // The element goes HAVE_NOTHING -> HAVE_METADATA on `MetadataUpdated` and
+    // only then HAVE_ENOUGH_DATA on the state change; emitting all three from
+    // the worker guarantees exact order and avoids premature metadata events
+    // if worker thread spawning had failed.
+    let duration = metadata.duration;
+    engine.emit(PlayerEvent::MetadataUpdated(metadata));
+    if let Some(duration) = duration {
+        engine.emit(PlayerEvent::DurationChanged(Some(duration)));
+    }
+    if !paused && rate_supports_audio(engine.rate) {
         let audio_started = match &mut engine.audio_out {
             Some(out) => out.play(),
             None => true,
@@ -1470,69 +1771,117 @@ fn prepare_rust(demuxer: Mp4Demuxer) -> Result<PreparedRust, String> {
 
     let mut video_info: Option<(usize, u64, i64, Vec<u8>, u32, u32)> = None;
     let mut audio_info: Option<(usize, u64, i64, Vec<u8>, u32, u16)> = None;
-    let mut video_count = 0usize;
-    let mut audio_count = 0usize;
-    for info in &tracks {
-        match info.kind {
-            TrackKind::Video => {
-                video_count += 1;
-                if video_count > 1 {
-                    return Err("more than one video track".to_owned());
-                }
-                if info.timescale == 0 || info.sample_count == 0 {
-                    return Err("video track has no usable samples".to_owned());
-                }
-                let Some(TrackCodecConfig::Avc { avcc, width, height }) = &info.codec_config
-                else {
-                    return Err(format!("unsupported video codec {}", info.codec));
-                };
-                if avcc.is_empty() || *width == 0 || *height == 0 {
-                    return Err("invalid AVC decoder configuration".to_owned());
-                }
-                let media_time_us = media_time_offset_us(info.media_time, info.timescale);
-                video_info = Some((
-                    info.index,
-                    info.timescale,
-                    media_time_us,
-                    avcc.clone(),
-                    *width,
-                    *height,
-                ));
-            },
-            TrackKind::Audio => {
-                audio_count += 1;
-                if audio_count > 1 {
-                    return Err("more than one audio track".to_owned());
-                }
-                if info.timescale == 0 || info.sample_count == 0 {
-                    return Err("audio track has no usable samples".to_owned());
-                }
-                let Some(TrackCodecConfig::Aac {
-                    decoder_specific_config,
-                    sample_rate,
-                    channels,
-                }) = &info.codec_config
-                else {
-                    return Err(format!("unsupported audio codec {}", info.codec));
-                };
-                if decoder_specific_config.is_empty() ||
-                    *sample_rate == 0 ||
-                    *channels == 0 ||
-                    *channels > 2
-                {
-                    return Err("unsupported AAC configuration".to_owned());
-                }
-                let media_time_us = media_time_offset_us(info.media_time, info.timescale);
-                audio_info = Some((
-                    info.index,
-                    info.timescale,
-                    media_time_us,
-                    decoder_specific_config.clone(),
-                    *sample_rate,
-                    *channels,
-                ));
-            },
-            TrackKind::Other => return Err("unsupported non audio/video track".to_owned()),
+    {
+        let context = demuxer
+            .context()
+            .ok_or_else(|| "missing mp4parse context".to_owned())?;
+        let mut video_count = 0usize;
+        let mut audio_count = 0usize;
+        for info in &tracks {
+            let raw_track = context
+                .tracks
+                .get(info.index)
+                .ok_or_else(|| "track index missing from mp4parse context".to_owned())?;
+            match info.kind {
+                TrackKind::Video => {
+                    video_count += 1;
+                    if video_count > 1 {
+                        return Err("more than one video track".to_owned());
+                    }
+                    if info.timescale == 0 || info.sample_count == 0 {
+                        return Err("video track has no usable samples".to_owned());
+                    }
+                    let stsd = raw_track
+                        .stsd
+                        .as_ref()
+                        .ok_or_else(|| "video track has no stsd".to_owned())?;
+                    if stsd.descriptions.len() != 1 {
+                        return Err("multiple video sample descriptions not supported".to_owned());
+                    }
+                    let Some(TrackCodecConfig::Avc {
+                        avcc,
+                        width,
+                        height,
+                    }) = &info.codec_config
+                    else {
+                        return Err(format!("unsupported video codec {}", info.codec));
+                    };
+                    if avcc.is_empty() || *width == 0 || *height == 0 {
+                        return Err("invalid AVC decoder configuration".to_owned());
+                    }
+                    let media_time_us = media_time_offset_us(info.media_time, info.timescale);
+                    video_info = Some((
+                        info.index,
+                        info.timescale,
+                        media_time_us,
+                        avcc.clone(),
+                        *width,
+                        *height,
+                    ));
+                },
+                TrackKind::Audio => {
+                    audio_count += 1;
+                    if audio_count > 1 {
+                        return Err("more than one audio track".to_owned());
+                    }
+                    if info.timescale == 0 || info.sample_count == 0 {
+                        return Err("audio track has no usable samples".to_owned());
+                    }
+                    let stsd = raw_track
+                        .stsd
+                        .as_ref()
+                        .ok_or_else(|| "audio track has no stsd".to_owned())?;
+                    if stsd.descriptions.len() != 1 {
+                        return Err("multiple audio sample descriptions not supported".to_owned());
+                    }
+                    let Some(TrackCodecConfig::Aac {
+                        decoder_specific_config,
+                        sample_rate,
+                        channels,
+                    }) = &info.codec_config
+                    else {
+                        return Err(format!("unsupported audio codec {}", info.codec));
+                    };
+                    if decoder_specific_config.is_empty() ||
+                        *sample_rate == 0 ||
+                        *sample_rate as usize > MAX_RESAMPLE_RATE ||
+                        *channels == 0 ||
+                        *channels > 2
+                    {
+                        return Err("unsupported AAC configuration".to_owned());
+                    }
+                    let is_aac_lc = match stsd.descriptions.iter().next() {
+                        Some(mp4parse::SampleEntry::Audio(audio_entry)) => {
+                            match &audio_entry.codec_specific {
+                                mp4parse::AudioCodecSpecific::ES_Descriptor(esds) => {
+                                    is_aac_lc_config(
+                                        esds.audio_object_type,
+                                        esds.extended_audio_object_type,
+                                        decoder_specific_config,
+                                    )
+                                },
+                                _ => false,
+                            }
+                        },
+                        _ => false,
+                    };
+                    if !is_aac_lc {
+                        return Err(
+                            "unsupported non-AAC-LC audio profile (e.g. HE-AAC)".to_owned(),
+                        );
+                    }
+                    let media_time_us = media_time_offset_us(info.media_time, info.timescale);
+                    audio_info = Some((
+                        info.index,
+                        info.timescale,
+                        media_time_us,
+                        decoder_specific_config.clone(),
+                        *sample_rate,
+                        *channels,
+                    ));
+                },
+                TrackKind::Other => return Err("unsupported non audio/video track".to_owned()),
+            }
         }
     }
 
@@ -1584,7 +1933,6 @@ fn prepare_rust(demuxer: Mp4Demuxer) -> Result<PreparedRust, String> {
                 decoder,
                 eos: false,
                 resampler: None,
-                resampler_rates: (0, 0),
                 drop_before_us: 0,
             })
         },
@@ -1660,7 +2008,7 @@ impl RustPlayer {
         // The media element's data source starts locked and only hands chunks
         // to the player after a `NeedData` event; emit the first one right
         // away, mirroring what `GStreamerPlayer::setup` does through appsrc.
-        let _ = observer.lock().unwrap().send(PlayerEvent::NeedData);
+        let _ = lock_or_recover(&observer).send(PlayerEvent::NeedData);
         Self {
             id,
             context_id: *context_id,
@@ -1679,21 +2027,15 @@ impl RustPlayer {
     }
 
     /// Take the demuxer and buffered bytes out of the `Undecided` state,
-    /// leaving a placeholder behind. Returns `None` in any other state.
+    /// leaving `Stopped` behind until the caller installs the next state.
+    /// Returns `None` in any other state.
     fn take_undecided(state: &mut PlayerState) -> Option<(Mp4Demuxer, Vec<u8>)> {
         if !matches!(&*state, PlayerState::Undecided { .. }) {
             return None;
         }
-        let previous = std::mem::replace(
-            state,
-            PlayerState::Undecided {
-                demuxer: Mp4Demuxer::new(),
-                bytes: Vec::new(),
-            },
-        );
-        match previous {
+        match std::mem::replace(state, PlayerState::Stopped) {
             PlayerState::Undecided { demuxer, bytes } => Some((demuxer, bytes)),
-            _ => unreachable!(),
+            _ => None,
         }
     }
 
@@ -1728,13 +2070,16 @@ impl RustPlayer {
             None => None,
         };
         {
-            let mut c = self.shared.inner.lock().unwrap();
+            let mut c = lock_or_recover(&self.shared.inner);
             c.duration = metadata.duration;
             // Publish the buffered range right away (the worker's
             // `update_buffered` keeps it current afterwards), so a paused
             // element that asks for `buffered()`/`seekable()` before the
-            // worker runs does not see an empty range.
+            // worker runs does not see an empty range — including when
+            // `end_of_stream()` starts the worker on a chunked `moov`-at-end
+            // file whose `input_size` was never known.
             c.buffered_end_secs = match (metadata.duration, c.input_size) {
+                (Some(duration), _) if c.eos => duration.as_secs_f64(),
                 (Some(duration), Some(size)) if size > 0 => {
                     let ratio = (bytes.len() as f64 / size as f64).clamp(0.0, 1.0);
                     duration.as_secs_f64() * ratio
@@ -1748,24 +2093,9 @@ impl RustPlayer {
                 c.seek_request = pending;
             }
         }
-        // The element goes HAVE_NOTHING -> HAVE_METADATA on `MetadataUpdated`
-        // and only then HAVE_ENOUGH_DATA on the state change the worker
-        // emits; send the metadata first so the events always arrive in that
-        // order (the worker may emit its state change immediately on start).
-        let _ = self
-            .observer
-            .lock()
-            .unwrap()
-            .send(PlayerEvent::MetadataUpdated(metadata.clone()));
-        if let Some(duration) = metadata.duration {
-            let _ = self
-                .observer
-                .lock()
-                .unwrap()
-                .send(PlayerEvent::DurationChanged(Some(duration)));
-        }
         let init = WorkerInit {
             demuxer,
+            metadata,
             video,
             audio,
             audio_out,
@@ -1782,7 +2112,7 @@ impl RustPlayer {
                 // Drop it once the Rust worker is running: keeping it until
                 // now lets `switch_to_gstreamer` still build the fallback if
                 // the spawn fails.
-                let _ = self.gl_context.lock().unwrap().take();
+                let _ = lock_or_recover(&self.gl_context).take();
                 *slot = PlayerState::Rust {
                     worker: Some(handle),
                 };
@@ -1798,11 +2128,15 @@ impl RustPlayer {
     /// buffered bytes into it, and switch `slot` to `PlayerState::GStreamer`.
     /// From then on every call is proxied to it.
     fn switch_to_gstreamer(&self, slot: &mut PlayerState, buffered: Vec<u8>) {
-        let Some(SendGlContext(gl_context)) = self.gl_context.lock().unwrap().take() else {
+        let Some(SendGlContext(gl_context)) = lock_or_recover(&self.gl_context).take() else {
             log::error!("rust player: cannot fall back to GStreamer (no GL context left)");
+            *slot = PlayerState::Stopped;
+            let _ = lock_or_recover(&self.observer).send(PlayerEvent::Error(
+                "rust player fallback unavailable (missing GL context)".to_owned(),
+            ));
             return;
         };
-        let observer = self.observer.lock().unwrap().clone();
+        let observer = lock_or_recover(&self.observer).clone();
         let gst = Arc::new(Mutex::new(GStreamerPlayer::new(
             self.id,
             &self.context_id,
@@ -1823,7 +2157,7 @@ impl RustPlayer {
             paused,
             pending_seek,
         ) = {
-            let mut c = self.shared.inner.lock().unwrap();
+            let mut c = lock_or_recover(&self.shared.inner);
             // A seek requested while still deciding lives in `pending_seek`;
             // if `try_start_rust` already moved it to `seek_request` before
             // the worker failed to spawn, replay that one instead.
@@ -1843,7 +2177,7 @@ impl RustPlayer {
             )
         };
         {
-            let gst_player = gst.lock().unwrap();
+            let gst_player = lock_or_recover(&gst);
             // `set_download_buffering_enabled` runs `GStreamerPlayer::setup`
             // (which registers the source and emits its first NeedData), so
             // it must be the first call, as in the GStreamer path.
@@ -1863,21 +2197,14 @@ impl RustPlayer {
             if (playback_rate - 1.0).abs() > f64::EPSILON {
                 let _ = gst_player.set_playback_rate(playback_rate);
             }
+            // Replay all buffered bytes in one `push_data` call: `ServoSrc`
+            // has a 50 MiB queue (> `MAX_DECISION_INPUT_SIZE`) and splits the
+            // buffer into 4 KiB blocks internally while honoring `seeking`.
+            // Pushing chunk-by-chunk risked hitting `PlayerError::EnoughData`
+            // mid-replay and silently dropping the tail of `buffered`.
             if !buffered.is_empty() {
-                for chunk in buffered.chunks(FALLBACK_REPLAY_CHUNK_SIZE) {
-                    match gst_player.push_data(chunk.to_vec()) {
-                        Ok(()) => {},
-                        Err(PlayerError::EnoughData) => {
-                            log::debug!(
-                                "rust player fallback: GStreamer has enough data while replaying"
-                            );
-                            break;
-                        },
-                        Err(err) => {
-                            log::warn!("rust player fallback: push_data failed: {err:?}");
-                            break;
-                        },
-                    }
+                if let Err(err) = gst_player.push_data(buffered) {
+                    log::warn!("rust player fallback: push_data replay failed: {err:?}");
                 }
             }
             if let Some(time) = pending_seek {
@@ -1897,14 +2224,14 @@ impl RustPlayer {
 
 impl Player for RustPlayer {
     fn play(&self) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().play();
+            return lock_or_recover(gst).play();
         }
         if matches!(&*state, PlayerState::Stopped) {
             return Ok(());
         }
-        let mut c = self.shared.inner.lock().unwrap();
+        let mut c = lock_or_recover(&self.shared.inner);
         if c.paused {
             c.paused = false;
             c.can_resume = false;
@@ -1914,11 +2241,11 @@ impl Player for RustPlayer {
     }
 
     fn pause(&self) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().pause();
+            return lock_or_recover(gst).pause();
         }
-        let mut c = self.shared.inner.lock().unwrap();
+        let mut c = lock_or_recover(&self.shared.inner);
         if !c.paused {
             c.paused = true;
             c.can_resume = true;
@@ -1928,32 +2255,32 @@ impl Player for RustPlayer {
     }
 
     fn paused(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().paused();
+            return lock_or_recover(gst).paused();
         }
-        self.shared.inner.lock().unwrap().paused
+        lock_or_recover(&self.shared.inner).paused
     }
 
     fn can_resume(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().can_resume();
+            return lock_or_recover(gst).can_resume();
         }
-        self.shared.inner.lock().unwrap().can_resume
+        lock_or_recover(&self.shared.inner).can_resume
     }
 
     fn stop(&self) -> Result<(), PlayerError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().stop();
+            return lock_or_recover(gst).stop();
         }
         if matches!(&*state, PlayerState::Stopped) {
             // Already stopped: do not emit another Stopped state change.
             return Ok(());
         }
         {
-            let mut c = self.shared.inner.lock().unwrap();
+            let mut c = lock_or_recover(&self.shared.inner);
             c.paused = true;
             c.can_resume = false;
             c.pending_data.clear();
@@ -1975,30 +2302,30 @@ impl Player for RustPlayer {
         // can no longer start Rust or fall back after stop().
         *state = PlayerState::Stopped;
         if was_rust {
-            let _ = self
-                .observer
-                .lock()
-                .unwrap()
+            let _ = lock_or_recover(&self.observer)
                 .send(PlayerEvent::StateChanged(PlaybackState::Stopped));
         }
         Ok(())
     }
 
     fn seek(&self, time: f64) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().seek(time);
+            return lock_or_recover(gst).seek(time);
         }
         if matches!(&*state, PlayerState::Stopped) {
             return Ok(());
         }
-        if let Some(duration) = self.shared.inner.lock().unwrap().duration {
-            if time.is_finite() && time > duration.as_secs_f64() {
+        if !time.is_finite() {
+            return Err(PlayerError::SeekOutOfRange);
+        }
+        let is_rust = matches!(&*state, PlayerState::Rust { .. });
+        let mut c = lock_or_recover(&self.shared.inner);
+        if let Some(duration) = c.duration {
+            if time > duration.as_secs_f64() {
                 return Err(PlayerError::SeekOutOfRange);
             }
         }
-        let is_rust = matches!(&*state, PlayerState::Rust { .. });
-        let mut c = self.shared.inner.lock().unwrap();
         if is_rust {
             c.seek_request = Some(time);
         } else {
@@ -2009,11 +2336,11 @@ impl Player for RustPlayer {
     }
 
     fn seekable(&self) -> Vec<Range<f64>> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().seekable();
+            return lock_or_recover(gst).seekable();
         }
-        let c = self.shared.inner.lock().unwrap();
+        let c = lock_or_recover(&self.shared.inner);
         let Some(duration) = c.duration else {
             return Vec::new();
         };
@@ -2037,53 +2364,53 @@ impl Player for RustPlayer {
     }
 
     fn set_mute(&self, muted: bool) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().set_mute(muted);
+            return lock_or_recover(gst).set_mute(muted);
         }
-        let mut c = self.shared.inner.lock().unwrap();
+        let mut c = lock_or_recover(&self.shared.inner);
         c.muted = muted;
         self.shared.cond.notify_all();
         Ok(())
     }
 
     fn muted(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().muted();
+            return lock_or_recover(gst).muted();
         }
-        self.shared.inner.lock().unwrap().muted
+        lock_or_recover(&self.shared.inner).muted
     }
 
     fn set_volume(&self, volume: f64) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().set_volume(volume);
+            return lock_or_recover(gst).set_volume(volume);
         }
-        let mut c = self.shared.inner.lock().unwrap();
+        let mut c = lock_or_recover(&self.shared.inner);
         c.volume = if volume.is_finite() { volume } else { 1.0 };
         self.shared.cond.notify_all();
         Ok(())
     }
 
     fn volume(&self) -> f64 {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().volume();
+            return lock_or_recover(gst).volume();
         }
-        self.shared.inner.lock().unwrap().volume
+        lock_or_recover(&self.shared.inner).volume
     }
 
     fn set_input_size(&self, size: u64) -> Result<(), PlayerError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().set_input_size(size);
+            return lock_or_recover(gst).set_input_size(size);
         }
         if matches!(&*state, PlayerState::Stopped) {
             return Ok(());
         }
         let over_limit = {
-            let mut c = self.shared.inner.lock().unwrap();
+            let mut c = lock_or_recover(&self.shared.inner);
             c.input_size = Some(size);
             size > MAX_DECISION_INPUT_SIZE
         };
@@ -2107,27 +2434,27 @@ impl Player for RustPlayer {
     }
 
     fn set_seekable(&self, seekable: bool) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().set_seekable(seekable);
+            return lock_or_recover(gst).set_seekable(seekable);
         }
-        self.shared.inner.lock().unwrap().seekable = seekable;
+        lock_or_recover(&self.shared.inner).seekable = seekable;
         Ok(())
     }
 
     fn set_download_buffering_enabled(&self, enabled: bool) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().set_download_buffering_enabled(enabled);
+            return lock_or_recover(gst).set_download_buffering_enabled(enabled);
         }
-        self.shared.inner.lock().unwrap().download_buffering_enabled = enabled;
+        lock_or_recover(&self.shared.inner).download_buffering_enabled = enabled;
         Ok(())
     }
 
     fn set_playback_rate(&self, playback_rate: f64) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().set_playback_rate(playback_rate);
+            return lock_or_recover(gst).set_playback_rate(playback_rate);
         }
         let rate = if playback_rate.is_finite() && playback_rate > 0.0 {
             playback_rate
@@ -2135,7 +2462,7 @@ impl Player for RustPlayer {
             1.0
         };
         let changed = {
-            let mut c = self.shared.inner.lock().unwrap();
+            let mut c = lock_or_recover(&self.shared.inner);
             if c.playback_rate == rate {
                 false
             } else {
@@ -2150,30 +2477,32 @@ impl Player for RustPlayer {
     }
 
     fn playback_rate(&self) -> f64 {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().playback_rate();
+            return lock_or_recover(gst).playback_rate();
         }
-        self.shared.inner.lock().unwrap().playback_rate
+        lock_or_recover(&self.shared.inner).playback_rate
     }
 
     fn push_data(&self, data: Vec<u8>) -> Result<(), PlayerError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().push_data(data);
+            return lock_or_recover(gst).push_data(data);
         }
         if matches!(&*state, PlayerState::Stopped) {
             return Err(PlayerError::BufferPushFailed);
         }
         if matches!(&*state, PlayerState::Rust { .. }) {
-            let mut c = self.shared.inner.lock().unwrap();
-            c.pending_data.push_back(data);
-            self.shared.cond.notify_all();
+            if !data.is_empty() {
+                let mut c = lock_or_recover(&self.shared.inner);
+                c.pending_data.push_back(data);
+                self.shared.cond.notify_all();
+            }
             return Ok(());
         }
 
         // Undecided: buffer and try to decide.
-        let input_size = self.shared.inner.lock().unwrap().input_size;
+        let input_size = lock_or_recover(&self.shared.inner).input_size;
         if input_size.is_some_and(|size| size > MAX_DECISION_INPUT_SIZE) {
             if let Some((_demuxer, mut bytes)) = Self::take_undecided(&mut state) {
                 bytes.extend_from_slice(&data);
@@ -2195,50 +2524,46 @@ impl Player for RustPlayer {
             Parsed,
             Fallback,
         }
-        let after = {
-            let PlayerState::Undecided { demuxer, bytes } = &mut *state else {
-                unreachable!();
-            };
-            bytes.extend_from_slice(&data);
-            demuxer.push(&data);
-            if bytes.len() as u64 > MAX_DECISION_INPUT_SIZE {
-                log::debug!(
-                    "rust player: buffered more than {MAX_DECISION_INPUT_SIZE} bytes while \
-                     deciding; falling back to GStreamer"
-                );
-                AfterPush::Fallback
-            } else if demuxer.is_ready() {
-                if known_size_fits {
-                    AfterPush::Parsed
+        let after = match &mut *state {
+            PlayerState::Undecided { demuxer, bytes } => {
+                bytes.extend_from_slice(&data);
+                demuxer.push(&data);
+                if bytes.len() as u64 > MAX_DECISION_INPUT_SIZE {
+                    log::debug!(
+                        "rust player: buffered more than {MAX_DECISION_INPUT_SIZE} bytes while \
+                         deciding; falling back to GStreamer"
+                    );
+                    AfterPush::Fallback
                 } else {
-                    AfterPush::KeepBuffering
-                }
-            } else {
-                match demuxer.try_parse() {
-                    Ok(true) => {
-                        if known_size_fits {
-                            AfterPush::Parsed
-                        } else {
-                            AfterPush::KeepBuffering
-                        }
-                    },
-                    Ok(false) => {
-                        if bytes.len() > MAX_MOOV_PREFIX {
+                    match demuxer.try_parse() {
+                        Ok(true) => {
+                            if known_size_fits {
+                                AfterPush::Parsed
+                            } else {
+                                AfterPush::KeepBuffering
+                            }
+                        },
+                        Ok(false) => {
+                            if bytes.len() > MAX_MOOV_PREFIX {
+                                log::debug!(
+                                    "rust player: no moov in the first {MAX_MOOV_PREFIX} bytes; \
+                                     falling back to GStreamer"
+                                );
+                                AfterPush::Fallback
+                            } else {
+                                AfterPush::KeepBuffering
+                            }
+                        },
+                        Err(err) => {
                             log::debug!(
-                                "rust player: no moov in the first {MAX_MOOV_PREFIX} bytes; \
-                                 falling back to GStreamer"
+                                "rust player: demux failed ({err}); falling back to GStreamer"
                             );
                             AfterPush::Fallback
-                        } else {
-                            AfterPush::KeepBuffering
-                        }
-                    },
-                    Err(err) => {
-                        log::debug!("rust player: demux failed ({err}); falling back to GStreamer");
-                        AfterPush::Fallback
-                    },
+                        },
+                    }
                 }
-            }
+            },
+            _ => return Ok(()),
         };
         match after {
             AfterPush::KeepBuffering => Ok(()),
@@ -2258,15 +2583,15 @@ impl Player for RustPlayer {
     }
 
     fn end_of_stream(&self) -> Result<(), PlayerError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().end_of_stream();
+            return lock_or_recover(gst).end_of_stream();
         }
         if matches!(&*state, PlayerState::Stopped) {
             return Ok(());
         }
         {
-            let mut c = self.shared.inner.lock().unwrap();
+            let mut c = lock_or_recover(&self.shared.inner);
             c.eos = true;
             self.shared.cond.notify_all();
         }
@@ -2274,29 +2599,22 @@ impl Player for RustPlayer {
             return Ok(());
         }
         // Undecided at EOS: a file that fits in memory may keep its `moov` at
-        // the end (`finish` parses the whole buffered file). Larger files
+        // the end (`finish` parses the whole buffered file and also checks for
+        // late `moof` boxes even if `moov` was already parsed). Larger files
         // already fell back when the size limit was crossed (or here, if the
         // complete file is still too big for the Rust path).
         let ready = match &mut *state {
             PlayerState::Undecided { demuxer, bytes } => {
                 let fits = bytes.len() as u64 <= MAX_DECISION_INPUT_SIZE;
-                let parsed = if demuxer.is_ready() {
-                    true
-                } else {
-                    match demuxer.try_parse() {
-                        Ok(true) => true,
-                        _ => {
-                            if let Err(err) = demuxer.finish() {
-                                log::debug!(
-                                    "rust player: could not parse the complete file ({err}); \
-                                     falling back to GStreamer"
-                                );
-                                false
-                            } else {
-                                true
-                            }
-                        },
-                    }
+                let parsed = match demuxer.finish() {
+                    Ok(()) => true,
+                    Err(err) => {
+                        log::debug!(
+                            "rust player: could not parse the complete file ({err}); \
+                             falling back to GStreamer"
+                        );
+                        false
+                    },
                 };
                 parsed && fits
             },
@@ -2313,7 +2631,7 @@ impl Player for RustPlayer {
         // If the Rust path could not start and the player fell back to
         // GStreamer, forward the end of stream to it as well.
         if let PlayerState::GStreamer(gst) = &*state {
-            if let Err(err) = gst.lock().unwrap().end_of_stream() {
+            if let Err(err) = lock_or_recover(gst).end_of_stream() {
                 log::warn!("rust player fallback: end_of_stream failed: {err:?}");
             }
         }
@@ -2321,11 +2639,11 @@ impl Player for RustPlayer {
     }
 
     fn buffered(&self) -> Vec<Range<f64>> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().buffered();
+            return lock_or_recover(gst).buffered();
         }
-        let c = self.shared.inner.lock().unwrap();
+        let c = lock_or_recover(&self.shared.inner);
         let stored_duration = c.duration;
         let Some(duration) = stored_duration else {
             return Vec::new();
@@ -2339,26 +2657,26 @@ impl Player for RustPlayer {
     }
 
     fn set_stream(&self, stream: &MediaStreamId, only_stream: bool) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().set_stream(stream, only_stream);
+            return lock_or_recover(gst).set_stream(stream, only_stream);
         }
         let _ = (stream, only_stream);
         Err(PlayerError::SetStreamFailed)
     }
 
     fn render_use_gl(&self) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().render_use_gl();
+            return lock_or_recover(gst).render_use_gl();
         }
         false
     }
 
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().set_audio_track(stream_index, enabled);
+            return lock_or_recover(gst).set_audio_track(stream_index, enabled);
         }
         // Single audio track in this slice; enabling/disabling it is a no-op
         // (the track list still reflects the metadata's audio_tracks).
@@ -2367,9 +2685,9 @@ impl Player for RustPlayer {
     }
 
     fn set_video_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError> {
-        let state = self.state.lock().unwrap();
+        let state = lock_or_recover(&self.state);
         if let PlayerState::GStreamer(gst) = &*state {
-            return gst.lock().unwrap().set_video_track(stream_index, enabled);
+            return lock_or_recover(gst).set_video_track(stream_index, enabled);
         }
         let _ = (stream_index, enabled);
         Ok(())
@@ -2409,19 +2727,13 @@ impl MallocSizeOf for RustPlayer {
 impl Drop for RustPlayer {
     fn drop(&mut self) {
         let old = {
-            let mut slot = self.state.lock().unwrap();
-            std::mem::replace(
-                &mut *slot,
-                PlayerState::Undecided {
-                    demuxer: Mp4Demuxer::new(),
-                    bytes: Vec::new(),
-                },
-            )
+            let mut slot = lock_or_recover(&self.state);
+            std::mem::replace(&mut *slot, PlayerState::Stopped)
         };
         match old {
             PlayerState::Rust { mut worker } => {
                 {
-                    let mut c = self.shared.inner.lock().unwrap();
+                    let mut c = lock_or_recover(&self.shared.inner);
                     c.stopped = true;
                     self.shared.cond.notify_all();
                 }
@@ -2430,24 +2742,22 @@ impl Drop for RustPlayer {
                 }
             },
             PlayerState::GStreamer(gst) => {
-                // Drops the GStreamerPlayer (its Drop stops the pipeline and
-                // notifies the backend) unless something else still holds it.
+                // Dropping `GStreamerPlayer` stops its pipeline and already
+                // sends `BackendMsg::Shutdown` for `(self.context_id, self.id)`;
+                // do not send a duplicate shutdown message below.
                 drop(gst);
+                return;
             },
             PlayerState::Undecided { .. } | PlayerState::Stopped => {},
         }
         // Mirror GStreamerPlayer::drop: tell the backend this instance is
         // gone.
         let (tx_ack, rx_ack) = mpsc::channel();
-        let _ = self
-            .backend_chan
-            .lock()
-            .unwrap()
-            .send(BackendMsg::Shutdown {
-                context: self.context_id,
-                id: self.id,
-                tx_ack,
-            });
+        let _ = lock_or_recover(&self.backend_chan).send(BackendMsg::Shutdown {
+            context: self.context_id,
+            id: self.id,
+            tx_ack,
+        });
         let _ = rx_ack.recv();
     }
 }
@@ -2455,12 +2765,17 @@ impl Drop for RustPlayer {
 #[cfg(test)]
 mod tests {
     use super::{
-        cts_to_us, demux_seek_time, edit_time_us, insert_video_frame, media_time_offset_us,
-        units_to_us,
+        AudioResampler, cts_to_us, demux_seek_time, edit_time_us, insert_video_frame,
+        is_aac_lc_config, media_time_offset_us, rate_supports_audio, units_to_us,
     };
     use crate::video_toolbox::DecodedFrame;
-    use servo_media_demux::{Mp4Demuxer, TrackKind};
+    use servo_media_demux::{Mp4Demuxer, NextSample, TrackCodecConfig, TrackKind};
     use std::time::Duration;
+    use symphonia::core::audio::{Channels, Position};
+    use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
+    use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
+    use symphonia::core::packet::Packet;
+    use symphonia::core::units::{Duration as SymphoniaDuration, Timestamp};
 
     #[test]
     fn test_fixture_edit_lists_produce_expected_offsets() {
@@ -2585,5 +2900,289 @@ mod tests {
         insert_video_frame(&mut queue, 66_000, test_frame(66_000));
         insert_video_frame(&mut queue, 66_000, test_frame(33_000));
         assert_eq!(pts(&queue), vec![66_000]);
+    }
+
+    #[test]
+    fn units_to_us_saturates_instead_of_wrapping_negative() {
+        assert_eq!(units_to_us(u64::MAX, 1), i64::MAX);
+        assert_eq!(units_to_us(u64::MAX, 1000), i64::MAX);
+    }
+
+    #[test]
+    fn resampler_handles_empty_input_reset_and_eos_drain_without_panicking() {
+        // Exact `movie_5.mp4` mono 22050 Hz -> 48000 Hz device rate.
+        let mut resampler =
+            AudioResampler::new(1, 22_050, 48_000).expect("valid mono resampler");
+
+        // Empty input planes must never reach `speexdsp_resampler::process_float`.
+        let empty_out = resampler
+            .process_planar(&[Vec::new()])
+            .expect("empty plane is a safe no-op");
+        assert_eq!(empty_out.len(), 1);
+        assert!(empty_out[0].is_empty());
+
+        // Flushing before any non-empty samples were processed is a no-op.
+        assert!(resampler.flush_eos().expect("idle flush").is_empty());
+
+        // Feed real samples, then an empty packet, then drain at EOS.
+        let packet: Vec<f32> = (0..1024).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let out = resampler
+            .process_planar(&[packet.clone()])
+            .expect("real packet resamples");
+        assert_eq!(out.len(), 1);
+        assert!(out[0].len() > 2000);
+        assert!(out[0].iter().all(|s| s.is_finite()));
+
+        let after_empty = resampler
+            .process_planar(&[Vec::new()])
+            .expect("mid-stream empty plane is safe");
+        assert!(after_empty[0].is_empty());
+
+        let tail = resampler.flush_eos().expect("eos drain succeeds");
+        assert_eq!(tail.len(), 1);
+        assert!(!tail[0].is_empty());
+        assert!(tail[0].iter().all(|s| s.is_finite()));
+
+        // Second EOS flush is an idempotent no-op.
+        assert!(resampler.flush_eos().expect("second flush").is_empty());
+
+        // Seek reset keeps the resampler usable for fresh packets.
+        resampler.reset();
+        let post_seek = resampler
+            .process_planar(&[packet])
+            .expect("post-reset packet resamples");
+        assert!(!post_seek[0].is_empty());
+    }
+
+    #[test]
+    fn resampler_handles_channel_count_change_and_keeps_stereo_channels_independent() {
+        let mut mono = AudioResampler::new(1, 22_050, 48_000).expect("mono resampler");
+        assert!(mono.matches(1, 22_050, 48_000));
+        assert!(!mono.matches(2, 22_050, 48_000));
+
+        // Calling a 1-channel resampler with 2 planes must return Err, never
+        // panic with an out-of-bounds channel index.
+        assert!(mono.process_planar(&[vec![0.25; 64], vec![-0.25; 64]]).is_err());
+
+        // Rebuilding for stereo must keep left and right channels completely
+        // independent (guarding against the upstream `speexdsp-resampler 0.1.0`
+        // bug where multi-channel `State` reads channel 0's filter memory for
+        // channel 1).
+        let mut stereo = AudioResampler::new(2, 44_100, 48_000).expect("stereo resampler");
+        assert!(stereo.matches(2, 44_100, 48_000));
+        let left = vec![0.5f32; 1024];
+        let right = vec![-0.5f32; 1024];
+        let out = stereo
+            .process_planar(&[left, right])
+            .expect("stereo packet resamples");
+        assert_eq!(out.len(), 2);
+        assert!(out[0].len() > 500 && out[1].len() > 500);
+        // Past the initial filter ramp-up, left stays positive and right stays
+        // negative.
+        assert!(
+            out[0].iter().skip(128).all(|&v| v > 0.2),
+            "left channel should track +0.5"
+        );
+        assert!(
+            out[1].iter().skip(128).all(|&v| v < -0.2),
+            "right channel should track -0.5 independently of left"
+        );
+    }
+
+    #[test]
+    fn resampler_rejects_zero_and_extreme_rates_without_panicking() {
+        assert!(AudioResampler::new(0, 44_100, 48_000).is_err());
+        assert!(AudioResampler::new(1, 0, 48_000).is_err());
+        assert!(AudioResampler::new(1, 44_100, 0).is_err());
+        assert!(AudioResampler::new(1, 44_100, 1).is_err());
+        assert!(AudioResampler::new(1, 44_100, 2_000_000).is_err());
+        assert!(AudioResampler::new(16, 44_100, 48_000).is_err());
+        assert!(rate_supports_audio(1.0));
+        assert!(rate_supports_audio(0.25));
+        assert!(rate_supports_audio(4.0));
+        assert!(!rate_supports_audio(0.001));
+        assert!(!rate_supports_audio(100.0));
+        assert!(!rate_supports_audio(f64::NAN));
+    }
+
+    #[test]
+    fn is_aac_lc_config_accepts_fixtures_and_rejects_he_aac() {
+        // `movie_5.mp4` and `test-1s.mp4` carry trailing `56 e5 00`
+        // (`sbrPresentFlag == 0`), which is plain AAC-LC.
+        assert!(is_aac_lc_config(Some(2), None, &[0x13, 0x88, 0x56, 0xe5, 0x00]));
+        assert!(is_aac_lc_config(Some(2), None, &[0x12, 0x10, 0x56, 0xe5, 0x00]));
+        assert!(is_aac_lc_config(Some(2), None, &[0x12, 0x10]));
+        // Explicit HE-AAC / SBR (`extended_audio_object_type == Some(5)`).
+        assert!(!is_aac_lc_config(Some(2), Some(5), &[0x13, 0x88, 0x56, 0xe5, 0x00]));
+        // Non-LC AAC profile (e.g. AAC-Main = 1).
+        assert!(!is_aac_lc_config(Some(1), None, &[0x0a, 0x10]));
+        // Backwards-compatible explicit SBR (`sbrPresentFlag == 1` -> `0x80`).
+        assert!(!is_aac_lc_config(Some(2), None, &[0x13, 0x88, 0x56, 0xe5, 0x80]));
+        // Truncated ASC.
+        assert!(!is_aac_lc_config(Some(2), None, &[0x12]));
+    }
+
+    #[test]
+    fn moov_at_end_and_faststart_audio_decode_and_resample_cleanly_to_eos() {
+        let test_1s = include_bytes!("../../../../tests/wpt/tests/media/test-1s.mp4");
+        let movie_5 = include_bytes!("../../../../tests/wpt/tests/media/movie_5.mp4");
+
+        for (name, bytes) in [("test-1s.mp4", &test_1s[..]), ("movie_5.mp4", &movie_5[..])] {
+            let mut demuxer = Mp4Demuxer::new();
+            for chunk in bytes.chunks(2048) {
+                demuxer.push(chunk);
+            }
+            demuxer.finish().expect("fixture finishes demuxing");
+            let tracks = demuxer.tracks().expect("tracks").to_vec();
+            let audio = tracks
+                .iter()
+                .find(|t| t.kind == TrackKind::Audio)
+                .expect("audio track");
+            let Some(TrackCodecConfig::Aac {
+                decoder_specific_config,
+                sample_rate,
+                channels,
+            }) = &audio.codec_config
+            else {
+                panic!("{name}: expected AAC config");
+            };
+            let mut params = AudioCodecParameters::new();
+            params.for_codec(CODEC_ID_AAC);
+            params.with_sample_rate(*sample_rate);
+            let layout = if *channels == 1 {
+                Channels::Positioned(Position::FRONT_CENTER)
+            } else {
+                Channels::Positioned(Position::FRONT_LEFT | Position::FRONT_RIGHT)
+            };
+            params.with_channels(layout);
+            params.with_extra_data(decoder_specific_config.clone().into_boxed_slice());
+            let mut decoder = symphonia::default::get_codecs()
+                .make_audio_decoder(&params, &AudioDecoderOptions::default().gapless(false))
+                .expect("AAC decoder");
+
+            let mut resampler: Option<AudioResampler> = None;
+            let mut total_out_frames = 0usize;
+            let mut packets = 0usize;
+            let media_time_us = media_time_offset_us(audio.media_time, audio.timescale);
+            let mut drop_before_us = 0i64;
+            loop {
+                match demuxer.next_sample_state(audio.index).expect("demux") {
+                    NextSample::Sample(sample) => {
+                        packets += 1;
+                        let pts_us = edit_time_us(
+                            cts_to_us(sample.info.cts, audio.timescale),
+                            media_time_us,
+                        );
+                        let dur_us = units_to_us(u64::from(sample.info.duration), audio.timescale);
+                        let pkt = Packet::new(
+                            0,
+                            Timestamp::new(0),
+                            SymphoniaDuration::new(0),
+                            sample.data.to_vec(),
+                        );
+                        let buffer = decoder.decode(&pkt).expect("AAC packet decodes");
+                        let src_rate = if buffer.spec().rate() > 0 {
+                            buffer.spec().rate()
+                        } else {
+                            *sample_rate
+                        };
+                        let mut planes = Vec::new();
+                        buffer.copy_to_vecs_planar(&mut planes);
+                        if pts_us < drop_before_us &&
+                            pts_us.saturating_add(dur_us) <= drop_before_us
+                        {
+                            continue;
+                        }
+                        if pts_us < drop_before_us {
+                            let trim = (drop_before_us.saturating_sub(pts_us) as u128 *
+                                u128::from(src_rate) /
+                                1_000_000) as usize;
+                            for plane in &mut planes {
+                                let count = trim.min(plane.len());
+                                plane.drain(..count);
+                            }
+                        }
+                        if planes.is_empty() || planes.iter().all(Vec::is_empty) {
+                            continue;
+                        }
+                        drop_before_us = 0;
+                        let r = resampler.get_or_insert_with(|| {
+                            AudioResampler::new(planes.len(), src_rate as usize, 48_000)
+                                .expect("resampler builds")
+                        });
+                        let resampled = r.process_planar(&planes).expect("packet resamples");
+                        total_out_frames += resampled.iter().map(Vec::len).max().unwrap_or(0);
+                    },
+                    NextSample::End => {
+                        if let Some(r) = resampler.as_mut() {
+                            let tail = r.flush_eos().expect("eos flush succeeds");
+                            total_out_frames += tail.iter().map(Vec::len).max().unwrap_or(0);
+                        }
+                        break;
+                    },
+                    NextSample::WaitingForData => panic!("{name}: full file already buffered"),
+                }
+            }
+            assert_eq!(packets, audio.sample_count, "{name}: all audio packets read");
+            assert!(
+                total_out_frames > 24_000,
+                "{name}: expected >0.5s of resampled 48 kHz audio, got {total_out_frames}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn moov_at_end_prepare_rust_decodes_video_from_start_to_eos_and_seeks() {
+        let bytes = include_bytes!("../../../../tests/wpt/tests/media/test-1s.mp4");
+        let mut demuxer = Mp4Demuxer::new();
+        for chunk in bytes.chunks(2048) {
+            demuxer.push(chunk);
+        }
+        demuxer.finish().expect("moov-at-end fixture parses");
+        let mut prepared = super::prepare_rust(demuxer).expect("test-1s enters Rust path");
+        let mut queue = Vec::new();
+        loop {
+            match prepared
+                .demuxer
+                .next_sample_state(prepared.video.track)
+                .expect("video demux")
+            {
+                NextSample::Sample(sample) => {
+                    let pts_us = cts_to_us(sample.info.cts, prepared.video.timescale);
+                    if let Some(mut frame) = prepared
+                        .video
+                        .decoder
+                        .decode(sample.data, pts_us)
+                        .expect("video decode")
+                    {
+                        frame.pts_us = edit_time_us(frame.pts_us, prepared.video.media_time_us);
+                        insert_video_frame(&mut queue, 0, frame);
+                    }
+                },
+                NextSample::End => {
+                    for mut frame in prepared.video.decoder.flush().expect("video flush") {
+                        frame.pts_us = edit_time_us(frame.pts_us, prepared.video.media_time_us);
+                        insert_video_frame(&mut queue, 0, frame);
+                    }
+                    break;
+                },
+                NextSample::WaitingForData => panic!("full file is buffered"),
+            }
+        }
+        assert!(!queue.is_empty(), "moov-at-end clip must decode video frames");
+        assert!(
+            queue.windows(2).all(|pair| pair[0].pts_us <= pair[1].pts_us),
+            "presentation queue must stay sorted"
+        );
+        // Verify seek lookup into the moov-at-end demuxer covers mid-clip.
+        let seek_target = demux_seek_time(Duration::from_millis(500), prepared.video.media_time_us);
+        assert!(
+            prepared
+                .demuxer
+                .sample_index_at_time(prepared.video.track, seek_target)
+                .expect("seek index")
+                .is_some()
+        );
     }
 }
