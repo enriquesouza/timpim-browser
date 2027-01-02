@@ -9,6 +9,7 @@ mod test;
 
 #[cfg(not(target_os = "android"))]
 mod backtrace;
+pub(crate) mod browser;
 #[cfg(not(target_env = "ohos"))]
 mod crash_handler;
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
@@ -114,6 +115,9 @@ pub fn init_tracing(filter_directives: Option<&str>) {
         );
     }
 }
+
+/// Fork (timpim): semantic product version string used for user-agent & update checks.
+pub const TIMPIM_VERSION: &str = "0.2.0";
 
 /// Fork (timpim): the product's own version, with the version and commit of the engine
 /// underneath it (see `servo::prefs::PRODUCT_NAME`).

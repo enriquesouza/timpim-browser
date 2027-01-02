@@ -8,17 +8,16 @@ use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 
 use euclid::Scale;
-use log::warn;
+use log::{info, warn};
 use servo::{
     AuthenticationRequest, BluetoothDeviceSelectionRequest, ConsoleLogLevel,
     CreateNewWebViewRequest, Cursor, CursorId, DeviceIndependentIntRect, DeviceIndependentPixel,
     DeviceIntPoint, DeviceIntSize, DevicePixel, EmbedderControl, EmbedderControlId, InputEventId,
-    InputEventResult, PermissionRequest, RenderingContext, ScreenGeometry, WebView, WebViewBuilder,
-    WebViewId,
+    InputEventResult, JSValue, PermissionRequest, RenderingContext, ScreenGeometry, WebView,
+    WebViewBuilder, WebViewId,
 };
 use url::Url;
 
-use crate::parser::location_bar_input_to_url;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand, WebViewCollection};
 
 // This should vary by zoom level and maybe actual text size (focused or under cursor)
@@ -80,6 +79,8 @@ pub(crate) struct ServoShellWindow {
     pending_favicon_loads: RefCell<Vec<WebViewId>>,
     /// Pending [`UserInterfaceCommand`] that have yet to be processed by the main loop.
     pending_commands: RefCell<Vec<UserInterfaceCommand>>,
+    /// Whether this window is a private browsing window (no history, session, or password saving).
+    is_private: Cell<bool>,
 }
 
 pub(crate) enum TopLevelWebViewCreationRequest {
@@ -89,6 +90,14 @@ pub(crate) enum TopLevelWebViewCreationRequest {
 
 impl ServoShellWindow {
     pub(crate) fn new(platform_window: Rc<dyn PlatformWindow>) -> Self {
+        Self::with_privacy(platform_window, false)
+    }
+
+    pub(crate) fn new_private(platform_window: Rc<dyn PlatformWindow>) -> Self {
+        Self::with_privacy(platform_window, true)
+    }
+
+    fn with_privacy(platform_window: Rc<dyn PlatformWindow>, is_private: bool) -> Self {
         Self {
             webview_collection: Default::default(),
             platform_window,
@@ -97,7 +106,12 @@ impl ServoShellWindow {
             needs_repaint: Default::default(),
             pending_favicon_loads: Default::default(),
             pending_commands: Default::default(),
+            is_private: Cell::new(is_private),
         }
+    }
+
+    pub(crate) fn is_private(&self) -> bool {
+        self.is_private.get()
     }
 
     pub(crate) fn id(&self) -> ServoShellWindowId {
@@ -134,6 +148,7 @@ impl ServoShellWindow {
         webview_builder = webview_builder
             .hidpi_scale_factor(self.platform_window.hidpi_scale_factor())
             .user_content_manager(state.user_content_manager.clone())
+            .is_private(self.is_private())
             .delegate(state.clone());
 
         #[cfg(all(
@@ -151,6 +166,11 @@ impl ServoShellWindow {
             .geolocation_delegate(crate::geolocation::CoreLocationDelegate::shared());
 
         let webview = webview_builder.build();
+        let default_zoom =
+            (state.browser_settings().default_zoom_percent as f32 / 100.0).clamp(0.25, 3.0);
+        if (default_zoom - 1.0).abs() > f32::EPSILON {
+            webview.set_page_zoom(default_zoom);
+        }
         self.add_webview(webview.clone());
 
         // If `self` is not in `state.windows`, our notify_accessibility_tree_update() will panic.
@@ -253,8 +273,9 @@ impl ServoShellWindow {
     }
 
     pub(crate) fn update_and_request_repaint_if_necessary(&self, state: &RunningAppState) {
-        let updated_user_interface = self.needs_update.take() &&
-            self.platform_window
+        let updated_user_interface = self.needs_update.take()
+            && self
+                .platform_window
                 .update_user_interface_state(state, self);
 
         // Delegate handlers may have asked us to present or update painted WebView contents.
@@ -353,20 +374,12 @@ impl ServoShellWindow {
             match event {
                 UserInterfaceCommand::Go(location) => {
                     self.set_needs_update();
-                    // The password manager is a chrome window, not a web page.
-                    if location.trim() == "about:passwords" {
-                        state.set_password_manager_open(true);
+                    if try_handle_internal_about_url(&location, state) {
                         continue;
                     }
-                    let Some(url) = location_bar_input_to_url(
-                        &location.clone(),
-                        &state.servoshell_preferences.searchpage,
-                    ) else {
-                        warn!("failed to parse location");
-                        break;
-                    };
+                    let url = state.resolve_omnibox_url(&location);
                     if let Some(active_webview) = self.active_webview() {
-                        active_webview.load(url.into_url());
+                        active_webview.load(url);
                     }
                 },
                 UserInterfaceCommand::Back => {
@@ -423,10 +436,17 @@ impl ServoShellWindow {
                         state.clone(),
                         TopLevelWebViewCreationRequest::WithUrl(url),
                     );
+                    if !self.is_private() {
+                        state.persist_session_if_non_empty();
+                    }
                 },
                 UserInterfaceCommand::CloseWebView(id) => {
                     self.set_needs_update();
+                    if let Some(webview) = self.webview_by_id(id) {
+                        state.record_closed_tab_from_webview(self.is_private(), &webview);
+                    }
                     self.close_webview(id);
+                    state.persist_session_if_non_empty();
                 },
                 UserInterfaceCommand::NewWindow(creation_request) => {
                     let Some(create_platform_window) = create_platform_window else {
@@ -441,6 +461,275 @@ impl ServoShellWindow {
                     let platform_window = create_platform_window(url);
                     state.open_window(platform_window, creation_request);
                 },
+                UserInterfaceCommand::OpenUrlInNewTab(url) => {
+                    self.set_needs_update();
+                    if try_handle_internal_about_url(url.as_str(), state) {
+                        continue;
+                    }
+                    self.create_and_activate_toplevel_webview(
+                        state.clone(),
+                        TopLevelWebViewCreationRequest::WithUrl(url),
+                    );
+                    if !self.is_private() {
+                        state.persist_session_if_non_empty();
+                    }
+                },
+                UserInterfaceCommand::OpenUrlInPrivateWindow(url) => {
+                    let Some(create_platform_window) = create_platform_window else {
+                        continue;
+                    };
+                    let platform_window = create_platform_window(url.clone());
+                    state.open_window_with_privacy(
+                        platform_window,
+                        TopLevelWebViewCreationRequest::WithUrl(url),
+                        true,
+                    );
+                },
+                UserInterfaceCommand::NewPrivateWindow => {
+                    let Some(create_platform_window) = create_platform_window else {
+                        continue;
+                    };
+                    let url = Url::parse("servo:newtab").expect("Should always be able to parse");
+                    let platform_window = create_platform_window(url.clone());
+                    state.open_window_with_privacy(
+                        platform_window,
+                        TopLevelWebViewCreationRequest::WithUrl(url),
+                        true,
+                    );
+                },
+                UserInterfaceCommand::ReopenClosedTab => {
+                    if self.is_private() {
+                        continue;
+                    }
+                    let Some(closed) = state.pop_closed_tab() else {
+                        continue;
+                    };
+                    let Ok(url) = Url::parse(&closed.url) else {
+                        continue;
+                    };
+                    self.set_needs_update();
+                    self.create_and_activate_toplevel_webview(
+                        state.clone(),
+                        TopLevelWebViewCreationRequest::WithUrl(url),
+                    );
+                    state.persist_session_if_non_empty();
+                },
+                UserInterfaceCommand::ToggleBookmarkCurrent => {
+                    if let Some(webview) = self.active_webview()
+                        && let Some(url) = webview.url()
+                    {
+                        let title = webview.page_title().unwrap_or_default();
+                        state.toggle_bookmark(url.as_str(), &title);
+                    }
+                },
+                UserInterfaceCommand::BookmarkAdd { url, title } => {
+                    state.bookmark_add(&url, &title);
+                },
+                UserInterfaceCommand::BookmarkRemove(url) => {
+                    state.bookmark_remove(&url);
+                },
+                UserInterfaceCommand::BookmarkRename { url, new_title } => {
+                    state.bookmark_rename(&url, &new_title);
+                },
+                UserInterfaceCommand::BookmarkMoveToFolder { url, folder } => {
+                    state.bookmark_move_to_folder(&url, &folder);
+                },
+                UserInterfaceCommand::BookmarkExportHtml => {
+                    state.export_bookmarks_html();
+                },
+                UserInterfaceCommand::ToggleBookmarksBar => {
+                    state.toggle_bookmarks_bar();
+                },
+                UserInterfaceCommand::SetBookmarksManagerOpen(open) => {
+                    state.set_bookmarks_manager_open(open);
+                },
+                UserInterfaceCommand::SetHistoryPanelOpen(open) => {
+                    state.set_history_panel_open(open);
+                },
+                UserInterfaceCommand::HistoryDeleteUrl(url) => {
+                    state.history_delete_url(&url);
+                },
+                UserInterfaceCommand::HistoryClearSince(since_ms) => {
+                    state.history_clear_since(since_ms);
+                },
+                UserInterfaceCommand::HistoryClearAll => {
+                    state.history_clear_all();
+                },
+                UserInterfaceCommand::SetDownloadsPanelOpen(open) => {
+                    state.set_downloads_panel_open(open);
+                },
+                UserInterfaceCommand::StartDownload {
+                    url,
+                    suggested_filename,
+                } => {
+                    state.start_download(url, suggested_filename, self.is_private());
+                    if !state.servoshell_preferences.headless {
+                        state.set_downloads_panel_open(true);
+                    }
+                },
+                UserInterfaceCommand::DownloadCancel(id) => {
+                    state.download_cancel(id);
+                },
+                UserInterfaceCommand::DownloadOpen(id) => {
+                    state.download_open(id);
+                },
+                UserInterfaceCommand::DownloadReveal(id) => {
+                    state.download_reveal(id);
+                },
+                UserInterfaceCommand::DownloadRetry(id) => {
+                    state.download_retry(id, self.is_private());
+                },
+                UserInterfaceCommand::DownloadRemove(id) => {
+                    state.download_remove(id);
+                },
+                UserInterfaceCommand::DownloadClearFinished => {
+                    state.download_clear_finished();
+                },
+                UserInterfaceCommand::SetFindBarOpen(open) => {
+                    state.set_find_bar_open(open);
+                    if !open && let Some(active_webview) = self.active_webview() {
+                        state.clear_find_in_page(self, &active_webview);
+                    }
+                },
+                UserInterfaceCommand::FindInPage {
+                    query,
+                    case_sensitive,
+                    backwards,
+                    reset,
+                } => {
+                    if let Some(active_webview) = self.active_webview() {
+                        state.find_in_page(
+                            self,
+                            &active_webview,
+                            query,
+                            case_sensitive,
+                            backwards,
+                            reset,
+                        );
+                    }
+                },
+                UserInterfaceCommand::ClearFindInPage => {
+                    if let Some(active_webview) = self.active_webview() {
+                        state.clear_find_in_page(self, &active_webview);
+                    }
+                },
+                UserInterfaceCommand::SetSettingsPanelOpen(open) => {
+                    state.set_settings_panel_open(open);
+                },
+                UserInterfaceCommand::ApplySettings(settings) => {
+                    state.apply_settings(settings);
+                },
+                UserInterfaceCommand::SetAsDefaultBrowser => {
+                    state.request_set_as_default_browser();
+                },
+                UserInterfaceCommand::CheckForUpdates => {
+                    state.trigger_update_check();
+                },
+                UserInterfaceCommand::ToggleAdblock => {
+                    state.toggle_adblock();
+                },
+                UserInterfaceCommand::ToggleAdblockForHost(host) => {
+                    state.toggle_adblock_for_host(&host);
+                },
+                UserInterfaceCommand::ToggleAccessibility => {
+                    state.toggle_accessibility();
+                },
+                UserInterfaceCommand::SetExtensionsPanelOpen(open) => {
+                    state.set_extensions_panel_open(open);
+                },
+                UserInterfaceCommand::ExtensionSetEnabled { id, enabled } => {
+                    state.extension_set_enabled(&id, enabled);
+                },
+                UserInterfaceCommand::ExtensionUninstall(id) => {
+                    state.extension_uninstall(&id);
+                },
+                UserInterfaceCommand::ExtensionInstallFromPicker => {
+                    state.extension_install_from_picker();
+                },
+                UserInterfaceCommand::ExtensionReloadAll => {
+                    state.extension_reload_all();
+                },
+                UserInterfaceCommand::PrintPage => {
+                    if state.servoshell_preferences.headless {
+                        continue;
+                    }
+                    let Some(active_webview) = self.active_webview() else {
+                        continue;
+                    };
+                    let suggested = crate::browser::print::suggested_pdf_filename(
+                        active_webview.page_title().as_deref(),
+                        active_webview.url().as_ref(),
+                    );
+                    active_webview.take_screenshot(None, move |result| {
+                        let image = match result {
+                            Ok(image) => image,
+                            Err(error) => {
+                                warn!("Could not capture page screenshot for PDF: {error:?}");
+                                return;
+                            },
+                        };
+                        let pdf_bytes = crate::browser::print::encode_rgba_as_pdf(
+                            image.width(),
+                            image.height(),
+                            image.as_raw(),
+                        );
+                        match crate::browser::print::save_pdf_with_dialog(&suggested, &pdf_bytes) {
+                            Ok(Some(path)) => info!("Saved page PDF to {}", path.display()),
+                            Ok(None) => {},
+                            Err(error) => warn!("Could not save page PDF: {error}"),
+                        }
+                    });
+                },
+                UserInterfaceCommand::ViewPageSource => {
+                    let Some(active_webview) = self.active_webview() else {
+                        continue;
+                    };
+                    let page_url = active_webview
+                        .url()
+                        .map(|url| url.to_string())
+                        .unwrap_or_default();
+                    let window_clone = self.clone();
+                    let state_clone = state.clone();
+                    active_webview.evaluate_javascript(
+                        "document.documentElement ? document.documentElement.outerHTML : ''",
+                        move |result| {
+                            let Ok(JSValue::String(raw_html)) = result else {
+                                return;
+                            };
+                            let Some(source_url) = build_view_source_data_url(&page_url, &raw_html)
+                            else {
+                                return;
+                            };
+                            window_clone.create_and_activate_toplevel_webview(
+                                state_clone,
+                                TopLevelWebViewCreationRequest::WithUrl(source_url),
+                            );
+                        },
+                    );
+                },
+                UserInterfaceCommand::ZoomIn => {
+                    if let Some(active_webview) = self.active_webview() {
+                        let next = (active_webview.page_zoom() + 0.1).clamp(0.25, 3.0);
+                        active_webview.set_page_zoom(next);
+                        self.set_needs_update();
+                    }
+                },
+                UserInterfaceCommand::ZoomOut => {
+                    if let Some(active_webview) = self.active_webview() {
+                        let next = (active_webview.page_zoom() - 0.1).clamp(0.25, 3.0);
+                        active_webview.set_page_zoom(next);
+                        self.set_needs_update();
+                    }
+                },
+                UserInterfaceCommand::ZoomReset => {
+                    if let Some(active_webview) = self.active_webview() {
+                        active_webview.set_page_zoom(1.0);
+                        self.set_needs_update();
+                    }
+                },
+                UserInterfaceCommand::SelectPasswordCredential(selected_username) => {
+                    state.select_password_credential(selected_username);
+                },
             }
         }
     }
@@ -453,6 +742,72 @@ impl ServoShellWindow {
             webview.set_accessibility_active(active);
         }
     }
+}
+
+/// Intercept built-in `about:*` chrome panel URLs and open the corresponding
+/// native chrome panel instead of navigating the WebView.
+fn try_handle_internal_about_url(raw: &str, state: &RunningAppState) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "about:passwords" => {
+            state.set_password_manager_open(true);
+            true
+        },
+        "about:bookmarks" => {
+            state.set_bookmarks_manager_open(true);
+            true
+        },
+        "about:history" => {
+            state.set_history_panel_open(true);
+            true
+        },
+        "about:downloads" => {
+            state.set_downloads_panel_open(true);
+            true
+        },
+        "about:settings" | "about:preferences" => {
+            state.set_settings_panel_open(true);
+            true
+        },
+        "about:extensions" | "about:addons" => {
+            state.set_extensions_panel_open(true);
+            true
+        },
+        _ => false,
+    }
+}
+
+fn build_view_source_data_url(page_url: &str, raw_html: &str) -> Option<Url> {
+    const MAX_SOURCE_BYTES: usize = 512 * 1024;
+    let mut end = raw_html.len().min(MAX_SOURCE_BYTES);
+    while end > 0 && !raw_html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = &raw_html[..end];
+    let escaped_title = escape_html(page_url);
+    let escaped_body = escape_html(truncated);
+    let doc = format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><title>Source: {escaped_title}</title>\
+         <style>body{{margin:0;padding:14px;background:#111318;color:#e6edf3;\
+         font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;}}\
+         pre{{margin:0;white-space:pre-wrap;word-break:break-word;}}</style></head>\
+         <body><pre>{escaped_body}</pre></body></html>"
+    );
+    let encoded = crate::browser::settings::percent_encode_query(&doc);
+    Url::parse(&format!("data:text/html;charset=utf-8,{encoded}")).ok()
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// A `PlatformWindow` abstracts away the differents kinds of platform windows that might

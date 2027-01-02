@@ -25,6 +25,7 @@ use servo::{
 use url::Url;
 
 use crate::VERSION;
+use crate::browser::settings::BrowserSettings;
 
 /// Preferences enabled when servoshell is launched with the `--enable-experimental-web-platform-features` flag.
 ///
@@ -103,6 +104,10 @@ pub(crate) struct ServoShellPreferences {
     pub webdriver_port: Cell<Option<u16>>,
     /// Whether the CLI option to enable experimental prefs was present at startup.
     pub experimental_preferences_enabled: bool,
+    /// Persistent profile/config directory (`None` in `--temporary-storage` or unit tests).
+    pub config_dir: Option<PathBuf>,
+    /// Loaded browser settings from `<config_dir>/settings.json` (or defaults).
+    pub browser_settings: BrowserSettings,
     /// Log filter given in the `log_filter` spec as a String, if any.
     /// If a filter is passed, the logger should adjust accordingly.
     #[cfg(target_env = "ohos")]
@@ -142,6 +147,8 @@ impl Default for ServoShellPreferences {
             #[cfg(target_env = "ohos")]
             log_to_file: false,
             experimental_preferences_enabled: false,
+            config_dir: None,
+            browser_settings: BrowserSettings::default(),
             memory_output: false,
             #[cfg(feature = "storage-sql-conformance")]
             check_storage_sql_conformance: false,
@@ -597,8 +604,8 @@ struct CmdArgs {
     zealous_gc: bool,
 
     /// The url we should load.
-    #[bpaf(positional("URL"), fallback(String::from(servo::prefs::PRODUCT_HOME)))]
-    url: String,
+    #[bpaf(positional("URL"))]
+    url: Option<String>,
 }
 
 fn update_preferences_from_command_line_arguments(
@@ -715,6 +722,17 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
     let mut preferences = get_preferences(&cmd_args.prefs_file, &config_directory);
 
     let temporary_storage = cmd_args.temporary_storage;
+    let persistent_config_dir = if temporary_storage || cfg!(test) {
+        None
+    } else {
+        config_directory.clone()
+    };
+    let browser_settings = BrowserSettings::load(persistent_config_dir.as_deref());
+    if !cfg!(test) {
+        browser_settings.apply_to_servo_preferences(&mut preferences);
+        preferences.network_adblock_enabled = browser_settings.adblock_enabled;
+    }
+
     let (storage_directory, cache_directory) = if !temporary_storage {
         (default_storage_directory(), default_cache_directory())
     } else {
@@ -756,7 +774,9 @@ fn parse_arguments_helper(args_without_binary: Args) -> ArgumentParsingResult {
     }
 
     let servoshell_preferences = ServoShellPreferences {
-        url: Some(cmd_args.url),
+        url: cmd_args.url,
+        config_dir: persistent_config_dir,
+        browser_settings,
         no_native_titlebar: cmd_args.no_native_titlebar,
         device_pixel_ratio_override: cmd_args.device_pixel_ratio,
         clean_shutdown: cmd_args.clean_shutdown,

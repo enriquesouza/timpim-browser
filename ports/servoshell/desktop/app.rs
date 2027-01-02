@@ -19,6 +19,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::WindowId;
 
 use super::event_loop::AppEvent;
+use crate::browser::settings::StartupBehavior;
 use crate::desktop::event_loop::ServoShellEventLoop;
 use crate::desktop::headed_window::HeadedWindow;
 use crate::desktop::headless_window::HeadlessWindow;
@@ -45,6 +46,7 @@ pub struct App {
     waker: Box<dyn EventLoopWaker>,
     event_loop_proxy: Option<EventLoopProxy<AppEvent>>,
     initial_url: ServoUrl,
+    pending_open_urls: Vec<Url>,
     t_start: Instant,
     t: Instant,
     state: AppState,
@@ -72,6 +74,7 @@ impl App {
             waker: event_loop.create_event_loop_waker(),
             event_loop_proxy: event_loop.event_loop_proxy(),
             initial_url,
+            pending_open_urls: Vec::new(),
             t_start: t,
             t,
             state: AppState::Initializing,
@@ -80,16 +83,39 @@ impl App {
 
     /// Initialize Application once event loop start running.
     pub fn init(&mut self, active_event_loop: Option<&ActiveEventLoop>) {
+        if !matches!(self.state, AppState::Initializing) {
+            return;
+        }
+
+        let mut cold_start_urls = std::mem::take(&mut self.pending_open_urls);
+        #[cfg(target_os = "macos")]
+        if active_event_loop.is_some()
+            && let Some(proxy) = self.event_loop_proxy.clone()
+        {
+            let macos_urls = crate::platform::macos::url_handler::set_url_callback_and_drain(
+                std::sync::Arc::new(move |url| {
+                    let _ = proxy.send_event(AppEvent::OpenUrl(url));
+                }),
+            );
+            cold_start_urls.extend(macos_urls);
+        }
+
         let servo_builder = ServoBuilder::default()
             .opts(self.opts.clone())
             .preferences(self.preferences.clone())
             .protocol_registry(crate::protocols::protocol_registry())
             .event_loop_waker(self.waker.clone());
 
-        let url = self.initial_url.as_url().clone();
+        let initial_url = self.initial_url.as_url().clone();
+        let has_cli_url = self.servoshell_preferences.url.is_some();
+        let first_window_url = if !has_cli_url && !cold_start_urls.is_empty() {
+            cold_start_urls[0].clone()
+        } else {
+            initial_url.clone()
+        };
 
         let servo = servo_builder.build();
-        let platform_window = self.create_platform_window(url, active_event_loop);
+        let platform_window = self.create_platform_window(first_window_url, active_event_loop);
 
         #[cfg(feature = "webxr")]
         servo.register_webxr_registry(super::webxr::XrDiscoveryWebXrRegistry::new_boxed(
@@ -123,11 +149,121 @@ impl App {
                 .map(ServoshellGamepadDelegate::new)
                 .map(Rc::new),
         ));
-        let initial_url = self.initial_url.as_url().clone();
-        running_state.open_window(
-            platform_window,
-            TopLevelWebViewCreationRequest::WithUrl(initial_url),
-        );
+
+        let interactive_desktop = !self.servoshell_preferences.headless
+            && self.servoshell_preferences.webdriver_port.get().is_none()
+            && !self.servoshell_preferences.exit_after_stable_image;
+
+        if !cold_start_urls.is_empty() {
+            let mut urls_iter = cold_start_urls.into_iter();
+            let window = if has_cli_url {
+                let win = running_state.open_window(
+                    platform_window,
+                    TopLevelWebViewCreationRequest::WithUrl(initial_url),
+                );
+                for url in urls_iter {
+                    win.create_and_activate_toplevel_webview(
+                        running_state.clone(),
+                        TopLevelWebViewCreationRequest::WithUrl(url),
+                    );
+                }
+                win
+            } else {
+                let first = urls_iter.next().expect("checked non-empty");
+                let win = running_state.open_window(
+                    platform_window,
+                    TopLevelWebViewCreationRequest::WithUrl(first),
+                );
+                for url in urls_iter {
+                    win.create_and_activate_toplevel_webview(
+                        running_state.clone(),
+                        TopLevelWebViewCreationRequest::WithUrl(url),
+                    );
+                }
+                win
+            };
+            let _ = window;
+            running_state.persist_session_if_non_empty();
+        } else if !has_cli_url && interactive_desktop {
+            let settings = running_state.browser_settings();
+            match settings.startup_behavior {
+                StartupBehavior::RestoreSession => {
+                    let restored: Vec<(Vec<Url>, usize)> = running_state
+                        .session_restore_windows()
+                        .into_iter()
+                        .filter_map(|saved_win| {
+                            let urls: Vec<Url> = saved_win
+                                .tabs
+                                .iter()
+                                .filter_map(|tab| Url::parse(&tab.url).ok())
+                                .collect();
+                            (!urls.is_empty()).then_some((urls, saved_win.active_tab_index))
+                        })
+                        .collect();
+                    if restored.is_empty() {
+                        running_state.open_window(
+                            platform_window,
+                            TopLevelWebViewCreationRequest::WithUrl(initial_url),
+                        );
+                    } else {
+                        running_state.set_restoring_session(true);
+                        let mut first_platform_window = Some(platform_window);
+                        for (tab_urls, active_tab_index) in restored {
+                            let mut tab_iter = tab_urls.into_iter();
+                            let Some(first_tab_url) = tab_iter.next() else {
+                                continue;
+                            };
+                            let pw = first_platform_window.take().unwrap_or_else(|| {
+                                self.create_platform_window(
+                                    first_tab_url.clone(),
+                                    active_event_loop,
+                                )
+                            });
+                            let window = running_state.open_window(
+                                pw,
+                                TopLevelWebViewCreationRequest::WithUrl(first_tab_url),
+                            );
+                            let mut total_tabs = 1usize;
+                            for extra_url in tab_iter {
+                                window.create_toplevel_webview(
+                                    running_state.clone(),
+                                    TopLevelWebViewCreationRequest::WithUrl(extra_url),
+                                );
+                                total_tabs += 1;
+                            }
+                            window.activate_webview_by_index(
+                                active_tab_index.min(total_tabs.saturating_sub(1)),
+                            );
+                        }
+                        running_state.set_restoring_session(false);
+                        running_state.persist_session_if_non_empty();
+                    }
+                },
+                StartupBehavior::HomePage => {
+                    let home_url = running_state.resolve_omnibox_url(&settings.home_page);
+                    running_state.open_window(
+                        platform_window,
+                        TopLevelWebViewCreationRequest::WithUrl(home_url),
+                    );
+                },
+                StartupBehavior::BlankPage => {
+                    let blank_url = Url::parse("servo:newtab").unwrap_or(initial_url);
+                    running_state.open_window(
+                        platform_window,
+                        TopLevelWebViewCreationRequest::WithUrl(blank_url),
+                    );
+                },
+            }
+        } else {
+            running_state.open_window(
+                platform_window,
+                TopLevelWebViewCreationRequest::WithUrl(initial_url),
+            );
+        }
+
+        if interactive_desktop && running_state.browser_settings().auto_check_updates {
+            running_state.trigger_update_check();
+        }
 
         self.state = AppState::Running(running_state);
     }
@@ -165,8 +301,8 @@ impl App {
         // Discard hidden WebViews whose timeout has elapsed. This runs here as well as in
         // `about_to_wait`, so that headless mode (which does not dispatch winit callbacks)
         // discards hidden WebViews too.
-        if let Some(deadline) = state.maybe_discard_hidden_webviews() &&
-            let Some(event_loop) = active_event_loop
+        if let Some(deadline) = state.maybe_discard_hidden_webviews()
+            && let Some(event_loop) = active_event_loop
         {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         }
@@ -204,8 +340,8 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         };
 
-        if let Some(window) = state.window(ServoShellWindowId::from(u64::from(window_id))) &&
-            let Some(headed_window) = window.platform_window().as_headed_window()
+        if let Some(window) = state.window(ServoShellWindowId::from(u64::from(window_id)))
+            && let Some(headed_window) = window.platform_window().as_headed_window()
         {
             headed_window.handle_winit_window_event(
                 state.clone(),
@@ -216,8 +352,8 @@ impl ApplicationHandler<AppEvent> for App {
         } else {
             #[cfg(feature = "webxr")]
             for window in state.windows().iter() {
-                if let Some(headed) = window.platform_window().as_headed_window() &&
-                    headed.handle_xr_window_event(window_id, &window_event)
+                if let Some(headed) = window.platform_window().as_headed_window()
+                    && headed.handle_xr_window_event(window_id, &window_event)
                 {
                     break;
                 }
@@ -232,16 +368,23 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, app_event: AppEvent) {
-        let AppState::Running(state) = &self.state else {
-            return;
+        let state = match &self.state {
+            AppState::Running(state) => state.clone(),
+            AppState::Initializing => {
+                if let AppEvent::OpenUrl(url) = app_event {
+                    self.pending_open_urls.push(url);
+                }
+                return;
+            },
+            AppState::Teardown(_) | AppState::ShuttingDown => return,
         };
 
         match app_event {
             AppEvent::Waker => (),
             AppEvent::Accessibility(ref event) => {
                 if let Some(window) =
-                    state.window(ServoShellWindowId::from(u64::from(event.window_id))) &&
-                    let Some(headed_window) = window.platform_window().as_headed_window()
+                    state.window(ServoShellWindowId::from(u64::from(event.window_id)))
+                    && let Some(headed_window) = window.platform_window().as_headed_window()
                 {
                     headed_window.handle_winit_app_event(state.clone(), app_event);
                 }
@@ -250,6 +393,11 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(window) = state.window(window_id) {
                     window.set_needs_repaint();
                 }
+            },
+            AppEvent::OpenUrl(url) => {
+                let create_platform_window =
+                    |window_url: Url| self.create_platform_window(window_url, Some(event_loop));
+                state.open_external_url(url, &create_platform_window);
             },
             #[cfg(feature = "gamepad")]
             AppEvent::Gamepad(event, gamepad_name, gamepad_index) => {
@@ -279,10 +427,20 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if self.preferences.network_http_disk_cache_enabled &&
-            let AppState::Teardown(state) = &self.state
-        {
-            state.servo.network_manager().store_http_cache_to_disk();
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::url_handler::set_url_callback(None);
+
+        match &self.state {
+            AppState::Running(state) => {
+                state.persist_session_if_non_empty();
+            },
+            AppState::Teardown(state) => {
+                state.persist_session_if_non_empty();
+                if self.preferences.network_http_disk_cache_enabled {
+                    state.servo.network_manager().store_http_cache_to_disk();
+                }
+            },
+            AppState::Initializing | AppState::ShuttingDown => {},
         }
         self.state = AppState::ShuttingDown;
     }

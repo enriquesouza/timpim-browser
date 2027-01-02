@@ -13,6 +13,7 @@ use log::warn;
 use servo::EventLoopWaker;
 #[cfg(feature = "gamepad")]
 use servo::GamepadIndex;
+use url::Url;
 use winit::event_loop::{EventLoop, EventLoop as WinitEventLoop, EventLoopProxy};
 
 use super::app::App;
@@ -24,6 +25,8 @@ pub enum AppEvent {
     Waker,
     Accessibility(egui_winit::accesskit_winit::Event),
     RequestRepaint(ServoShellWindowId),
+    /// An external URL delivered by the OS (e.g. macOS `kAEGetURL` AppleEvent).
+    OpenUrl(Url),
     #[cfg(feature = "gamepad")]
     Gamepad(Event, String, GamepadIndex),
 }

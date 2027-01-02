@@ -42,6 +42,11 @@ pub fn main() {
 
     crate::init_tracing(servoshell_preferences.tracing_filter.as_deref());
 
+    #[cfg(target_os = "macos")]
+    if !servoshell_preferences.headless {
+        crate::platform::macos::url_handler::install_url_event_handler();
+    }
+
     let clean_shutdown = servoshell_preferences.clean_shutdown;
     let event_loop = match servoshell_preferences.headless {
         true => ServoShellEventLoop::headless(),

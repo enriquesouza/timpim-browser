@@ -7,6 +7,8 @@
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -28,11 +30,12 @@ use log::{error, info, warn};
     not(any(target_os = "android", target_env = "ohos"))
 ))]
 use servo::GamepadIndex;
+use servo::user_contents::UserStyleSheet;
 use servo::{
     AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest, CSSPixel,
     ConsoleLogLevel, CreateNewWebViewRequest, CredentialMediationRequirement, Cursor, CursorId,
-    DeviceIntPoint, DeviceIntSize, EmbedderControl, EmbedderControlId, EventLoopWaker,
-    GenericSender, InputEvent, InputEventId, InputEventResult, JSValue, LoadStatus,
+    DeviceIntPoint, DeviceIntSize, DownloadRequest, EmbedderControl, EmbedderControlId,
+    EventLoopWaker, GenericSender, InputEvent, InputEventId, InputEventResult, JSValue, LoadStatus,
     LoginFormSubmission, PasswordCredentialRequest, PermissionRequest, PrefValue, Preferences,
     ScreenshotCaptureError, Servo, ServoDelegate, ServoError, UserContentManager,
     WebDriverCommandMsg, WebDriverJSResult, WebDriverLoadStatusMessage, WebDriverScriptCommand,
@@ -41,6 +44,16 @@ use servo::{
 use servo_passwords::PasswordVault;
 use url::Url;
 
+use crate::browser::bookmarks::{BookmarkEntry, BookmarkStore};
+use crate::browser::downloads::{
+    DownloadId, DownloadItem, DownloadManager, default_downloads_dir, open_downloaded_file,
+    reveal_in_file_manager,
+};
+use crate::browser::extensions::{AppliedExtensionContent, ExtensionManager, InstalledExtension};
+use crate::browser::history::{HistoryEntry, HistoryStore, OmniboxSuggestion};
+use crate::browser::session::{ClosedTab, SavedTab, SavedWindow, SessionStore, is_persistable_url};
+use crate::browser::settings::BrowserSettings;
+use crate::browser::updater::{self, UpdateStatus};
 #[cfg(all(
     feature = "gamepad",
     not(any(target_os = "android", target_env = "ohos"))
@@ -230,6 +243,7 @@ impl WebViewCollection {
 }
 
 /// A command received via the user interacting with the user interface.
+#[allow(clippy::large_enum_variant)]
 #[cfg_attr(any(target_os = "android", target_env = "ohos"), expect(dead_code))]
 pub(crate) enum UserInterfaceCommand {
     Go(String),
@@ -247,6 +261,79 @@ pub(crate) enum UserInterfaceCommand {
     DeleteStoredPassword(String, String),
     RevealStoredPassword(String, String),
     HideRevealedPassword,
+    OpenUrlInNewTab(Url),
+    OpenUrlInPrivateWindow(Url),
+    NewPrivateWindow,
+    ReopenClosedTab,
+    ToggleBookmarkCurrent,
+    BookmarkAdd {
+        url: String,
+        title: String,
+    },
+    BookmarkRemove(String),
+    BookmarkRename {
+        url: String,
+        new_title: String,
+    },
+    BookmarkMoveToFolder {
+        url: String,
+        folder: String,
+    },
+    BookmarkExportHtml,
+    ToggleBookmarksBar,
+    SetBookmarksManagerOpen(bool),
+    SetHistoryPanelOpen(bool),
+    HistoryDeleteUrl(String),
+    HistoryClearSince(u64),
+    HistoryClearAll,
+    SetDownloadsPanelOpen(bool),
+    StartDownload {
+        url: Url,
+        suggested_filename: Option<String>,
+    },
+    DownloadCancel(u64),
+    DownloadOpen(u64),
+    DownloadReveal(u64),
+    DownloadRetry(u64),
+    DownloadRemove(u64),
+    DownloadClearFinished,
+    SetFindBarOpen(bool),
+    FindInPage {
+        query: String,
+        case_sensitive: bool,
+        backwards: bool,
+        reset: bool,
+    },
+    ClearFindInPage,
+    SetSettingsPanelOpen(bool),
+    ApplySettings(crate::browser::settings::BrowserSettings),
+    SetAsDefaultBrowser,
+    CheckForUpdates,
+    ToggleAdblock,
+    ToggleAdblockForHost(String),
+    ToggleAccessibility,
+    SetExtensionsPanelOpen(bool),
+    ExtensionSetEnabled {
+        id: String,
+        enabled: bool,
+    },
+    ExtensionUninstall(String),
+    ExtensionInstallFromPicker,
+    ExtensionReloadAll,
+    PrintPage,
+    ViewPageSource,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    SelectPasswordCredential(Option<String>),
+}
+
+/// A mediated `navigator.credentials.get({password: true})` request awaiting
+/// user selection from the password account chooser modal.
+struct PendingCredentialChooser {
+    origin: String,
+    usernames: Vec<String>,
+    request: PasswordCredentialRequest,
 }
 
 pub(crate) struct RunningAppState {
@@ -334,6 +421,65 @@ pub(crate) struct RunningAppState {
     /// Whether the user has enabled experimental preferences.
     experimental_preferences_enabled: Cell<bool>,
 
+    /// Event loop waker shared with background downloads and update checks.
+    event_loop_waker: Box<dyn EventLoopWaker>,
+
+    /// Pure-Rust persistent bookmark store (`bookmarks.redb`).
+    bookmark_store: BookmarkStore,
+
+    /// Pure-Rust persistent browsing history & omnibox frecency store (`history.redb`).
+    history_store: HistoryStore,
+
+    /// Pure-Rust session persistence (`session.json`) and closed-tab stack.
+    session_store: RefCell<SessionStore>,
+
+    /// Suppresses intermediate `session.json` rewrites while restoring saved windows/tabs at startup.
+    restoring_session: Cell<bool>,
+
+    /// Pure-Rust streaming download manager (`downloads.json`).
+    download_manager: DownloadManager,
+
+    /// Set from background download tasks when progress or status changes.
+    downloads_dirty: Arc<AtomicBool>,
+
+    /// Pure-Rust MV3 Extensions and `.user.js` manager (`extensions/`).
+    extension_manager: RefCell<ExtensionManager>,
+
+    /// Active extension `UserScript` / `UserStyleSheet` handles registered in `user_content_manager`.
+    applied_extensions: RefCell<AppliedExtensionContent>,
+
+    /// Live persistent browser settings (`settings.json`).
+    browser_settings: RefCell<BrowserSettings>,
+
+    /// Registered adblock cosmetic-hiding stylesheet in `user_content_manager`.
+    adblock_cosmetic_stylesheet: RefCell<Option<Rc<UserStyleSheet>>>,
+
+    /// Latest status from the background GitHub Releases update checker.
+    update_status: Arc<Mutex<UpdateStatus>>,
+
+    /// Set by the background update checker thread when status transitions.
+    update_status_dirty: Arc<AtomicBool>,
+
+    /// Cached default-browser check result (refreshed when Settings opens or changes).
+    default_browser_cached: Cell<bool>,
+
+    /// Chrome panel open flags.
+    bookmarks_manager_open: Cell<bool>,
+    history_panel_open: Cell<bool>,
+    downloads_panel_open: Cell<bool>,
+    settings_panel_open: Cell<bool>,
+    extensions_panel_open: Cell<bool>,
+    find_bar_open: Cell<bool>,
+
+    /// Live Find-in-Page `(active_1based, total)` counter updated asynchronously via JS.
+    find_match_counts: Rc<Cell<(usize, usize)>>,
+
+    /// Last non-empty `(query, case_sensitive)` used by Find-in-Page (`Cmd+G` repeat).
+    find_last_query: RefCell<(String, bool)>,
+
+    /// Pending mediated password credential request waiting for user account selection.
+    pending_credential_chooser: RefCell<Option<PendingCredentialChooser>>,
+
     /// The set of [`ServoShellWindow`]s that currently exist for this instance of servoshell.
     ///
     /// These are stored in creation order to ensure consistent focus behavior.
@@ -379,14 +525,59 @@ impl RunningAppState {
             webdriver_server::start_server(
                 port,
                 embedder_sender,
-                event_loop_waker,
-                default_preferences,
+                event_loop_waker.clone_box(),
+                default_preferences.clone(),
             );
             embedder_receiver
         });
 
         let experimental_preferences_enabled =
             Cell::new(servoshell_preferences.experimental_preferences_enabled);
+
+        let config_dir = servoshell_preferences.config_dir.as_deref();
+        let bookmark_store = BookmarkStore::open(config_dir);
+        let history_store = HistoryStore::open(config_dir);
+        let session_store = RefCell::new(SessionStore::load(config_dir));
+        let download_manager = DownloadManager::open(config_dir);
+        let extension_manager = RefCell::new(ExtensionManager::load(config_dir));
+        let mut applied_extensions = AppliedExtensionContent::new();
+        applied_extensions.sync(&extension_manager.borrow(), &user_content_manager);
+
+        let mut browser_settings = servoshell_preferences.browser_settings.clone();
+        browser_settings.adblock_enabled = default_preferences.network_adblock_enabled;
+        browser_settings.accessibility_enabled = default_preferences.accessibility_enabled;
+        browser_settings.hardware_video_decode =
+            default_preferences.media_hardware_video_decoding_enabled;
+        browser_settings.rust_media_player = default_preferences.media_rust_player_enabled;
+
+        if let Some(dir) = config_dir
+            && let Err(error) = servo::adblock::load_user_rules_from_dir(dir)
+        {
+            warn!("Could not load user adblock rules: {error}");
+        }
+
+        let adblock_cosmetic_stylesheet = if browser_settings.adblock_enabled {
+            let css = servo::adblock::cosmetic_hide_css();
+            if !css.trim().is_empty() {
+                let sheet = Rc::new(UserStyleSheet::new(
+                    css,
+                    Url::parse("about:blank").expect("about:blank is always valid"),
+                ));
+                user_content_manager.add_stylesheet(sheet.clone());
+                Some(sheet)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        #[cfg(target_os = "macos")]
+        let default_browser_cached = !servoshell_preferences.headless
+            && !cfg!(test)
+            && crate::platform::macos::url_handler::is_default_http_browser();
+        #[cfg(not(target_os = "macos"))]
+        let default_browser_cached = false;
 
         Self {
             windows: Default::default(),
@@ -417,6 +608,29 @@ impl RunningAppState {
             storage_sql_check: Cell::new(storage_sql_check),
             user_content_manager,
             experimental_preferences_enabled,
+            event_loop_waker,
+            bookmark_store,
+            history_store,
+            session_store,
+            restoring_session: Cell::new(false),
+            download_manager,
+            downloads_dirty: Arc::new(AtomicBool::new(false)),
+            extension_manager,
+            applied_extensions: RefCell::new(applied_extensions),
+            browser_settings: RefCell::new(browser_settings),
+            adblock_cosmetic_stylesheet: RefCell::new(adblock_cosmetic_stylesheet),
+            update_status: Arc::new(Mutex::new(UpdateStatus::Idle)),
+            update_status_dirty: Arc::new(AtomicBool::new(false)),
+            default_browser_cached: Cell::new(default_browser_cached),
+            bookmarks_manager_open: Cell::new(false),
+            history_panel_open: Cell::new(false),
+            downloads_panel_open: Cell::new(false),
+            settings_panel_open: Cell::new(false),
+            extensions_panel_open: Cell::new(false),
+            find_bar_open: Cell::new(false),
+            find_match_counts: Rc::new(Cell::new((0, 0))),
+            find_last_query: RefCell::new((String::new(), false)),
+            pending_credential_chooser: RefCell::new(None),
             accessibility_active: Cell::new(false),
         }
     }
@@ -426,13 +640,30 @@ impl RunningAppState {
         platform_window: Rc<dyn PlatformWindow>,
         creation_request: TopLevelWebViewCreationRequest,
     ) -> Rc<ServoShellWindow> {
-        let window = Rc::new(ServoShellWindow::new(platform_window.clone()));
+        self.open_window_with_privacy(platform_window, creation_request, false)
+    }
+
+    pub(crate) fn open_window_with_privacy(
+        self: &Rc<Self>,
+        platform_window: Rc<dyn PlatformWindow>,
+        creation_request: TopLevelWebViewCreationRequest,
+        is_private: bool,
+    ) -> Rc<ServoShellWindow> {
+        let window = Rc::new(if is_private {
+            ServoShellWindow::new_private(platform_window.clone())
+        } else {
+            ServoShellWindow::new(platform_window.clone())
+        });
         self.windows.borrow_mut().push(window.clone());
         window.create_and_activate_toplevel_webview(self.clone(), creation_request);
 
         // If the window already has platform focus, mark it as focused in our application state.
         if platform_window.has_platform_focus() {
             self.set_window_has_focus(window.clone(), true);
+        }
+
+        if !is_private {
+            self.persist_session_if_non_empty();
         }
 
         window
@@ -451,9 +682,9 @@ impl RunningAppState {
 
         // If another window had focus before and this new window is gaining it, then
         // ensure that the old window is explicitly unfocused.
-        if let Some(previously_focused_window) = &*focused_window &&
-            !Rc::ptr_eq(previously_focused_window, &window) &&
-            has_focus
+        if let Some(previously_focused_window) = &*focused_window
+            && !Rc::ptr_eq(previously_focused_window, &window)
+            && has_focus
         {
             previously_focused_window
                 .webview_collection_mut()
@@ -462,9 +693,9 @@ impl RunningAppState {
 
         window.webview_collection_mut().set_focused(has_focus);
 
-        if let Some(previously_focused_window) = &*focused_window &&
-            Rc::ptr_eq(previously_focused_window, &window) &&
-            !has_focus
+        if let Some(previously_focused_window) = &*focused_window
+            && Rc::ptr_eq(previously_focused_window, &window)
+            && !has_focus
         {
             *focused_window = None;
         } else if has_focus {
@@ -503,6 +734,7 @@ impl RunningAppState {
     }
 
     pub(crate) fn schedule_exit(&self) {
+        self.persist_session_if_non_empty();
         // When explicitly required to shutdown, unset webdriver port
         // which allows normal shutdown.
         // Note that when not explicitly required to shutdown, we still keep Servo alive
@@ -562,8 +794,9 @@ impl RunningAppState {
     fn password_vault_path() -> Option<std::path::PathBuf> {
         match std::env::var_os("TIMPIM_PASSWORD_VAULT_PATH") {
             Some(path) => Some(std::path::PathBuf::from(path)),
-            None => crate::prefs::default_config_directory()
-                .map(|dir| dir.join("password-vault.redb")),
+            None => {
+                crate::prefs::default_config_directory().map(|dir| dir.join("password-vault.redb"))
+            },
         }
     }
 
@@ -620,10 +853,30 @@ impl RunningAppState {
             )
         });
         match result {
-            Some(Ok(())) => info!("Saved password for {}", submission.origin),
+            Some(Ok(())) => {
+                self.silent_credential_access_prevented
+                    .borrow_mut()
+                    .remove(&submission.origin);
+                info!("Saved password for {}", submission.origin);
+            },
             Some(Err(error)) => warn!("Could not save the password: {error}"),
             None => {},
         }
+    }
+
+    fn is_silent_access_blocked(&self, origin: &str) -> bool {
+        if self
+            .silent_credential_access_prevented
+            .borrow()
+            .contains(origin)
+        {
+            return true;
+        }
+        if !Self::password_vault_exists() {
+            return false;
+        }
+        self.with_password_vault(|vault| vault.is_silent_access_blocked(origin).unwrap_or(false))
+            .unwrap_or(false)
     }
 
     /// Accept the pending save prompt: store the credential and clear the prompt.
@@ -679,12 +932,57 @@ impl RunningAppState {
     }
 
     /// Decrypt one stored password for display in the manager window.
+    ///
+    /// On signed macOS `.app` bundles this first gates on Touch ID / LocalAuthentication
+    /// (falling back cleanly in tests, loose dev binaries, and non-macOS builds).
     pub(crate) fn reveal_stored_password(&self, origin: &str, username: &str) {
+        match servo_passwords::authenticate_biometric("Mostrar senha salva no timpim") {
+            Ok(true) => {},
+            Ok(false) => {
+                info!("Biometric authentication cancelled; keeping stored password hidden");
+                return;
+            },
+            Err(error) => {
+                warn!("Biometric authentication failed: {error}");
+                return;
+            },
+        }
         let password = self
-            .with_password_vault(|vault| vault.get(origin, username).unwrap_or_default())
+            .with_password_vault(|vault| vault.get_password(origin, username).unwrap_or_default())
             .flatten();
         *self.revealed_password.borrow_mut() =
             password.map(|password| (origin.to_owned(), username.to_owned(), password));
+    }
+
+    /// Resolve a pending mediated password credential chooser with the selected
+    /// `username` (or `None` when the user dismissed the chooser).
+    pub(crate) fn select_password_credential(&self, selected_username: Option<String>) {
+        let Some(pending) = self.pending_credential_chooser.borrow_mut().take() else {
+            return;
+        };
+        let credential = selected_username.and_then(|username| {
+            if !pending
+                .usernames
+                .iter()
+                .any(|candidate| candidate == &username)
+            {
+                return None;
+            }
+            let password = self
+                .with_password_vault(|vault| {
+                    vault
+                        .get_password(&pending.origin, &username)
+                        .unwrap_or_default()
+                })
+                .flatten()?;
+            Some(LoginFormSubmission {
+                origin: pending.origin,
+                username,
+                password,
+            })
+        });
+        pending.request.answer(credential);
+        self.mark_all_windows_needs_update();
     }
 
     /// Stop showing the revealed password in the manager window.
@@ -696,7 +994,7 @@ impl RunningAppState {
     /// The values travel as JSON string literals, so quotes and control characters in a
     /// stored password cannot break out of the injected script.
     fn maybe_autofill_passwords(&self, webview: &WebView) {
-        if !pref!(password_manager_enabled) {
+        if webview.is_private() || !pref!(password_manager_enabled) {
             return;
         }
         let Some(url) = webview.url() else {
@@ -762,8 +1060,8 @@ impl RunningAppState {
                 return true;
             }
 
-            if let Some(focused_window) = self.focused_window() &&
-                Rc::ptr_eq(window, &focused_window)
+            if let Some(focused_window) = self.focused_window()
+                && Rc::ptr_eq(window, &focused_window)
             {
                 *self.focused_window.borrow_mut() = None;
                 move_focus = !focused_window.platform_window().platform_manages_focus();
@@ -773,8 +1071,8 @@ impl RunningAppState {
 
         // If the platform doesn't manage focus, then focus the most recently opened
         // window.
-        if move_focus &&
-            let Some(newly_focused_window) = self
+        if move_focus
+            && let Some(newly_focused_window) = self
                 .windows()
                 .iter()
                 .rev()
@@ -848,6 +1146,903 @@ impl RunningAppState {
         next_deadline
     }
 
+    pub(crate) fn mark_all_windows_needs_update(&self) {
+        for window in self.windows.borrow().iter() {
+            window.set_needs_update();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared UI contract getters & pure-Rust browser services
+    // -----------------------------------------------------------------------
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_url_bookmarked(&self, url: &str) -> bool {
+        self.bookmark_store.is_bookmarked(url)
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn bookmarks_snapshot(&self) -> Vec<BookmarkEntry> {
+        self.bookmark_store.entries()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn bookmark_folders(&self) -> Vec<String> {
+        self.bookmark_store.folders()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn history_recent(&self, limit: usize) -> Vec<HistoryEntry> {
+        self.history_store.recent(limit)
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn omnibox_suggestions(&self, query: &str, limit: usize) -> Vec<OmniboxSuggestion> {
+        let bookmarks = self.bookmark_store.entries();
+        self.history_store.suggest_omnibox(query, &bookmarks, limit)
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn downloads_snapshot(&self) -> Vec<DownloadItem> {
+        self.download_manager.list()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn active_downloads_count(&self) -> usize {
+        self.download_manager.active_count()
+    }
+
+    pub(crate) fn browser_settings(&self) -> BrowserSettings {
+        self.browser_settings.borrow().clone()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn update_status(&self) -> UpdateStatus {
+        self.update_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn extensions_snapshot(&self) -> Vec<InstalledExtension> {
+        self.extension_manager.borrow().list().to_vec()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_bookmarks_manager_open(&self) -> bool {
+        self.bookmarks_manager_open.get()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_history_panel_open(&self) -> bool {
+        self.history_panel_open.get()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_downloads_panel_open(&self) -> bool {
+        self.downloads_panel_open.get()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_settings_panel_open(&self) -> bool {
+        self.settings_panel_open.get()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_extensions_panel_open(&self) -> bool {
+        self.extensions_panel_open.get()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_find_bar_open(&self) -> bool {
+        self.find_bar_open.get()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn find_match_counts(&self) -> (usize, usize) {
+        self.find_match_counts.get()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn adblock_total_blocked(&self) -> u64 {
+        servo::adblock::total_blocked()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn adblock_blocked_for_host(&self, host: &str) -> u64 {
+        servo::adblock::blocked_for_host(host)
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn is_default_browser_cached(&self) -> bool {
+        self.default_browser_cached.get()
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn pending_credential_chooser(&self) -> Option<(String, Vec<String>)> {
+        self.pending_credential_chooser
+            .borrow()
+            .as_ref()
+            .map(|pending| (pending.origin.clone(), pending.usernames.clone()))
+    }
+
+    pub(crate) fn resolve_omnibox_url(&self, input: &str) -> Url {
+        let trimmed = input.trim();
+        if trimmed.starts_with('/')
+            && let Ok(url) = Url::from_file_path(trimmed)
+        {
+            return url;
+        }
+        self.browser_settings
+            .borrow()
+            .search_engine
+            .resolve_omnibox_input(trimmed)
+    }
+
+    // -----------------------------------------------------------------------
+    // Panel toggles
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn set_bookmarks_manager_open(&self, open: bool) {
+        self.bookmarks_manager_open.set(open);
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn set_history_panel_open(&self, open: bool) {
+        self.history_panel_open.set(open);
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn set_downloads_panel_open(&self, open: bool) {
+        self.downloads_panel_open.set(open);
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn set_settings_panel_open(&self, open: bool) {
+        self.settings_panel_open.set(open);
+        if open {
+            self.refresh_default_browser_cached();
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn set_extensions_panel_open(&self, open: bool) {
+        self.extensions_panel_open.set(open);
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn set_find_bar_open(&self, open: bool) {
+        self.find_bar_open.set(open);
+        if !open {
+            self.find_match_counts.set((0, 0));
+            *self.find_last_query.borrow_mut() = (String::new(), false);
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    // -----------------------------------------------------------------------
+    // Bookmarks actions
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn toggle_bookmark(&self, url: &str, title: &str) {
+        if self.bookmark_store.is_bookmarked(url) {
+            if let Err(error) = self.bookmark_store.remove(url) {
+                warn!("Could not remove bookmark for {url:?}: {error}");
+            }
+        } else if let Err(error) = self.bookmark_store.add(url, title, None) {
+            warn!("Could not add bookmark for {url:?}: {error}");
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn bookmark_add(&self, url: &str, title: &str) {
+        if let Err(error) = self.bookmark_store.add(url, title, None) {
+            warn!("Could not add bookmark for {url:?}: {error}");
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn bookmark_remove(&self, url: &str) {
+        if let Err(error) = self.bookmark_store.remove(url) {
+            warn!("Could not remove bookmark for {url:?}: {error}");
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn bookmark_rename(&self, url: &str, new_title: &str) {
+        if let Err(error) = self.bookmark_store.rename(url, new_title) {
+            warn!("Could not rename bookmark for {url:?}: {error}");
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn bookmark_move_to_folder(&self, url: &str, folder: &str) {
+        if let Err(error) = self.bookmark_store.move_to_folder(url, folder) {
+            warn!("Could not move bookmark for {url:?}: {error}");
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn export_bookmarks_html(&self) {
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+        {
+            if self.servoshell_preferences.headless {
+                return;
+            }
+            let html = self.bookmark_store.export_html();
+            let Some(mut path) = rfd::FileDialog::new()
+                .set_title("Exportar favoritos")
+                .set_file_name("timpim-bookmarks.html")
+                .add_filter("HTML", &["html", "htm"])
+                .save_file()
+            else {
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("html");
+            }
+            if let Err(error) = std::fs::write(&path, html) {
+                warn!(
+                    "Could not write exported bookmarks to {}: {error}",
+                    path.display()
+                );
+            } else {
+                info!("Exported bookmarks to {}", path.display());
+            }
+        }
+    }
+
+    pub(crate) fn toggle_bookmarks_bar(&self) {
+        let mut updated = self.browser_settings();
+        updated.show_bookmarks_bar = !updated.show_bookmarks_bar;
+        self.apply_settings(updated);
+    }
+
+    // -----------------------------------------------------------------------
+    // History actions
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn history_delete_url(&self, url: &str) {
+        if let Err(error) = self.history_store.delete_url(url) {
+            warn!("Could not delete history entry {url:?}: {error}");
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn history_clear_since(&self, since_ms: u64) {
+        if let Err(error) = self.history_store.clear_since(since_ms) {
+            warn!("Could not clear history since {since_ms}: {error}");
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn history_clear_all(&self) {
+        if let Err(error) = self.history_store.clear_all() {
+            warn!("Could not clear all history: {error}");
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    // -----------------------------------------------------------------------
+    // Session persistence & recently closed tabs
+    // -----------------------------------------------------------------------
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn set_restoring_session(&self, restoring: bool) {
+        self.restoring_session.set(restoring);
+    }
+
+    #[cfg_attr(any(target_os = "android", target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn session_restore_windows(&self) -> Vec<SavedWindow> {
+        self.session_store.borrow().restore_windows().to_vec()
+    }
+
+    pub(crate) fn record_closed_tab_from_webview(
+        &self,
+        window_is_private: bool,
+        webview: &WebView,
+    ) {
+        let is_private = window_is_private || webview.is_private();
+        if is_private {
+            return;
+        }
+        let Some(url) = webview.url() else {
+            return;
+        };
+        let title = webview.page_title().unwrap_or_default();
+        self.session_store
+            .borrow_mut()
+            .record_closed_tab(url.as_str(), &title, false);
+    }
+
+    pub(crate) fn pop_closed_tab(&self) -> Option<ClosedTab> {
+        self.session_store.borrow_mut().pop_closed_tab()
+    }
+
+    pub(crate) fn persist_session_if_non_empty(&self) {
+        if self.restoring_session.get()
+            || self.servoshell_preferences.headless
+            || self.servoshell_preferences.webdriver_port.get().is_some()
+            || self.servoshell_preferences.config_dir.is_none()
+        {
+            return;
+        }
+
+        let mut saved_windows = Vec::new();
+        for window in self.windows.borrow().iter() {
+            if window.is_private() {
+                continue;
+            }
+            let active_id = window.webview_collection().active_id();
+            let mut tabs = Vec::new();
+            let mut active_tab_index = 0usize;
+
+            for (webview_id, webview) in window.webviews() {
+                if webview.is_private() {
+                    continue;
+                }
+                let Some(url) = webview.url() else {
+                    continue;
+                };
+                if !is_persistable_url(url.as_str()) {
+                    continue;
+                }
+                if Some(webview_id) == active_id {
+                    active_tab_index = tabs.len();
+                }
+                tabs.push(SavedTab {
+                    url: url.into(),
+                    title: webview.page_title().unwrap_or_default(),
+                    pinned: false,
+                });
+            }
+
+            if tabs.is_empty() {
+                continue;
+            }
+
+            let rect = window.platform_window().window_rect();
+            saved_windows.push(SavedWindow {
+                tabs,
+                active_tab_index,
+                width: u32::try_from(rect.width()).ok().filter(|&w| w > 0),
+                height: u32::try_from(rect.height()).ok().filter(|&h| h > 0),
+            });
+        }
+
+        if saved_windows.is_empty() {
+            return;
+        }
+
+        let mut store = self.session_store.borrow_mut();
+        if store.restore_windows() == saved_windows.as_slice() {
+            return;
+        }
+        if let Err(error) = store.save_windows(saved_windows) {
+            warn!("Could not persist browser session: {error}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Downloads actions
+    // -----------------------------------------------------------------------
+
+    fn download_wake_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let dirty = self.downloads_dirty.clone();
+        let waker = self.event_loop_waker.clone_box();
+        Arc::new(move || {
+            dirty.store(true, Ordering::Release);
+            waker.wake();
+        })
+    }
+
+    pub(crate) fn start_download(
+        &self,
+        url: Url,
+        suggested_filename: Option<String>,
+        is_private: bool,
+    ) {
+        let downloads_dir = self
+            .browser_settings
+            .borrow()
+            .effective_downloads_dir()
+            .unwrap_or_else(default_downloads_dir);
+        let wake_cb = Some(self.download_wake_callback());
+        let id = self.download_manager.start_download(
+            url,
+            suggested_filename,
+            downloads_dir,
+            is_private,
+            wake_cb,
+        );
+        info!("Started download #{}", id.0);
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn download_cancel(&self, id: u64) {
+        self.download_manager.cancel(DownloadId(id));
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn download_open(&self, id: u64) {
+        let Some(item) = self.download_manager.get(DownloadId(id)) else {
+            return;
+        };
+        if let Err(error) = open_downloaded_file(&item.save_path) {
+            warn!(
+                "Could not open downloaded file {}: {error}",
+                item.save_path.display()
+            );
+        }
+    }
+
+    pub(crate) fn download_reveal(&self, id: u64) {
+        let Some(item) = self.download_manager.get(DownloadId(id)) else {
+            return;
+        };
+        if let Err(error) = reveal_in_file_manager(&item.save_path) {
+            warn!(
+                "Could not reveal downloaded file {}: {error}",
+                item.save_path.display()
+            );
+        }
+    }
+
+    pub(crate) fn download_retry(&self, id: u64, is_private: bool) {
+        let Some(item) = self.download_manager.get(DownloadId(id)) else {
+            return;
+        };
+        match Url::parse(&item.url) {
+            Ok(url) => self.start_download(url, Some(item.filename), is_private),
+            Err(error) => warn!("Could not retry download #{id} with invalid URL: {error}"),
+        }
+    }
+
+    pub(crate) fn download_remove(&self, id: u64) {
+        self.download_manager.remove(DownloadId(id));
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn download_clear_finished(&self) {
+        self.download_manager.clear_finished();
+        self.mark_all_windows_needs_update();
+    }
+
+    // -----------------------------------------------------------------------
+    // Settings, Adblock, Accessibility, Default Browser & Updater
+    // -----------------------------------------------------------------------
+
+    fn sync_adblock_cosmetic_stylesheet(&self, enabled: bool) {
+        if let Some(existing) = self.adblock_cosmetic_stylesheet.borrow_mut().take() {
+            self.user_content_manager.remove_stylesheet(existing);
+        }
+        if !enabled {
+            return;
+        }
+        let css = servo::adblock::cosmetic_hide_css();
+        if css.trim().is_empty() {
+            return;
+        }
+        let sheet = Rc::new(UserStyleSheet::new(
+            css,
+            Url::parse("about:blank").expect("about:blank is always valid"),
+        ));
+        self.user_content_manager.add_stylesheet(sheet.clone());
+        *self.adblock_cosmetic_stylesheet.borrow_mut() = Some(sheet);
+    }
+
+    pub(crate) fn apply_settings(&self, mut settings: BrowserSettings) {
+        settings.set_default_zoom_percent(settings.default_zoom_percent);
+
+        self.servo.set_preference(
+            "accessibility_enabled",
+            PrefValue::Bool(settings.accessibility_enabled),
+        );
+        self.servo.set_preference(
+            "network_adblock_enabled",
+            PrefValue::Bool(settings.adblock_enabled),
+        );
+        self.servo.set_preference(
+            "media_hardware_video_decoding_enabled",
+            PrefValue::Bool(settings.hardware_video_decode),
+        );
+        self.servo.set_preference(
+            "media_rust_player_enabled",
+            PrefValue::Bool(settings.rust_media_player),
+        );
+
+        self.sync_adblock_cosmetic_stylesheet(settings.adblock_enabled);
+
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+        if !settings.accessibility_enabled {
+            self.set_accessibility_active(false);
+        }
+
+        if let Some(config_dir) = self.servoshell_preferences.config_dir.as_deref()
+            && let Err(error) = settings.save(Some(config_dir))
+        {
+            warn!("Could not save browser settings: {error}");
+        }
+
+        *self.browser_settings.borrow_mut() = settings;
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn toggle_adblock(&self) {
+        let mut settings = self.browser_settings();
+        settings.adblock_enabled = !settings.adblock_enabled;
+        self.apply_settings(settings);
+    }
+
+    pub(crate) fn toggle_adblock_for_host(&self, host: &str) {
+        if servo::adblock::is_site_allowed(host) {
+            servo::adblock::disallow_site(host);
+        } else {
+            servo::adblock::allow_site(host);
+        }
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn toggle_accessibility(&self) {
+        let mut settings = self.browser_settings();
+        settings.accessibility_enabled = !settings.accessibility_enabled;
+        let enabled = settings.accessibility_enabled;
+        self.apply_settings(settings);
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+        self.set_accessibility_active(enabled);
+        #[cfg(any(target_os = "android", target_env = "ohos"))]
+        let _ = enabled;
+    }
+
+    pub(crate) fn refresh_default_browser_cached(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            if !self.servoshell_preferences.headless {
+                self.default_browser_cached
+                    .set(crate::platform::macos::url_handler::is_default_http_browser());
+            }
+        }
+    }
+
+    pub(crate) fn request_set_as_default_browser(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.servoshell_preferences.headless {
+                return;
+            }
+            if let Err(error) =
+                crate::platform::macos::url_handler::request_set_as_default_browser()
+            {
+                warn!(
+                    "Could not set timpim as default browser directly ({error}); \
+                     opening System Settings"
+                );
+                let _ = crate::platform::macos::url_handler::open_system_default_browser_settings();
+            }
+            self.refresh_default_browser_cached();
+            self.mark_all_windows_needs_update();
+        }
+    }
+
+    pub(crate) fn trigger_update_check(&self) {
+        if self.servoshell_preferences.headless
+            || self.servoshell_preferences.webdriver_port.get().is_some()
+        {
+            return;
+        }
+        {
+            let mut status = self
+                .update_status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(*status, UpdateStatus::Checking) {
+                return;
+            }
+            *status = UpdateStatus::Checking;
+        }
+        self.mark_all_windows_needs_update();
+
+        let status_slot = self.update_status.clone();
+        let dirty = self.update_status_dirty.clone();
+        let waker = self.event_loop_waker.clone_box();
+        let spawn_result = std::thread::Builder::new()
+            .name("timpim-updater".to_owned())
+            .spawn(move || {
+                let result = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => {
+                        runtime.block_on(updater::check_for_updates(crate::TIMPIM_VERSION))
+                    },
+                    Err(error) => {
+                        UpdateStatus::Error(format!("Could not start updater runtime: {error}"))
+                    },
+                };
+                *status_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = result;
+                dirty.store(true, Ordering::Release);
+                waker.wake();
+            });
+
+        if let Err(error) = spawn_result {
+            *self
+                .update_status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                UpdateStatus::Error(format!("Could not spawn updater thread: {error}"));
+            self.mark_all_windows_needs_update();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Extensions actions
+    // -----------------------------------------------------------------------
+
+    fn sync_extensions_to_user_content(&self) {
+        self.applied_extensions
+            .borrow_mut()
+            .sync(&self.extension_manager.borrow(), &self.user_content_manager);
+        self.mark_all_windows_needs_update();
+    }
+
+    pub(crate) fn extension_set_enabled(&self, id: &str, enabled: bool) {
+        if let Err(error) = self.extension_manager.borrow_mut().set_enabled(id, enabled) {
+            warn!("Could not update extension '{id}' enabled={enabled}: {error}");
+            return;
+        }
+        self.sync_extensions_to_user_content();
+    }
+
+    pub(crate) fn extension_uninstall(&self, id: &str) {
+        if let Err(error) = self.extension_manager.borrow_mut().uninstall(id) {
+            warn!("Could not uninstall extension '{id}': {error}");
+            return;
+        }
+        self.sync_extensions_to_user_content();
+    }
+
+    pub(crate) fn extension_install_from_picker(&self) {
+        #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+        {
+            if self.servoshell_preferences.headless {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            let picked = rfd::FileDialog::new()
+                .set_title("Selecionar extensão MV3 (pasta) ou script (.user.js)")
+                .pick_file_or_folder();
+            #[cfg(not(target_os = "macos"))]
+            let picked = rfd::FileDialog::new()
+                .set_title("Selecionar manifest.json ou script (.user.js)")
+                .add_filter("Extensão MV3 ou UserScript", &["json", "js"])
+                .pick_file();
+
+            let Some(picked_path) = picked else {
+                return;
+            };
+            let install_path = if picked_path.file_name().and_then(|name| name.to_str())
+                == Some("manifest.json")
+            {
+                picked_path
+                    .parent()
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or(picked_path)
+            } else {
+                picked_path
+            };
+
+            let install_result = self
+                .extension_manager
+                .borrow_mut()
+                .install_from_path(&install_path);
+            match install_result {
+                Ok(ext) => {
+                    info!("Installed extension '{}' ({})", ext.name, ext.id);
+                    self.sync_extensions_to_user_content();
+                },
+                Err(error) => {
+                    warn!(
+                        "Could not install extension from {}: {error}",
+                        install_path.display()
+                    );
+                },
+            }
+        }
+    }
+
+    pub(crate) fn extension_reload_all(&self) {
+        self.extension_manager.borrow_mut().reload();
+        self.sync_extensions_to_user_content();
+    }
+
+    // -----------------------------------------------------------------------
+    // Find-in-page helpers
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn find_in_page(
+        &self,
+        window: &Rc<ServoShellWindow>,
+        webview: &WebView,
+        query: String,
+        case_sensitive: bool,
+        backwards: bool,
+        reset: bool,
+    ) {
+        let (effective_query, effective_case) = if query.is_empty() && !reset {
+            let cached = self.find_last_query.borrow().clone();
+            if cached.0.is_empty() {
+                self.find_match_counts.set((0, 0));
+                window.set_needs_update();
+                return;
+            }
+            cached
+        } else {
+            *self.find_last_query.borrow_mut() = (query.clone(), case_sensitive);
+            (query, case_sensitive)
+        };
+
+        if effective_query.is_empty() {
+            self.clear_find_in_page(window, webview);
+            return;
+        }
+
+        let query_json =
+            serde_json::to_string(&effective_query).unwrap_or_else(|_| "\"\"".to_owned());
+        let script = format!(
+            "(function(q, cs, back, reset) {{\
+                try {{\
+                    if (!document.body) return [0, 0];\
+                    var st = window.__timpimFind;\
+                    function unwrapAll() {{\
+                        var marks = document.querySelectorAll('mark.__timpim-find-hit');\
+                        for (var i = 0; i < marks.length; i++) {{\
+                            var m = marks[i];\
+                            var p = m.parentNode;\
+                            if (p) {{ p.replaceChild(document.createTextNode(m.textContent || ''), m); p.normalize(); }}\
+                        }}\
+                    }}\
+                    function ensureStyle() {{\
+                        if (document.getElementById('__timpim-find-style')) return;\
+                        var s = document.createElement('style');\
+                        s.id = '__timpim-find-style';\
+                        s.textContent = 'mark.__timpim-find-hit{{background:#ffe066!important;color:#111!important;padding:0!important;margin:0!important;border-radius:2px!important;}}mark.__timpim-find-hit.__timpim-find-active{{background:#ff922b!important;color:#111!important;outline:1px solid #d9480f!important;}}';\
+                        (document.head || document.documentElement).appendChild(s);\
+                    }}\
+                    var needsRebuild = reset || !st || st.q !== q || st.cs !== cs || !st.hits || !st.hits.length || !st.hits[0].isConnected;\
+                    if (needsRebuild) {{\
+                        unwrapAll();\
+                        ensureStyle();\
+                        var needle = cs ? q : q.toLowerCase();\
+                        var nlen = needle.length;\
+                        var skip = {{ SCRIPT:1, STYLE:1, NOSCRIPT:1, TEXTAREA:1, IFRAME:1, TEMPLATE:1 }};\
+                        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);\
+                        var nodes = [];\
+                        var node;\
+                        while ((node = walker.nextNode())) {{\
+                            var p = node.parentElement;\
+                            if (!p || skip[p.tagName] || p.classList.contains('__timpim-find-hit')) continue;\
+                            var val = node.nodeValue;\
+                            if (!val) continue;\
+                            var hay = cs ? val : val.toLowerCase();\
+                            if (hay.indexOf(needle) !== -1) nodes.push(node);\
+                        }}\
+                        var hits = [];\
+                        var maxHits = 2000;\
+                        for (var ni = 0; ni < nodes.length && hits.length < maxHits; ni++) {{\
+                            var tn = nodes[ni];\
+                            var txt = tn.nodeValue || '';\
+                            var hay = cs ? txt : txt.toLowerCase();\
+                            var pos = 0;\
+                            var idx = hay.indexOf(needle, pos);\
+                            if (idx === -1) continue;\
+                            var frag = document.createDocumentFragment();\
+                            while (idx !== -1 && hits.length < maxHits) {{\
+                                if (idx > pos) frag.appendChild(document.createTextNode(txt.slice(pos, idx)));\
+                                var mark = document.createElement('mark');\
+                                mark.className = '__timpim-find-hit';\
+                                mark.textContent = txt.slice(idx, idx + nlen);\
+                                frag.appendChild(mark);\
+                                hits.push(mark);\
+                                pos = idx + nlen;\
+                                idx = hay.indexOf(needle, pos);\
+                            }}\
+                            if (pos < txt.length) frag.appendChild(document.createTextNode(txt.slice(pos)));\
+                            if (tn.parentNode) tn.parentNode.replaceChild(frag, tn);\
+                        }}\
+                        st = {{ q: q, cs: cs, hits: hits, idx: hits.length ? (back ? hits.length - 1 : 0) : -1 }};\
+                        window.__timpimFind = st;\
+                    }} else {{\
+                        if (st.idx >= 0 && st.idx < st.hits.length) {{\
+                            st.hits[st.idx].classList.remove('__timpim-find-active');\
+                        }}\
+                        st.idx = (st.idx + (back ? -1 : 1) + st.hits.length) % st.hits.length;\
+                    }}\
+                    if (st.hits.length && st.idx >= 0) {{\
+                        var active = st.hits[st.idx];\
+                        active.classList.add('__timpim-find-active');\
+                        try {{ active.scrollIntoView({{ block: 'center', inline: 'nearest' }}); }} catch (_) {{}}\
+                        return [st.idx + 1, st.hits.length];\
+                    }}\
+                    return [0, 0];\
+                }} catch (_) {{ return [0, 0]; }}\
+            }})({query_json}, {effective_case}, {backwards}, {reset})"
+        );
+
+        let counts = self.find_match_counts.clone();
+        let window_clone = window.clone();
+        webview.evaluate_javascript(script, move |result| {
+            let parsed = match result {
+                Ok(JSValue::Array(items)) if items.len() == 2 => match (&items[0], &items[1]) {
+                    (JSValue::Number(active), JSValue::Number(total)) => {
+                        ((*active).max(0.0) as usize, (*total).max(0.0) as usize)
+                    },
+                    _ => (0, 0),
+                },
+                _ => (0, 0),
+            };
+            counts.set(parsed);
+            window_clone.set_needs_update();
+        });
+    }
+
+    pub(crate) fn clear_find_in_page(&self, window: &Rc<ServoShellWindow>, webview: &WebView) {
+        self.find_match_counts.set((0, 0));
+        *self.find_last_query.borrow_mut() = (String::new(), false);
+        let script = "(function() {\
+            try {\
+                var marks = document.querySelectorAll('mark.__timpim-find-hit');\
+                for (var i = 0; i < marks.length; i++) {\
+                    var m = marks[i];\
+                    var p = m.parentNode;\
+                    if (p) { p.replaceChild(document.createTextNode(m.textContent || ''), m); p.normalize(); }\
+                }\
+                var style = document.getElementById('__timpim-find-style');\
+                if (style && style.parentNode) style.parentNode.removeChild(style);\
+                window.__timpimFind = null;\
+            } catch (_) {}\
+        })()";
+        webview.evaluate_javascript(script, |_| {});
+        window.set_needs_update();
+    }
+
+    /// Open an externally delivered URL (e.g. macOS `kAEGetURL`) in a new tab of a
+    /// non-private window, creating a new non-private window if only private windows exist.
+    #[cfg(not(any(target_os = "android", target_env = "ohos")))]
+    pub(crate) fn open_external_url(
+        self: &Rc<Self>,
+        url: Url,
+        create_platform_window: &dyn Fn(Url) -> Rc<dyn PlatformWindow>,
+    ) {
+        let target_window = self
+            .focused_window()
+            .filter(|window| !window.is_private())
+            .or_else(|| {
+                self.windows
+                    .borrow()
+                    .iter()
+                    .find(|window| !window.is_private())
+                    .cloned()
+            });
+
+        if let Some(window) = target_window {
+            window.create_and_activate_toplevel_webview(
+                self.clone(),
+                TopLevelWebViewCreationRequest::WithUrl(url),
+            );
+            self.persist_session_if_non_empty();
+        } else {
+            let platform_window = create_platform_window(url.clone());
+            self.open_window_with_privacy(
+                platform_window,
+                TopLevelWebViewCreationRequest::WithUrl(url),
+                false,
+            );
+        }
+    }
+
     /// Spins the internal application event loop.
     ///
     /// - Notifies Servo about incoming gamepad events
@@ -862,6 +2057,12 @@ impl RunningAppState {
         self.handle_webdriver_messages(create_platform_window);
 
         self.servo.spin_event_loop();
+
+        if self.downloads_dirty.swap(false, Ordering::AcqRel)
+            || self.update_status_dirty.swap(false, Ordering::AcqRel)
+        {
+            self.mark_all_windows_needs_update();
+        }
 
         for window in self.windows.borrow().iter() {
             window.update_and_request_repaint_if_necessary(self);
@@ -881,17 +2082,17 @@ impl RunningAppState {
 
         // When no more windows are open, exit the application. Do not do this when
         // running WebDriver, which expects to keep running with no WebView open.
-        if self.servoshell_preferences.webdriver_port.get().is_none() &&
-            self.windows.borrow().is_empty()
+        if self.servoshell_preferences.webdriver_port.get().is_none()
+            && self.windows.borrow().is_empty()
         {
             self.schedule_exit()
         }
 
         // Wait for the check, so that `-x` does not cut it off.
         #[cfg(feature = "storage-sql-conformance")]
-        if self.exit_scheduled.get() &&
-            let Some(check) = self.storage_sql_check.take() &&
-            check.join().is_err()
+        if self.exit_scheduled.get()
+            && let Some(check) = self.storage_sql_check.take()
+            && check.join().is_err()
         {
             error!("The storage SQL conformance check panicked");
         }
@@ -1124,11 +2325,38 @@ impl WebViewDelegate for RunningAppState {
         self.window_for_webview(&webview).set_needs_update();
     }
 
+    fn notify_url_changed(&self, webview: WebView, url: Url) {
+        self.find_match_counts.set((0, 0));
+        if !webview.is_private() {
+            let title = webview.page_title().unwrap_or_default();
+            self.history_store.record_visit(url.as_str(), &title, false);
+            self.persist_session_if_non_empty();
+        }
+        if let Some(window) = self.maybe_window_for_webview(&webview) {
+            window.set_needs_update();
+        }
+    }
+
     fn notify_history_changed(&self, webview: WebView, _entries: Vec<Url>, _current: usize) {
         self.window_for_webview(&webview).set_needs_update();
     }
 
-    fn notify_page_title_changed(&self, webview: WebView, _: Option<String>) {
+    fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
+        if !webview.is_private() {
+            if let (Some(url), Some(title)) = (webview.url(), title) {
+                self.history_store.update_title(url.as_str(), &title, false);
+            }
+            self.persist_session_if_non_empty();
+        }
+        self.window_for_webview(&webview).set_needs_update();
+    }
+
+    fn request_download(&self, webview: WebView, request: DownloadRequest) {
+        let is_private = webview.is_private();
+        self.start_download(request.url, request.suggested_filename, is_private);
+        if !self.servoshell_preferences.headless {
+            self.downloads_panel_open.set(true);
+        }
         self.window_for_webview(&webview).set_needs_update();
     }
 
@@ -1165,14 +2393,44 @@ impl WebViewDelegate for RunningAppState {
         }
 
         let platform_window = window.platform_window();
-        let webview = request
+        let is_private = parent_webview.is_private() || window.is_private();
+        #[allow(unused_mut)]
+        let mut builder = request
             .builder(platform_window.rendering_context())
             .hidpi_scale_factor(platform_window.hidpi_scale_factor())
-            .delegate(parent_webview.delegate())
-            .build();
+            .user_content_manager(self.user_content_manager.clone())
+            .is_private(is_private)
+            .delegate(parent_webview.delegate());
+
+        #[cfg(all(
+            feature = "gamepad",
+            not(any(target_os = "android", target_env = "ohos"))
+        ))]
+        if let Some(gamepad_delegate) = self.gamepad_delegate() {
+            builder = builder.gamepad_delegate(gamepad_delegate);
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            builder =
+                builder.geolocation_delegate(crate::geolocation::CoreLocationDelegate::shared());
+        }
+
+        let webview = builder.build();
+        let default_zoom =
+            (self.browser_settings.borrow().default_zoom_percent as f32 / 100.0).clamp(0.25, 3.0);
+        if (default_zoom - 1.0).abs() > f32::EPSILON {
+            webview.set_page_zoom(default_zoom);
+        }
+        if self.accessibility_active() {
+            webview.set_accessibility_active(true);
+        }
 
         window.add_webview(webview.clone());
         window.activate_webview(webview.id());
+        if !is_private {
+            self.persist_session_if_non_empty();
+        }
     }
 
     fn notify_closed(&self, webview: WebView) {
@@ -1180,7 +2438,12 @@ impl WebViewDelegate for RunningAppState {
         self.pending_webdriver_events
             .borrow_mut()
             .retain(|_, (pending_webview_id, _)| *pending_webview_id != webview_id);
-        self.window_for_webview(&webview).close_webview(webview_id)
+        let window = self.window_for_webview(&webview);
+        if window.webview_by_id(webview_id).is_some() {
+            self.record_closed_tab_from_webview(window.is_private(), &webview);
+        }
+        window.close_webview(webview_id);
+        self.persist_session_if_non_empty();
     }
 
     fn notify_input_event_handled(
@@ -1222,6 +2485,9 @@ impl WebViewDelegate for RunningAppState {
     }
 
     fn notify_login_form_submitted(&self, webview: WebView, submission: LoginFormSubmission) {
+        if webview.is_private() {
+            return;
+        }
         // Headless test hook: save without showing the prompt.
         if std::env::var_os("TIMPIM_PASSWORD_AUTO_SAVE").is_some() {
             self.store_credential(&submission);
@@ -1231,40 +2497,90 @@ impl WebViewDelegate for RunningAppState {
         self.window_for_webview(&webview).set_needs_update();
     }
 
-    fn request_password_credential(&self, _webview: WebView, request: PasswordCredentialRequest) {
-        let credential = if matches!(
-            request.mediation(),
-            CredentialMediationRequirement::Required | CredentialMediationRequirement::Conditional
-        ) {
-            // There is no credential chooser yet, so mediated requests get nothing.
-            None
-        } else if self
-            .silent_credential_access_prevented
-            .borrow()
-            .contains(request.origin()) ||
-            !Self::password_vault_exists()
-        {
-            None
-        } else {
-            self.with_password_vault(|vault| {
-                vault.get_for_origin(request.origin()).unwrap_or_default()
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .next()
-            .map(|credential| LoginFormSubmission {
-                origin: credential.origin,
-                username: credential.username,
-                password: credential.password,
-            })
-        };
-        request.answer(credential);
+    fn request_password_credential(&self, webview: WebView, request: PasswordCredentialRequest) {
+        if !pref!(password_manager_enabled) || !Self::password_vault_exists() {
+            request.answer(None);
+            return;
+        }
+
+        let origin = request.origin().to_owned();
+        let metas = self
+            .with_password_vault(|vault| vault.list_for_origin(&origin).unwrap_or_default())
+            .unwrap_or_default();
+        if metas.is_empty() {
+            request.answer(None);
+            return;
+        }
+
+        let silent_blocked = self.is_silent_access_blocked(&origin);
+        let can_answer_silently = !webview.is_private() && !silent_blocked && metas.len() == 1;
+
+        match request.mediation() {
+            CredentialMediationRequirement::Silent => {
+                let credential = if can_answer_silently {
+                    let username = metas[0].username.clone();
+                    self.with_password_vault(|vault| {
+                        vault.get_password(&origin, &username).unwrap_or_default()
+                    })
+                    .flatten()
+                    .map(|password| LoginFormSubmission {
+                        origin,
+                        username,
+                        password,
+                    })
+                } else {
+                    None
+                };
+                request.answer(credential);
+            },
+            CredentialMediationRequirement::Optional if can_answer_silently => {
+                let username = metas[0].username.clone();
+                let credential = self
+                    .with_password_vault(|vault| {
+                        vault.get_password(&origin, &username).unwrap_or_default()
+                    })
+                    .flatten()
+                    .map(|password| LoginFormSubmission {
+                        origin,
+                        username,
+                        password,
+                    });
+                request.answer(credential);
+            },
+            CredentialMediationRequirement::Optional
+            | CredentialMediationRequirement::Required
+            | CredentialMediationRequirement::Conditional => {
+                if self.servoshell_preferences.headless {
+                    request.answer(None);
+                    return;
+                }
+                let usernames: Vec<String> = metas.into_iter().map(|meta| meta.username).collect();
+                let previous = self.pending_credential_chooser.borrow_mut().replace(
+                    PendingCredentialChooser {
+                        origin,
+                        usernames,
+                        request,
+                    },
+                );
+                if let Some(previous) = previous {
+                    previous.request.answer(None);
+                }
+                self.window_for_webview(&webview).set_needs_update();
+            },
+        }
     }
 
-    fn prevent_silent_credential_access(&self, _webview: WebView, origin: String) {
+    fn prevent_silent_credential_access(&self, webview: WebView, origin: String) {
         self.silent_credential_access_prevented
             .borrow_mut()
-            .insert(origin);
+            .insert(origin.clone());
+        if !webview.is_private() && Self::password_vault_exists() {
+            if let Some(Err(error)) =
+                self.with_password_vault(|vault| vault.set_silent_access_blocked(&origin, true))
+            {
+                warn!("Could not persist preventSilentAccess for {origin}: {error}");
+            }
+        }
     }
 
     fn notify_fullscreen_state_changed(&self, webview: WebView, fullscreen_state: bool) {

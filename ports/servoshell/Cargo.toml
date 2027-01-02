@@ -91,16 +91,24 @@ euclid = { workspace = true }
 flate2 = { workspace = true }
 headers = { workspace = true }
 hitrace = { workspace = true, optional = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1", "http2"] }
+hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
 image = { workspace = true }
 keyboard-types = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
 mime_guess = { workspace = true }
 raw-window-handle = { workspace = true }
+redb = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 servo = { workspace = true, features = ["background_hang_monitor", "bluetooth", "geolocation", "testbinding"], default-features = false }
 servo-passwords = { workspace = true }
-tokio = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time"] }
 tracing = { workspace = true, optional = true }
 tracing-perfetto = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true, features = ["env-filter"] }
@@ -139,7 +147,6 @@ xcomponent-sys = { workspace = true, features = ["api-20", "keyboard-types"] }
 
 [target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
 nix = { workspace = true, features = ["fs"] }
-serde_json = { workspace = true }
 servo-base = { workspace = true }
 surfman = { workspace = true, features = ["sm-angle-default"] }
 
@@ -152,7 +159,6 @@ gilrs = { workspace = true }
 glow = { workspace = true }
 itertools = { workspace = true }
 rfd = { workspace = true }
-serde_json = { workspace = true }
 # For optional feature servo-allocator/use-jemalloc and servo-allocator/allocation-tracking
 servo-allocator = { workspace = true }
 surfman = { workspace = true, features = ["sm-x11"] }
