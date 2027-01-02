@@ -24,17 +24,22 @@
 
 use std::path::{Path, PathBuf};
 
-use chacha20poly1305::aead::Aead;
+use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use redb::{
     Database, DatabaseError, ReadableDatabase, ReadableTable, StorageError, TableDefinition,
 };
 #[cfg(feature = "legacy-sqlite-migration")]
 use rusqlite::Connection;
+use url::{Host, Url};
+use zeroize::{Zeroize, Zeroizing};
 
 pub mod biometric;
+pub mod import_csv;
+pub mod totp;
 
 pub use biometric::{authenticate_biometric, is_running_in_app_bundle};
+pub use import_csv::PasswordImportSummary;
 
 /// Errors returned by the password vault.
 #[derive(Debug)]
@@ -289,22 +294,91 @@ impl KeychainKeyProvider {
 }
 
 /// One stored credential, decrypted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` redacts `password` and `totp_uri` (`"[REDACTED]"`).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Credential {
     pub origin: String,
     pub username: String,
     pub password: String,
+    pub title: Option<String>,
+    pub notes: Option<String>,
+    pub totp_uri: Option<String>,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("origin", &self.origin)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("title", &self.title)
+            .field("notes", &self.notes)
+            .field("totp_uri", &self.totp_uri.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Unencrypted metadata for a stored credential, returned by
 /// [`PasswordVault::list_for_origin`] so an embedder can render an account
 /// chooser without decrypting any passwords until one is picked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Never contains `password` or `totp_uri`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct StoredCredentialMeta {
     pub origin: String,
     pub username: String,
     pub created_unix_ms: i64,
     pub updated_unix_ms: i64,
+    pub title: Option<String>,
+    pub has_totp: bool,
+}
+
+/// Non-secret summary of a stored website account returned by
+/// [`PasswordVault::list_accounts_summary`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct AccountSummary {
+    pub origin: String,
+    pub username: String,
+    pub title: Option<String>,
+    pub has_totp: bool,
+}
+
+/// Encrypted v2 payload stored inside the AEAD ciphertext.
+///
+/// New optional fields carry `#[serde(default)]` for forward/backward compatibility.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SecretRecordPayload {
+    password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    totp_uri: Option<String>,
+}
+
+impl std::fmt::Debug for SecretRecordPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRecordPayload")
+            .field("password", &"[REDACTED]")
+            .field("title", &self.title)
+            .field("notes", &self.notes)
+            .field("totp_uri", &self.totp_uri.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl Drop for SecretRecordPayload {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        if let Some(ref mut notes) = self.notes {
+            notes.zeroize();
+        }
+        if let Some(ref mut totp) = self.totp_uri {
+            totp.zeroize();
+        }
+    }
 }
 
 /// The redb table holding one record per (origin, username).
@@ -326,10 +400,17 @@ fn redb_builder() -> redb::Builder {
     builder
 }
 
-/// Format version stored as the first byte of every record value.
+/// Legacy record format version (ciphertext holds raw UTF-8 password bytes).
 const VALUE_VERSION: u8 = 1;
+/// Extended record format version (unencrypted non-secret header + AEAD-encrypted JSON payload).
+const VALUE_VERSION_V2: u8 = 2;
 /// `version` + `nonce` + `created_unix_ms` + `updated_unix_ms`.
 const VALUE_HEADER_LEN: usize = 1 + NONCE_LEN + 8 + 8;
+/// `VALUE_HEADER_LEN` + `flags` (1) + `header_title_len` (2).
+const VALUE_HEADER_LEN_V2: usize = VALUE_HEADER_LEN + 1 + 2;
+const V2_FLAG_HAS_TOTP: u8 = 1 << 0;
+const V2_FLAG_HAS_TITLE: u8 = 1 << 1;
+const MAX_HEADER_TITLE_BYTES: usize = 1024;
 
 /// Inline stack buffer for credential keys/prefixes, avoiding heap allocations for typical
 /// origin + username keys up to 128 bytes.
@@ -449,8 +530,9 @@ fn decode_username(key: &[u8]) -> Result<String> {
         })
 }
 
-/// Record layout:
-/// `[version u8][nonce 24][created_unix_ms i64 BE][updated_unix_ms i64 BE][ciphertext]`.
+/// Legacy v1 record layout (used by legacy SQLite migration and tests):
+/// `[version u8 = 1][nonce 24][created_unix_ms i64 BE][updated_unix_ms i64 BE][ciphertext]`.
+#[cfg(any(feature = "legacy-sqlite-migration", test))]
 fn encode_value(
     nonce: &[u8; NONCE_LEN],
     ciphertext: &[u8],
@@ -466,37 +548,126 @@ fn encode_value(
     value
 }
 
-#[inline]
-fn decode_value_header(bytes: &[u8]) -> Result<(i64, i64)> {
-    if bytes.len() < VALUE_HEADER_LEN {
-        return Err(PasswordError::Corrupt(format!(
-            "credential record is {} bytes long, shorter than its {VALUE_HEADER_LEN}-byte header",
-            bytes.len()
-        )));
-    }
-    if bytes[0] != VALUE_VERSION {
-        return Err(PasswordError::Corrupt(format!(
-            "unsupported credential record version {}",
-            bytes[0]
-        )));
-    }
-    let mut created_bytes = [0u8; 8];
-    created_bytes.copy_from_slice(&bytes[1 + NONCE_LEN..1 + NONCE_LEN + 8]);
-    let mut updated_bytes = [0u8; 8];
-    updated_bytes.copy_from_slice(&bytes[1 + NONCE_LEN + 8..VALUE_HEADER_LEN]);
-    Ok((
-        i64::from_be_bytes(created_bytes),
-        i64::from_be_bytes(updated_bytes),
-    ))
+struct DecodedRecordMeta {
+    version: u8,
+    nonce: [u8; NONCE_LEN],
+    created_unix_ms: i64,
+    updated_unix_ms: i64,
+    header_len: usize,
+    title: Option<String>,
+    has_totp: bool,
 }
 
-/// Zero-copy decode of a stored credential's nonce and ciphertext slice.
 #[inline]
-fn decode_value_ref(bytes: &[u8]) -> Result<([u8; NONCE_LEN], &[u8])> {
-    let _ = decode_value_header(bytes)?;
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce.copy_from_slice(&bytes[1..1 + NONCE_LEN]);
-    Ok((nonce, &bytes[VALUE_HEADER_LEN..]))
+fn decode_value_meta(bytes: &[u8]) -> Result<DecodedRecordMeta> {
+    if bytes.is_empty() {
+        return Err(PasswordError::Corrupt(
+            "credential record is empty".to_owned(),
+        ));
+    }
+    let version = bytes[0];
+    match version {
+        VALUE_VERSION => {
+            if bytes.len() < VALUE_HEADER_LEN {
+                return Err(PasswordError::Corrupt(format!(
+                    "credential record is {} bytes long, shorter than its {VALUE_HEADER_LEN}-byte header",
+                    bytes.len()
+                )));
+            }
+            let mut nonce = [0u8; NONCE_LEN];
+            nonce.copy_from_slice(&bytes[1..1 + NONCE_LEN]);
+            let mut created_bytes = [0u8; 8];
+            created_bytes.copy_from_slice(&bytes[1 + NONCE_LEN..1 + NONCE_LEN + 8]);
+            let mut updated_bytes = [0u8; 8];
+            updated_bytes.copy_from_slice(&bytes[1 + NONCE_LEN + 8..VALUE_HEADER_LEN]);
+            Ok(DecodedRecordMeta {
+                version,
+                nonce,
+                created_unix_ms: i64::from_be_bytes(created_bytes),
+                updated_unix_ms: i64::from_be_bytes(updated_bytes),
+                header_len: VALUE_HEADER_LEN,
+                title: None,
+                has_totp: false,
+            })
+        },
+        VALUE_VERSION_V2 => {
+            if bytes.len() < VALUE_HEADER_LEN_V2 {
+                return Err(PasswordError::Corrupt(format!(
+                    "v2 credential record is {} bytes long, shorter than its {VALUE_HEADER_LEN_V2}-byte header",
+                    bytes.len()
+                )));
+            }
+            let mut nonce = [0u8; NONCE_LEN];
+            nonce.copy_from_slice(&bytes[1..1 + NONCE_LEN]);
+            let mut created_bytes = [0u8; 8];
+            created_bytes.copy_from_slice(&bytes[1 + NONCE_LEN..1 + NONCE_LEN + 8]);
+            let mut updated_bytes = [0u8; 8];
+            updated_bytes.copy_from_slice(&bytes[1 + NONCE_LEN + 8..VALUE_HEADER_LEN]);
+            let flags = bytes[VALUE_HEADER_LEN];
+            let title_len =
+                u16::from_be_bytes([bytes[VALUE_HEADER_LEN + 1], bytes[VALUE_HEADER_LEN + 2]])
+                    as usize;
+            let header_len = VALUE_HEADER_LEN_V2.checked_add(title_len).ok_or_else(|| {
+                PasswordError::Corrupt("v2 credential header length overflows".to_owned())
+            })?;
+            if bytes.len() < header_len {
+                return Err(PasswordError::Corrupt(format!(
+                    "v2 credential record is {} bytes long, shorter than its {header_len}-byte header",
+                    bytes.len()
+                )));
+            }
+            let has_totp = (flags & V2_FLAG_HAS_TOTP) != 0;
+            let title = if (flags & V2_FLAG_HAS_TITLE) != 0 || title_len > 0 {
+                let raw_title = std::str::from_utf8(&bytes[VALUE_HEADER_LEN_V2..header_len])
+                    .map_err(|error| {
+                        PasswordError::Corrupt(format!(
+                            "v2 credential header title is not UTF-8: {error}"
+                        ))
+                    })?;
+                if raw_title.is_empty() {
+                    None
+                } else {
+                    Some(raw_title.to_owned())
+                }
+            } else {
+                None
+            };
+            Ok(DecodedRecordMeta {
+                version,
+                nonce,
+                created_unix_ms: i64::from_be_bytes(created_bytes),
+                updated_unix_ms: i64::from_be_bytes(updated_bytes),
+                header_len,
+                title,
+                has_totp,
+            })
+        },
+        other => Err(PasswordError::Corrupt(format!(
+            "unsupported credential record version {other}"
+        ))),
+    }
+}
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn normalize_trimmed_opt(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn normalize_notes_opt(value: Option<&str>) -> Option<String> {
+    value.filter(|s| !s.trim().is_empty()).map(str::to_owned)
 }
 
 fn ensure_schema(db: &Database) -> Result<()> {
@@ -811,34 +982,186 @@ impl PasswordVault {
     }
 
     /// Store `password` for (`origin`, `username`), replacing any existing
-    /// password for the same pair. The original `created_unix_ms` is kept on
-    /// overwrite, matching the old upsert behaviour.
+    /// password for the same pair while preserving any existing `title`,
+    /// `notes`, `totp_uri`, and `created_unix_ms`.
     ///
     /// Explicitly saving a credential for `origin` also resets its persisted
     /// `preventSilentAccess` flag to `false` in the same transaction.
     pub fn put(&self, origin: &str, username: &str, password: &str) -> Result<()> {
-        let nonce = random_bytes::<NONCE_LEN>()?;
-        let ciphertext = self
-            .cipher
-            .encrypt((&nonce).into(), password.as_bytes())
-            .map_err(|_| PasswordError::Decrypt)?;
+        let now_ms = unix_now_ms();
+        let key = encode_key(origin, username);
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CREDENTIALS_TABLE)?;
+            let (created_unix_ms, preserved_title, preserved_notes, preserved_totp_uri) = {
+                match table.get(key.as_slice())? {
+                    Some(existing) => {
+                        let raw = existing.value();
+                        let created = decode_value_meta(raw)
+                            .map(|meta| meta.created_unix_ms)
+                            .unwrap_or(now_ms);
+                        let (title, notes, totp_uri) = match self.decrypt_record(
+                            key.as_slice(),
+                            raw,
+                            origin.to_owned(),
+                            username.to_owned(),
+                        ) {
+                            Ok(mut existing_cred) => {
+                                existing_cred.password.zeroize();
+                                (
+                                    existing_cred.title,
+                                    existing_cred.notes,
+                                    existing_cred.totp_uri,
+                                )
+                            },
+                            Err(_) => (None, None, None),
+                        };
+                        (created, title, notes, totp_uri)
+                    },
+                    None => (now_ms, None, None, None),
+                }
+            };
+            let value = self.encode_v2_record(
+                key.as_slice(),
+                password,
+                preserved_title.as_deref(),
+                preserved_notes.as_deref(),
+                preserved_totp_uri.as_deref(),
+                created_unix_ms,
+                now_ms,
+            )?;
+            table.insert(key.as_slice(), value.as_slice())?;
+        }
+        {
+            let mut silent = write_txn.open_table(SILENT_ACCESS_BLOCKED)?;
+            silent.remove(origin)?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    /// Store a complete credential (`password`, optional `title`, `notes`, and
+    /// `totp_uri`) for (`origin`, `username`), encrypting all secrets inside
+    /// the same AEAD ciphertext.
+    ///
+    /// Preserves `created_unix_ms` when overwriting an existing entry and
+    /// resets `preventSilentAccess` for `origin`.
+    pub fn put_full(
+        &self,
+        origin: &str,
+        username: &str,
+        password: &str,
+        title: Option<&str>,
+        notes: Option<&str>,
+        totp_uri: Option<&str>,
+    ) -> Result<()> {
         let now_ms = unix_now_ms();
         let key = encode_key(origin, username);
         let write_txn = self.db.begin_write()?;
         {
             let mut table = write_txn.open_table(CREDENTIALS_TABLE)?;
             let created_unix_ms = match table.get(key.as_slice())? {
-                Some(existing) => decode_value_header(existing.value())
-                    .map(|(created_unix_ms, _updated_unix_ms)| created_unix_ms)
+                Some(existing) => decode_value_meta(existing.value())
+                    .map(|meta| meta.created_unix_ms)
                     .unwrap_or(now_ms),
                 None => now_ms,
             };
-            let value = encode_value(&nonce, &ciphertext, created_unix_ms, now_ms);
+            let value = self.encode_v2_record(
+                key.as_slice(),
+                password,
+                title,
+                notes,
+                totp_uri,
+                created_unix_ms,
+                now_ms,
+            )?;
             table.insert(key.as_slice(), value.as_slice())?;
         }
         {
             let mut silent = write_txn.open_table(SILENT_ACCESS_BLOCKED)?;
             silent.remove(origin)?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn apply_imported_rows(
+        &self,
+        rows: &[import_csv::ImportedRow],
+        summary: &mut PasswordImportSummary,
+    ) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let now_ms = unix_now_ms();
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CREDENTIALS_TABLE)?;
+            let mut silent = write_txn.open_table(SILENT_ACCESS_BLOCKED)?;
+
+            for row in rows {
+                let key = encode_key(&row.origin, &row.username);
+                let (created_unix_ms, existing_cred, existed) = {
+                    match table.get(key.as_slice())? {
+                        Some(existing) => {
+                            let raw = existing.value();
+                            let created = decode_value_meta(raw)
+                                .map(|meta| meta.created_unix_ms)
+                                .unwrap_or(now_ms);
+                            let decrypted = if row.title.is_none()
+                                || row.notes.is_none()
+                                || row.totp_uri.is_none()
+                            {
+                                self.decrypt_record(
+                                    key.as_slice(),
+                                    raw,
+                                    row.origin.clone(),
+                                    row.username.clone(),
+                                )
+                                .ok()
+                            } else {
+                                None
+                            };
+                            (created, decrypted, true)
+                        },
+                        None => (now_ms, None, false),
+                    }
+                };
+
+                let merged_title = row
+                    .title
+                    .as_deref()
+                    .or_else(|| existing_cred.as_ref().and_then(|c| c.title.as_deref()));
+                let merged_notes = row
+                    .notes
+                    .as_deref()
+                    .or_else(|| existing_cred.as_ref().and_then(|c| c.notes.as_deref()));
+                let merged_totp = row
+                    .totp_uri
+                    .as_deref()
+                    .or_else(|| existing_cred.as_ref().and_then(|c| c.totp_uri.as_deref()));
+
+                let value = self.encode_v2_record(
+                    key.as_slice(),
+                    &row.password,
+                    merged_title,
+                    merged_notes,
+                    merged_totp,
+                    created_unix_ms,
+                    now_ms,
+                )?;
+                table.insert(key.as_slice(), value.as_slice())?;
+                silent.remove(row.origin.as_str())?;
+
+                if existed {
+                    summary.updated += 1;
+                } else {
+                    summary.imported += 1;
+                }
+                if row.totp_uri.is_some() {
+                    summary.totp_imported += 1;
+                }
+            }
         }
         write_txn.commit()?;
         Ok(())
@@ -883,12 +1206,14 @@ impl PasswordVault {
                 break;
             }
             let username = decode_username(key_bytes)?;
-            let (created_unix_ms, updated_unix_ms) = decode_value_header(value.value())?;
+            let meta = decode_value_meta(value.value())?;
             entries.push(StoredCredentialMeta {
                 origin: origin.to_owned(),
                 username,
-                created_unix_ms,
-                updated_unix_ms,
+                created_unix_ms: meta.created_unix_ms,
+                updated_unix_ms: meta.updated_unix_ms,
+                title: meta.title,
+                has_totp: meta.has_totp,
             });
         }
         Ok(entries)
@@ -907,14 +1232,119 @@ impl PasswordVault {
                 break;
             }
             let username = decode_username(key_bytes)?;
-            let (nonce, ciphertext) = decode_value_ref(value.value())?;
-            credentials.push(Credential {
-                origin: origin.to_owned(),
+            credentials.push(self.decrypt_record(
+                key_bytes,
+                value.value(),
+                origin.to_owned(),
                 username,
-                password: self.decrypt(&nonce, ciphertext)?,
-            });
+            )?);
         }
         Ok(credentials)
+    }
+
+    /// Find all decrypted credentials matching `raw_url`: exact origin matches
+    /// first, followed by same-registrable-site sibling subdomains (handling
+    /// multi-part TLDs like `.com.br`, `.co.uk`, `.org.br`, `.gov.br`,
+    /// `.net.br` without cross-site leaking to public suffixes or IP addresses).
+    ///
+    /// Never matches non-`http(s)` origins or `*.internal` entries (such as
+    /// `https://timpim-ai.internal`).
+    pub fn find_credentials_for_url(&self, raw_url: &str) -> Result<Vec<Credential>> {
+        let Some(target) = parse_http_origin_details(raw_url) else {
+            return Ok(Vec::new());
+        };
+
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CREDENTIALS_TABLE)?;
+        let mut matched: Vec<((u8, u8, String, String), Credential)> = Vec::new();
+
+        for entry in table.range(..)? {
+            let (key, value) = entry?;
+            let key_bytes = key.value();
+            let stored_origin = decode_origin(key_bytes)?;
+            let Some(rank) = match_origin_rank(&target, &stored_origin) else {
+                continue;
+            };
+            let username = decode_username(key_bytes)?;
+            let cred = self.decrypt_record(
+                key_bytes,
+                value.value(),
+                stored_origin.clone(),
+                username.clone(),
+            )?;
+            matched.push(((rank.0, rank.1, stored_origin, username), cred));
+        }
+
+        matched.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(matched.into_iter().map(|(_, cred)| cred).collect())
+    }
+
+    /// List non-secret summaries (`origin`, `username`, `title`, `has_totp`) of
+    /// stored `http(s)` website accounts without decrypting passwords or TOTP
+    /// secrets. Excludes non-`http(s)` and `*.internal` origins.
+    pub fn list_accounts_summary(&self, query: Option<&str>) -> Result<Vec<AccountSummary>> {
+        let filter = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(CREDENTIALS_TABLE)?;
+        let mut accounts = Vec::new();
+
+        for entry in table.range(..)? {
+            let (key, value) = entry?;
+            let key_bytes = key.value();
+            let end = origin_end(key_bytes)?;
+            let origin = std::str::from_utf8(&key_bytes[8..end])
+                .map(str::to_owned)
+                .map_err(|error| {
+                    PasswordError::Corrupt(format!("credential origin is not UTF-8: {error}"))
+                })?;
+            if !is_public_http_origin(&origin) {
+                continue;
+            }
+            let username = std::str::from_utf8(&key_bytes[end..])
+                .map(str::to_owned)
+                .map_err(|error| {
+                    PasswordError::Corrupt(format!("credential username is not UTF-8: {error}"))
+                })?;
+            let meta = decode_value_meta(value.value())?;
+
+            if let Some(ref q) = filter {
+                let matches_query = origin.to_lowercase().contains(q)
+                    || username.to_lowercase().contains(q)
+                    || meta
+                        .title
+                        .as_ref()
+                        .is_some_and(|title| title.to_lowercase().contains(q));
+                if !matches_query {
+                    continue;
+                }
+            }
+
+            accounts.push(AccountSummary {
+                origin,
+                username,
+                title: meta.title,
+                has_totp: meta.has_totp,
+            });
+        }
+
+        accounts.sort_by(|a, b| {
+            a.origin
+                .cmp(&b.origin)
+                .then_with(|| a.username.cmp(&b.username))
+        });
+        Ok(accounts)
+    }
+
+    /// Generate the current RFC 6238 TOTP code for `cred` at `now_unix_secs`
+    /// if the credential has a valid `totp_uri` / Base32 secret.
+    pub fn generate_totp_for_credential(cred: &Credential, now_unix_secs: u64) -> Option<String> {
+        cred.totp_uri
+            .as_deref()
+            .and_then(|uri| totp::generate_totp_from_uri(uri, now_unix_secs))
     }
 
     /// The decrypted password for (`origin`, `username`), if one is stored.
@@ -930,8 +1360,20 @@ impl PasswordVault {
         let Some(value) = table.get(key.as_slice())? else {
             return Ok(None);
         };
-        let (nonce, ciphertext) = decode_value_ref(value.value())?;
-        Ok(Some(self.decrypt(&nonce, ciphertext)?))
+        let mut cred = self.decrypt_record(
+            key.as_slice(),
+            value.value(),
+            origin.to_owned(),
+            username.to_owned(),
+        )?;
+        let password = std::mem::take(&mut cred.password);
+        if let Some(ref mut notes) = cred.notes {
+            notes.zeroize();
+        }
+        if let Some(ref mut totp) = cred.totp_uri {
+            totp.zeroize();
+        }
+        Ok(Some(password))
     }
 
     /// Remove the credential for (`origin`, `username`). Returns whether
@@ -986,16 +1428,568 @@ impl PasswordVault {
         Ok(pairs)
     }
 
-    fn decrypt(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<String> {
-        if nonce.len() != NONCE_LEN {
-            return Err(PasswordError::Decrypt);
-        }
-        let nonce = XNonce::try_from(nonce).map_err(|_| PasswordError::Decrypt)?;
-        let plaintext = self
+    #[allow(clippy::too_many_arguments)]
+    fn encode_v2_record(
+        &self,
+        key_bytes: &[u8],
+        password: &str,
+        title: Option<&str>,
+        notes: Option<&str>,
+        totp_uri: Option<&str>,
+        created_unix_ms: i64,
+        updated_unix_ms: i64,
+    ) -> Result<Vec<u8>> {
+        let norm_title = normalize_trimmed_opt(title);
+        let norm_notes = normalize_notes_opt(notes);
+        let norm_totp = normalize_trimmed_opt(totp_uri);
+
+        let header_title = norm_title
+            .as_deref()
+            .map(|t| truncate_utf8_prefix(t, MAX_HEADER_TITLE_BYTES))
+            .unwrap_or("");
+        let header_title_bytes = header_title.as_bytes();
+        let flags = (u8::from(norm_totp.is_some()) * V2_FLAG_HAS_TOTP)
+            | (u8::from(!header_title_bytes.is_empty()) * V2_FLAG_HAS_TITLE);
+
+        let nonce = random_bytes::<NONCE_LEN>()?;
+        let header_len = VALUE_HEADER_LEN_V2 + header_title_bytes.len();
+        let mut header = Vec::with_capacity(header_len);
+        header.push(VALUE_VERSION_V2);
+        header.extend_from_slice(&nonce);
+        header.extend_from_slice(&created_unix_ms.to_be_bytes());
+        header.extend_from_slice(&updated_unix_ms.to_be_bytes());
+        header.push(flags);
+        header.extend_from_slice(&(header_title_bytes.len() as u16).to_be_bytes());
+        header.extend_from_slice(header_title_bytes);
+
+        let payload = SecretRecordPayload {
+            password: password.to_owned(),
+            title: norm_title,
+            notes: norm_notes,
+            totp_uri: norm_totp,
+        };
+        let plaintext_json = Zeroizing::new(serde_json::to_vec(&payload).map_err(|error| {
+            PasswordError::Corrupt(format!("failed to serialize credential payload: {error}"))
+        })?);
+
+        let mut aad = Vec::with_capacity(key_bytes.len() + header.len());
+        aad.extend_from_slice(key_bytes);
+        aad.extend_from_slice(&header);
+
+        let ciphertext = self
             .cipher
-            .decrypt(&nonce, ciphertext)
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: &plaintext_json,
+                    aad: &aad,
+                },
+            )
             .map_err(|_| PasswordError::Decrypt)?;
-        String::from_utf8(plaintext).map_err(|_| PasswordError::Decrypt)
+
+        let mut out = header;
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    fn decrypt_record(
+        &self,
+        key_bytes: &[u8],
+        raw_value: &[u8],
+        origin: String,
+        username: String,
+    ) -> Result<Credential> {
+        let meta = decode_value_meta(raw_value)?;
+        let nonce = XNonce::from(meta.nonce);
+        let ciphertext = &raw_value[meta.header_len..];
+
+        match meta.version {
+            VALUE_VERSION => {
+                let mut plaintext = Zeroizing::new(
+                    self.cipher
+                        .decrypt(&nonce, ciphertext)
+                        .map_err(|_| PasswordError::Decrypt)?,
+                );
+                let raw_bytes = std::mem::take(&mut *plaintext);
+                let password = String::from_utf8(raw_bytes).map_err(|error| {
+                    let mut bytes = error.into_bytes();
+                    bytes.zeroize();
+                    PasswordError::Decrypt
+                })?;
+                Ok(Credential {
+                    origin,
+                    username,
+                    password,
+                    title: None,
+                    notes: None,
+                    totp_uri: None,
+                })
+            },
+            VALUE_VERSION_V2 => {
+                let mut aad = Vec::with_capacity(key_bytes.len() + meta.header_len);
+                aad.extend_from_slice(key_bytes);
+                aad.extend_from_slice(&raw_value[..meta.header_len]);
+
+                let plaintext = Zeroizing::new(
+                    self.cipher
+                        .decrypt(
+                            &nonce,
+                            Payload {
+                                msg: ciphertext,
+                                aad: &aad,
+                            },
+                        )
+                        .map_err(|_| PasswordError::Decrypt)?,
+                );
+                let mut payload: SecretRecordPayload =
+                    serde_json::from_slice(&plaintext).map_err(|error| {
+                        PasswordError::Corrupt(format!(
+                            "stored v2 credential payload is malformed: {error}"
+                        ))
+                    })?;
+                Ok(Credential {
+                    origin,
+                    username,
+                    password: std::mem::take(&mut payload.password),
+                    title: payload.title.take(),
+                    notes: payload.notes.take(),
+                    totp_uri: payload.totp_uri.take(),
+                })
+            },
+            other => Err(PasswordError::Corrupt(format!(
+                "unsupported credential record version {other}"
+            ))),
+        }
+    }
+}
+
+pub(crate) enum OriginParse {
+    Valid(String),
+    NonHttp,
+    Internal,
+    Invalid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedHttpOrigin {
+    origin: String,
+    scheme: String,
+    host: String,
+    port: u16,
+    registrable_site: Option<String>,
+    is_ip: bool,
+}
+
+fn is_internal_domain(domain: &str) -> bool {
+    let trimmed = domain.trim_end_matches('.');
+    trimmed.eq_ignore_ascii_case("internal") || trimmed.to_ascii_lowercase().ends_with(".internal")
+}
+
+fn is_three_label_public_suffix(s3: &str) -> bool {
+    matches!(
+        s3,
+        "s3.amazonaws.com"
+            | "compute.amazonaws.com"
+            | "execute-api.amazonaws.com"
+            | "ac.gov.br"
+            | "al.gov.br"
+            | "am.gov.br"
+            | "ap.gov.br"
+            | "ba.gov.br"
+            | "ce.gov.br"
+            | "df.gov.br"
+            | "es.gov.br"
+            | "go.gov.br"
+            | "ma.gov.br"
+            | "mg.gov.br"
+            | "ms.gov.br"
+            | "mt.gov.br"
+            | "pa.gov.br"
+            | "pb.gov.br"
+            | "pe.gov.br"
+            | "pi.gov.br"
+            | "pr.gov.br"
+            | "rj.gov.br"
+            | "rn.gov.br"
+            | "ro.gov.br"
+            | "rr.gov.br"
+            | "rs.gov.br"
+            | "sc.gov.br"
+            | "se.gov.br"
+            | "sp.gov.br"
+            | "to.gov.br"
+    )
+}
+
+fn is_two_label_public_suffix(s2: &str) -> bool {
+    matches!(
+        s2,
+        // Brazil
+        "com.br"
+            | "org.br"
+            | "gov.br"
+            | "net.br"
+            | "edu.br"
+            | "mil.br"
+            | "art.br"
+            | "blog.br"
+            | "coop.br"
+            | "dev.br"
+            | "eco.br"
+            | "emp.br"
+            | "eng.br"
+            | "esp.br"
+            | "far.br"
+            | "ind.br"
+            | "inf.br"
+            | "jor.br"
+            | "jus.br"
+            | "leg.br"
+            | "med.br"
+            | "mp.br"
+            | "mus.br"
+            | "nom.br"
+            | "not.br"
+            | "odo.br"
+            | "ppg.br"
+            | "pro.br"
+            | "psc.br"
+            | "psi.br"
+            | "rec.br"
+            | "srv.br"
+            | "tc.br"
+            | "tur.br"
+            | "tv.br"
+            | "vet.br"
+            | "wiki.br"
+            // United Kingdom
+            | "co.uk"
+            | "org.uk"
+            | "ac.uk"
+            | "gov.uk"
+            | "me.uk"
+            | "net.uk"
+            | "ltd.uk"
+            | "plc.uk"
+            | "sch.uk"
+            | "nhs.uk"
+            // Australia, New Zealand, Japan, Korea, South Africa, India, Israel
+            | "com.au"
+            | "net.au"
+            | "org.au"
+            | "edu.au"
+            | "gov.au"
+            | "co.nz"
+            | "org.nz"
+            | "govt.nz"
+            | "co.jp"
+            | "ne.jp"
+            | "or.jp"
+            | "ac.jp"
+            | "go.jp"
+            | "ed.jp"
+            | "co.kr"
+            | "or.kr"
+            | "ne.kr"
+            | "go.kr"
+            | "co.za"
+            | "org.za"
+            | "gov.za"
+            | "co.in"
+            | "org.in"
+            | "net.in"
+            | "gov.in"
+            | "ac.in"
+            | "co.il"
+            | "org.il"
+            | "gov.il"
+            | "ac.il"
+            // LatAm, Europe, Asia
+            | "com.mx"
+            | "org.mx"
+            | "gob.mx"
+            | "net.mx"
+            | "com.ar"
+            | "org.ar"
+            | "gob.ar"
+            | "com.co"
+            | "org.co"
+            | "gov.co"
+            | "com.cn"
+            | "net.cn"
+            | "org.cn"
+            | "gov.cn"
+            | "edu.cn"
+            | "com.tw"
+            | "org.tw"
+            | "net.tw"
+            | "com.hk"
+            | "org.hk"
+            | "net.hk"
+            | "com.sg"
+            | "org.sg"
+            | "com.tr"
+            | "org.tr"
+            | "gov.tr"
+            | "com.pt"
+            | "org.pt"
+            | "gov.pt"
+            | "com.es"
+            | "org.es"
+            | "gob.es"
+            | "com.pl"
+            | "org.pl"
+            | "net.pl"
+            | "com.ua"
+            | "org.ua"
+            | "co.id"
+            | "or.id"
+            | "go.id"
+            | "com.my"
+            | "org.my"
+            | "com.ph"
+            | "org.ph"
+            | "com.vn"
+            | "org.vn"
+            | "com.ng"
+            | "org.ng"
+            | "com.eg"
+            | "com.sa"
+            | "com.pk"
+            | "co.th"
+            | "or.th"
+            | "go.th"
+            | "eu.org"
+            | "us.org"
+            | "uk.com"
+            | "uk.net"
+            | "br.com"
+            | "co.com"
+            // Shared multi-tenant hosting suffixes (prevent cross-tenant credential leaks)
+            | "github.io"
+            | "gitlab.io"
+            | "herokuapp.com"
+            | "vercel.app"
+            | "netlify.app"
+            | "pages.dev"
+            | "workers.dev"
+            | "fly.dev"
+            | "onrender.com"
+            | "firebaseapp.com"
+            | "web.app"
+            | "appspot.com"
+            | "azurewebsites.net"
+            | "cloudfront.net"
+            | "blogspot.com"
+            | "wordpress.com"
+            | "tumblr.com"
+            | "myshopify.com"
+            | "wixsite.com"
+            | "squarespace.com"
+            | "repl.co"
+            | "glitch.me"
+            | "ngrok.io"
+            | "ngrok-free.app"
+            | "trycloudflare.com"
+    )
+}
+
+/// Extract the registrable domain (`eTLD+1`) for a non-internal DNS domain,
+/// returning `None` for single-label hosts (e.g. `localhost`), bare public
+/// suffixes (e.g. `com.br`, `co.uk`), or numeric/invalid hosts.
+fn extract_registrable_site(domain: &str) -> Option<String> {
+    let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() || is_internal_domain(&normalized) {
+        return None;
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() < 2 || labels.iter().any(|label| label.is_empty()) {
+        return None;
+    }
+    if labels
+        .last()
+        .is_some_and(|tld| *tld == "localhost" || tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+
+    if labels.len() >= 3 {
+        let s3 = format!(
+            "{}.{}.{}",
+            labels[labels.len() - 3],
+            labels[labels.len() - 2],
+            labels[labels.len() - 1]
+        );
+        if is_three_label_public_suffix(&s3) {
+            if labels.len() == 3 {
+                return None;
+            }
+            return Some(labels[labels.len() - 4..].join("."));
+        }
+    }
+
+    let s2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if is_two_label_public_suffix(&s2) {
+        if labels.len() == 2 {
+            return None;
+        }
+        return Some(labels[labels.len() - 3..].join("."));
+    }
+
+    Some(s2)
+}
+
+fn is_valid_scheme_prefix(prefix: &str) -> bool {
+    let mut chars = prefix.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+}
+
+fn parse_http_origin_outcome(raw: &str) -> std::result::Result<ParsedHttpOrigin, OriginParse> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(OriginParse::Invalid);
+    }
+
+    let candidate = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if !is_valid_scheme_prefix(scheme) {
+            return Err(OriginParse::Invalid);
+        }
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return Err(OriginParse::NonHttp);
+        }
+        trimmed.to_owned()
+    } else {
+        let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+        let authority = &trimmed[..authority_end];
+        if authority.starts_with('[') {
+            format!("https://{trimmed}")
+        } else if let Some((before_colon, after_colon)) = authority.split_once(':') {
+            let is_port = !before_colon.is_empty()
+                && !after_colon.is_empty()
+                && after_colon.len() <= 5
+                && after_colon.bytes().all(|b| b.is_ascii_digit());
+            if is_port {
+                format!("https://{trimmed}")
+            } else if is_valid_scheme_prefix(before_colon) {
+                return Err(OriginParse::NonHttp);
+            } else {
+                return Err(OriginParse::Invalid);
+            }
+        } else {
+            format!("https://{trimmed}")
+        }
+    };
+
+    let url = Url::parse(&candidate).map_err(|_| OriginParse::Invalid)?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(OriginParse::NonHttp);
+    }
+    let Some(host) = url.host() else {
+        return Err(OriginParse::Invalid);
+    };
+
+    let (host_str, registrable_site, is_ip) = match host {
+        Host::Domain(domain) => {
+            let clean = domain.trim_end_matches('.');
+            if clean.is_empty() {
+                return Err(OriginParse::Invalid);
+            }
+            if is_internal_domain(clean) {
+                return Err(OriginParse::Internal);
+            }
+            let site = extract_registrable_site(clean);
+            (clean.to_owned(), site, false)
+        },
+        Host::Ipv4(ip) => (ip.to_string(), None, true),
+        Host::Ipv6(ip) => (format!("[{ip}]"), None, true),
+    };
+
+    let port = url.port_or_known_default().ok_or(OriginParse::Invalid)?;
+    let origin = url.origin().ascii_serialization();
+    if origin == "null" {
+        return Err(OriginParse::Invalid);
+    }
+
+    Ok(ParsedHttpOrigin {
+        origin,
+        scheme: scheme.to_owned(),
+        host: host_str,
+        port,
+        registrable_site,
+        is_ip,
+    })
+}
+
+pub(crate) fn canonicalize_http_origin(raw: &str) -> OriginParse {
+    match parse_http_origin_outcome(raw) {
+        Ok(parsed) => OriginParse::Valid(parsed.origin),
+        Err(reason) => reason,
+    }
+}
+
+pub(crate) fn is_valid_totp_or_empty(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty() || totp::is_valid_totp_input(trimmed)
+}
+
+fn parse_http_origin_details(raw: &str) -> Option<ParsedHttpOrigin> {
+    parse_http_origin_outcome(raw).ok()
+}
+
+fn is_public_http_origin(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let has_http_scheme = trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    has_http_scheme && parse_http_origin_details(trimmed).is_some()
+}
+
+fn match_origin_rank(target: &ParsedHttpOrigin, stored_origin: &str) -> Option<(u8, u8)> {
+    let stored = parse_http_origin_details(stored_origin)?;
+    if stored.origin == target.origin {
+        return Some((0, 0));
+    }
+    if target.is_ip || stored.is_ip {
+        return None;
+    }
+    let target_site = target.registrable_site.as_deref()?;
+    let stored_site = stored.registrable_site.as_deref()?;
+    if target_site != stored_site {
+        return None;
+    }
+
+    // Never downgrade an HTTPS credential onto a plain HTTP target.
+    if target.scheme == "http" && stored.scheme == "https" {
+        return None;
+    }
+
+    let host_rank = if stored.host == target.host {
+        0
+    } else if stored.host == target_site || stored.host == format!("www.{target_site}") {
+        1
+    } else {
+        2
+    };
+
+    if stored.scheme == target.scheme && stored.port == target.port {
+        Some((1, host_rank))
+    } else if target.scheme == "https"
+        && stored.scheme == "http"
+        && target.port == 443
+        && stored.port == 80
+    {
+        Some((2, host_rank))
+    } else {
+        None
     }
 }
 
@@ -1144,11 +2138,17 @@ mod test {
                         origin: "https://example.com".to_owned(),
                         username: "alice".to_owned(),
                         password: "a-pass".to_owned(),
+                        title: None,
+                        notes: None,
+                        totp_uri: None,
                     },
                     Credential {
                         origin: "https://example.com".to_owned(),
                         username: "bob".to_owned(),
                         password: "b-pass".to_owned(),
+                        title: None,
+                        notes: None,
+                        totp_uri: None,
                     },
                 ]
             );
@@ -1250,11 +2250,17 @@ mod test {
                     origin: "https://example.com".to_owned(),
                     username: "alice".to_owned(),
                     password: "legacy-a".to_owned(),
+                    title: None,
+                    notes: None,
+                    totp_uri: None,
                 },
                 Credential {
                     origin: "https://example.com".to_owned(),
                     username: "bob".to_owned(),
                     password: "legacy-b".to_owned(),
+                    title: None,
+                    notes: None,
+                    totp_uri: None,
                 },
             ]
         );
@@ -1713,5 +2719,305 @@ mod test {
             "vault-key-test",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn legacy_v1_record_decrypts_and_put_preserves_metadata() {
+        let vault = PasswordVault::open_in_memory(&test_key()).unwrap();
+        // Inject a raw legacy v1 record directly into redb.
+        {
+            let key = encode_key("https://legacy.example", "alice");
+            let nonce = [0x24u8; NONCE_LEN];
+            let ct = vault
+                .cipher
+                .encrypt((&nonce).into(), b"legacy-pw-1".as_ref())
+                .unwrap();
+            let raw = encode_value(&nonce, &ct, 1000, 2000);
+            let write_txn = vault.db.begin_write().unwrap();
+            {
+                let mut table = write_txn.open_table(CREDENTIALS_TABLE).unwrap();
+                table.insert(key.as_slice(), raw.as_slice()).unwrap();
+            }
+            write_txn.commit().unwrap();
+        }
+
+        let legacy_creds = vault.get_for_origin("https://legacy.example").unwrap();
+        assert_eq!(legacy_creds.len(), 1);
+        assert_eq!(legacy_creds[0].password, "legacy-pw-1");
+        assert_eq!(legacy_creds[0].title, None);
+        assert_eq!(legacy_creds[0].notes, None);
+        assert_eq!(legacy_creds[0].totp_uri, None);
+
+        // Save a full v2 record with TOTP, then call plain `put()` to update only password.
+        let totp_uri = "otpauth://totp/GitHub:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        vault
+            .put_full(
+                "https://github.com",
+                "alice",
+                "old-gh-pass",
+                Some("GitHub"),
+                Some("work notes"),
+                Some(totp_uri),
+            )
+            .unwrap();
+        vault
+            .put("https://github.com", "alice", "new-gh-pass")
+            .unwrap();
+
+        let gh = vault.get_for_origin("https://github.com").unwrap();
+        assert_eq!(gh.len(), 1);
+        assert_eq!(gh[0].password, "new-gh-pass");
+        assert_eq!(gh[0].title.as_deref(), Some("GitHub"));
+        assert_eq!(gh[0].notes.as_deref(), Some("work notes"));
+        assert_eq!(gh[0].totp_uri.as_deref(), Some(totp_uri));
+        assert_eq!(
+            PasswordVault::generate_totp_for_credential(&gh[0], 59).as_deref(),
+            Some("287082")
+        );
+
+        let meta = vault.list_for_origin("https://github.com").unwrap();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].title.as_deref(), Some("GitHub"));
+        assert!(meta[0].has_totp);
+        let meta_dbg = format!("{meta:?}");
+        assert!(!meta_dbg.contains("new-gh-pass"));
+        assert!(!meta_dbg.contains("GEZDGNBVGY3TQOJQ"));
+
+        let cred_dbg = format!("{:?}", gh[0]);
+        assert!(cred_dbg.contains("[REDACTED]"));
+        assert!(!cred_dbg.contains("new-gh-pass"));
+        assert!(!cred_dbg.contains("GEZDGNBVGY3TQOJQ"));
+    }
+
+    #[test]
+    fn v2_metadata_readable_without_key_and_totp_never_in_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v2-vault.redb");
+        let secret_totp = "otpauth://totp/Secret:alice?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+        {
+            let vault = PasswordVault::open(&db_path, &test_key()).unwrap();
+            vault
+                .put_full(
+                    "https://example.com",
+                    "alice",
+                    "my-secret-password-v2",
+                    Some("Example Portal"),
+                    Some("secret-notes-v2"),
+                    Some(secret_totp),
+                )
+                .unwrap();
+        }
+        let disk = std::fs::read(&db_path).unwrap();
+        assert!(
+            !disk
+                .windows(b"my-secret-password-v2".len())
+                .any(|w| w == b"my-secret-password-v2")
+        );
+        assert!(
+            !disk
+                .windows(b"secret-notes-v2".len())
+                .any(|w| w == b"secret-notes-v2")
+        );
+        assert!(
+            !disk
+                .windows(b"JBSWY3DPEHPK3PXP".len())
+                .any(|w| w == b"JBSWY3DPEHPK3PXP")
+        );
+
+        let wrong_vault = PasswordVault::open(&db_path, &FixedKeyProvider([99; KEY_LEN])).unwrap();
+        let meta = wrong_vault.list_for_origin("https://example.com").unwrap();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].title.as_deref(), Some("Example Portal"));
+        assert!(meta[0].has_totp);
+        let summary = wrong_vault.list_accounts_summary(Some("Portal")).unwrap();
+        assert_eq!(
+            summary,
+            vec![AccountSummary {
+                origin: "https://example.com".to_owned(),
+                username: "alice".to_owned(),
+                title: Some("Example Portal".to_owned()),
+                has_totp: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn smart_site_matching_and_internal_exclusion() {
+        let vault = PasswordVault::open_in_memory(&test_key()).unwrap();
+        vault
+            .put(
+                "https://timpim-ai.internal",
+                "timpim-ai-token",
+                "internal-tok",
+            )
+            .unwrap();
+        vault
+            .put("android://com.example.app", "android-user", "android-pw")
+            .unwrap();
+        vault
+            .put("https://facebook.com", "fb_apex", "pw-fb-apex")
+            .unwrap();
+        vault
+            .put("https://www.facebook.com", "fb_www", "pw-fb-www")
+            .unwrap();
+        vault
+            .put("https://m.facebook.com", "fb_m", "pw-fb-m")
+            .unwrap();
+        vault
+            .put("https://accounts.google.com", "g_acc", "pw-g-acc")
+            .unwrap();
+        vault
+            .put("https://google.com", "g_apex", "pw-g-apex")
+            .unwrap();
+        vault
+            .put("https://alugue.com.br", "alugue_u", "pw-alugue")
+            .unwrap();
+        vault
+            .put("https://other.com.br", "other_u", "pw-other")
+            .unwrap();
+        vault.put("https://company.co.uk", "uk_u", "pw-uk").unwrap();
+        vault
+            .put("https://evil.co.uk", "evil_u", "pw-evil")
+            .unwrap();
+        vault
+            .put("https://alice.github.io", "gh_alice", "pw-gh-a")
+            .unwrap();
+        vault
+            .put("https://bob.github.io", "gh_bob", "pw-gh-b")
+            .unwrap();
+        vault.put("http://192.168.1.10", "ip1", "pw-ip1").unwrap();
+        vault.put("http://192.168.1.20", "ip2", "pw-ip2").unwrap();
+
+        // Exact origin comes first, followed by sibling subdomains.
+        let fb = vault
+            .find_credentials_for_url("https://www.facebook.com/login.php")
+            .unwrap();
+        let fb_origins: Vec<&str> = fb.iter().map(|c| c.origin.as_str()).collect();
+        assert_eq!(
+            fb_origins,
+            vec![
+                "https://www.facebook.com",
+                "https://facebook.com",
+                "https://m.facebook.com",
+            ]
+        );
+
+        let google = vault
+            .find_credentials_for_url("https://mail.google.com/mail/u/0/")
+            .unwrap();
+        assert_eq!(google.len(), 2);
+        assert_eq!(google[0].origin, "https://google.com");
+
+        // Multi-part TLDs never leak across distinct sites or to bare public suffixes.
+        let br = vault
+            .find_credentials_for_url("https://app.alugue.com.br/login")
+            .unwrap();
+        assert_eq!(br.len(), 1);
+        assert_eq!(br[0].origin, "https://alugue.com.br");
+        assert!(
+            vault
+                .find_credentials_for_url("https://com.br")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            vault
+                .find_credentials_for_url("https://co.uk")
+                .unwrap()
+                .is_empty()
+        );
+
+        let uk = vault
+            .find_credentials_for_url("https://portal.company.co.uk")
+            .unwrap();
+        assert_eq!(uk.len(), 1);
+        assert_eq!(uk[0].origin, "https://company.co.uk");
+
+        // Shared hosting suffixes (github.io) and IP addresses never cross-match.
+        let gh = vault
+            .find_credentials_for_url("https://alice.github.io/admin")
+            .unwrap();
+        assert_eq!(gh.len(), 1);
+        assert_eq!(gh[0].username, "gh_alice");
+
+        let ip = vault
+            .find_credentials_for_url("http://192.168.1.10/settings")
+            .unwrap();
+        assert_eq!(ip.len(), 1);
+        assert_eq!(ip[0].username, "ip1");
+
+        // `*.internal` and non-http(s) are strictly excluded everywhere.
+        assert!(
+            vault
+                .find_credentials_for_url("https://timpim-ai.internal")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            vault
+                .find_credentials_for_url("android://com.example.app")
+                .unwrap()
+                .is_empty()
+        );
+        let all_summary = vault.list_accounts_summary(None).unwrap();
+        assert!(
+            all_summary
+                .iter()
+                .all(|a| !a.origin.contains(".internal") && a.origin.starts_with("http"))
+        );
+        assert!(
+            vault
+                .list_accounts_summary(Some("timpim-ai"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn v2_minimal_json_payload_without_optional_fields_decrypts() {
+        let vault = PasswordVault::open_in_memory(&test_key()).unwrap();
+        let origin = "https://minimal.example";
+        let username = "alice";
+        let key = encode_key(origin, username);
+        let nonce = [0x55u8; NONCE_LEN];
+
+        let mut header = Vec::new();
+        header.push(VALUE_VERSION_V2);
+        header.extend_from_slice(&nonce);
+        header.extend_from_slice(&100i64.to_be_bytes());
+        header.extend_from_slice(&200i64.to_be_bytes());
+        header.push(0u8);
+        header.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut aad = Vec::with_capacity(key.as_slice().len() + header.len());
+        aad.extend_from_slice(key.as_slice());
+        aad.extend_from_slice(&header);
+
+        let ct = vault
+            .cipher
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: br#"{"password":"v2-min-pass"}"#,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let mut raw = header;
+        raw.extend_from_slice(&ct);
+
+        let write_txn = vault.db.begin_write().unwrap();
+        {
+            let mut table = write_txn.open_table(CREDENTIALS_TABLE).unwrap();
+            table.insert(key.as_slice(), raw.as_slice()).unwrap();
+        }
+        write_txn.commit().unwrap();
+
+        let creds = vault.get_for_origin(origin).unwrap();
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].password, "v2-min-pass");
+        assert_eq!(creds[0].title, None);
+        assert_eq!(creds[0].notes, None);
+        assert_eq!(creds[0].totp_uri, None);
     }
 }
