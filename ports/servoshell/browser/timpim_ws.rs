@@ -492,6 +492,9 @@ impl fmt::Debug for TimpimAiConfig {
 /// empty tokens, whitespace inside the token, or ASCII control characters.
 pub fn normalize_bearer_token(raw: &str) -> Option<String> {
     let mut trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
     if let Some(prefix) = trimmed.get(..7)
         && prefix.eq_ignore_ascii_case("bearer ")
     {
@@ -1305,6 +1308,7 @@ struct TimpimWsClientInner {
     event_rx: Receiver<TimpimWsEvent>,
     shutdown_flag: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
+    supervisor_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
@@ -1350,20 +1354,28 @@ impl TimpimWsClientInner {
         let Some(runtime) = guard.take() else {
             return;
         };
+        let supervisor_handle = self
+            .supervisor_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if tokio::runtime::Handle::try_current().is_ok() {
             // Dropping a Tokio runtime inside another Tokio runtime panics; hand off to
             // a short-lived OS thread tracked so `shutdown()` joins it cleanly with bounded wait.
             let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
-            let runtime_slot = Arc::new(Mutex::new(Some(runtime)));
+            let runtime_slot = Arc::new(Mutex::new(Some((runtime, supervisor_handle))));
             let runtime_for_thread = Arc::clone(&runtime_slot);
             match std::thread::Builder::new()
                 .name("timpim-ai-ws-drop".to_owned())
                 .spawn(move || {
-                    if let Some(rt) = runtime_for_thread
+                    if let Some((rt, handle)) = runtime_for_thread
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .take()
                     {
+                        if let Some(handle) = handle {
+                            let _ = rt.block_on(tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, handle));
+                        }
                         rt.shutdown_timeout(SHUTDOWN_WAIT_TIMEOUT);
                     }
                     let _ = done_tx.send(());
@@ -1385,7 +1397,7 @@ impl TimpimWsClientInner {
                 },
                 Err(err) => {
                     warn!("Failed to spawn WebSocket runtime shutdown helper: {err}");
-                    if let Some(rt) = runtime_slot
+                    if let Some((rt, _)) = runtime_slot
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .take()
@@ -1395,8 +1407,15 @@ impl TimpimWsClientInner {
                 },
             }
         } else {
+            if let Some(handle) = supervisor_handle {
+                let _ = runtime.block_on(tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, handle));
+            }
             runtime.shutdown_timeout(SHUTDOWN_WAIT_TIMEOUT);
         }
+        *self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ConnectionState::Stopped;
     }
 }
 
@@ -1461,7 +1480,8 @@ impl TimpimWsClient {
         let supervisor_state = SupervisorState::from_config(&config);
         let device_id = config.device_id.clone();
 
-        runtime.spawn(run_supervisor(supervisor_ctx, supervisor_state, cmd_rx));
+        let supervisor_handle =
+            runtime.spawn(run_supervisor(supervisor_ctx, supervisor_state, cmd_rx));
 
         let inner = Arc::new(TimpimWsClientInner {
             device_id,
@@ -1470,6 +1490,7 @@ impl TimpimWsClient {
             event_rx,
             shutdown_flag,
             shutdown_notify,
+            supervisor_handle: Mutex::new(Some(supervisor_handle)),
             runtime: Mutex::new(Some(runtime)),
         });
         register_active_client(&inner);
