@@ -84,12 +84,14 @@ webxr = ["servo/webxr"]
 
 [dependencies]
 accesskit = { workspace = true }
+async-tungstenite = { workspace = true }
 bpaf = { workspace = true, features = ["derive"] }
 cfg-if = { workspace = true }
 crossbeam-channel = { workspace = true }
 dpi = { workspace = true }
 euclid = { workspace = true }
 flate2 = { workspace = true }
+futures-util = { workspace = true }
 headers = { workspace = true }
 hitrace = { workspace = true, optional = true }
 http-body-util = { workspace = true }

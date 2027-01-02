@@ -14,4 +14,5 @@ pub mod history;
 pub mod print;
 pub mod session;
 pub mod settings;
+pub mod timpim_ws;
 pub mod updater;
