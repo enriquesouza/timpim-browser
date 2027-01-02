@@ -1374,7 +1374,9 @@ impl TimpimWsClientInner {
                         .take()
                     {
                         if let Some(handle) = handle {
-                            let _ = rt.block_on(tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, handle));
+                            rt.block_on(async move {
+                                let _ = tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, handle).await;
+                            });
                         }
                         rt.shutdown_timeout(SHUTDOWN_WAIT_TIMEOUT);
                     }
@@ -1408,7 +1410,9 @@ impl TimpimWsClientInner {
             }
         } else {
             if let Some(handle) = supervisor_handle {
-                let _ = runtime.block_on(tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, handle));
+                runtime.block_on(async move {
+                    let _ = tokio::time::timeout(SHUTDOWN_WAIT_TIMEOUT, handle).await;
+                });
             }
             runtime.shutdown_timeout(SHUTDOWN_WAIT_TIMEOUT);
         }
